@@ -1117,11 +1117,13 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
             app.withdraw()
             try:
                 assert len(app._pages) == 8, f"Expected 8 GUI pages, got {list(app._pages.keys())}"
+                assert len(app._quick_buttons) == 12, f"Expected 12 quick single-run buttons, got {len(app._quick_buttons)}"
                 # Test switching all 3 themes without Tk/PIL errors
                 for th in ("绯樱暮雪", "幽夜水墨", "雪月青岚"):
                     app._theme_var.set(th)
                     app._on_theme_change()
                     assert app.theme_name == th
+                    assert len(app._quick_buttons) == 12
 
                 # Ablate critical multi-value & mapped widgets -> save -> reload YAML -> verify exact values!
                 for g in ("D", "C", "B", "A", "S", "SS+"):

@@ -1046,7 +1046,8 @@ class BountyDailyTask(BaseTask):
                 has_unverified = True
 
         # Step 4: Optional 召令悬赏 (when camp_ss_plus_after_daily=True, hunt fast daily S here & defer rare SS+ to end!)
-        if b_cfg.get("enabled", True) and b_cfg.get("join_call_bounty", True):
+        # Note: master `enabled` is already gated in is_enabled(); do NOT re-check here so quick single-run (force=True) works!
+        if b_cfg.get("join_call_bounty", True):
             raw_g = [str(g).upper() for g in b_cfg.get("target_grades", ["A", "S", "SS+"])]
             if b_cfg.get("camp_ss_plus_after_daily", True):
                 mid_call_grades = [g for g in raw_g if g == "S"]
@@ -1062,7 +1063,7 @@ class BountyDailyTask(BaseTask):
                 details.append("SS+悬赏已安排在全部日常结束后专蹲")
 
         # Step 4.5: Optional clear own S bounty scrolls in 我的召令悬赏
-        if b_cfg.get("enabled", True) and b_cfg.get("clear_own_s_bounty", False):
+        if b_cfg.get("clear_own_s_bounty", False):
             details.append(self._clear_own_s_bounty(b_cfg))
 
         self.nav.return_home()

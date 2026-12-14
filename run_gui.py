@@ -93,6 +93,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self.vars: Dict[str, tk.Variable] = {}
         self._task_status_labels: Dict[str, tk.Label] = {}
         self._task_status_dots: Dict[str, tk.Label] = {}
+        self._quick_buttons: List[RoundedButton] = []
         self._preview_photo: Optional[ImageTk.PhotoImage] = None
         self._header_photo: Optional[ImageTk.PhotoImage] = None
         self._history_records: List[dict] = []
@@ -420,6 +421,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self.vars.clear()
         self._task_status_labels.clear()
         self._task_status_dots.clear()
+        self._quick_buttons.clear()
         self._apply_ttk_theme()
         self._build_ui()
 
@@ -498,8 +500,9 @@ class Nmd3AssistantGUI(tk.Tk):
         ]
         qgrid = tk.Frame(c2.body, bg=t["surface"])
         qgrid.pack(fill="x")
+        self._quick_buttons.clear()
         for i, (lbl, tid) in enumerate(quick_tasks):
-            RoundedButton(
+            qb = RoundedButton(
                 qgrid,
                 lbl,
                 lambda task_id=tid: self._start_single_task(task_id),
@@ -508,7 +511,9 @@ class Nmd3AssistantGUI(tk.Tk):
                 style="chip",
                 width=142,
                 height=31,
-            ).grid(row=i // 4, column=i % 4, padx=5, pady=4, sticky="w")
+            )
+            qb.grid(row=i // 4, column=i % 4, padx=5, pady=4, sticky="w")
+            self._quick_buttons.append(qb)
 
         # 3. Maintenance Tools
         c3 = SectionCard(
@@ -1441,6 +1446,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self.vars.clear()
         self._task_status_labels.clear()
         self._task_status_dots.clear()
+        self._quick_buttons.clear()
         self._build_ui()
         messagebox.showinfo("加载模板", f"已加载模板「{name}」并刷新界面！")
 
@@ -1593,13 +1599,19 @@ class Nmd3AssistantGUI(tk.Tk):
         self.stop_event.clear()
         self.pause_event.clear()
 
+        target_only = set(only_task_ids) if only_task_ids else None
         for tid, lbl in self._task_status_labels.items():
-            lbl.configure(text="待运行", fg=self.theme["text_muted"])
+            if target_only is not None and tid not in target_only:
+                lbl.configure(text="—", fg=self.theme["text_muted"])
+            else:
+                lbl.configure(text="待运行", fg=self.theme["text_muted"])
             if tid in self._task_status_dots:
                 self._task_status_dots[tid].configure(text="○", fg=self.theme["text_muted"])
 
         self.btn_start_once.set_state("disabled")
         self.btn_start_daemon.set_state("disabled")
+        for qb in self._quick_buttons:
+            qb.set_state("disabled")
         self.btn_pause.set_state("normal")
         self.btn_pause.set_text("⏸ 暂停")
         self.btn_stop.set_state("normal")
@@ -1618,7 +1630,10 @@ class Nmd3AssistantGUI(tk.Tk):
                 if daemon:
                     runner.run_daemon()
                 else:
-                    runner.run_once(only_task_ids=only_task_ids)
+                    runner.run_once(
+                        only_task_ids=only_task_ids,
+                        mode_label="快捷单跑" if only_task_ids else None,
+                    )
             except Exception as e:
                 logging.getLogger("nmd3.gui").exception("执行异常: %s", e)
             finally:
@@ -1630,6 +1645,8 @@ class Nmd3AssistantGUI(tk.Tk):
     def _on_worker_finished(self) -> None:
         self.btn_start_once.set_state("normal")
         self.btn_start_daemon.set_state("normal")
+        for qb in self._quick_buttons:
+            qb.set_state("normal")
         self.btn_pause.set_state("disabled")
         self.btn_pause.set_text("⏸ 暂停")
         self.btn_stop.set_state("disabled")
