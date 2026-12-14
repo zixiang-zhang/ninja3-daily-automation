@@ -21,8 +21,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "expected_height": 720,
     },
     "safety": {
-        "strict_no_jade": True,  # Hard-block any action spending 勾玉
-        "strict_no_rmb": True,  # Hard-block any ¥ / recharge action
+        "strict_no_rmb": True,  # Hard-block any real-money ¥ / recharge popup (opt-in 勾玉/龙玉 items work directly when checked!)
         "auto_reject_invite": True,  # Auto-click 拒绝 on friend bounty invites
         "crash_auto_restart": True,  # Auto-relaunch game if crashed
         "kicked_relogin_minutes": 60,  # Cooldown minutes after 顶号重登
@@ -65,7 +64,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "redeem_custom_url": "",  # 可选：自定义兑换码在线接口/文本 URL
         "redeem_codes": [],  # 可选：手动填写的兑换码列表
         "shenlong_contract": True,  # 神龙契约每日领取
-        "maotai_daily_gift": False,  # 猫太酬宾礼自动购买 (默认关，有龙玉购买需求且关闭全局禁RMB/龙玉时生效)
+        "maotai_daily_gift": False,  # 猫太酬宾礼 (默认关；勾选即直接用龙玉买，仍严防¥真钱直充)
         "cum_recharge_daily": True,  # 累充每日奖励(免费领取)
         # Summon & Shop
         "summon_free_silver": True,  # 白银武库每日免费+忍币抽 (免费|4000|8000)
@@ -76,8 +75,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "mystery_shop": {
             "enabled": True,
             "free_refresh": True,
-            "jade_refresh_count": 0,  # 0 = 仅免费刷新; 1~5 = 勾玉刷新次数 (需关闭全局禁勾玉)
-            "allow_jade_items": False,  # False = 仅买忍币商品; True = 也用勾玉买已勾选商品 (需关闭全局禁勾玉)
+            "jade_refresh_count": 0,  # 0 = 仅免费刷新; 1~5 = 勾玉刷新次数 (设>0即直接生效)
+            "allow_jade_items": False,  # False = 上方常规项仅花忍币(不影响下方勾玉碎片); True = 上方勾选常规项也可用勾玉买
             "max_buy_per_slot": 0,  # 0 = 默认全买(如3/3买满3个); >0 = 单格最多购买个数
             "buy_items": {
                 "属性石": True,
@@ -98,7 +97,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
                 "牛奶": False,
                 "碎片": False,
             },
-            # 26位主力忍者碎片精确按需勾玉购买列表 (默认全关；仅勾选的忍者碎片会在关闭全局禁勾玉后用勾玉购买)
+            # 26位主力忍者碎片按需勾玉购买列表 (默认全关；勾选哪位就只用勾玉买哪位碎片，无需额外解锁)
             "jade_ninja_fragments": {
                 "龙焰小黑": False,
                 "雷兽阿力": False,
@@ -203,7 +202,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "use_resurrection_doll": False,  # 竞技场复活人偶(默认关)
             "free_relay": True,
             "relay_slot": 1,  # 接力位置 (1=位置1, 2=位置2)
-            "allow_paid_relay": False,  # False = 仅用每日免费接力; True = 允许消耗勾玉接力 (需关闭全局禁勾玉)
+            "allow_paid_relay": False,  # False = 仅用每日免费接力; True = 允许勾玉接力 (勾选即直接生效)
             "combat_mode": "auto",  # "auto" (自动开大/武器/连携/通灵兽/跳翻), "idle" (纯挂机)
         },
         "mode_3v3": {
@@ -214,7 +213,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "clan": {
         "enabled": True,
         "pray_free": True,  # 家族祈福 (默认仅 0/5 免费时抽 1 次, 遇 30 勾玉立即跳过)
-        "pray_jade_count": 0,  # 0 = 仅免费; 1~4 = 额外勾玉祈福次数 (需关闭全局禁勾玉)
+        "pray_jade_count": 0,  # 0 = 仅免费; 1~4 = 额外勾玉祈福次数 (设>0即直接生效)
         "boss_claim_and_run": True,  # 家族首领奖励领取 / 可挑战时进图(idle占位)
         "prep_dungeon": True,  # 备战副本奖励领取 / 进图(idle占位)
         "clan_war": True,  # 家族战奖励领取 / 混团本参战箱子(到点开启时)

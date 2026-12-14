@@ -33,7 +33,8 @@ def test_config_merge():
     merged = deep_merge(DEFAULT_CONFIG, {"daily": {"beast_patrol": {"location": "忍之谷"}}})
     assert merged["daily"]["beast_patrol"]["location"] == "忍之谷"
     assert merged["daily"]["beast_patrol"]["enabled"] is True
-    assert merged["safety"]["strict_no_jade"] is True
+    assert merged["safety"]["strict_no_rmb"] is True
+    assert "strict_no_jade" not in merged["safety"]
 
 
 def test_mystery_shop_matcher():
@@ -1156,6 +1157,85 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                         pass
         finally:
             run_gui.CONFIG_PATH = orig_cfg_path
+
+    # 8. Direct opt-in Jade/Longyu policy tests (NO redundant global lock required!)
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.tasks.shop_summon import MaotaiGiftTask
+
+    # (a) Checking ONLY 极刃血影 fragment (allow_jade_items=False, strict_no_rmb=True) buys ONLY 极刃血影 Jade slot,
+    #     while STILL rejecting unchecked Jade ninja fragments AND rejecting Jade regular items!
+    cfg_frag_only = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_frag_only["daily"]["mystery_shop"]["allow_jade_items"] = False
+    cfg_frag_only["daily"]["mystery_shop"]["jade_ninja_fragments"]["极刃血影"] = True
+    ms_task = MysteryShopTask(None, cfg_frag_only)
+    frag_cfg = cfg_frag_only["daily"]["mystery_shop"]["jade_ninja_fragments"]
+    buy_cfg = cfg_frag_only["daily"]["mystery_shop"]["buy_items"]
+    assert ms_task._matches_jade_ninja_fragment("极刃·血影碎片", frag_cfg) is True
+    assert ms_task._matches_jade_ninja_fragment("神炎·小椒碎片", frag_cfg) is False
+    # Regular item '金钥匙' is NOT allowed via Jade when allow_jade_items=False!
+    allow_jade_items = bool(cfg_frag_only["daily"]["mystery_shop"]["allow_jade_items"])
+    assert (allow_jade_items and ms_task._should_buy_title("金钥匙", buy_cfg)) is False
+
+    # (b) MaotaiGiftTask directly buys with 龙玉 when enabled (even with strict_no_rmb=True),
+    #     and immediately aborts if game pops up real-money 龙玉充值!
+    class _FakeMaotaiVision:
+        def __init__(self, confirm_text: str):
+            self.confirm_text = confirm_text
+            self.calls = 0
+
+        def find_text(self, img, kws, roi=None):
+            class _Box:
+                cx, cy = 150, 380
+            return _Box()
+
+        def read_text_concat(self, img, roi=None):
+            self.calls += 1
+            if self.calls == 1:
+                return "6龙玉购买"
+            return self.confirm_text
+
+        def has_rmb_symbol(self, img, roi=None):
+            return False
+
+        def has_longyu_icon(self, img, roi=None, check_gold_pixels=False):
+            return True
+
+    class _FakeMaotaiNav:
+        def __init__(self, confirm_text: str):
+            self.strict_no_rmb = True
+            self.strict_no_jade = True
+            self.vision = _FakeMaotaiVision(confirm_text)
+            self.confirm_tapped = False
+
+        def return_home(self):
+            return True
+
+        def capture(self, check_drift=True):
+            return blank
+
+        def tap(self, x, y, wait=0.0):
+            pass
+
+        def tap_text(self, kws, roi=None, wait=0.0, img=None):
+            self.confirm_tapped = True
+            return True
+
+        def dismiss_reward_popups(self, n=2):
+            pass
+
+    cfg_mt = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_mt["daily"]["maotai_daily_gift"] = True
+    nav_mt_ok = _FakeMaotaiNav("确定花费6龙玉购买")
+    res_mt_ok = MaotaiGiftTask(nav_mt_ok, cfg_mt).run()
+    assert res_mt_ok.status == "ok" and "使用龙玉购买" in res_mt_ok.summary and nav_mt_ok.confirm_tapped is True
+
+    nav_mt_low = _FakeMaotaiNav("龙玉充值 一个龙玉 ¥6")
+    res_mt_low = MaotaiGiftTask(nav_mt_low, cfg_mt).run()
+    assert res_mt_low.status == "ok" and "龙玉不足" in res_mt_low.summary and nav_mt_low.confirm_tapped is False
+
+    # (c) Non-opt-in navigator safety guard ALWAYS stays strict_no_jade=True!
+    nav_guard = GameNavigator(adb=None, vision=v, cfg=DEFAULT_CONFIG)
+    assert nav_guard.strict_no_jade is True and nav_guard.strict_no_rmb is True
 
 
 if __name__ == "__main__":

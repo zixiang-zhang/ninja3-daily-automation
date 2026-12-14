@@ -86,7 +86,9 @@ class GameNavigator:
         self.vision = vision
         self.cfg = cfg
         self.safety = cfg.get("safety", {})
-        self.strict_no_jade: bool = bool(self.safety.get("strict_no_jade", True))
+        # Non-opt-in screens ALWAYS enforce strict Jade/Longyu guards; opt-in items (ninja fragments,
+        # jade refresh, maotai gift, extra clan pray, paid relay) take effect directly when checked!
+        self.strict_no_jade: bool = True
         self.strict_no_rmb: bool = bool(self.safety.get("strict_no_rmb", True))
         self.auto_reject_invite: bool = bool(self.safety.get("auto_reject_invite", True))
 
@@ -521,8 +523,8 @@ class GameNavigator:
                 handled = True
                 continue
 
-            # Recharge / 勾玉购买 / 龙玉充值 popup guard (NEVER spend 龙玉 or RMB!)
-            if self.strict_no_rmb or self.strict_no_jade:
+            # Recharge / 龙玉充值 (RMB top-up) popup guard (NEVER trigger real-money top-up!)
+            if self.strict_no_rmb:
                 if any(k in full_txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉", "一大串龙玉")):
                     logger.warning("[安全护栏] 检测到「龙玉充值」弹窗，立即拦截关闭！")
                     self.tap(1186, 136, wait=0.8)

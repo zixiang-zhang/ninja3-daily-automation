@@ -147,7 +147,7 @@ class ClanDailyTask(BaseTask):
         has_jade = self.nav.vision.has_jade_icon(img, btn_roi, min_pixels=70)
         extra_jade_prays = int(self.cfg.get("clan", {}).get("pray_jade_count", 0))
         want_free = bool(self.cfg.get("clan", {}).get("pray_free", True))
-        allow_jade = (not self.nav.strict_no_jade) and extra_jade_prays > 0
+        allow_jade = extra_jade_prays > 0
 
         # STRICT SAFETY GUARD + POST-CHECK: free pray always allowed; extra jade prays ONLY if explicitly opted in!
         if want_free and (not has_jade) and ("0/5" in txt or "免费" in txt):
@@ -371,9 +371,7 @@ class ClanDailyTask(BaseTask):
     def run(self) -> TaskResult:
         c_cfg = self.cfg.get("clan", {})
         details = []
-        want_pray = bool(c_cfg.get("pray_free", True)) or (
-            int(c_cfg.get("pray_jade_count", 0)) > 0 and not self.nav.strict_no_jade
-        )
+        want_pray = bool(c_cfg.get("pray_free", True)) or (int(c_cfg.get("pray_jade_count", 0)) > 0)
         want_boss = bool(c_cfg.get("boss_claim_and_run", True))
         want_prep = bool(c_cfg.get("prep_dungeon", True))
 

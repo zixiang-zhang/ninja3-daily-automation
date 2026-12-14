@@ -215,7 +215,7 @@ class CombatAdapter:
                 if relay_slot > 0 and allow_free_relay and "每日首次接力免费" in txt:
                     logger.info("[%s] 检测到「每日首次接力免费」，点击位置%d接力继续输出！", label, relay_slot)
                     self.nav.tap(relay_x, 365, wait=2.5)
-                elif relay_slot > 0 and allow_paid_relay and not self.nav.strict_no_jade:
+                elif relay_slot > 0 and allow_paid_relay:
                     logger.info("[%s] 按用户「允许勾玉接力」配置点击位置%d接力继续输出！", label, relay_slot)
                     self.nav.tap(relay_x, 365, wait=2.5)
                 else:

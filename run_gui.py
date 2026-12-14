@@ -808,7 +808,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g2, c2, "daily.daily_signin", "活动每日签到", d["daily_signin"], 2, 1)
         self._add_circle(g2, c2, "daily.cum_recharge_daily", "累充每日免费奖励", d.get("cum_recharge_daily", True), 2, 2)
 
-        self._add_circle(g2, c2, "daily.maotai_daily_gift", "猫太酬宾礼 (按需龙玉)", d.get("maotai_daily_gift", False), 3, 0)
+        self._add_circle(g2, c2, "daily.maotai_daily_gift", "猫太酬宾礼 (勾选即用龙玉买)", d.get("maotai_daily_gift", False), 3, 0)
         self._add_circle(g2, c2, "daily.summon_10day_signin", "十日 / 极刃血影签到", d["summon_10day_signin"], 3, 1)
         self._add_circle(g2, c2, "daily.limited_event_claim", "顶部限时活动领奖", d["limited_event_claim"], 3, 2)
 
@@ -821,7 +821,7 @@ class Nmd3AssistantGUI(tk.Tk):
             self.icons,
             t,
             master_var=v_ms,
-            tooltip="上方商品仅花忍币购买，中间商品为饭团项（不推荐），最下方26位主力忍者碎片支持按需精准用勾玉购买（需先在「设置」关闭全局禁勾玉锁）。",
+            tooltip="勾哪项花哪项、不勾绝不花！上方默认只花忍币，中间消耗饭团，最下方26位主力忍者碎片勾选即直接用勾玉精准购买（无需关任何全局锁）。",
         )
         c3.pack(fill="x", pady=(0, 10))
 
@@ -842,7 +842,7 @@ class Nmd3AssistantGUI(tk.Tk):
             CircleToggle(top_ms, "免费刷新", self._get_bool_var("daily.mystery_shop.free_refresh", ms["free_refresh"]), self.icons, t)
         ).pack(side="left", padx=(0, 10))
         c3.register_toggle(
-            CircleToggle(top_ms, "勾玉买勾选常规项", self._get_bool_var("daily.mystery_shop.allow_jade_items", ms.get("allow_jade_items", False)), self.icons, t)
+            CircleToggle(top_ms, "上方常规项也用勾玉(慎选)", self._get_bool_var("daily.mystery_shop.allow_jade_items", ms.get("allow_jade_items", False)), self.icons, t)
         ).pack(side="left")
 
         buy_items = ms.get("buy_items", {})
@@ -870,7 +870,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         self._make_note(
             c3.body,
-            "说明：上方选项默认只花忍币购买；中间选项消耗饭团；最下方26位忍者碎片仅在「设置」关闭全局禁勾玉锁后才用勾玉精准购买。",
+            "说明：勾哪项花哪项、不勾绝不花！上方常规项默认只花忍币（勾选「上方常规项也用勾玉」除外）；中间消耗饭团；下方26位忍者碎片勾选后直接用勾玉购买，无需再开其他开关。",
         ).pack(fill="x", padx=6, pady=(6, 0))
 
     # ==================== TAB 4: 集会 (Bounty + Snow Realm + Weekend + Workshop) ====================
@@ -1036,7 +1036,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g2, c1, "duel.arena.use_substitute_scroll", "替身卷轴", a.get("use_substitute_scroll", False), 0, 2)
         self._add_circle(g2, c1, "duel.arena.use_resurrection_doll", "复活人偶", a.get("use_resurrection_doll", False), 1, 0)
         self._add_circle(g2, c1, "duel.arena.free_relay", "每日免费接力", a.get("free_relay", True), 1, 1)
-        self._add_circle(g2, c1, "duel.arena.allow_paid_relay", "允许勾玉接力(按需)", a.get("allow_paid_relay", False), 1, 2)
+        self._add_circle(g2, c1, "duel.arena.allow_paid_relay", "允许勾玉接力 (勾选即生效)", a.get("allow_paid_relay", False), 1, 2)
 
         # 3V3
         v_3v3 = self._get_bool_var("duel.mode_3v3.enabled", m3["enabled"])
@@ -1080,7 +1080,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g1, c1, "clan.pray_free", "家族祈福 (0/5 免费)", c["pray_free"], 0, 0)
         pj = tk.Frame(g1, bg=t["surface"])
         pj.grid(row=0, column=1, sticky="w", padx=8, pady=4)
-        tk.Label(pj, text="额外勾玉祈福(0~4次):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
+        tk.Label(pj, text="额外勾玉祈福(0~4次, >0生效):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
         self._make_spin(pj, self._get_int_var("clan.pray_jade_count", int(c.get("pray_jade_count", 0))), 0, 4, 1, 4).pack(side="left")
 
         self._add_circle(g1, c1, "clan.boss_claim_and_run", "家族首领领奖 / 自动参战", c["boss_claim_and_run"], 1, 0)
@@ -1121,15 +1121,18 @@ class Nmd3AssistantGUI(tk.Tk):
             "安全护栏与辅助设置",
             self.icons,
             t,
-            tooltip="默认开启「严禁勾玉/龙玉」与「严禁充值」双重红线；有按需用勾玉买碎片/接力或龙玉买猫太礼需求时，关闭对应全局锁即可。",
+            tooltip="勾玉/龙玉采用「按需直勾即生效」：勾选哪项就只花那一项，未勾选的勾玉/龙玉项全程视觉+OCR双重拦截；真钱充值/¥弹窗独立保护。",
         )
         c1.pack(fill="x", pady=(0, 10))
         g1 = self._make_grid(c1.body, 2, t["surface"])
-        self._add_circle(g1, c1, "safety.strict_no_jade", "🔒 严禁花费任何勾玉与龙玉", saf["strict_no_jade"], 0, 0)
-        self._add_circle(g1, c1, "safety.strict_no_rmb", "🔒 严禁点击任何充值/¥礼包弹窗", saf["strict_no_rmb"], 0, 1)
-        self._add_circle(g1, c1, "safety.auto_reject_invite", "🛡 自动拒绝好友悬赏/组队邀请", saf["auto_reject_invite"], 1, 0)
-        self._add_circle(g1, c1, "safety.crash_auto_restart", "🔄 游戏闪退自动重启并恢复", saf["crash_auto_restart"], 1, 1)
-        self._add_circle(g1, c1, "safety.freeze_auto_restart", "🛡 画面卡屏自动重启 (无人挂机)", saf.get("freeze_auto_restart", False), 2, 0)
+        self._add_circle(g1, c1, "safety.strict_no_rmb", "🔒 严禁点击任何真钱充值 / ¥礼包弹窗", saf["strict_no_rmb"], 0, 0)
+        self._add_circle(g1, c1, "safety.auto_reject_invite", "🛡 自动拒绝好友悬赏/组队邀请", saf["auto_reject_invite"], 0, 1)
+        self._add_circle(g1, c1, "safety.crash_auto_restart", "🔄 游戏闪退自动重启并恢复", saf["crash_auto_restart"], 1, 0)
+        self._add_circle(g1, c1, "safety.freeze_auto_restart", "🛡 画面卡屏自动重启 (无人挂机)", saf.get("freeze_auto_restart", False), 1, 1)
+        self._make_note(
+            c1.body,
+            "※ 勾玉 / 龙玉采用「勾哪项花哪项、不勾绝不花」直觉模式：在对应页签勾选忍者碎片、勾玉刷新、猫太酬宾礼、额外祈福或勾玉接力即直接生效；所有未勾选的勾玉/龙玉项始终双重拦截。",
+        ).pack(fill="x", padx=6, pady=(4, 0))
 
         DashedDivider(c1.body, t)
         num_row = tk.Frame(c1.body, bg=t["surface"])

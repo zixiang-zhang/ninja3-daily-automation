@@ -9,7 +9,6 @@ emulator:
   expected_width: 1280
   expected_height: 720
 safety:
-  strict_no_jade: true
   strict_no_rmb: true
   auto_reject_invite: true
   crash_auto_restart: true

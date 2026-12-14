@@ -193,9 +193,11 @@ class MysteryShopTask(BaseTask):
             return TaskResult(self.display_name, "error", "未能切入神秘商店页面，未敢标记完成")
         bought: List[str] = []
         skipped_jade = 0
-        allow_jade_items = (not self.nav.strict_no_jade) and bool(ms_cfg.get("allow_jade_items", False))
-        allow_jade_frags = (not self.nav.strict_no_jade) and has_any_jade_frag
-        jade_refreshes_target = 0 if self.nav.strict_no_jade else max(0, min(5, int(ms_cfg.get("jade_refresh_count", 0))))
+        # Direct opt-in: checking any Jade item / ninja fragment / refresh count takes effect immediately,
+        # while ALL unchecked Jade/Longyu slots remain strictly blocked!
+        allow_jade_items = bool(ms_cfg.get("allow_jade_items", False))
+        allow_jade_frags = has_any_jade_frag
+        jade_refreshes_target = max(0, min(5, int(ms_cfg.get("jade_refresh_count", 0))))
         jade_refreshes_done = 0
         free_refreshed = False
 
@@ -253,7 +255,8 @@ class MysteryShopTask(BaseTask):
                 cx = (card_roi[0] + card_roi[2]) // 2
                 cy = (card_roi[1] + card_roi[3]) // 2
                 logger.info(
-                    "[神秘商店] 发现忍币商品 #%d 「%s」 (%s, 价格=%s)，计划购买 %d 次...",
+                    "[神秘商店] 发现%s #%d 「%s」 (%s, 价格=%s)，计划购买 %d 次...",
+                    "已勾选勾玉商品" if slot_allow_jade else "忍币商品",
                     idx + 1,
                     title_txt,
                     count_txt,
@@ -330,7 +333,7 @@ class MysteryShopTask(BaseTask):
                 if slot_bought > 1:
                     logger.info("[神秘商店] 商品「%s」已连续购入 %d 次。", title_txt, slot_bought)
 
-            # Check FREE refresh first, then optional opt-in 勾玉 refresh (ONLY when strict_no_jade=False & jade_refresh_count>0!)
+            # Check FREE refresh first, then optional opt-in 勾玉 refresh (directly follows jade_refresh_count > 0!)
             refresh_roi = (1010, 490, 1265, 620)
             ref_txt = self.nav.vision.read_text_concat(img, roi=refresh_roi)
             has_jade_ref = self.nav.vision.has_jade_icon(img, refresh_roi, min_pixels=60)
@@ -339,7 +342,7 @@ class MysteryShopTask(BaseTask):
                 self.nav.tap(1135, 540, wait=1.3)
                 free_refreshed = True
                 continue
-            if jade_refreshes_done < jade_refreshes_target and not self.nav.strict_no_jade:
+            if jade_refreshes_done < jade_refreshes_target:
                 logger.info("[神秘商店] 按用户配置执行第 %d/%d 次勾玉刷新...", jade_refreshes_done + 1, jade_refreshes_target)
                 self.nav.tap(1135, 540, wait=1.1)
                 c_pop = self.nav.capture()
@@ -352,10 +355,10 @@ class MysteryShopTask(BaseTask):
         if bought:
             counts = Counter(bought)
             itemized = [f"{name}×{cnt}" for name, cnt in counts.items()]
-            summary = f"购入 {len(bought)} 件({('、'.join(itemized))})，安全跳过 {skipped_jade} 件勾玉/龙玉项"
+            summary = f"购入 {len(bought)} 件({('、'.join(itemized))})，安全跳过 {skipped_jade} 件未勾选勾玉/龙玉项"
             details = itemized
         else:
-            summary = f"无新可买忍币商品，安全跳过 {skipped_jade} 件勾玉/龙玉项"
+            summary = f"无新可买商品，安全跳过 {skipped_jade} 件未勾选勾玉/龙玉项"
             details = []
         return TaskResult(self.display_name, "ok", summary, details=details)
 
@@ -772,7 +775,7 @@ class MaotaiGiftTask(BaseTask):
             self.nav.return_home()
             return TaskResult(self.display_name, "ok", "猫太酬宾礼今日已购买/已领取")
 
-        # Free claim button (if already unlocked) is always safe; 龙玉 / ¥6 purchase requires strict_no_rmb=False!
+        # Direct opt-in: checking 猫太酬宾礼 immediately allows spending 龙玉 (still blocks ¥ real-money recharge!)
         is_free = "免费" in btn_txt or ("领取" in btn_txt and "购买" not in btn_txt and not self.nav.vision.has_rmb_symbol(pop, btn_roi))
         is_longyu = self.nav.vision.has_longyu_icon(pop, btn_roi, check_gold_pixels=False)
         is_rmb = ("¥" in btn_txt or "￥" in btn_txt) and not is_longyu
@@ -783,16 +786,23 @@ class MaotaiGiftTask(BaseTask):
             self.nav.return_home()
             return TaskResult(self.display_name, "ok", "已领取猫太酬宾礼免费奖励")
 
-        if is_longyu and not self.nav.strict_no_rmb:
-            logger.info("[猫太酬宾礼] 按用户需求使用龙玉购买每日礼包 (%s)...", btn_txt)
+        if is_longyu:
+            logger.info("[猫太酬宾礼] 按勾选使用龙玉购买每日礼包 (%s)...", btn_txt)
             self.nav.tap(995, 525, wait=1.3)
             confirm = self.nav.capture(check_drift=False)
+            c_txt = self.nav.vision.read_text_concat(confirm)
+            if any(k in c_txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉", "一大串龙玉", "余额不足", "龙玉不足")) or (
+                self.nav.strict_no_rmb and ("¥" in c_txt or "￥" in c_txt)
+            ):
+                logger.warning("[猫太酬宾礼] 检测到龙玉不足/充值弹窗，立即取消保护真钱余额！")
+                self.nav.return_home()
+                return TaskResult(self.display_name, "ok", "当前龙玉不足，已自动拦截充值弹窗")
             self.nav.tap_text(["确定", "确认", "购买"], roi=(460, 440, 960, 620), wait=1.4, img=confirm)
             self.nav.dismiss_reward_popups(3)
             self.nav.return_home()
-            return TaskResult(self.display_name, "ok", "已按配置使用龙玉购买猫太酬宾礼")
+            return TaskResult(self.display_name, "ok", "已使用龙玉购买猫太酬宾礼")
 
         self.nav.return_home()
         if is_rmb:
-            return TaskResult(self.display_name, "ok", "当前无龙玉(显示¥6直充)，安全跳过")
-        return TaskResult(self.display_name, "ok", "全局安全锁已开启，未消耗龙玉（需购买请先关闭全局禁龙玉/充值）")
+            return TaskResult(self.display_name, "ok", "当前无龙玉(显示¥直充)，安全跳过")
+        return TaskResult(self.display_name, "ok", f"猫太酬宾礼未识别到可领/龙玉项({btn_txt[:16]})，安全跳过")
