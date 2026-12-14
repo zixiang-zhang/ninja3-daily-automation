@@ -35,6 +35,7 @@ from nmd3.tasks.shop_summon import (
     MaotaiGiftTask,
     MysteryShopTask,
     ShenlongContractTask,
+    ShopAllInOneTask,
     SummonFreeTask,
 )
 from nmd3.tasks.village_trial import VillageTrialTask
@@ -50,8 +51,7 @@ TASK_CLASSES: List[Type[BaseTask]] = [
     MailClaimTask,
     DailySignInTask,
     FriendRiceBallTask,
-    ShenlongContractTask,
-    MysteryShopTask,
+    ShopAllInOneTask,
     MaotaiGiftTask,
     SummonFreeTask,
     NinjaCabinTrainingTask,
@@ -76,7 +76,9 @@ TASK_CLASSES: List[Type[BaseTask]] = [
 
 def get_task_registry() -> Dict[str, Type[BaseTask]]:
     reg = {cls.task_id: cls for cls in TASK_CLASSES}
-    # Keep standalone bounty_shop_books CLI alias for debugging
+    # Keep standalone CLI debug aliases for backward compatibility
+    reg[ShenlongContractTask.task_id] = ShenlongContractTask
+    reg[MysteryShopTask.task_id] = MysteryShopTask
     reg[BountyShopBooksTask.task_id] = BountyShopBooksTask
     return reg
 
@@ -141,6 +143,7 @@ class DailyRunner:
     def run_once(self, only_task_ids: Optional[List[str]] = None, mode_label: Optional[str] = None) -> List[TaskResult]:
         started_at = datetime.now()
         self.prepare()
+        setattr(self.nav, "_cd_books_verified_in_run", False)
         res_before = self._safe_read_resources()
         results: List[TaskResult] = []
         target_set = set(only_task_ids) if only_task_ids else None
@@ -170,16 +173,6 @@ class DailyRunner:
             for idx, cls in enumerate(ordered_classes):
                 self.nav.check_control()
                 task = cls(self.nav, self.cfg)
-                # Keep Shop open seamlessly when ShenlongContract is immediately followed by an enabled MysteryShop!
-                if isinstance(task, ShenlongContractTask):
-                    next_is_mystery = False
-                    for next_cls in ordered_classes[idx + 1 :]:
-                        nxt = next_cls(self.nav, self.cfg)
-                        nxt_force = target_set is not None and len(target_set) == 1
-                        if nxt_force or nxt.is_enabled():
-                            next_is_mystery = next_cls is MysteryShopTask
-                            break
-                    task.stay_in_shop = next_is_mystery
                 self._notify(cls.task_id, "running", "执行中...")
                 # If user explicitly asked for a single task via CLI, force-run it through execute() so drift recovery applies!
                 force_run = target_set is not None and len(target_set) == 1

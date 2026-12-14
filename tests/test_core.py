@@ -111,11 +111,15 @@ def test_win_ocr_accuracy():
 def test_all_tasks_instantiable():
     from nmd3.core.runner import TASK_CLASSES, get_task_registry
 
-    assert len(TASK_CLASSES) == 24
-    assert "bounty_shop_books" in get_task_registry()
-    assert "call_bounty_camp" in get_task_registry()
-    assert "maotai_daily_gift" in get_task_registry()
-    assert "weekend_event" in get_task_registry()
+    assert len(TASK_CLASSES) == 23
+    reg = get_task_registry()
+    assert "shop_all" in reg
+    assert "shenlong_contract" in reg
+    assert "mystery_shop" in reg
+    assert "bounty_shop_books" in reg
+    assert "call_bounty_camp" in reg
+    assert "maotai_daily_gift" in reg
+    assert "weekend_event" in reg
     seen_ids = set()
     for cls in TASK_CLASSES:
         assert cls.task_id not in seen_ids, f"Duplicate task_id: {cls.task_id}"
@@ -479,6 +483,8 @@ def test_all_toggles_on_off_isolation():
         "red_dot_sweep",
         "redeem_auto_fetch",
         "shenlong_contract",
+        "limit_shop_free_claim",
+        "limit_shop_ss_scroll_blood",
         "maotai_daily_gift",
         "summon_free_silver",
         "summon_free_shrine",
@@ -1141,6 +1147,10 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 app.vars["daily.mystery_shop.jade_buy_items.金钥匙"].set(True)
                 app.vars["daily.mystery_shop.buy_items.属性石"].set(True)
                 app.vars["daily.mystery_shop.jade_buy_items.属性石"].set(False)
+                app.vars["daily.limit_shop_free_claim"].set(False)
+                app.vars["daily.limit_shop_ss_scroll_blood"].set(True)
+                app.vars["duel.arena.run_until_weekly_done"].set(False)
+                app.vars["duel.arena.max_weekly_runs"].set(15)
                 app.vars["daily.mail_claim"].set(False)
                 app._save_ui_to_config(silent=True)
 
@@ -1158,6 +1168,10 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert reloaded["daily"]["mystery_shop"]["jade_buy_items"]["金钥匙"] is True
                 assert reloaded["daily"]["mystery_shop"]["buy_items"]["属性石"] is True
                 assert reloaded["daily"]["mystery_shop"]["jade_buy_items"]["属性石"] is False
+                assert reloaded["daily"]["limit_shop_free_claim"] is False
+                assert reloaded["daily"]["limit_shop_ss_scroll_blood"] is True
+                assert reloaded["duel"]["arena"]["run_until_weekly_done"] is False
+                assert reloaded["duel"]["arena"]["max_weekly_runs"] == 15
                 assert reloaded["daily"]["mail_claim"] is False
                 assert reloaded["ui"]["theme"] == "雪月青岚"
             finally:
@@ -1263,6 +1277,55 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     # (c) Non-opt-in navigator safety guard ALWAYS stays strict_no_jade=True!
     nav_guard = GameNavigator(adb=None, vision=v, cfg=DEFAULT_CONFIG)
     assert nav_guard.strict_no_jade is True and nav_guard.strict_no_rmb is True
+
+    # 9. Unified Hub tests: ShopAllInOneTask ablation + real-screenshot calibrated detectors!
+    from nmd3.tasks.shop_summon import ShopAllInOneTask
+
+    sh_off = copy.deepcopy(DEFAULT_CONFIG)
+    sh_off["daily"]["shenlong_contract"] = False
+    sh_off["daily"]["limit_shop_free_claim"] = False
+    sh_off["daily"]["limit_shop_ss_scroll_blood"] = False
+    sh_off["daily"]["mystery_shop"]["enabled"] = False
+    sh_off["assembly"]["bounty"]["buy_cd_books_ninbi"] = False
+    assert ShopAllInOneTask(fnav, sh_off).is_enabled() is False
+
+    for toggle_patch in (
+        lambda c: c["daily"].__setitem__("shenlong_contract", True),
+        lambda c: c["daily"].__setitem__("limit_shop_free_claim", True),
+        lambda c: c["daily"].__setitem__("limit_shop_ss_scroll_blood", True),
+        lambda c: c["assembly"]["bounty"].__setitem__("buy_cd_books_ninbi", True),
+        lambda c: c["daily"]["mystery_shop"].__setitem__("enabled", True),
+    ):
+        c_one = copy.deepcopy(sh_off)
+        toggle_patch(c_one)
+        assert ShopAllInOneTask(fnav, c_one).is_enabled() is True
+
+    if SCRATCH_DIR:
+        tr_p = SCRATCH_DIR / "exp_hub2_lim_treasure_p1.png"
+        if tr_p.exists():
+            tr_img = imread_unicode(tr_p)
+            assert ShopAllInOneTask.parse_dragon_blood_balance(tr_img, v) == 1518
+            assert ShopAllInOneTask.inspect_limit_ss_scroll_card(tr_img, v)[0] == "sold_out"
+        wk_p = SCRATCH_DIR / "exp_hub_02_shop_tab2_限购商店_swipeR.png"
+        if wk_p.exists():
+            assert ShopAllInOneTask.inspect_weekly_free_card(imread_unicode(wk_p), v)[0] == "sold_out"
+        ar_p = SCRATCH_DIR / "exp_hub2_arena_inner.png"
+        if ar_p.exists():
+            done_c, claim_ys, inc = ArenaDailyTask.inspect_weekly_challenges(imread_unicode(ar_p), v)
+            assert done_c == 3 and claim_ys == [] and inc == [], f"Bad arena weekly inspect: {(done_c, claim_ys, inc)}"
+        bh_p = SCRATCH_DIR / "s01_bounty.png"
+        if bh_p.exists():
+            assert BountyDailyTask.read_hall_remaining_counts(imread_unicode(bh_p), v) == (0, 0, 1)
+        lbs_p = SCRATCH_DIR / "exp_hub2_lim_bounty_shop_p2.png"
+        if lbs_p.exists():
+            from nmd3.tasks.shop_summon import BountyShopBooksTask
+
+            lbs_img = imread_unicode(lbs_p)
+            bs_t = BountyShopBooksTask(_DummyVisionNav(v), DEFAULT_CONFIG)
+            for bname in ("D级悬赏奖册", "C级悬赏奖册"):
+                bx = bs_t._find_book_card(lbs_img, bname, x_min=20, x_max=1085, title_y=(120, 210))
+                assert bx is not None, f"Failed to find {bname} in Limit Shop!"
+                assert bs_t._check_card_state(lbs_img, bx.cx, x_min=20, x_max=1085, rem_y=(520, 588), price_y=(575, 648)) == ("sold_out", 0)
 
 
 if __name__ == "__main__":

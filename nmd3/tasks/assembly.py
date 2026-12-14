@@ -17,7 +17,27 @@ logger = logging.getLogger("nmd3.tasks.assembly")
 
 class BountyDailyTask(BaseTask):
     task_id = "bounty_daily"
-    display_name = "悬赏令一站式(C/D奖册/免费次数/抢打悬赏/200龙血)"
+    display_name = "悬赏一站式(除SS+外全打满/全0秒退/200龙血)"
+
+    @staticmethod
+    def read_hall_remaining_counts(img: np.ndarray, vision) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+        """Read remaining counts DIRECTLY on the 悬赏令 Hall screen (verified on s01_bounty.png):
+        - Left scroll '每日悬赏 今日奖励剩余次数：X'
+        - Right scroll '召令悬赏 剩余奖励次数：S悬赏：X  SS+悬赏：Y'
+        Returns (rem_daily, rem_s, rem_ss).
+        """
+        left_txt = vision.read_text_concat(img, roi=(80, 420, 620, 620))
+        right_txt = vision.read_text_concat(img, roi=(680, 420, 1180, 620))
+        m_d = re.search(r"剩余次数[^\d]{0,5}(\d+)", left_txt)
+        if not m_d:
+            m_d = re.search(r"(\d+)\s*$", left_txt.strip())
+        m_s = re.search(r"(?<!S)S[^/\d]{0,6}(\d+)", right_txt, re.IGNORECASE)
+        m_ss = re.search(r"SS\+?[^/\d]{0,6}(\d+)", right_txt, re.IGNORECASE)
+        return (
+            int(m_d.group(1)) if m_d else None,
+            int(m_s.group(1)) if m_s else None,
+            int(m_ss.group(1)) if m_ss else None,
+        )
 
     def is_enabled(self) -> bool:
         b = self.cfg.get("assembly", {}).get("bounty", {})
@@ -423,12 +443,12 @@ class BountyDailyTask(BaseTask):
             logger.info("[悬赏令] 当前配置跳过普通每日悬赏(team_mode=%s, daily_grades=%s)。", team_mode, daily_grades)
             return 0, None
         combat_mode = str(b_cfg.get("combat_mode", "auto"))
-        max_runs = int(b_cfg.get("max_daily_runs", 5))
+        max_runs = max(int(b_cfg.get("max_daily_runs", 5)), 8)
 
         completed = 0
         consecutive_no_room = 0
 
-        for _attempt in range(max_runs + 4):
+        for _attempt in range(max_runs + 6):
             img = self.nav.capture(check_drift=False)
             # Make sure we are on the 每日悬赏 scroll board
             if not self.nav.vision.has_text(img, ["快捷加入", "创建队伍", "今日奖励剩余次数"]):
@@ -980,26 +1000,43 @@ class BountyDailyTask(BaseTask):
         if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "bounty"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
-        # Open 悬赏令 ONCE (right card at 1090, 400) — do ALL Bounty features right here!
+        # Open 悬赏令 ONCE (right card at 1090, 400) — inspect ALL remaining counts right on the Hall first!
         self.nav.tap(1090, 400, wait=1.8)
-        self.nav.wait_stable(timeout=2.5, interval=0.35)
+        hall_img = self.nav.wait_stable(timeout=2.5, interval=0.35)
+        rem_daily_hall, rem_s_hall, rem_ss_hall = self.read_hall_remaining_counts(hall_img, self.nav.vision)
+        logger.info(
+            "[悬赏令] 大厅剩余次数快检: 每日悬赏=%s | S召令=%s | SS+召令=%s",
+            rem_daily_hall,
+            rem_s_hall,
+            rem_ss_hall,
+        )
         details: List[str] = []
         has_unverified = False
 
-        # Step 1: Buy C/D Bounty Books with Ninbi from top-right 悬赏令商店 (strictly verified!)
+        # Step 1: Buy C/D Bounty Books with Ninbi (skip if ShopAllInOne already verified 0 in this same run!)
         if b_cfg.get("buy_cd_books_ninbi", True):
-            from nmd3.tasks.shop_summon import BountyShopBooksTask
+            if getattr(self.nav, "_cd_books_verified_in_run", False):
+                details.append("C/D奖册已在商店一站式核验完成")
+            else:
+                from nmd3.tasks.shop_summon import BountyShopBooksTask
 
-            ok_books, msg_books, _ = BountyShopBooksTask(self.nav, self.cfg).buy_books_in_current_bounty()
-            details.append(msg_books)
-            if not ok_books:
-                has_unverified = True
+                ok_books, msg_books, _ = BountyShopBooksTask(self.nav, self.cfg).buy_books_in_current_bounty()
+                details.append(msg_books)
+                if not ok_books:
+                    has_unverified = True
 
-        # Step 2: Enter 每日悬赏 scroll -> Claim Daily Free Count + Auto-Join/Fight Bounties + Optional Helper
+        # Step 2: 每日悬赏 — enter to claim daily free +1 & fight ALL remaining until 0!
+        #         Fast-skip unrolling 每日悬赏 ONLY when hall already shows 0 AND free count / helper aren't needed.
         want_free = bool(b_cfg.get("claim_free_reward_count", True))
         want_fight = bool(b_cfg.get("auto_join_daily", True))
         want_helper = str(b_cfg.get("helper_mode", "off")).upper() in ("A", "B", "C", "D")
-        if want_free or want_fight or want_helper:
+        need_enter_daily = (
+            want_free
+            or want_helper
+            or (want_fight and (rem_daily_hall is None or rem_daily_hall > 0))
+        )
+        daily_final_rem = rem_daily_hall
+        if need_enter_daily:
             self.nav.tap(360, 400, wait=3.4)  # Scroll unroll takes ~3s
             if want_free:
                 _, free_msg = self._claim_free_daily_count()
@@ -1012,15 +1049,17 @@ class BountyDailyTask(BaseTask):
                     details.append("普通每日悬赏已按设置跳过")
                 else:
                     won_cnt, final_rem = self._run_daily_bounties(b_cfg)
+                    daily_final_rem = final_rem
                     if final_rem is not None and final_rem > 0:
                         has_unverified = True
                         details.append(f"每日悬赏未打完(已打{won_cnt}次, 仍剩{final_rem}次)")
                     elif won_cnt > 0:
-                        details.append(f"每日悬赏已全打完({won_cnt}次, 剩余0)")
+                        details.append(f"每日悬赏已全打满({won_cnt}次, 剩余0)")
                     else:
-                        details.append("每日悬赏今日已打完(剩余0)")
+                        details.append("每日悬赏已为0")
             else:
                 rem_now = self._read_daily_remaining(self.nav.capture(check_drift=False))
+                daily_final_rem = rem_now
                 details.append(f"每日悬赏剩余{rem_now}次(打悬赏已关)")
 
             # Optional 悬赏帮打工具人 (after daily rewards done)
@@ -1038,29 +1077,35 @@ class BountyDailyTask(BaseTask):
 
             # Exit 每日悬赏 scroll back to 悬赏令 hall
             self.nav.tap(60, 52, wait=1.4)
-        elif b_cfg.get("claim_daily_200_blood", True):
-            # Claim 200 Dragon Blood directly from 悬赏令 hall bottom-left (150, 668)
-            ok_200, msg_200 = self._claim_200_dragon_blood((150, 668))
-            details.append(msg_200)
-            if not ok_200:
-                has_unverified = True
+        else:
+            if rem_daily_hall == 0:
+                details.append("每日悬赏已为0")
+            if b_cfg.get("claim_daily_200_blood", True):
+                ok_200, msg_200 = self._claim_200_dragon_blood((150, 668))
+                details.append(msg_200)
+                if not ok_200:
+                    has_unverified = True
 
-        # Step 4: Optional 召令悬赏 (when camp_ss_plus_after_daily=True, hunt fast daily S here & defer rare SS+ to end!)
-        # Note: master `enabled` is already gated in is_enabled(); do NOT re-check here so quick single-run (force=True) works!
+        # Step 4: Non-SS+ 召令悬赏 (S 召令): ALWAYS finish all S until 0; if S is ALREADY 0 -> fast-exit immediately!
+        #         (Rare weekly SS+ is handled exclusively by dedicated 专蹲SS+ module so this task never stalls!)
         if b_cfg.get("join_call_bounty", True):
             raw_g = [str(g).upper() for g in b_cfg.get("target_grades", ["A", "S", "SS+"])]
-            if b_cfg.get("camp_ss_plus_after_daily", True):
-                mid_call_grades = [g for g in raw_g if g == "S"]
-            else:
-                mid_call_grades = [g for g in raw_g if g in ("S", "SS+")]
-            if mid_call_grades:
-                ok_call, call_msg = self._try_snatch_call_bounty(b_cfg, override_grades=mid_call_grades)
-                if call_msg:
-                    details.append(call_msg)
-                if not ok_call:
-                    has_unverified = True
-            elif "SS+" in raw_g and b_cfg.get("camp_ss_plus_after_daily", True):
-                details.append("SS+悬赏已安排在全部日常结束后专蹲")
+            want_s = "S" in raw_g
+            if want_s:
+                if rem_s_hall == 0:
+                    ss_note = f"，SS+剩余:{rem_ss_hall}(留待专蹲SS+)" if rem_ss_hall is not None else ""
+                    if daily_final_rem == 0:
+                        details.append(f"除SS+外悬赏已全为0(直接结束{ss_note})")
+                    else:
+                        details.append(f"S召令已为0(直接跳过{ss_note})")
+                else:
+                    ok_call, call_msg = self._try_snatch_call_bounty(b_cfg, override_grades=["S"])
+                    if call_msg:
+                        details.append(call_msg)
+                    if not ok_call:
+                        has_unverified = True
+            elif "SS+" in raw_g:
+                details.append(f"SS+悬赏(剩余:{rem_ss_hall if rem_ss_hall is not None else '?'})留待「专蹲SS+」处理")
 
         # Step 4.5: Optional clear own S bounty scrolls in 我的召令悬赏
         if b_cfg.get("clear_own_s_bounty", False):

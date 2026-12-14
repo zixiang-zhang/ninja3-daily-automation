@@ -63,7 +63,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "redeem_auto_claim_mail": True,  # 只要有兑换码兑换成功，自动叉掉设置去邮箱一键领取
         "redeem_custom_url": "",  # 可选：自定义兑换码在线接口/文本 URL
         "redeem_codes": [],  # 可选：手动填写的兑换码列表
-        "shenlong_contract": True,  # 神龙契约每日领取
+        "shenlong_contract": True,  # 神龙契约每日领取 (在商店一站式内自动完成，未购买自动跳过)
+        "limit_shop_free_claim": True,  # 限购商店免费福利 (每周免费福利 / 每日免费项，严禁碰付费项)
+        "limit_shop_ss_scroll_blood": False,  # 追梦：限购商店→宝物养成 2000神龙之血换随机SS未鉴定图卷 (普通1次/神龙2次，默认关)
         "maotai_daily_gift": False,  # 猫太酬宾礼 (默认关；勾选即直接用龙玉买，仍严防¥真钱直充)
         "cum_recharge_daily": True,  # 累充每日奖励(免费领取)
         # Summon & Shop
@@ -207,9 +209,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "cat_lottery_enabled": False,  # 竞技场商店猫猫抽奖 (默认关闭，不花竞技币)
             "cat_lottery_draws": 1,
             "cat_lottery_claim_chests": False,
-            "run_arena_enabled": True,  # 参加竞技场 (+5试炼点/首次进组/忍阶声望)
+            "run_arena_enabled": True,  # 参加竞技场 (+5试炼点/首次进组/忍阶声望/清周常)
+            "run_until_weekly_done": True,  # 自动循环跑图直至右侧3项「周常挑战」全部完成并领奖 (已3/3则跳过跑图)
+            "max_weekly_runs": 10,  # 循环清周常单轮最多跑图场次上限 (1~30)
             "difficulty": "经典模式",  # 经典模式 / 疾风模式
-            "run_count": 1,  # 0 = only claim/quiz/lottery; 1 = run 1 match
+            "run_count": 1,  # 仅在关闭「循环清周常」时生效：固定跑图场次
             "free_blessing": True,
             "use_opening_sprint": False,  # 竞技场开场冲刺(消耗道具/忍币，默认关)
             "use_substitute_scroll": False,  # 竞技场替身卷轴(消耗道具/忍币，默认关)

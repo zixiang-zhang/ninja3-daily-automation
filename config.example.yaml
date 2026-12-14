@@ -47,6 +47,8 @@ daily:
   redeem_custom_url: ''
   redeem_codes: []
   shenlong_contract: true
+  limit_shop_free_claim: true
+  limit_shop_ss_scroll_blood: false
   maotai_daily_gift: false
   cum_recharge_daily: true
   summon_free_silver: true
@@ -187,6 +189,8 @@ duel:
     cat_lottery_draws: 1
     cat_lottery_claim_chests: false
     run_arena_enabled: true
+    run_until_weekly_done: true
+    max_weekly_runs: 10
     difficulty: 经典模式
     run_count: 1
     free_blessing: true

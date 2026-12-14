@@ -475,25 +475,25 @@ class Nmd3AssistantGUI(tk.Tk):
         ):
             RoundedButton(btn_row, lbl, cmd, self.icons, t, style=sty, width=88, height=30).pack(side="left", padx=(0, 7))
 
-        # 2. Quick Single-Module Launchers (Super convenient!)
+        # 2. Quick Single-Module Launchers (Hub-Unified All-in-One!)
         c2 = SectionCard(
             page,
-            "一键快捷单跑指定模块",
+            "一键快捷单跑指定板块",
             self.icons,
             t,
-            tooltip="无需修改配置勾选项，点一下即可立刻在模拟器中单独执行某一个日常模块（自动先保存当前配置）。",
+            tooltip="按游戏大厅板块一站式收拢，无需改配置勾选项，点一下直接完整跑通该板块闭环：商店一站式(神龙+限购免费+追梦SS图卷+悬赏册+神秘商店)、召唤一站式、竞技场一站式(含清周常)、悬赏一站式(除SS+外全打满/全0秒退)等。",
         )
         c2.pack(fill="x", pady=(0, 10))
         quick_tasks = [
-            ("🎁 兑换码", "redeem_codes"),
-            ("🛍 神秘商店", "mystery_shop"),
-            ("🔑 召唤银钥/炼化", "summon_free"),
+            ("🎁 兑换码+领邮", "redeem_codes"),
+            ("🛍 商店一站式", "shop_all"),
+            ("🔑 召唤一站式", "summon_free"),
             ("📜 悬赏一站式", "bounty_daily"),
             ("🐉 专蹲SS+悬赏", "call_bounty_camp"),
-            ("🌏 地区频道挂机", "region_hangup"),
-            ("🏯 家族日常", "clan_daily"),
-            ("⚔ 竞技场/问答", "arena_daily"),
+            ("⚔ 竞技场一站式", "arena_daily"),
+            ("🏯 家族一站式", "clan_daily"),
             ("⚡ 忍村试炼扫荡", "village_trial"),
+            ("🌏 地区频道挂机", "region_hangup"),
             ("🎉 周末轮换活动", "weekend_event"),
             ("📮 邮件一键领", "mail_claim"),
             ("💰 私聊钱袋/家族红包", "red_dot_sweep"),
@@ -759,6 +759,7 @@ class Nmd3AssistantGUI(tk.Tk):
         once_keys = [
             "clan.pray_free",
             "daily.shenlong_contract",
+            "daily.limit_shop_free_claim",
             "daily.mail_claim",
             "daily.summon_free_shrine",
             "daily.summon_free_silver",
@@ -816,6 +817,9 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g2, c2, "daily.maotai_daily_gift", "猫太酬宾礼 (勾选即用龙玉买)", d.get("maotai_daily_gift", False), 3, 0)
         self._add_circle(g2, c2, "daily.summon_10day_signin", "十日 / 极刃血影签到", d["summon_10day_signin"], 3, 1)
         self._add_circle(g2, c2, "daily.limited_event_claim", "顶部限时活动领奖", d["limited_event_claim"], 3, 2)
+
+        self._add_circle(g2, c2, "daily.limit_shop_free_claim", "限购商店免费福利 (每周/每日)", d.get("limit_shop_free_claim", True), 4, 0)
+        self._add_circle(g2, c2, "daily.limit_shop_ss_scroll_blood", "追梦: 2000龙血换SS图卷(神龙2次)", d.get("limit_shop_ss_scroll_blood", False), 4, 1, columnspan=2)
 
         # ----- Section 3: 神秘商店 (Master switch ON blue divider + 3-tier inline layout!) -----
         ms = d["mystery_shop"]
@@ -1047,7 +1051,21 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g1, c1, "duel.arena.claim_daily_rank_reward", "每日排行榜奖励/结算", a["claim_daily_rank_reward"], 0, 0)
         self._add_circle(g1, c1, "duel.arena.boss_lady_quiz", "老板娘问答 (题库+自学习10题)", a["boss_lady_quiz"], 0, 1)
         self._add_circle(g1, c1, "duel.arena.claim_weekly_challenge", "周常挑战奖励", a["claim_weekly_challenge"], 1, 0)
-        self._add_circle(g1, c1, "duel.arena.run_arena_enabled", "进图跑竞技场 (+5试炼/声望)", a["run_arena_enabled"], 1, 1)
+        self._add_circle(g1, c1, "duel.arena.run_arena_enabled", "进图跑竞技场 (+5试炼/清周常)", a["run_arena_enabled"], 1, 1)
+
+        wk_row = tk.Frame(c1.body, bg=t["surface"])
+        wk_row.pack(fill="x", pady=(2, 2))
+        c1.register_toggle(
+            CircleToggle(
+                wk_row,
+                "循环跑图直至完成全部周常挑战(3/3，已全完成自动跳过)",
+                self._get_bool_var("duel.arena.run_until_weekly_done", a.get("run_until_weekly_done", True)),
+                self.icons,
+                t,
+            )
+        ).pack(side="left", padx=(8, 12))
+        tk.Label(wk_row, text="单轮上限(局):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        self._make_spin(wk_row, self._get_int_var("duel.arena.max_weekly_runs", int(a.get("max_weekly_runs", 10))), 1, 30, 1, 4).pack(side="left")
 
         m_row = tk.Frame(c1.body, bg=t["surface"])
         m_row.pack(fill="x", pady=(4, 2))
