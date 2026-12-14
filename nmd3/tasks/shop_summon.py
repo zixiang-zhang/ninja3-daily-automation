@@ -116,8 +116,13 @@ class MysteryShopTask(BaseTask):
         if not bool(ms.get("enabled", True)):
             return False
         buy_items = ms.get("buy_items") or {}
+        jade_buy_items = ms.get("jade_buy_items") or {}
         jade_frags = ms.get("jade_ninja_fragments") or {}
-        return any(bool(v) for v in buy_items.values()) or any(bool(v) for v in jade_frags.values())
+        return (
+            any(bool(v) for v in buy_items.values())
+            or any(bool(v) for v in jade_buy_items.values())
+            or any(bool(v) for v in jade_frags.values())
+        )
 
     def _should_buy_title(self, title: str, buy_cfg: Dict[str, bool]) -> bool:
         t = title.strip()
@@ -162,11 +167,33 @@ class MysteryShopTask(BaseTask):
                 return True
         return False
 
+    def _effective_jade_buy_cfg(self, ms_cfg: Dict) -> Dict[str, bool]:
+        """Per-item Jade regular-item switches (with graceful fallback for legacy allow_jade_items=True)."""
+        jade_buy_cfg = ms_cfg.get("jade_buy_items") or {}
+        if any(bool(v) for v in jade_buy_cfg.values()):
+            return jade_buy_cfg
+        if bool(ms_cfg.get("allow_jade_items", False)):
+            return ms_cfg.get("buy_items") or {}
+        return jade_buy_cfg
+
+    def should_buy_slot(self, title_txt: str, has_jade: bool, ms_cfg: Dict) -> bool:
+        """Exact per-item currency decision engine:
+        - Jade-priced slots check `jade_ninja_fragments` (26 ninjas) OR per-item `jade_buy_items` (11 items).
+        - Non-Jade (Ninbi / Rice-Ball) slots check `buy_items`.
+        """
+        if has_jade:
+            frag_cfg = ms_cfg.get("jade_ninja_fragments") or {}
+            jade_buy_cfg = self._effective_jade_buy_cfg(ms_cfg)
+            return self._matches_jade_ninja_fragment(title_txt, frag_cfg) or self._should_buy_title(title_txt, jade_buy_cfg)
+        buy_cfg = ms_cfg.get("buy_items") or {}
+        return self._should_buy_title(title_txt, buy_cfg)
+
     def run(self) -> TaskResult:
         ms_cfg = self.cfg.get("daily", {}).get("mystery_shop", {})
-        buy_cfg = ms_cfg.get("buy_items", {})
-        frag_cfg = ms_cfg.get("jade_ninja_fragments", {})
-        has_any_jade_frag = any(frag_cfg.values())
+        frag_cfg = ms_cfg.get("jade_ninja_fragments") or {}
+        jade_buy_cfg = self._effective_jade_buy_cfg(ms_cfg)
+        has_any_jade_frag = any(bool(v) for v in frag_cfg.values())
+        has_any_jade_item = any(bool(v) for v in jade_buy_cfg.values())
 
         # Reuse already-open 商店 seamlessly when coming directly from 神龙契约 (zero exit & re-enter!)
         cur_shop = self.nav.capture(check_drift=False)
@@ -193,10 +220,9 @@ class MysteryShopTask(BaseTask):
             return TaskResult(self.display_name, "error", "未能切入神秘商店页面，未敢标记完成")
         bought: List[str] = []
         skipped_jade = 0
-        # Direct opt-in: checking any Jade item / ninja fragment / refresh count takes effect immediately,
-        # while ALL unchecked Jade/Longyu slots remain strictly blocked!
-        allow_jade_items = bool(ms_cfg.get("allow_jade_items", False))
-        allow_jade_frags = has_any_jade_frag
+        # Direct per-item opt-in: every checked Ninbi item, Jade regular item, Jade ninja fragment, or Jade refresh
+        # works independently & immediately, while ALL unchecked Jade/Longyu slots remain strictly blocked!
+        allow_jade_any = has_any_jade_item or has_any_jade_frag
         jade_refreshes_target = max(0, min(5, int(ms_cfg.get("jade_refresh_count", 0))))
         jade_refreshes_done = 0
         free_refreshed = False
@@ -204,7 +230,7 @@ class MysteryShopTask(BaseTask):
         for _round in range(2 + jade_refreshes_target):
             img = self.nav.capture()
             for idx, (card_roi, title_roi, count_roi, price_roi) in enumerate(self.SLOTS):
-                # 1. CURRENCY GUARD: ALWAYS block 龙玉 & ¥ RMB; inspect title if 勾玉 ninja-fragment opt-in is active!
+                # 1. CURRENCY GUARD: ALWAYS block 龙玉 & ¥ RMB; inspect title if any per-item 勾玉 opt-in is active!
                 has_longyu_or_rmb = self.nav.vision.has_longyu_icon(img, price_roi, check_gold_pixels=True) or self.nav.vision.has_rmb_symbol(img, price_roi)
                 if has_longyu_or_rmb:
                     skipped_jade += 1
@@ -212,7 +238,7 @@ class MysteryShopTask(BaseTask):
 
                 price_txt = self.nav.vision.read_text_concat(img, roi=price_roi)
                 has_jade = self.nav.vision.has_jade_icon(img, price_roi, min_pixels=70) or ("勾玉" in price_txt)
-                if has_jade and not allow_jade_items and not allow_jade_frags:
+                if has_jade and not allow_jade_any:
                     skipped_jade += 1
                     continue
 
@@ -229,22 +255,16 @@ class MysteryShopTask(BaseTask):
                     continue
 
                 title_txt = self.nav.vision.read_text_concat(img, roi=title_roi)
-                if has_jade:
-                    # Precision Jade policy: allow ONLY if specific ninja fragment matched OR general allow_jade_items!
-                    is_wanted_frag = allow_jade_frags and self._matches_jade_ninja_fragment(title_txt, frag_cfg)
-                    is_wanted_general = allow_jade_items and self._should_buy_title(title_txt, buy_cfg)
-                    if not (is_wanted_frag or is_wanted_general):
+                if not self.should_buy_slot(title_txt, has_jade, ms_cfg):
+                    if has_jade:
                         skipped_jade += 1
-                        continue
-                else:
-                    if not self._should_buy_title(title_txt, buy_cfg):
-                        continue
+                    continue
 
                 # Double-check price text has no ¥ RMB
                 if any(bad in price_txt for bad in ("¥", "￥")):
                     skipped_jade += 1
                     continue
-                slot_allow_jade = has_jade and (allow_jade_items or (allow_jade_frags and self._matches_jade_ninja_fragment(title_txt, frag_cfg)))
+                slot_allow_jade = has_jade
 
                 # Determine how many remaining (e.g. 3/3 or 2/3); default 0 = buy all remaining!
                 m_rem = re.search(r"(\d+)\s*/\s*(\d+)", count_txt)

@@ -598,13 +598,18 @@ def test_all_toggles_on_off_isolation():
         c_one["daily"][k] = True
         assert SummonFreeTask(nav, c_one).is_enabled() is True, f"Summon failed to enable for {k}"
 
-    # 7. Verify MysteryShop requires at least 1 buy item or ninja fragment when enabled
+    # 7. Verify MysteryShop requires at least 1 buy item, jade_buy_item, or ninja fragment when enabled
     ms_empty = copy.deepcopy(DEFAULT_CONFIG)
     for k in ms_empty["daily"]["mystery_shop"]["buy_items"]:
         ms_empty["daily"]["mystery_shop"]["buy_items"][k] = False
+    for k in ms_empty["daily"]["mystery_shop"]["jade_buy_items"]:
+        ms_empty["daily"]["mystery_shop"]["jade_buy_items"][k] = False
     for k in ms_empty["daily"]["mystery_shop"]["jade_ninja_fragments"]:
         ms_empty["daily"]["mystery_shop"]["jade_ninja_fragments"][k] = False
     assert MysteryShopTask(nav, ms_empty).is_enabled() is False
+    ms_jade_key = copy.deepcopy(ms_empty)
+    ms_jade_key["daily"]["mystery_shop"]["jade_buy_items"]["金钥匙"] = True
+    assert MysteryShopTask(nav, ms_jade_key).is_enabled() is True
     ms_frag = copy.deepcopy(ms_empty)
     ms_frag["daily"]["mystery_shop"]["jade_ninja_fragments"]["极刃血影"] = True
     assert MysteryShopTask(nav, ms_frag).is_enabled() is True
@@ -1130,6 +1135,10 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 app.vars["daily.battlepass_mode_label"].set("仅每日试炼")
                 app.vars["daily.daily_silver_key_policy_label"].set("仅免费")
                 app.vars["daily.mystery_shop.max_buy_per_slot_label"].set("最多2个")
+                app.vars["daily.mystery_shop.buy_items.金钥匙"].set(True)
+                app.vars["daily.mystery_shop.jade_buy_items.金钥匙"].set(True)
+                app.vars["daily.mystery_shop.buy_items.属性石"].set(True)
+                app.vars["daily.mystery_shop.jade_buy_items.属性石"].set(False)
                 app.vars["daily.mail_claim"].set(False)
                 app._save_ui_to_config(silent=True)
 
@@ -1143,6 +1152,10 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert reloaded["daily"]["battlepass_mode"] == "daily_only"
                 assert reloaded["daily"]["daily_silver_key_policy"] == "free_only"
                 assert reloaded["daily"]["mystery_shop"]["max_buy_per_slot"] == 2
+                assert reloaded["daily"]["mystery_shop"]["buy_items"]["金钥匙"] is True
+                assert reloaded["daily"]["mystery_shop"]["jade_buy_items"]["金钥匙"] is True
+                assert reloaded["daily"]["mystery_shop"]["buy_items"]["属性石"] is True
+                assert reloaded["daily"]["mystery_shop"]["jade_buy_items"]["属性石"] is False
                 assert reloaded["daily"]["mail_claim"] is False
                 assert reloaded["ui"]["theme"] == "雪月青岚"
             finally:
@@ -1162,19 +1175,31 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     from nmd3.core.navigator import GameNavigator
     from nmd3.tasks.shop_summon import MaotaiGiftTask
 
-    # (a) Checking ONLY 极刃血影 fragment (allow_jade_items=False, strict_no_rmb=True) buys ONLY 极刃血影 Jade slot,
-    #     while STILL rejecting unchecked Jade ninja fragments AND rejecting Jade regular items!
-    cfg_frag_only = copy.deepcopy(DEFAULT_CONFIG)
-    cfg_frag_only["daily"]["mystery_shop"]["allow_jade_items"] = False
-    cfg_frag_only["daily"]["mystery_shop"]["jade_ninja_fragments"]["极刃血影"] = True
-    ms_task = MysteryShopTask(None, cfg_frag_only)
-    frag_cfg = cfg_frag_only["daily"]["mystery_shop"]["jade_ninja_fragments"]
-    buy_cfg = cfg_frag_only["daily"]["mystery_shop"]["buy_items"]
-    assert ms_task._matches_jade_ninja_fragment("极刃·血影碎片", frag_cfg) is True
-    assert ms_task._matches_jade_ninja_fragment("神炎·小椒碎片", frag_cfg) is False
-    # Regular item '金钥匙' is NOT allowed via Jade when allow_jade_items=False!
-    allow_jade_items = bool(cfg_frag_only["daily"]["mystery_shop"]["allow_jade_items"])
-    assert (allow_jade_items and ms_task._should_buy_title("金钥匙", buy_cfg)) is False
+    # (a) Per-item Ninbi/Jade fine-grained policy:
+    #     金钥匙=Ninbi+Jade, 属性石=Ninbi-only, 悬赏令=Jade-only, 复活人偶=Neither, 极刃血影=Jade fragment!
+    cfg_fine = copy.deepcopy(DEFAULT_CONFIG)
+    ms_fine = cfg_fine["daily"]["mystery_shop"]
+    ms_fine["buy_items"]["金钥匙"] = True
+    ms_fine["jade_buy_items"]["金钥匙"] = True
+    ms_fine["buy_items"]["属性石"] = True
+    ms_fine["jade_buy_items"]["属性石"] = False
+    ms_fine["buy_items"]["悬赏令"] = False
+    ms_fine["jade_buy_items"]["悬赏令"] = True
+    ms_fine["buy_items"]["复活人偶"] = False
+    ms_fine["jade_buy_items"]["复活人偶"] = False
+    ms_fine["jade_ninja_fragments"]["极刃血影"] = True
+    ms_task = MysteryShopTask(None, cfg_fine)
+
+    assert ms_task.should_buy_slot("金钥匙", has_jade=False, ms_cfg=ms_fine) is True
+    assert ms_task.should_buy_slot("金钥匙", has_jade=True, ms_cfg=ms_fine) is True
+    assert ms_task.should_buy_slot("雷纹石", has_jade=False, ms_cfg=ms_fine) is True
+    assert ms_task.should_buy_slot("雷纹石", has_jade=True, ms_cfg=ms_fine) is False
+    assert ms_task.should_buy_slot("S级悬赏令", has_jade=False, ms_cfg=ms_fine) is False
+    assert ms_task.should_buy_slot("S级悬赏令", has_jade=True, ms_cfg=ms_fine) is True
+    assert ms_task.should_buy_slot("复活人偶", has_jade=False, ms_cfg=ms_fine) is False
+    assert ms_task.should_buy_slot("复活人偶", has_jade=True, ms_cfg=ms_fine) is False
+    assert ms_task.should_buy_slot("极刃·血影碎片", has_jade=True, ms_cfg=ms_fine) is True
+    assert ms_task.should_buy_slot("神炎·小椒碎片", has_jade=True, ms_cfg=ms_fine) is False
 
     # (b) MaotaiGiftTask directly buys with 龙玉 when enabled (even with strict_no_rmb=True),
     #     and immediately aborts if game pops up real-money 龙玉充值!

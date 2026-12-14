@@ -58,7 +58,6 @@ daily:
     enabled: true
     free_refresh: true
     jade_refresh_count: 0
-    allow_jade_items: false
     max_buy_per_slot: 0
     buy_items:
       属性石: true
@@ -78,6 +77,18 @@ daily:
       炭烧牛排: false
       牛奶: false
       碎片: false
+    jade_buy_items:
+      属性石: false
+      悬赏令: false
+      悬赏奖册: false
+      宝物: false
+      锤子: false
+      外观券: false
+      银钥匙: false
+      金钥匙: false
+      复活人偶: false
+      神龙之血: false
+      图卷: false
     jade_ninja_fragments:
       龙焰小黑: false
       雷兽阿力: false

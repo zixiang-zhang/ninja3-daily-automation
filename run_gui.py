@@ -42,7 +42,6 @@ from nmd3.gui_widgets import (
     THEMES,
     CircleToggle,
     DashedDivider,
-    HoverTooltip,
     IconCache,
     RoundedButton,
     ScrollablePage,
@@ -822,7 +821,7 @@ class Nmd3AssistantGUI(tk.Tk):
             self.icons,
             t,
             master_var=v_ms,
-            tooltip="勾哪项花哪项、不勾绝不花！第一区默认只买忍币标价道具（除非勾选「勾玉价的道具也买」），第二区用饭团买，第三区26位忍者碎片勾选即直接用勾玉买。",
+            tooltip="勾哪项花哪项、不勾绝不花！第一区11种道具支持逐件独立勾选「忍币」与「勾玉」（例如金钥匙忍币+勾玉都买、属性石只买忍币）；第二区饭团购买；第三区26位忍者碎片勾选即直接用勾玉买。",
         )
         c3.pack(fill="x", pady=(0, 10))
 
@@ -838,38 +837,49 @@ class Nmd3AssistantGUI(tk.Tk):
             self._get_str_var("daily.mystery_shop.max_buy_per_slot_label", lim_lbl),
             ["默认全买", "最多1个", "最多2个", "最多3个"],
             width=9,
-        ).pack(side="left", padx=(0, 12))
+        ).pack(side="left", padx=(0, 14))
         c3.register_toggle(
             CircleToggle(top_ms, "免费刷新", self._get_bool_var("daily.mystery_shop.free_refresh", ms["free_refresh"]), self.icons, t)
-        ).pack(side="left", padx=(0, 10))
-        c3.register_toggle(
-            CircleToggle(top_ms, "勾玉价的道具也买(慎勾)", self._get_bool_var("daily.mystery_shop.allow_jade_items", ms.get("allow_jade_items", False)), self.icons, t)
         ).pack(side="left")
-        jade_item_info = tk.Label(top_ms, bg=t["surface"], bd=0, cursor="hand2")
-        ji_norm = self.icons.info_badge(False, t["surface"])
-        ji_hov = self.icons.info_badge(True, t["surface"])
-        jade_item_info.configure(image=ji_norm)
-        jade_item_info._refs = (ji_norm, ji_hov)
-        jade_item_info.bind("<Enter>", lambda _e, lbl=jade_item_info, p=ji_hov: lbl.configure(image=p), add="+")
-        jade_item_info.bind("<Leave>", lambda _e, lbl=jade_item_info, p=ji_norm: lbl.configure(image=p), add="+")
-        jade_item_info.pack(side="left", padx=(3, 0))
-        HoverTooltip(
-            jade_item_info,
-            "商店刷出勾玉标价的属性石、金钥匙、悬赏令、宝物等常规道具时，要不要顺带买下：\n"
-            "• 不勾（推荐）：上方勾选的道具只买忍币价，刷出勾玉价自动跳过（不影响下方勾选的勾玉忍者碎片）。\n"
-            "• 勾选后：上方勾选的道具，不管刷出忍币价还是勾玉价都会一起买（较费勾玉，慎勾）。",
-            t,
-        )
 
         buy_items = ms.get("buy_items", {})
+        jade_buy_items = ms.get("jade_buy_items", {})
         ninbi_order = ["属性石", "悬赏令", "悬赏奖册", "宝物", "锤子", "外观券", "银钥匙", "金钥匙", "复活人偶", "神龙之血", "图卷"]
         rice_order = ["经验点", "鱼子酱", "肥美羊腿", "炭烧牛排", "牛奶"]
 
-        DashedDivider(c3.body, t, "仅花忍币购买（推荐）")
-        nb_grid = self._make_grid(c3.body, 3, t["surface"])
+        DashedDivider(c3.body, t, "常规道具（逐件独立选择：忍币 / 勾玉）")
+        nb_grid = self._make_grid(c3.body, 2, t["surface"])
         for idx, name in enumerate(ninbi_order):
             disp = "S/SS图卷" if name == "图卷" else name
-            self._add_circle(nb_grid, c3, f"daily.mystery_shop.buy_items.{name}", disp, bool(buy_items.get(name, True)), idx // 3, idx % 3, padx=10, pady=4)
+            row_cell = tk.Frame(nb_grid, bg=t["surface"])
+            row_cell.grid(row=idx // 2, column=idx % 2, sticky="w", padx=10, pady=3)
+            tk.Label(
+                row_cell,
+                text=disp,
+                bg=t["surface"],
+                fg=t["text"],
+                font=(FONT_FAMILY, 9),
+                width=9,
+                anchor="w",
+            ).pack(side="left", padx=(0, 6))
+            c3.register_toggle(
+                CircleToggle(
+                    row_cell,
+                    "忍币",
+                    self._get_bool_var(f"daily.mystery_shop.buy_items.{name}", bool(buy_items.get(name, True))),
+                    self.icons,
+                    t,
+                )
+            ).pack(side="left", padx=(0, 12))
+            c3.register_toggle(
+                CircleToggle(
+                    row_cell,
+                    "勾玉",
+                    self._get_bool_var(f"daily.mystery_shop.jade_buy_items.{name}", bool(jade_buy_items.get(name, False))),
+                    self.icons,
+                    t,
+                )
+            ).pack(side="left")
 
         DashedDivider(c3.body, t, "饭团购买（不推荐）")
         rb_grid = self._make_grid(c3.body, 3, t["surface"])
@@ -886,7 +896,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         self._make_note(
             c3.body,
-            "说明：第一区道具默认只买忍币标价的格子（勾选「勾玉价的道具也买」才会连勾玉标价的同类道具一起买）；第二区消耗饭团；第三区26位忍者碎片勾选后直接用勾玉买，互不干扰。",
+            "说明：第一区支持逐件独立勾选「忍币」与「勾玉」（例如金钥匙两项全勾、属性石只勾忍币，不勾则不买）；第二区消耗饭团；第三区26位忍者碎片勾选后直接用勾玉买，互不干扰。",
         ).pack(fill="x", padx=6, pady=(6, 0))
 
     # ==================== TAB 4: 集会 (Bounty + Snow Realm + Weekend + Workshop) ====================

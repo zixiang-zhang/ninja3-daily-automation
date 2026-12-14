@@ -76,8 +76,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "enabled": True,
             "free_refresh": True,
             "jade_refresh_count": 0,  # 0 = 仅免费刷新; 1~5 = 勾玉刷新次数 (设>0即直接生效)
-            "allow_jade_items": False,  # False = 第一区道具只买忍币标价(不影响第三区勾玉碎片); True = 第一区已勾选道具刷出勾玉价也买
             "max_buy_per_slot": 0,  # 0 = 默认全买(如3/3买满3个); >0 = 单格最多购买个数
+            # 忍币 / 饭团购买开关（第一区11项为忍币价开关，第二区5项为饭团价开关）
             "buy_items": {
                 "属性石": True,
                 "悬赏令": True,
@@ -96,6 +96,20 @@ DEFAULT_CONFIG: Dict[str, Any] = {
                 "炭烧牛排": False,
                 "牛奶": False,
                 "碎片": False,
+            },
+            # 11类常规道具独立勾玉开关 (默认全关；可逐件自由组合「仅忍币 / 忍币+勾玉 / 仅勾玉 / 不买」)
+            "jade_buy_items": {
+                "属性石": False,
+                "悬赏令": False,
+                "悬赏奖册": False,
+                "宝物": False,
+                "锤子": False,
+                "外观券": False,
+                "银钥匙": False,
+                "金钥匙": False,
+                "复活人偶": False,
+                "神龙之血": False,
+                "图卷": False,
             },
             # 26位主力忍者碎片按需勾玉购买列表 (默认全关；勾选哪位就只用勾玉买哪位碎片，无需额外解锁)
             "jade_ninja_fragments": {
