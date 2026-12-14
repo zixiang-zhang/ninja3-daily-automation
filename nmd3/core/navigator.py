@@ -73,6 +73,12 @@ class GameNavigator:
         "duel": (1115, 610),
     }
 
+    SPEED_PROFILES = {
+        "fast": {"wait_mult": 0.66, "min_wait": 0.22, "jitter_lo": 0.92, "jitter_hi": 1.04, "extra_cap": 0.04},
+        "normal": {"wait_mult": 0.74, "min_wait": 0.24, "jitter_lo": 0.94, "jitter_hi": 1.08, "extra_cap": 0.08},
+        "safe": {"wait_mult": 1.00, "min_wait": 0.30, "jitter_lo": 0.95, "jitter_hi": 1.15, "extra_cap": 0.16},
+    }
+
     def __init__(
         self,
         adb: AdbClient,
@@ -91,6 +97,9 @@ class GameNavigator:
         self.strict_no_jade: bool = True
         self.strict_no_rmb: bool = bool(self.safety.get("strict_no_rmb", True))
         self.auto_reject_invite: bool = bool(self.safety.get("auto_reject_invite", True))
+        prof_name = str(self.safety.get("speed_profile", "normal")).strip().lower()
+        self.speed_profile: str = prof_name if prof_name in self.SPEED_PROFILES else "normal"
+        self._speed_cfg = self.SPEED_PROFILES[self.speed_profile]
 
         self._stop_check = stop_check
         self._pause_check = pause_check
@@ -103,6 +112,8 @@ class GameNavigator:
 
         self._last_img: Optional[np.ndarray] = None
         self._last_capture_ts: float = 0.0
+        self._last_fg_check_ts: float = 0.0
+        self._fg_check_interval: float = 10.0
         self._last_change_ts: float = time.time()
         self._expected_pages: Optional[Set[str]] = None
 
@@ -128,10 +139,20 @@ class GameNavigator:
             self.check_control()
             time.sleep(min(0.25, max(0.0, end - time.time())))
 
+    def _scale_wait(self, wait: float, with_extra: bool = True) -> float:
+        """Apply speed_profile scaling + natural light jitter to UI navigation waits."""
+        sc = self._speed_cfg
+        scaled = wait * sc["wait_mult"] * random.uniform(sc["jitter_lo"], sc["jitter_hi"])
+        if with_extra and self.adb is not None:
+            base_extra = min(sc["extra_cap"], max(0.0, getattr(self.adb, "action_delay_ms", 120) / 1000.0) * 0.35)
+            scaled += random.uniform(0.0, base_extra)
+        return max(min(wait, sc["min_wait"]), scaled)
+
     def human_pause(self, min_s: float = 0.35, max_s: float = 0.85) -> None:
         """Natural randomized human reaction/reading pause (interruptible via stop/pause)."""
-        lo = max(0.05, min(min_s, max_s))
-        hi = max(lo, max_s)
+        mult = self._speed_cfg["wait_mult"]
+        lo = max(0.05, min(min_s, max_s) * mult)
+        hi = max(lo, max_s * mult)
         self.sleep(random.uniform(lo, hi))
 
     def detect_page(self, img: np.ndarray) -> str:
@@ -303,10 +324,16 @@ class GameNavigator:
     def capture(self, handle_interrupts: bool = True, check_drift: bool = True) -> np.ndarray:
         """Capture current screen, clear global popups, and enforce expected-page drift guard."""
         self.check_control()
-        if self.safety.get("crash_auto_restart", True) and not self.adb.is_game_foreground():
-            logger.warning("检测到游戏不在前台，尝试切回/启动游戏...")
-            self.adb.launch_game()
-            self.sleep(4.0)
+        now = time.time()
+        if self.safety.get("crash_auto_restart", True) and (
+            self._last_fg_check_ts == 0.0 or (now - self._last_fg_check_ts) >= self._fg_check_interval
+        ):
+            self._last_fg_check_ts = now
+            if not self.adb.is_game_foreground():
+                logger.warning("检测到游戏不在前台，尝试切回/启动游戏...")
+                self.adb.launch_game()
+                self._last_fg_check_ts = 0.0
+                self.sleep(4.0)
 
         img = self.adb.screencap()
         if self._on_screenshot:
@@ -328,8 +355,6 @@ class GameNavigator:
                     self.adb.launch_game()
                     self.sleep(10.0)
                     img = self.adb.screencap()
-        self._last_img = img
-        self._last_capture_ts = time.time()
 
         if handle_interrupts:
             img = self.handle_global_popups(img)
@@ -337,20 +362,25 @@ class GameNavigator:
         if check_drift and self._expected_pages is not None:
             actual = self.detect_page(img)
             if actual not in ("unknown", "reward_modal") and actual not in self._expected_pages:
+                self._last_img = img
+                self._last_capture_ts = time.time()
                 raise PageDriftError(self._expected_pages, actual)
 
+        # Stamp freshness AFTER popup & drift checks so an immediate follow-up tap() skips redundant re-capture
+        self._last_img = img
+        self._last_capture_ts = time.time()
         return img
 
     def _pre_action_drift_guard(self) -> None:
-        """Ultra-fast pre-tap / pre-swipe interference guard (~15ms raw framebuffer).
+        """Ultra-fast pre-tap / pre-swipe interference guard.
 
         Prevents blind clicks on the wrong screen when the user manually presses Back to Home
         or switches to another screen (e.g. 武器/好友/邮件) during a wait between actions!
         """
         if self._expected_pages is None or self.adb is None:
             return
-        # Skip only if capture() ALREADY verified the live frame just moments ago (<0.12s)
-        if (time.time() - self._last_capture_ts) < 0.12:
+        # Skip when capture() JUST verified the live frame (<0.65s ago, before any intervening tap/swipe!)
+        if (time.time() - self._last_capture_ts) < 0.65:
             return
         img = self.adb.screencap_fast()
         if img is None or img.size == 0:
@@ -400,12 +430,11 @@ class GameNavigator:
         if check_drift and humanize and self._expected_pages is not None:
             self._pre_action_drift_guard()
         self.adb.tap(x, y, jitter=jitter, delay_after=0.0)
+        # Invalidate capture freshness so any consecutive blind tap() without capture() STILL triggers drift guard!
+        self._last_capture_ts = 0.0
         if wait > 0:
             if humanize:
-                # Natural human-like cadence variance instead of fixed metronomic waits
-                base_extra = min(0.22, max(0.0, self.adb.action_delay_ms / 1000.0) * 0.45)
-                actual_wait = wait * random.uniform(0.92, 1.22) + random.uniform(0.0, base_extra)
-                self.sleep(actual_wait)
+                self.sleep(self._scale_wait(wait, with_extra=True))
             else:
                 self.sleep(wait)
 
@@ -424,9 +453,10 @@ class GameNavigator:
         if check_drift and humanize and self._expected_pages is not None:
             self._pre_action_drift_guard()
         self.adb.swipe(x1, y1, x2, y2, duration_ms=ms, delay_after=0.0, humanize=humanize)
+        self._last_capture_ts = 0.0
         if wait > 0:
             if humanize:
-                self.sleep(wait * random.uniform(0.92, 1.22))
+                self.sleep(self._scale_wait(wait, with_extra=False))
             else:
                 self.sleep(wait)
 
@@ -458,9 +488,10 @@ class GameNavigator:
 
     def wait_stable(self, timeout: float = 4.0, interval: float = 0.45, diff_thresh: float = 1.8) -> np.ndarray:
         prev = self.capture(handle_interrupts=False, check_drift=False)
+        eff_interval = max(0.18, interval * self._speed_cfg["wait_mult"])
         start = time.time()
         while time.time() - start < timeout:
-            self.sleep(interval)
+            self.sleep(eff_interval)
             curr = self.capture(handle_interrupts=False, check_drift=False)
             if self.vision.screen_diff(prev, curr) < diff_thresh:
                 return self.handle_global_popups(curr)
@@ -762,8 +793,9 @@ class GameNavigator:
                     self.tap(60, 52, wait=1.0, check_drift=False)
                 continue
 
-            # Default: standard top-left circular back arrow (60, 52)
-            self.tap(60, 52, wait=1.1)
+            # Default: standard top-left circular back arrow (60, 52) — keep wait >=1.2s so Home finishes fading in
+            # and never double-taps (60, 52) onto Home's 忍阶 avatar icon at (55, 65)!
+            self.tap(60, 52, wait=1.2)
 
         return self.is_home(self.capture(handle_interrupts=True, check_drift=False))
 
@@ -772,23 +804,31 @@ class GameNavigator:
         self._expected_pages = None
         try:
             for _ in range(max_clicks):
-                img = self.adb.screencap()
-                bot_txt = self.vision.read_text_concat(img, roi=(620, 560, 1180, 718))
-                if any(k in bot_txt for k in ("再抽一", "再抽十", "再抽", "再炼化")):
-                    if not self.tap_text(["确定", "确认"], roi=(100, 560, 620, 718), wait=0.9, img=img, check_drift=False):
-                        self.tap(330, 650, wait=0.9, check_drift=False)
-                    continue
+                img = self.adb.screencap_fast()
+                # Fast <3ms exit: clean Home screen has no blocking reward popup
+                if (
+                    self.vision.match_template(img, "home_shop", roi=(500, 590, 640, 710), threshold=0.80)
+                    and self.vision.match_template(img, "home_mail", roi=(1110, 10, 1185, 75), threshold=0.72)
+                ):
+                    break
+                # Fast <2ms template check: centered or bottom-left yellow '确定' button (safe even on summon results!)
                 m = self.vision.match_template(img, "btn_confirm_yellow", roi=(150, 570, 780, 712), threshold=0.80)
                 if m:
-                    self.tap(m[0], m[1], wait=0.8, check_drift=False)
+                    self.tap(m[0], m[1], wait=0.7, check_drift=False)
+                    continue
+                # Single combined bottom strip OCR (replaces 2 separate OCR calls!)
+                bot_all = self.vision.read_text_concat(img, roi=(360, 560, 1180, 718))
+                if any(k in bot_all for k in ("再抽一", "再抽十", "再抽", "再炼化")):
+                    if not self.tap_text(["确定", "确认"], roi=(100, 560, 620, 718), wait=0.75, img=img, check_drift=False):
+                        self.tap(330, 650, wait=0.75, check_drift=False)
+                    continue
+                if any(k in bot_all for k in ("点击空白处", "点击屏幕继续", "点击任意")):
+                    self.tap(640, 665, wait=0.7, check_drift=False)
                     continue
                 top = self.vision.read_text_concat(img, roi=(380, 30, 900, 200))
-                bot_hint = self.vision.read_text_concat(img, roi=(360, 560, 920, 718))
-                if any(k in top for k in ("恭喜获得", "获得奖励", "签到成功", "领取成功")) or any(
-                    k in bot_hint for k in ("点击空白处", "点击屏幕继续", "点击任意")
-                ):
-                    if not self.tap_text(["确定", "确认"], roi=(100, 560, 780, 718), wait=0.8, img=img, check_drift=False):
-                        self.tap(640, 665, wait=0.8, check_drift=False)
+                if any(k in top for k in ("恭喜获得", "获得奖励", "签到成功", "领取成功")):
+                    if not self.tap_text(["确定", "确认"], roi=(100, 560, 780, 718), wait=0.7, img=img, check_drift=False):
+                        self.tap(640, 665, wait=0.7, check_drift=False)
                     continue
                 break
         finally:
@@ -802,8 +842,12 @@ class GameNavigator:
             return False
         x, y = self.HOME_COORDS[entry_key]
         for retry in range(4):
-            # Re-verify we are STILL on Home right before tapping HOME_COORDS (prevents tapping Chat's 发送 at 678,650!)
-            pre_img = self.adb.screencap_fast()
+            # Re-verify we are STILL on Home right before tapping HOME_COORDS (prevents tapping Chat's 发送 at 678,650!).
+            # On retry==0, reuse the frame return_home() JUST verified (<0.55s ago) to save a redundant 285ms capture.
+            if retry == 0 and (time.time() - self._last_capture_ts) < 0.55 and self._last_img is not None:
+                pre_img = self._last_img
+            else:
+                pre_img = self.adb.screencap_fast()
             if pre_img is not None and not self.is_home(pre_img):
                 logger.warning("[入口保护] 即将点击 %s 前检测到已离开主界面(%s)，先返回主界面！", entry_key, self.detect_page(pre_img))
                 if not self.return_home():
@@ -811,8 +855,12 @@ class GameNavigator:
                 continue
 
             self.tap(x, y, wait=wait, check_drift=False)
-            img = self.wait_stable(timeout=2.5, interval=0.35)
+            # Fast-path landing check: ONE capture first; only wait_stable() if screen is still mid-transition ('unknown')!
+            img = self.capture(handle_interrupts=True, check_drift=False)
             actual = self.detect_page(img)
+            if actual == "unknown":
+                img = self.wait_stable(timeout=2.2, interval=0.30)
+                actual = self.detect_page(img)
             if actual != "home":
                 if expected_pages is None or actual == "unknown" or actual in expected_pages:
                     if expected_pages is not None:

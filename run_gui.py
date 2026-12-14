@@ -1184,14 +1184,26 @@ class Nmd3AssistantGUI(tk.Tk):
         ).pack(fill="x", padx=6, pady=(4, 0))
 
         DashedDivider(c1.body, t)
+        spd_row = tk.Frame(c1.body, bg=t["surface"])
+        spd_row.pack(fill="x", pady=(0, 6))
+        tk.Label(spd_row, text="⚡ 执行速度档位:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9, "bold")).pack(side="left", padx=(6, 6))
+        spd_rev = {"fast": "极速(高配电脑)", "normal": "标准(推荐·流畅)", "safe": "稳健(低配/云机)"}
+        spd_cur = spd_rev.get(str(saf.get("speed_profile", "normal")).lower(), "标准(推荐·流畅)")
+        self._make_combo(
+            spd_row,
+            self._get_str_var("safety.speed_profile_label", spd_cur),
+            ["标准(推荐·流畅)", "极速(高配电脑)", "稳健(低配/云机)"],
+            width=16,
+        ).pack(side="left", padx=(0, 14))
+        tk.Label(spd_row, text="拟人延迟(ms):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        self._make_spin(spd_row, self._get_int_var("safety.action_delay_ms", int(saf.get("action_delay_ms", 120))), 50, 800, 20, 5).pack(side="left")
+
         num_row = tk.Frame(c1.body, bg=t["surface"])
         num_row.pack(fill="x")
         tk.Label(num_row, text="24h巡检间隔(分):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(6, 4))
         self._make_spin(num_row, self._get_int_var("schedule.daemon_poll_minutes", int(sch["daemon_poll_minutes"])), 5, 120, 5, 4).pack(side="left", padx=(0, 14))
         tk.Label(num_row, text="顶号重登冷却(分):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-        self._make_spin(num_row, self._get_int_var("safety.kicked_relogin_minutes", int(saf.get("kicked_relogin_minutes", 60))), 5, 180, 5, 4).pack(side="left", padx=(0, 14))
-        tk.Label(num_row, text="拟人延迟(ms):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-        self._make_spin(num_row, self._get_int_var("safety.action_delay_ms", int(saf.get("action_delay_ms", 250))), 100, 800, 50, 5).pack(side="left")
+        self._make_spin(num_row, self._get_int_var("safety.kicked_relogin_minutes", int(saf.get("kicked_relogin_minutes", 60))), 5, 180, 5, 4).pack(side="left")
 
         # 2. Squad Presets
         v_sq = self._get_bool_var("squad.enabled", sq.get("enabled", False))
@@ -1422,6 +1434,10 @@ class Nmd3AssistantGUI(tk.Tk):
             if k == "daily.mystery_shop.max_buy_per_slot_label":
                 mapping = {"默认全买": 0, "最多1个": 1, "最多2个": 2, "最多3个": 3}
                 self.cfg["daily"]["mystery_shop"]["max_buy_per_slot"] = mapping.get(str(var.get()), 0)
+                continue
+            if k == "safety.speed_profile_label":
+                spd_map = {"极速(高配电脑)": "fast", "标准(推荐·流畅)": "normal", "稳健(低配/云机)": "safe"}
+                self.cfg["safety"]["speed_profile"] = spd_map.get(str(var.get()), "normal")
                 continue
             if k == "daily.redeem_codes":
                 raw = str(var.get()).strip()

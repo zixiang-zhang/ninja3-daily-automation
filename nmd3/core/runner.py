@@ -126,13 +126,22 @@ class DailyRunner:
     def prepare(self) -> None:
         serial = self.adb.connect()
         logger.info("已连接到雷电模拟器: %s", serial)
-        if self.cfg.get("emulator", {}).get("auto_launch_game", True) and not self.adb.is_game_foreground():
-            self.adb.launch_game()
-            self.nav.sleep(4.0)
+        if self.cfg.get("emulator", {}).get("auto_launch_game", True):
+            if not self.adb.is_game_foreground():
+                self.adb.launch_game()
+                self.nav.sleep(4.0)
+            else:
+                self.nav._last_fg_check_ts = time.time()
         self.nav.return_home(max_steps=8)
 
     def _safe_read_resources(self) -> Dict[str, str]:
         try:
+            if (
+                self.nav._last_img is not None
+                and (time.time() - self.nav._last_capture_ts) < 1.2
+                and self.nav.is_home(self.nav._last_img)
+            ):
+                return self.vision.read_home_resources(self.nav._last_img)
             img = self.nav.capture(handle_interrupts=False, check_drift=False)
             if self.nav.is_home(img):
                 return self.vision.read_home_resources(img)
@@ -199,6 +208,7 @@ class DailyRunner:
             except Exception:
                 pass
             res_after = self._safe_read_resources()
+            self.adb.close_shell()
             if results:
                 rec = self.history.append_run(
                     mode=mode,

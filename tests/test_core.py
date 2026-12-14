@@ -34,6 +34,8 @@ def test_config_merge():
     assert merged["daily"]["beast_patrol"]["location"] == "忍之谷"
     assert merged["daily"]["beast_patrol"]["enabled"] is True
     assert merged["safety"]["strict_no_rmb"] is True
+    assert merged["safety"]["speed_profile"] == "normal"
+    assert merged["safety"]["action_delay_ms"] == 120
     assert "strict_no_jade" not in merged["safety"]
 
 
@@ -1151,6 +1153,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 app.vars["daily.limit_shop_ss_scroll_blood"].set(True)
                 app.vars["duel.arena.run_until_weekly_done"].set(False)
                 app.vars["duel.arena.max_weekly_runs"].set(15)
+                app.vars["safety.speed_profile_label"].set("极速(高配电脑)")
                 app.vars["daily.mail_claim"].set(False)
                 app._save_ui_to_config(silent=True)
 
@@ -1172,6 +1175,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert reloaded["daily"]["limit_shop_ss_scroll_blood"] is True
                 assert reloaded["duel"]["arena"]["run_until_weekly_done"] is False
                 assert reloaded["duel"]["arena"]["max_weekly_runs"] == 15
+                assert reloaded["safety"]["speed_profile"] == "fast"
                 assert reloaded["daily"]["mail_claim"] is False
                 assert reloaded["ui"]["theme"] == "雪月青岚"
             finally:
@@ -1326,6 +1330,58 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 bx = bs_t._find_book_card(lbs_img, bname, x_min=20, x_max=1085, title_y=(120, 210))
                 assert bx is not None, f"Failed to find {bname} in Limit Shop!"
                 assert bs_t._check_card_state(lbs_img, bx.cx, x_min=20, x_max=1085, rem_y=(520, 588), price_y=(575, 648)) == ("sold_out", 0)
+
+    # 10. Speed engine tests: throttled is_game_foreground, post-tap drift guard invalidation, LRU OCR cache, speed_profile scaling!
+    class _SpeedMockAdb:
+        def __init__(self):
+            self.fg_calls = 0
+            self.cap_calls = 0
+            self.taps = []
+            self.action_delay_ms = 120
+
+        def is_game_foreground(self):
+            self.fg_calls += 1
+            return True
+
+        def screencap(self):
+            self.cap_calls += 1
+            return blank
+
+        def screencap_fast(self):
+            self.cap_calls += 1
+            return blank
+
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            self.taps.append((x, y))
+
+    sp_adb = _SpeedMockAdb()
+    sp_nav = GameNavigator(adb=sp_adb, vision=v, cfg=DEFAULT_CONFIG)
+    sp_nav.set_expected_pages({"shop"})
+    sp_nav.capture(handle_interrupts=False, check_drift=False)
+    sp_nav.capture(handle_interrupts=False, check_drift=False)
+    sp_nav.capture(handle_interrupts=False, check_drift=False)
+    # 3 rapid captures -> is_game_foreground() must only be called ONCE (10s throttle!)
+    assert sp_adb.fg_calls == 1, f"Expected throttled fg_calls=1, got {sp_adb.fg_calls}"
+    # Immediate tap right after capture() (<0.65s) must NOT trigger redundant screencap_fast()
+    caps_before = sp_adb.cap_calls
+    sp_nav.tap(500, 400, wait=0.0)
+    assert sp_adb.cap_calls == caps_before, "Immediate post-capture tap should skip redundant drift screencap!"
+    # Consecutive blind tap (without capture in between) MUST invalidate freshness and run drift guard!
+    sp_nav.tap(510, 410, wait=0.0)
+    assert sp_adb.cap_calls == caps_before + 1, "Consecutive blind tap MUST re-run pre-action drift guard!"
+
+    # Speed profile wait scaling ordering: fast < normal < safe
+    w_fast = GameNavigator(adb=sp_adb, vision=v, cfg=deep_merge(DEFAULT_CONFIG, {"safety": {"speed_profile": "fast"}}))._scale_wait(1.0)
+    w_norm = GameNavigator(adb=sp_adb, vision=v, cfg=deep_merge(DEFAULT_CONFIG, {"safety": {"speed_profile": "normal"}}))._scale_wait(1.0)
+    w_safe = GameNavigator(adb=sp_adb, vision=v, cfg=deep_merge(DEFAULT_CONFIG, {"safety": {"speed_profile": "safe"}}))._scale_wait(1.0)
+    assert w_fast < w_norm < w_safe, f"Bad speed profile ordering: {w_fast:.3f}, {w_norm:.3f}, {w_safe:.3f}"
+
+    # VisionEngine 12-entry LRU OCR cache keeps full-screen result even after ROI queries on the same frame!
+    v_lru = VisionEngine(BASE_DIR / "assets" / "templates")
+    img_btn = imread_unicode(BASE_DIR / "assets" / "templates" / "btn_reject.png")
+    v_lru.ocr(img_btn, roi=None)
+    v_lru.ocr(img_btn, roi=(0, 0, 50, 30))
+    assert len(v_lru._ocr_cache) == 2, f"Expected 2 cached OCR entries in LRU, got {len(v_lru._ocr_cache)}"
 
 
 if __name__ == "__main__":

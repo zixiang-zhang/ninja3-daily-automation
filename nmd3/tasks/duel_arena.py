@@ -366,8 +366,9 @@ class ArenaDailyTask(BaseTask):
         empty_polls = 0
 
         # Up to 30 iterations: handles intro ("准备好了"), all 10 questions, reward claim, and transitions
-        for _ in range(30):
-            img = self.nav.capture()
+        for iter_idx in range(30):
+            if iter_idx > 0:
+                img = self.nav.capture()
             bubble_txt = self._read_quiz_bubble(img)
 
             # 1. Check explicit completion screen FIRST
@@ -479,19 +480,24 @@ class ArenaDailyTask(BaseTask):
                 break
 
         # Claim the 3 weekly cumulative chests along the bottom (x=830, 1005, 1188, y=635) after quiz finishes
-        for cx in (830, 1005, 1188):
-            self.nav.tap(cx, 635, wait=0.7)
-            self.nav.dismiss_reward_popups(2)
+        # Skip tapping 3 already-claimed chests when answered==0 and no red notification badge appears on the chest bar!
+        if answered > 0 or self.nav.vision.has_red_dot(img, (760, 575, 1255, 705), min_pixels=25):
+            for cx in (830, 1005, 1188):
+                self.nav.tap(cx, 635, wait=0.7)
+                self.nav.dismiss_reward_popups(2)
 
         # Back to Arena main screen and STRICTLY verify we exited 老板娘问答 (1st tap may close chest tooltip!)
+        exited_to_arena = False
         for _ in range(4):
-            self.nav.tap(60, 52, wait=1.4, check_drift=False)
+            self.nav.tap(60, 52, wait=1.1, check_drift=False)
             cur_back = self.nav.capture(check_drift=False)
             if self.nav.detect_page(cur_back) == "arena" or self.nav.vision.has_text(
                 cur_back, ["周常挑战", "经典模式", "老板娘问答", "组别榜"], roi=(0, 50, 1280, 718)
             ):
+                exited_to_arena = True
                 break
-        self.nav.wait_stable(timeout=2.0, interval=0.35)
+        if not exited_to_arena:
+            self.nav.wait_stable(timeout=2.0, interval=0.30)
 
         learn_note = f"，自学习沉淀{learned_new}题" if learned_new > 0 else ""
         if verified_done:
@@ -546,8 +552,6 @@ class ArenaDailyTask(BaseTask):
         incomplete: List[str] = []
 
         for idx, (y1, y2) in enumerate(cls.WEEKLY_ROW_BANDS):
-            left_txt = vision.read_text_concat(img, roi=(895, y1, 1135, y2))
-            right_txt = vision.read_text_concat(img, roi=(1115, y1, 1260, y2))
             patch = img[y1:y2, 1115:1255]
             red_px = 0
             if patch.size > 0:
@@ -559,30 +563,38 @@ class ArenaDailyTask(BaseTask):
                         & (hsv[:, :, 2] >= 130)
                     ).sum()
                 )
-            if red_px >= 900 or any(k in right_txt for k in ("已完成", "已领取", "完成")):
+            # Fast <0.2ms pixel path: red '已完成' stamp skips both ROI OCR calls!
+            if red_px >= 900:
+                completed += 1
+                continue
+            right_txt = vision.read_text_concat(img, roi=(1115, y1, 1260, y2))
+            if any(k in right_txt for k in ("已完成", "已领取", "完成")):
                 completed += 1
             elif any(k in right_txt for k in ("领取", "可领")):
                 claimable_ys.append((y1 + y2) // 2)
             else:
+                left_txt = vision.read_text_concat(img, roi=(895, y1, 1135, y2))
                 incomplete.append(left_txt[:22] if left_txt else f"周常{idx + 1}")
         return completed, claimable_ys, incomplete
 
-    def _claim_weekly_panel_rewards(self) -> Tuple[int, int, List[str]]:
+    def _claim_weekly_panel_rewards(self, initial_img=None) -> Tuple[int, int, List[str]]:
         """Claim all ready 周常挑战 rewards on the right panel & return (claimed_now, done_total, incomplete_list)."""
         claimed = 0
         done_cnt = 0
         incomplete: List[str] = []
-        for _ in range(4):
-            cur = self.nav.capture(check_drift=False)
+        for i in range(4):
+            cur = initial_img if (i == 0 and initial_img is not None) else self.nav.capture(check_drift=False)
             done_cnt, claimable_ys, incomplete = self.inspect_weekly_challenges(cur, self.nav.vision)
             if claimable_ys:
-                self.nav.tap(1188, claimable_ys[0], wait=1.1, check_drift=False)
+                self.nav.tap(1188, claimable_ys[0], wait=1.0, check_drift=False)
                 self.nav.dismiss_reward_popups(2)
                 claimed += 1
                 continue
+            if done_cnt >= 3:
+                break
             box = self.nav.vision.find_text(cur, ["领取"], roi=(1100, 165, 1270, 465))
             if box and "已领取" not in box.text and "已完成" not in box.text:
-                self.nav.tap(box.cx, box.cy, wait=1.1, check_drift=False)
+                self.nav.tap(box.cx, box.cy, wait=1.0, check_drift=False)
                 self.nav.dismiss_reward_popups(2)
                 claimed += 1
                 continue
@@ -682,10 +694,12 @@ class ArenaDailyTask(BaseTask):
                 img = self.nav.capture()
 
         # 2. Claim completed Weekly Challenge rewards on right panel (900, 170, 1255, 465)
+        weekly_checked = False
         weekly_done_now = 0
         weekly_incomplete: List[str] = []
         if a_cfg.get("claim_weekly_challenge", True):
-            wc_claimed, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
+            wc_claimed, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards(initial_img=img)
+            weekly_checked = True
             if wc_claimed:
                 details.append(f"周常领奖x{wc_claimed}")
 
@@ -716,35 +730,37 @@ class ArenaDailyTask(BaseTask):
 
             if run_until_weekly:
                 max_runs = max(1, min(30, int(a_cfg.get("max_weekly_runs", 10))))
-                for r in range(max_runs):
-                    wc_c, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
-                    if wc_c:
-                        details.append(f"周常领奖x{wc_c}")
-                    if weekly_done_now >= 3:
-                        break
-                    logger.info(
-                        "[竞技场] 周常进度 %d/3 (未完成: %s)，启动第 %d/%d 局自动跑图...",
-                        weekly_done_now,
-                        "、".join(weekly_incomplete) or "进行中",
-                        r + 1,
-                        max_runs,
-                    )
-                    res_run = self._run_one_arena_match(a_cfg, difficulty, f"竞技场清周常第{r + 1}局")
-                    if res_run == "ok":
-                        runs_done += 1
-                    elif res_run == "no_ticket":
-                        stopped_reason = "门票/饭团不足停止"
-                        break
-                    elif res_run == "jade_blocked":
-                        stopped_reason = "检测到勾玉拦截停止"
-                        break
-                    else:
-                        stopped_reason = "未能进入备战界面"
-                        break
+                if not (weekly_checked and weekly_done_now >= 3):
+                    for r in range(max_runs):
+                        wc_c, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
+                        if wc_c:
+                            details.append(f"周常领奖x{wc_c}")
+                        if weekly_done_now >= 3:
+                            break
+                        logger.info(
+                            "[竞技场] 周常进度 %d/3 (未完成: %s)，启动第 %d/%d 局自动跑图...",
+                            weekly_done_now,
+                            "、".join(weekly_incomplete) or "进行中",
+                            r + 1,
+                            max_runs,
+                        )
+                        res_run = self._run_one_arena_match(a_cfg, difficulty, f"竞技场清周常第{r + 1}局")
+                        if res_run == "ok":
+                            runs_done += 1
+                        elif res_run == "no_ticket":
+                            stopped_reason = "门票/饭团不足停止"
+                            break
+                        elif res_run == "jade_blocked":
+                            stopped_reason = "检测到勾玉拦截停止"
+                            break
+                        else:
+                            stopped_reason = "未能进入备战界面"
+                            break
 
-                wc_c2, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
-                if wc_c2:
-                    details.append(f"周常领奖x{wc_c2}")
+                    if runs_done > 0:
+                        wc_c2, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
+                        if wc_c2:
+                            details.append(f"周常领奖x{wc_c2}")
                 if weekly_done_now >= 3:
                     if runs_done > 0:
                         details.append(f"竞技场跑图x{runs_done}，周常挑战已全完成(3/3)")

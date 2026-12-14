@@ -3,12 +3,15 @@ auto game-channel detection (官服/小米/B站/TapTap/华为等), and resolutio
 
 from __future__ import annotations
 
+import atexit
 import logging
+import queue
 import random
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -143,12 +146,22 @@ class AdbClient:
         self.auto_launch_emulator: bool = bool(emu_cfg.get("auto_launch_emulator", False))
         self.game_package: str = str(emu_cfg.get("game_package", "")).strip()
         self.game_activity: str = str(emu_cfg.get("game_activity", "")).strip()
-        self.action_delay_ms: int = int((safety_cfg or {}).get("action_delay_ms", 250))
+        self.action_delay_ms: int = int((safety_cfg or {}).get("action_delay_ms", 120))
 
         self.actual_w: int = self.CANONICAL_W
         self.actual_h: int = self.CANONICAL_H
         self._connected: bool = False
         self._aspect_warned: bool = False
+        self._raw_cap_supported: bool = True
+
+        # Persistent `adb -s <serial> shell` pipe (eliminates ~70ms Windows CreateProcess per tap/swipe/keyevent)
+        self._shell_proc: Optional[subprocess.Popen] = None
+        self._shell_queue: Optional[queue.Queue] = None
+        self._shell_reader: Optional[threading.Thread] = None
+        self._shell_lock = threading.Lock()
+        self._shell_seq: int = 0
+        self._shell_serial: str = ""
+        atexit.register(self.close_shell)
 
     def list_instances(self) -> List[EmulatorInstance]:
         if not self.ldconsole_path or not Path(self.ldconsole_path).exists():
@@ -192,6 +205,153 @@ class AdbClient:
             timeout=timeout,
             creationflags=CREATE_NO_WINDOW,
         )
+
+    @staticmethod
+    def _shell_reader_loop(stream, out_q: "queue.Queue[Optional[bytes]]") -> None:
+        try:
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                out_q.put(line)
+        except Exception:
+            pass
+        finally:
+            out_q.put(None)
+
+    def _close_shell_unlocked(self) -> None:
+        proc = self._shell_proc
+        self._shell_proc = None
+        self._shell_queue = None
+        self._shell_reader = None
+        self._shell_serial = ""
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=1.5)
+            except Exception:
+                pass
+
+    def close_shell(self) -> None:
+        """Close the persistent ADB shell pipe cleanly."""
+        with self._shell_lock:
+            self._close_shell_unlocked()
+
+    def _ensure_shell_unlocked(self, serial: str) -> bool:
+        if (
+            self._shell_proc is not None
+            and self._shell_proc.poll() is None
+            and self._shell_serial == serial
+            and self._shell_queue is not None
+        ):
+            return True
+        self._close_shell_unlocked()
+        try:
+            proc = subprocess.Popen(
+                [self.adb_path, "-s", serial, "shell"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                bufsize=0,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            q: queue.Queue[Optional[bytes]] = queue.Queue()
+            reader = threading.Thread(
+                target=self._shell_reader_loop,
+                args=(proc.stdout, q),
+                daemon=True,
+                name="nmd3-adb-shell-reader",
+            )
+            reader.start()
+            assert proc.stdin is not None
+            # Split marker literal so even an echoing PTY cannot false-match the command line
+            proc.stdin.write(b'echo "__NMD3_""SH_READY__"\n')
+            proc.stdin.flush()
+            deadline = time.monotonic() + 2.5
+            ready = False
+            while time.monotonic() < deadline:
+                rem = max(0.05, deadline - time.monotonic())
+                try:
+                    raw_line = q.get(timeout=rem)
+                except queue.Empty:
+                    break
+                if raw_line is None:
+                    break
+                if b"__NMD3_SH_READY__" in raw_line:
+                    ready = True
+                    break
+            if not ready:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return False
+            self._shell_proc = proc
+            self._shell_queue = q
+            self._shell_reader = reader
+            self._shell_serial = serial
+            return True
+        except Exception as e:
+            logger.debug("persistent adb shell init failed: %s", e)
+            self._close_shell_unlocked()
+            return False
+
+    def _exec_shell_fast(self, cmd: str, timeout: float = 6.0) -> Optional[str]:
+        """Run a shell command over the persistent ADB shell pipe; returns None on error so caller falls back cleanly."""
+        serial = self.ensure_connected()
+        with self._shell_lock:
+            if not self._ensure_shell_unlocked(serial):
+                return None
+            assert self._shell_proc is not None and self._shell_proc.stdin is not None and self._shell_queue is not None
+            q = self._shell_queue
+            # Drain any stray output left over from prior commands
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+
+            self._shell_seq += 1
+            seq = self._shell_seq
+            marker = f"__NMD3_DONE_{seq}__"
+            payload = f'{cmd}; echo "__NMD3_""DONE_{seq}__"\n'.encode("utf-8")
+            try:
+                self._shell_proc.stdin.write(payload)
+                self._shell_proc.stdin.flush()
+            except Exception:
+                self._close_shell_unlocked()
+                return None
+
+            lines: List[str] = []
+            deadline = time.monotonic() + timeout
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    logger.debug("persistent adb shell timeout on: %s", cmd)
+                    self._close_shell_unlocked()
+                    return None
+                try:
+                    raw_line = q.get(timeout=rem)
+                except queue.Empty:
+                    logger.debug("persistent adb shell queue timeout on: %s", cmd)
+                    self._close_shell_unlocked()
+                    return None
+                if raw_line is None:
+                    self._close_shell_unlocked()
+                    return None
+                text_line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if marker in text_line:
+                    prefix = text_line.split(marker, 1)[0]
+                    if prefix:
+                        lines.append(prefix)
+                    return "\n".join(lines)
+                lines.append(text_line)
 
     def _detect_any_adb_device(self) -> Optional[str]:
         """Fallback for non-LDPlayer emulators (MuMu/BlueStacks/Nox) or already-connected ADB devices."""
@@ -298,6 +458,7 @@ class AdbClient:
                 self.serial = found
                 logger.info("自动连接到通用 ADB 设备: %s", self.serial)
 
+        self.close_shell()
         res = self._run_adb(["connect", self.serial], check=False)
         logger.debug("adb connect %s -> %s", self.serial, res.stdout.decode("utf-8", errors="replace").strip())
         self._connected = True
@@ -317,38 +478,8 @@ class AdbClient:
         sy = max(0, min(self.actual_h - 1, sy))
         return sx, sy
 
-    def screencap(self) -> np.ndarray:
-        """Capture current screen as BGR numpy array normalized to 1280x720 regardless of window zoom or resolution."""
-        serial = self.ensure_connected()
-        raw = b""
-        for attempt in range(2):
-            try:
-                res = self._run_adb(["-s", serial, "exec-out", "screencap", "-p"], check=True, timeout=15.0)
-                raw = res.stdout
-                if raw.startswith(b"\x89PNG"):
-                    break
-            except Exception as e:
-                logger.warning("screencap attempt %d failed: %s", attempt + 1, e)
-                self._connected = False
-                serial = self.connect()
-
-        if not raw.startswith(b"\x89PNG"):
-            tmp = Path(tempfile.gettempdir()) / f"_nmd3_cap_{random.randint(1000, 9999)}.png"
-            self._run_adb(["-s", serial, "shell", "screencap", "-p", "/sdcard/_nmd3_cap.png"])
-            self._run_adb(["-s", serial, "pull", "/sdcard/_nmd3_cap.png", str(tmp)])
-            raw = tmp.read_bytes()
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-
-        arr = np.frombuffer(raw, dtype=np.uint8)
-        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is None:
-            raise RuntimeError("截屏解码失败，请检查模拟器是否正常运行。")
-        h, w = img.shape[:2]
+    def _normalize_frame(self, img: np.ndarray, w: int, h: int) -> np.ndarray:
         self.actual_w, self.actual_h = w, h
-
         if not self._aspect_warned:
             ratio = w / max(1, h)
             if h > w:
@@ -368,31 +499,78 @@ class AdbClient:
             img = cv2.resize(img, (self.CANONICAL_W, self.CANONICAL_H), interpolation=interp)
         return img
 
-    def screencap_fast(self) -> np.ndarray:
-        """RAW-framebuffer capture (~2x faster than PNG: ~0.27s vs ~0.52s on LDPlayer 9), normalized to 1280x720.
-        Used in latency-critical loops (召令悬赏 snatching / team-room Ready). Falls back to PNG screencap on any error.
-        """
+    def _screencap_raw(self, serial: str) -> np.ndarray:
+        """RAW-framebuffer capture (~2.15x faster than PNG: ~285ms vs ~614ms on LDPlayer 9; works minimized!)."""
+        res = self._run_adb(["-s", serial, "exec-out", "screencap"], check=True, timeout=8.0)
+        raw = res.stdout
+        if len(raw) < 16:
+            raise ValueError("short raw framebuffer")
+        w = int.from_bytes(raw[0:4], "little")
+        h = int.from_bytes(raw[4:8], "little")
+        if w <= 0 or h <= 0 or w > 8000 or h > 8000:
+            raise ValueError("bad raw header")
+        hdr = len(raw) - w * h * 4
+        if hdr not in (12, 16):
+            raise ValueError(f"unexpected raw header size {hdr}")
+        rgba = np.frombuffer(raw, dtype=np.uint8, offset=hdr).reshape(h, w, 4)
+        img = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+        return self._normalize_frame(img, w, h)
+
+    def _screencap_png(self, serial: str) -> np.ndarray:
+        """Fallback PNG capture (for emulators with non-standard raw framebuffer headers)."""
+        raw = b""
+        for attempt in range(2):
+            try:
+                res = self._run_adb(["-s", serial, "exec-out", "screencap", "-p"], check=True, timeout=15.0)
+                raw = res.stdout
+                if raw.startswith(b"\x89PNG"):
+                    break
+            except Exception as e:
+                logger.warning("screencap PNG attempt %d failed: %s", attempt + 1, e)
+                self._connected = False
+                serial = self.connect()
+
+        if not raw.startswith(b"\x89PNG"):
+            tmp = Path(tempfile.gettempdir()) / f"_nmd3_cap_{random.randint(1000, 9999)}.png"
+            self._run_adb(["-s", serial, "shell", "screencap", "-p", "/sdcard/_nmd3_cap.png"])
+            self._run_adb(["-s", serial, "pull", "/sdcard/_nmd3_cap.png", str(tmp)])
+            raw = tmp.read_bytes()
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            raise RuntimeError("截屏解码失败，请检查模拟器是否正常运行。")
+        h, w = img.shape[:2]
+        return self._normalize_frame(img, w, h)
+
+    def screencap(self) -> np.ndarray:
+        """Capture current screen as BGR numpy array normalized to 1280x720 (RAW-first ~285ms, auto-fallback to PNG)."""
         serial = self.ensure_connected()
-        try:
-            res = self._run_adb(["-s", serial, "exec-out", "screencap"], check=True, timeout=8.0)
-            raw = res.stdout
-            w = int.from_bytes(raw[0:4], "little")
-            h = int.from_bytes(raw[4:8], "little")
-            if w <= 0 or h <= 0 or w > 8000 or h > 8000:
-                raise ValueError("bad raw header")
-            hdr = len(raw) - w * h * 4
-            if hdr not in (12, 16):
-                raise ValueError(f"unexpected raw header size {hdr}")
-            rgba = np.frombuffer(raw, dtype=np.uint8, offset=hdr).reshape(h, w, 4)
-            img = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
-        except Exception as e:
-            logger.debug("screencap_fast fallback to PNG: %s", e)
-            return self.screencap()
-        self.actual_w, self.actual_h = w, h
-        if (w, h) != (self.CANONICAL_W, self.CANONICAL_H):
-            interp = cv2.INTER_AREA if w > self.CANONICAL_W else cv2.INTER_LINEAR
-            img = cv2.resize(img, (self.CANONICAL_W, self.CANONICAL_H), interpolation=interp)
-        return img
+        if self._raw_cap_supported:
+            try:
+                return self._screencap_raw(serial)
+            except ValueError as e:
+                logger.debug("RAW screencap header incompatible (%s), switching permanently to PNG.", e)
+                self._raw_cap_supported = False
+            except Exception as e:
+                logger.debug("RAW screencap transient error (%s), retrying once before PNG fallback...", e)
+                try:
+                    self._connected = False
+                    serial = self.connect()
+                    return self._screencap_raw(serial)
+                except ValueError:
+                    self._raw_cap_supported = False
+                except Exception:
+                    pass
+        return self._screencap_png(serial)
+
+    def screencap_fast(self) -> np.ndarray:
+        """Fast RAW-framebuffer capture normalized to 1280x720 (alias to RAW-first screencap)."""
+        return self.screencap()
 
     def tap(self, x: int, y: int, jitter: int = 5, delay_after: float | None = None) -> None:
         serial = self.ensure_connected()
@@ -404,14 +582,15 @@ class AdbClient:
         else:
             jx, jy = x, y
         sx, sy = self._scale_xy(jx, jy)
-        self._run_adb(["-s", serial, "shell", "input", "tap", str(sx), str(sy)])
+        if self._exec_shell_fast(f"input tap {sx} {sy}", timeout=5.0) is None:
+            self._run_adb(["-s", serial, "shell", "input", "tap", str(sx), str(sy)])
         logger.debug("TAP (%d, %d) [canonical (%d, %d) on %dx%d]", sx, sy, x, y, self.actual_w, self.actual_h)
         if delay_after is not None:
             if delay_after > 0:
                 time.sleep(delay_after)
         elif self.action_delay_ms > 0:
             base = self.action_delay_ms / 1000.0
-            time.sleep(max(0.05, base * random.uniform(0.82, 1.25)))
+            time.sleep(max(0.04, base * random.uniform(0.85, 1.15)))
 
     def swipe(
         self,
@@ -429,12 +608,13 @@ class AdbClient:
             y1 += random.randint(-4, 4)
             x2 += random.randint(-4, 4)
             y2 += random.randint(-4, 4)
-            duration_ms = max(120, int(round(duration_ms * random.uniform(0.88, 1.15))))
+            duration_ms = max(120, int(round(duration_ms * random.uniform(0.90, 1.10))))
         sx1, sy1 = self._scale_xy(x1, y1)
         sx2, sy2 = self._scale_xy(x2, y2)
-        self._run_adb(
-            ["-s", serial, "shell", "input", "swipe", str(sx1), str(sy1), str(sx2), str(sy2), str(duration_ms)]
-        )
+        if self._exec_shell_fast(f"input swipe {sx1} {sy1} {sx2} {sy2} {duration_ms}", timeout=6.0) is None:
+            self._run_adb(
+                ["-s", serial, "shell", "input", "swipe", str(sx1), str(sy1), str(sx2), str(sy2), str(duration_ms)]
+            )
         logger.debug("SWIPE (%d,%d)->(%d,%d) %dms", sx1, sy1, sx2, sy2, duration_ms)
         if delay_after > 0:
             time.sleep(delay_after)
@@ -466,7 +646,8 @@ class AdbClient:
         serial = self.ensure_connected()
         # Move cursor to end (123=KEYCODE_MOVE_END), then send DEL (67) batch in one fast shell command
         keys = ["123"] + ["67"] * max(8, min(60, max_chars))
-        self._run_adb(["-s", serial, "shell", "input", "keyevent"] + keys, check=False)
+        if self._exec_shell_fast("input keyevent " + " ".join(keys), timeout=6.0) is None:
+            self._run_adb(["-s", serial, "shell", "input", "keyevent"] + keys, check=False)
 
     def input_text(self, text: str) -> None:
         serial = self.ensure_connected()
@@ -535,10 +716,14 @@ class AdbClient:
 
     def keyevent(self, code: int | str) -> None:
         serial = self.ensure_connected()
-        self._run_adb(["-s", serial, "shell", "input", "keyevent", str(code)])
+        if self._exec_shell_fast(f"input keyevent {code}", timeout=5.0) is None:
+            self._run_adb(["-s", serial, "shell", "input", "keyevent", str(code)])
 
     def get_foreground_focus(self) -> str:
         serial = self.ensure_connected()
+        out = self._exec_shell_fast("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", timeout=5.0)
+        if out is not None:
+            return out
         res = self._run_adb(
             ["-s", serial, "shell", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'"],
             check=False,

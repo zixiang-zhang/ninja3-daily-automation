@@ -1001,8 +1001,10 @@ class BountyDailyTask(BaseTask):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
         # Open 悬赏令 ONCE (right card at 1090, 400) — inspect ALL remaining counts right on the Hall first!
-        self.nav.tap(1090, 400, wait=1.8)
-        hall_img = self.nav.wait_stable(timeout=2.5, interval=0.35)
+        self.nav.tap(1090, 400, wait=1.5)
+        hall_img = self.nav.capture(check_drift=False)
+        if not self.nav.vision.has_text(hall_img, ["每日悬赏", "召令悬赏"], roi=(150, 350, 1150, 650)):
+            hall_img = self.nav.wait_stable(timeout=2.2, interval=0.30)
         rem_daily_hall, rem_s_hall, rem_ss_hall = self.read_hall_remaining_counts(hall_img, self.nav.vision)
         logger.info(
             "[悬赏令] 大厅剩余次数快检: 每日悬赏=%s | S召令=%s | SS+召令=%s",
@@ -1037,7 +1039,7 @@ class BountyDailyTask(BaseTask):
         )
         daily_final_rem = rem_daily_hall
         if need_enter_daily:
-            self.nav.tap(360, 400, wait=3.4)  # Scroll unroll takes ~3s
+            self.nav.tap(360, 400, wait=2.6)  # Scroll unroll animation
             if want_free:
                 _, free_msg = self._claim_free_daily_count()
                 details.append(free_msg)

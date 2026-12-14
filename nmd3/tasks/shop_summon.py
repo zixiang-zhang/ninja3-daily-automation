@@ -34,16 +34,16 @@ class ShenlongContractTask(BaseTask):
     def _close_contract_popup_stay_in_shop(self) -> None:
         """Close the 神龙契约 overlay cleanly while staying inside 商店 (verifies bottom shop tabs visible!)."""
         for attempt in range(4):
+            # 神龙契约 modal closes reliably via its circular back arrow (60, 52) or far-top margin (640, 35)
+            if attempt % 2 == 0:
+                self.nav.tap(60, 52, wait=0.8, check_drift=False)
+            else:
+                self.nav.tap(640, 35, wait=0.7, check_drift=False)
             cur = self.nav.capture(check_drift=False)
             bot_txt = self.nav.vision.read_text_concat(cur, roi=(150, 645, 1180, 718))
             mid_txt = self.nav.vision.read_text_concat(cur, roi=(960, 220, 1270, 560))
             if any(k in bot_txt for k in ("限购商店", "神秘商店", "外观商店")) and "今日已领取" not in mid_txt:
                 return
-            # 神龙契约 modal closes reliably via its circular back arrow (60, 52) or far-top margin (640, 35)
-            if attempt % 2 == 0:
-                self.nav.tap(60, 52, wait=0.9, check_drift=False)
-            else:
-                self.nav.tap(640, 35, wait=0.8, check_drift=False)
 
     def run(self) -> TaskResult:
         if not self._enter_shop_or_reuse():
@@ -76,16 +76,17 @@ class ShenlongContractTask(BaseTask):
                 self.nav.dismiss_reward_popups(2)
                 claimed = True
 
-        # Check 30-day milestone bag at (1210, 560) if red dot
-        img = self.nav.capture()
+        # Check 30-day milestone bag at (1210, 560) if red dot (reuse current frame if nothing clicked!)
+        if claimed:
+            img = self.nav.capture()
         if self.nav.vision.has_red_dot(img, (1150, 500, 1265, 610)):
             self.nav.tap(1210, 560, wait=1.2)
             self.nav.dismiss_reward_popups(2)
             claimed = True
 
-        # Strict post-check: verify right panel now explicitly says 今日已领取 (or 购买 if user doesn't own card)
-        verify_img = self.nav.capture()
-        verify_right = self.nav.vision.read_text_concat(verify_img, roi=(1020, 250, 1265, 500))
+        # Strict post-check: verify right panel now explicitly says 今日已领取 (reuse img if nothing clicked!)
+        verify_img = self.nav.capture() if claimed else img
+        verify_right = self.nav.vision.read_text_concat(verify_img, roi=(1020, 250, 1265, 500)) if claimed else right_txt
         if self.stay_in_shop:
             logger.info("[神龙契约] 后续立即执行神秘商店，关闭契约弹窗留在商店内无缝切换...")
             self._close_contract_popup_stay_in_shop()
@@ -208,7 +209,13 @@ class MysteryShopTask(BaseTask):
         has_any_jade_item = any(bool(v) for v in jade_buy_cfg.values())
 
         # Reuse already-open 商店 seamlessly when coming directly from 神龙契约 / 商店一站式!
-        cur_shop = self.nav.capture(check_drift=False)
+        if (
+            getattr(self.nav, "_last_img", None) is not None
+            and self.nav.detect_page(self.nav._last_img) == "shop"
+        ):
+            cur_shop = self.nav._last_img
+        else:
+            cur_shop = self.nav.capture(check_drift=False)
         if self.nav.detect_page(cur_shop) == "shop":
             logger.info("[神秘商店] 已在商店界面内，直接切往「神秘商店」无需退回主界面重进！")
             cur_txt = self.nav.vision.read_text_concat(cur_shop)
@@ -221,8 +228,9 @@ class MysteryShopTask(BaseTask):
 
         # Tap 神秘商店 bottom tab at (1018, 693) and strictly verify we landed on Mystery Shop
         on_mystery = False
+        chk = None
         for _ in range(2):
-            self.nav.tap(1018, 693, wait=1.4)
+            self.nav.tap(1018, 693, wait=1.2)
             chk = self.nav.capture()
             if self.nav.vision.has_text(chk, ["距离自动刷新", "神秘商店", "刷新"], roi=(350, 0, 1275, 640)):
                 on_mystery = True
@@ -241,36 +249,48 @@ class MysteryShopTask(BaseTask):
         free_refreshed = False
 
         for _round in range(2 + jade_refreshes_target):
-            img = self.nav.capture()
+            img = chk if (_round == 0 and chk is not None) else self.nav.capture()
             for idx, (card_roi, title_roi, count_roi, price_roi) in enumerate(self.SLOTS):
-                # 1. CURRENCY GUARD: ALWAYS block 龙玉 & ¥ RMB; inspect title if any per-item 勾玉 opt-in is active!
-                has_longyu_or_rmb = self.nav.vision.has_longyu_icon(img, price_roi, check_gold_pixels=True) or self.nav.vision.has_rmb_symbol(img, price_roi)
-                if has_longyu_or_rmb:
+                # 0. Ultra-fast <1ms pixel guards BEFORE any OCR:
+                #    (a) Block 龙玉 icon immediately; (b) skip jade slots when no jade opt-in active; (c) skip dimmed sold-out cards!
+                if self.nav.vision.has_longyu_icon(img, price_roi, check_gold_pixels=True):
                     skipped_jade += 1
                     continue
 
+                has_jade_px = self.nav.vision.has_jade_icon(img, price_roi, min_pixels=70)
+                if has_jade_px and not allow_jade_any:
+                    skipped_jade += 1
+                    continue
+
+                bg_bright = self.nav.vision.mean_brightness(img, count_roi)
+                if bg_bright < 158:
+                    continue
+
+                # 1. Check item title first (1 OCR) so unchecked items like 经验点/牛奶 skip price+count OCR completely!
+                title_txt = self.nav.vision.read_text_concat(img, roi=title_roi)
+                if not self.should_buy_slot(title_txt, has_jade_px, ms_cfg):
+                    if has_jade_px:
+                        skipped_jade += 1
+                    continue
+
+                # 2. Strict OCR currency & remaining-count verification ONLY on wanted live items!
                 price_txt = self.nav.vision.read_text_concat(img, roi=price_roi)
-                has_jade = self.nav.vision.has_jade_icon(img, price_roi, min_pixels=70) or ("勾玉" in price_txt)
-                if has_jade and not allow_jade_any:
+                if self.nav.vision._has_rmb_price_text(price_txt):
+                    skipped_jade += 1
+                    continue
+
+                has_jade = has_jade_px or ("勾玉" in price_txt)
+                if has_jade and not self.should_buy_slot(title_txt, True, ms_cfg):
                     skipped_jade += 1
                     continue
 
                 count_txt = self.nav.vision.read_text_concat(img, roi=count_roi)
                 # Sold-out cards show "0/1", "0/3", or WinOCR may drop "/1" -> "剩余次数：0"
-                # Sold-out cards also have dimmed tan background (mean brightness < 165 vs bright > 195)
-                bg_bright = self.nav.vision.mean_brightness(img, count_roi)
                 if (
                     "0/" in count_txt
                     or "已售" in count_txt
                     or count_txt.rstrip().endswith(("：0", ":0", " 0"))
-                    or bg_bright < 158
                 ):
-                    continue
-
-                title_txt = self.nav.vision.read_text_concat(img, roi=title_roi)
-                if not self.should_buy_slot(title_txt, has_jade, ms_cfg):
-                    if has_jade:
-                        skipped_jade += 1
                     continue
 
                 # Double-check price text has no ¥ RMB
@@ -682,11 +702,11 @@ class SummonFreeTask(BaseTask):
             # Safe empty bottom-left-center tap (x=420 avoids BOTH 召唤一次[605..945] and top-right '+'!)
             self.nav.tap(420, 660, wait=1.0)
 
-    def _try_free_seal_refine(self) -> bool:
+    def _try_free_seal_refine(self, initial_img=None) -> bool:
         """Open 咒印炼化 from 金钥宝库 and perform daily 免费 炼化1次 ONLY (strictly blocks 勾玉!)."""
-        img = self.nav.capture()
-        if not self.nav.tap_text("咒印炼化", roi=(1110, 300, 1275, 460), wait=1.6, img=img):
-            self.nav.tap(1208, 368, wait=1.6)
+        img = initial_img if initial_img is not None else self.nav.capture()
+        if not self.nav.tap_text("咒印炼化", roi=(1110, 300, 1275, 460), wait=1.4, img=img):
+            self.nav.tap(1208, 368, wait=1.4)
 
         cur = self.nav.capture()
         if not self.nav.vision.has_text(cur, ["咒印炼化", "勾玉炼化", "炼化1次"]):
@@ -718,14 +738,14 @@ class SummonFreeTask(BaseTask):
         self.nav.tap(60, 52, wait=1.3)
         return refined
 
-    def _try_silver_daily_draws(self) -> List[str]:
+    def _try_silver_daily_draws(self, initial_img=None) -> List[str]:
         """Perform daily 白银武库 draws according to policy: free_only / free_4000 / free_4000_8000."""
         policy = str(self.cfg.get("daily", {}).get("daily_silver_key_policy", "free_4000_8000"))
         done: List[str] = []
         btn_roi = (605, 610, 945, 702)
 
-        for _ in range(3):
-            img = self.nav.capture()
+        for i in range(3):
+            img = initial_img if (i == 0 and initial_img is not None) else self.nav.capture()
             btn_txt = self.nav.vision.read_text_concat(img, roi=btn_roi)
             # Hard safety: never touch keys (X/1), jade, longyu, or RMB
             if "/" in btn_txt or self.nav.vision.has_paid_currency(img, btn_roi, is_price_strip=False):
@@ -750,20 +770,20 @@ class SummonFreeTask(BaseTask):
 
         return done
 
-    def _select_banner(self, tap_xy: Tuple[int, int], verify_keywords: List[str], verify_roi: Tuple[int, int, int, int]) -> bool:
-        """Select a left-side summon banner and verify the right panel actually switched."""
-        for attempt in range(3):
-            self.nav.tap(tap_xy[0], tap_xy[1], wait=1.3)
+    def _select_banner(self, tap_xy: Tuple[int, int], verify_keywords: List[str], verify_roi: Tuple[int, int, int, int]):
+        """Select a left-side summon banner, verify right panel switched, and return the captured frame (or None)."""
+        for _ in range(3):
+            self.nav.tap(tap_xy[0], tap_xy[1], wait=1.1)
             img = self.nav.capture()
             if self.nav.vision.has_text(img, verify_keywords, roi=verify_roi):
-                return True
+                return img
             # If 10-day sign-in popup was still blocking, close it via outer-left edge
             if self.nav.vision.has_text(img, ["限定十抽", "连续登录"], roi=(120, 20, 900, 250)):
-                self.nav.tap(35, 360, wait=0.8)
-        return False
+                self.nav.tap(35, 360, wait=0.7)
+        return None
 
     def run(self) -> TaskResult:
-        if not self.nav.goto_home_entry("summon", wait=1.8, expected_pages={"summon"}):
+        if not self.nav.goto_home_entry("summon", wait=1.6, expected_pages={"summon"}):
             return TaskResult(self.display_name, "error", "无法打开召唤界面")
 
         d = self.cfg.get("daily", {})
@@ -776,27 +796,29 @@ class SummonFreeTask(BaseTask):
 
         failed_parts = []
         if d.get("summon_free_shrine", True):
-            if self._select_banner((130, 355), ["缘结神宫", "重置自选", "每周首次8折"], (500, 50, 1275, 620)):
-                img_sh = self.nav.capture()
+            img_sh = self._select_banner((130, 355), ["缘结神宫", "重置自选", "每周首次8折"], (500, 50, 1275, 620))
+            if img_sh is not None:
                 sh_roi = (605, 610, 945, 702)
                 sh_txt = self.nav.vision.read_text_concat(img_sh, roi=sh_roi)
                 if "免费" in sh_txt and "/" not in sh_txt and not self.nav.vision.has_paid_currency(img_sh, sh_roi):
                     logger.info("[召唤] 缘结神宫检测到免费单抽 (%s)，执行免费召唤...", sh_txt)
-                    self.nav.tap(775, 655, wait=3.2)
+                    self.nav.tap(775, 655, wait=3.0)
                     self._dismiss_summon_result()
                     details.append("缘结神宫免费抽×1")
 
         # 金钥宝库无免费单抽，仅进入执行每日免费的「咒印炼化」1次
         if d.get("summon_free_seal_refine", True):
-            if self._select_banner((130, 460), ["金钥宝库", "咒印炼化", "送水锤"], (750, 100, 1275, 620)):
-                if self._try_free_seal_refine():
+            img_gold = self._select_banner((130, 460), ["金钥宝库", "咒印炼化", "送水锤"], (750, 100, 1275, 620))
+            if img_gold is not None:
+                if self._try_free_seal_refine(initial_img=img_gold):
                     details.append("咒印免费炼化×1")
             else:
                 failed_parts.append("未能切入金钥宝库执行咒印炼化")
 
         if d.get("summon_free_silver", True):
-            if self._select_banner((130, 565), ["白银武库", "送铁锤", "下次免费"], (580, 100, 1275, 640)):
-                silver_done = self._try_silver_daily_draws()
+            img_silv = self._select_banner((130, 565), ["白银武库", "送铁锤", "下次免费"], (580, 100, 1275, 640))
+            if img_silv is not None:
+                silver_done = self._try_silver_daily_draws(initial_img=img_silv)
                 details.extend(silver_done)
             else:
                 failed_parts.append("未能切入白银武库")
@@ -1026,16 +1048,16 @@ class ShopAllInOneTask(BaseTask):
 
     def _ensure_limit_shop_open(self) -> bool:
         """Switch to 限购商店 (784, 693) inside 商店 and strictly verify right-side sub-tabs loaded."""
-        for _ in range(4):
-            cur = self.nav.capture(check_drift=False)
+        for attempt in range(4):
+            cur = self.nav._last_img if (attempt == 0 and getattr(self.nav, "_last_img", None) is not None) else self.nav.capture(check_drift=False)
             side_txt = self.nav.vision.read_text_concat(cur, roi=(1060, 100, 1278, 630))
             if any(k in side_txt for k in ("每日特惠", "每周特惠", "忍者养成", "悬赏商店", "宝物养成")):
                 return True
             # If still inside 神龙契约 overlay, tap back arrow first
             if self.nav.vision.has_text(cur, ["今日已领取", "神龙契约", "30天"], roi=(880, 200, 1275, 620)):
-                self.nav.tap(60, 52, wait=0.9, check_drift=False)
+                self.nav.tap(60, 52, wait=0.8, check_drift=False)
                 continue
-            self.nav.tap(784, 693, wait=1.3, check_drift=False)
+            self.nav.tap(784, 693, wait=1.1, check_drift=False)
         return False
 
     def run(self) -> TaskResult:

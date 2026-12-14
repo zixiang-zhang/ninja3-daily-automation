@@ -28,7 +28,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "freeze_auto_restart": False,  # 卡屏自动重启游戏 (默认关，适合无人值守挂机时按需开启)
         "freeze_restart_seconds": 180,  # Restart if screen unchanged while running
         "max_drift_retries": 5,  # Auto-escape & resume task if page drifts away mid-task
-        "action_delay_ms": 250,  # Base delay jitter for human-like pacing
+        "speed_profile": "normal",  # "fast" (极速) / "normal" (标准流畅, 默认) / "safe" (稳健/云手机)
+        "action_delay_ms": 120,  # Base delay jitter for human-like pacing
     },
     "squad": {
         # Per-mode squad preset slot (0 = 不切换/保持当前小队, 1~9 = 对应小队搭配预设位置)
