@@ -1,0 +1,397 @@
+"""Online gift-code fetcher (BWIKI Semantic MediaWiki API + custom URL + built-in permanent codes)
+and persistent local deduplication ledger for Ninja Must Die 3."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger("nmd3.gift_codes")
+
+BWIKI_API_BASE = "https://wiki.biligame.com/nmd3/api.php"
+HTTP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "zh-CN,zh;q=0.9",
+}
+
+# Active official long-term codes (verified live; tried once per account, then recorded in ledger)
+BUILTIN_PERMANENT_CODES: List[Tuple[str, str]] = [
+    ("忍3B站高能常伴", "长期"),
+    ("忍3快手精彩拥有", "长期"),
+    ("忍3小红书欢乐种草屋", "长期"),
+    ("忍3抖音爆梗连击", "长期"),
+    ("忍3公众号情报全知道", "长期"),
+]
+
+
+@dataclass
+class GiftCodeEntry:
+    code: str
+    tag: str = "通用"
+    source: str = "bwiki"
+    published_date: str = ""
+    expire_ts: int = 0
+
+
+def _http_get_text(url: str, timeout: float = 12.0) -> str:
+    req = urllib.request.Request(url, headers=HTTP_HEADERS)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def parse_bwiki_ask_json(data: Dict[str, Any], source: str = "bwiki") -> List[GiftCodeEntry]:
+    """Parse Semantic MediaWiki `action=ask` JSON response from wiki.biligame.com/nmd3/api.php."""
+    results = data.get("query", {}).get("results")
+    if not isinstance(results, dict):
+        return []
+
+    entries: List[GiftCodeEntry] = []
+    seen: set[str] = set()
+    for page_title, item in results.items():
+        if not isinstance(item, dict):
+            continue
+        po = item.get("printouts") or {}
+        # Prefer explicit `兑换码` printout (preserves lowercase ASCII like ut26nbww); fallback to page_title
+        raw_codes = po.get("兑换码") or []
+        code = str(raw_codes[0]).strip() if raw_codes else str(page_title).strip()
+        # Strip accidental wiki suffix like （兑换码）
+        code = re.sub(r"[（(]兑换码[）)]$", "", code).strip()
+        if not code or len(code) > 40 or code in seen:
+            continue
+        seen.add(code)
+
+        raw_tags = po.get("标签") or []
+        tag = str(raw_tags[0]).strip() if raw_tags else "BWIKI"
+
+        raw_dates = po.get("时间") or []
+        pub_date = str(raw_dates[0]).strip() if raw_dates else ""
+
+        raw_exp = po.get("过期时间戳") or []
+        exp_ts = 0
+        if raw_exp:
+            try:
+                exp_ts = int(str(raw_exp[0]).strip())
+            except ValueError:
+                exp_ts = 0
+
+        entries.append(
+            GiftCodeEntry(
+                code=code,
+                tag=tag,
+                source=source,
+                published_date=pub_date,
+                expire_ts=exp_ts,
+            )
+        )
+    return entries
+
+
+def parse_bwiki_usable_html(html: str, source: str = "bwiki_html") -> List[GiftCodeEntry]:
+    """Fallback parser: extract codes from the 2nd `<div class="resp-tab-content">` ('可用' tab) of BWIKI 兑换码."""
+    parts = html.split('<div class="resp-tab-content"')
+    if len(parts) < 3:
+        return []
+    usable_block = parts[2]
+    # Each row has: <span ...>标签</span>...<font class="BOX-zt">CODE</font>
+    pattern = re.compile(
+        r"<span[^>]*>([^<]{1,8})</span>.*?<font\s+class=\"BOX-zt\">([^<]+)</font>",
+        re.DOTALL,
+    )
+    entries: List[GiftCodeEntry] = []
+    seen: set[str] = set()
+    for tag, raw_code in pattern.findall(usable_block):
+        code = re.sub(r"[（(]兑换码[）)]$", "", raw_code.strip()).strip()
+        if not code or len(code) > 40 or code in seen:
+            continue
+        seen.add(code)
+        entries.append(GiftCodeEntry(code=code, tag=tag.strip() or "可用", source=source))
+    return entries
+
+
+def fetch_bwiki_gift_codes(
+    timeout: float = 12.0,
+    grace_hours: int = 24,
+    now_ts: Optional[float] = None,
+) -> List[GiftCodeEntry]:
+    """Fetch currently active (non-expired weekly/special/event + active long-term) gift codes from BWIKI."""
+    now = time.time() if now_ts is None else now_ts
+    # BWIKI stores `过期时间戳` in Beijing time (UTC+8); subtract grace window so same-day 23:59 codes are kept
+    cutoff_bj = int(now) + 28800 - max(0, grace_hours) * 3600
+
+    queries = [
+        f"[[分类:兑换码]][[过期时间戳::>{cutoff_bj}]]|?标签|?兑换码|?时间|?过期时间戳|sort=时间|order=desc|limit=50",
+        "[[分类:兑换码]][[分类:可用]]|?标签|?兑换码|?时间|?过期时间戳|sort=时间|order=desc|limit=50",
+    ]
+
+    merged: List[GiftCodeEntry] = []
+    seen: set[str] = set()
+    ask_succeeded = False
+
+    for q in queries:
+        url = f"{BWIKI_API_BASE}?action=ask&format=json&query={urllib.parse.quote(q)}"
+        try:
+            raw = _http_get_text(url, timeout=timeout)
+            obj = json.loads(raw)
+            ask_succeeded = True
+            for entry in parse_bwiki_ask_json(obj, source="bwiki"):
+                if entry.code not in seen:
+                    seen.add(entry.code)
+                    merged.append(entry)
+        except Exception as e:
+            logger.warning("[兑换码] BWIKI ask 接口拉取失败: %s", e)
+
+    # Fallback to rendered HTML `可用` tab only if `action=ask` failed completely
+    if not ask_succeeded:
+        try:
+            url = (
+                f"{BWIKI_API_BASE}?action=parse&page={urllib.parse.quote('兑换码')}"
+                "&prop=text&format=json"
+            )
+            obj = json.loads(_http_get_text(url, timeout=timeout))
+            html = obj.get("parse", {}).get("text", {}).get("*", "")
+            for entry in parse_bwiki_usable_html(html, source="bwiki_html"):
+                if entry.code not in seen:
+                    seen.add(entry.code)
+                    merged.append(entry)
+        except Exception as e:
+            logger.warning("[兑换码] BWIKI HTML 备用解析失败: %s", e)
+
+    return merged
+
+
+def parse_custom_codes_payload(text: str, source: str = "custom_url") -> List[GiftCodeEntry]:
+    """Parse user-configured custom URL response (JSON list, JSON {'codes': [...]}, or plain-text lines)."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return []
+
+    raw_items: List[str] = []
+    if stripped.startswith("[") or stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, list):
+                for item in obj:
+                    if isinstance(item, str):
+                        raw_items.append(item)
+                    elif isinstance(item, dict) and item.get("code"):
+                        raw_items.append(str(item["code"]))
+            elif isinstance(obj, dict):
+                arr = obj.get("codes") or obj.get("data") or obj.get("list") or []
+                if isinstance(arr, list):
+                    for item in arr:
+                        if isinstance(item, str):
+                            raw_items.append(item)
+                        elif isinstance(item, dict) and item.get("code"):
+                            raw_items.append(str(item["code"]))
+        except Exception:
+            raw_items = []
+
+    if not raw_items:
+        for line in stripped.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or line.startswith("//"):
+                continue
+            # Allow inline comments after # or whitespace-separated tag
+            line = re.split(r"\s+#", line, maxsplit=1)[0].strip()
+            for part in re.split(r"[,，;；]+", line):
+                c = part.strip()
+                if c:
+                    raw_items.append(c)
+
+    entries: List[GiftCodeEntry] = []
+    seen: set[str] = set()
+    for c in raw_items:
+        if 2 <= len(c) <= 40 and c not in seen:
+            seen.add(c)
+            entries.append(GiftCodeEntry(code=c, tag="自定义源", source=source))
+    return entries
+
+
+def fetch_custom_url_codes(url: str, timeout: float = 12.0) -> List[GiftCodeEntry]:
+    url = (url or "").strip()
+    if not url or not url.startswith(("http://", "https://")):
+        return []
+    try:
+        raw = _http_get_text(url, timeout=timeout)
+        return parse_custom_codes_payload(raw, source="custom_url")
+    except Exception as e:
+        logger.warning("[兑换码] 自定义源拉取失败 (%s): %s", url, e)
+        return []
+
+
+def collect_candidate_codes(
+    manual_codes: List[str],
+    auto_fetch: bool = True,
+    custom_url: str = "",
+    include_permanent: bool = True,
+    timeout: float = 12.0,
+) -> Tuple[List[GiftCodeEntry], Dict[str, int]]:
+    """Collect deduplicated candidate codes from manual list + BWIKI + custom URL + built-in permanent codes."""
+    merged: List[GiftCodeEntry] = []
+    seen: set[str] = set()
+    stats = {"manual": 0, "bwiki": 0, "custom_url": 0, "builtin": 0}
+
+    def _add(entry: GiftCodeEntry, key: str) -> None:
+        c = entry.code.strip()
+        if not c or c in seen:
+            return
+        seen.add(c)
+        entry.code = c
+        merged.append(entry)
+        stats[key] += 1
+
+    # 1. Manual codes first (highest priority, user explicitly typed them)
+    for raw in manual_codes or []:
+        c = str(raw).strip()
+        if c:
+            _add(GiftCodeEntry(code=c, tag="手动", source="manual"), "manual")
+
+    # 2. Custom URL if user configured one
+    if custom_url and custom_url.strip():
+        for entry in fetch_custom_url_codes(custom_url, timeout=timeout):
+            _add(entry, "custom_url")
+
+    # 3. Live BWIKI Semantic MediaWiki API (weekly + special + active long-term)
+    if auto_fetch:
+        for entry in fetch_bwiki_gift_codes(timeout=timeout):
+            _add(entry, "bwiki")
+
+    # 4. Built-in permanent codes fallback (tried once per account, then skipped forever via ledger)
+    if include_permanent and auto_fetch:
+        for code, tag in BUILTIN_PERMANENT_CODES:
+            _add(GiftCodeEntry(code=code, tag=tag, source="builtin"), "builtin")
+
+    return merged, stats
+
+
+def classify_redeem_toast(toast_text: str) -> Tuple[str, str]:
+    """Classify the in-game toast/popup message after clicking 确定 on a gift code.
+
+    Returns `(status, normalized_message)` where status ∈ {'ok', 'used', 'expired', 'invalid', 'unknown'}.
+    """
+    txt = re.sub(r"\s+", "", toast_text or "").strip()
+    if not txt:
+        return "unknown", ""
+
+    # Check already-used / duplicate FIRST (contains '领取' which could otherwise match '领取成功')
+    if any(
+        k in txt
+        for k in (
+            "已领取",
+            "已经领取",
+            "已使用",
+            "使用过",
+            "重复",
+            "已兑换",
+            "相同类型",
+            "同类",
+            "领取过",
+            "兑换过",
+            "已达上限",
+            "上限",
+        )
+    ):
+        return "used", txt
+
+    if any(k in txt for k in ("过期", "已失效", "失效", "超出有效期", "已结束", "未开始", "不在有效期")):
+        return "expired", txt
+
+    if any(k in txt for k in ("无效", "不存在", "错误", "不正确", "格式", "渠道", "无法兑换", "失败")):
+        return "invalid", txt
+
+    if any(k in txt for k in ("兑换成功", "领取成功", "发放至邮箱", "发放到邮箱", "前往邮箱", "邮件查收", "邮箱领取", "查收邮件")):
+        return "ok", txt
+
+    if "成功" in txt and not any(bad in txt for bad in ("未成功", "不成功", "失败")):
+        return "ok", txt
+
+    return "unknown", txt
+
+
+class GiftCodeLedger:
+    """Persistent JSON ledger of already-tried gift codes (`logs/redeemed_codes.json`)
+    so the script never wastes time re-entering redeemed, used, expired, or invalid codes."""
+
+    FINAL_STATUSES = {"ok", "used", "expired", "invalid"}
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._data: Dict[str, Any] = {"version": 1, "codes": {}}
+        self.load()
+
+    def load(self) -> None:
+        if not self.path.exists():
+            self._data = {"version": 1, "codes": {}}
+            return
+        try:
+            obj = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict) and isinstance(obj.get("codes"), dict):
+                self._data = obj
+            else:
+                self._data = {"version": 1, "codes": {}}
+        except Exception as e:
+            logger.warning("读取已兑换码记录失败 (%s)，将重新初始化: %s", self.path, e)
+            self._data = {"version": 1, "codes": {}}
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def is_handled(self, code: str) -> bool:
+        rec = self._data.get("codes", {}).get(code.strip())
+        if not isinstance(rec, dict):
+            return False
+        return str(rec.get("status", "")) in self.FINAL_STATUSES
+
+    def get(self, code: str) -> Optional[Dict[str, Any]]:
+        rec = self._data.get("codes", {}).get(code.strip())
+        return rec if isinstance(rec, dict) else None
+
+    def record(
+        self,
+        code: str,
+        status: str,
+        toast: str = "",
+        source: str = "",
+        tag: str = "",
+    ) -> None:
+        c = code.strip()
+        if not c:
+            return
+        self._data.setdefault("codes", {})[c] = {
+            "status": status,
+            "toast": toast,
+            "source": source,
+            "tag": tag,
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        self.save()
+
+    def clear(self) -> int:
+        count = len(self._data.get("codes", {}))
+        self._data = {"version": 1, "codes": {}}
+        self.save()
+        return count
+
+    def summary_counts(self) -> Dict[str, int]:
+        counts: Dict[str, int] = {"total": 0, "ok": 0, "used": 0, "expired": 0, "invalid": 0, "unknown": 0}
+        for rec in self._data.get("codes", {}).values():
+            if not isinstance(rec, dict):
+                continue
+            counts["total"] += 1
+            st = str(rec.get("status", "unknown"))
+            counts[st] = counts.get(st, 0) + 1
+        return counts

@@ -1,0 +1,575 @@
+"""Portable Android emulator & ADB controller with auto-discovery (LDPlayer/MuMu/Nox/BlueStacks/USB),
+auto game-channel detection (官服/小米/B站/TapTap/华为等), and resolution-independent scaling."""
+
+from __future__ import annotations
+
+import logging
+import random
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+logger = logging.getLogger("nmd3.adb")
+
+CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+
+
+@dataclass
+class EmulatorInstance:
+    index: int
+    name: str
+    port: int
+    width: int
+    height: int
+    dpi: int
+    running: bool
+
+
+def _discover_ldplayer_dir(configured_dir: str = "") -> Optional[Path]:
+    """Auto-discover LDPlayer installation directory on any Windows machine."""
+    if configured_dir:
+        p = Path(configured_dir)
+        if (p / "adb.exe").exists():
+            return p
+
+    # 1. Check running LDPlayer process path via PowerShell/CIM (works regardless of install drive/folder!)
+    try:
+        out = subprocess.check_output(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-Process -Name dnplayer,dnmultiplayer -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            creationflags=CREATE_NO_WINDOW,
+        ).decode("utf-8", errors="replace")
+        for line in out.splitlines():
+            line = line.strip()
+            if line:
+                parent = Path(line).parent
+                if (parent / "adb.exe").exists():
+                    return parent
+    except Exception:
+        pass
+
+    # 2. Check Windows Registry for LDPlayer 9 / 4 / 3
+    try:
+        import winreg
+
+        reg_paths = [
+            (winreg.HKEY_CURRENT_USER, r"Software\leidian\LDPlayer9"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\leidian\LDPlayer9"),
+            (winreg.HKEY_CURRENT_USER, r"Software\leidian\LDPlayer"),
+            (winreg.HKEY_CURRENT_USER, r"Software\ChangZhi2\dnplayer"),
+        ]
+        for root, subkey in reg_paths:
+            try:
+                with winreg.OpenKey(root, subkey) as k:
+                    val, _ = winreg.QueryValueEx(k, "InstallDir")
+                    p = Path(str(val))
+                    if (p / "adb.exe").exists():
+                        return p
+            except OSError:
+                continue
+    except Exception:
+        pass
+
+    # 3. Scan common install paths across C:..F:
+    common_rel = [
+        r"leidian\LDPlayer9",
+        r"LDPlayer\LDPlayer9",
+        r"Program Files\LDPlayer\LDPlayer9",
+        r"leidian\LDPlayer4.0",
+        r"LDPlayer\LDPlayer4.0",
+    ]
+    for drive in ("C:", "D:", "E:", "F:"):
+        for rel in common_rel:
+            p = Path(f"{drive}\\{rel}")
+            if (p / "adb.exe").exists():
+                return p
+    return None
+
+
+def _discover_adb_binary(ld_dir: Optional[Path]) -> str:
+    """Find best available adb.exe: LDPlayer -> MuMu/Nox/BlueStacks -> system PATH."""
+    if ld_dir and (ld_dir / "adb.exe").exists():
+        return str(ld_dir / "adb.exe")
+
+    # Check other popular emulators on Windows (MuMu 12, Nox, MEmu, BlueStacks)
+    other_candidates = [
+        r"Program Files\Netease\MuMuPlayer-12.0\shell\adb.exe",
+        r"Program Files\Netease\MuMu Player 12\shell\adb.exe",
+        r"Program Files\Nox\bin\nox_adb.exe",
+        r"Program Files\Microvirt\MEmu\adb.exe",
+        r"Program Files\BlueStacks_nxt\HD-Adb.exe",
+    ]
+    for drive in ("C:", "D:", "E:"):
+        for rel in other_candidates:
+            p = Path(f"{drive}\\{rel}")
+            if p.exists():
+                return str(p)
+
+    sys_adb = shutil.which("adb")
+    if sys_adb:
+        return sys_adb
+    raise RuntimeError("未在系统中找到 adb.exe（未检测到雷电/MuMu/夜神模拟器或全局 ADB），请在配置中指定模拟器目录。")
+
+
+class AdbClient:
+    """Controls LDPlayer 9 or any ADB-enabled Android emulator in the background without stealing focus."""
+
+    CANONICAL_W = 1280
+    CANONICAL_H = 720
+
+    def __init__(self, emu_cfg: dict, safety_cfg: dict | None = None):
+        cfg_dir = str(emu_cfg.get("ldplayer_dir", "")).strip()
+        self.ld_dir: Optional[Path] = _discover_ldplayer_dir(cfg_dir)
+        self.adb_path: str = _discover_adb_binary(self.ld_dir)
+        self.ldconsole_path: Optional[str] = (
+            str(self.ld_dir / "ldconsole.exe") if (self.ld_dir and (self.ld_dir / "ldconsole.exe").exists()) else None
+        )
+        self.instance_index: int = int(emu_cfg.get("instance_index", -1))
+        self.serial: str = str(emu_cfg.get("serial", "")).strip()
+        self.auto_launch_emulator: bool = bool(emu_cfg.get("auto_launch_emulator", False))
+        self.game_package: str = str(emu_cfg.get("game_package", "")).strip()
+        self.game_activity: str = str(emu_cfg.get("game_activity", "")).strip()
+        self.action_delay_ms: int = int((safety_cfg or {}).get("action_delay_ms", 250))
+
+        self.actual_w: int = self.CANONICAL_W
+        self.actual_h: int = self.CANONICAL_H
+        self._connected: bool = False
+        self._aspect_warned: bool = False
+
+    def list_instances(self) -> List[EmulatorInstance]:
+        if not self.ldconsole_path or not Path(self.ldconsole_path).exists():
+            return []
+        try:
+            out = subprocess.check_output(
+                [self.ldconsole_path, "list2"],
+                stderr=subprocess.STDOUT,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception:
+            return []
+        text = out.decode("gbk", errors="replace")
+        instances: List[EmulatorInstance] = []
+        for line in text.splitlines():
+            parts = line.strip().split(",")
+            if len(parts) >= 10:
+                try:
+                    idx = int(parts[0])
+                    instances.append(
+                        EmulatorInstance(
+                            index=idx,
+                            name=parts[1],
+                            port=5555 + idx * 2,
+                            width=int(parts[7]),
+                            height=int(parts[8]),
+                            dpi=int(parts[9]),
+                            running=(parts[4] == "1"),
+                        )
+                    )
+                except ValueError:
+                    continue
+        return instances
+
+    def _run_adb(self, args: list[str], check: bool = True, timeout: float = 20.0) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [self.adb_path] + args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=check,
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
+        )
+
+    def _detect_any_adb_device(self) -> Optional[str]:
+        """Fallback for non-LDPlayer emulators (MuMu/BlueStacks/Nox) or already-connected ADB devices."""
+        res = self._run_adb(["devices"], check=False)
+        for line in res.stdout.decode("utf-8", errors="replace").splitlines()[1:]:
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[1] == "device":
+                return parts[0]
+
+        # Probe common emulator ADB ports (LDPlayer 5555/5557, MuMu 16384/7555, Nox 62001, MEmu 21503)
+        for port in (5555, 5557, 5559, 16384, 7555, 62001, 21503):
+            target = f"127.0.0.1:{port}"
+            r = self._run_adb(["connect", target], check=False, timeout=3.0)
+            out = r.stdout.decode("utf-8", errors="replace")
+            if "connected to" in out or "already connected" in out:
+                return target
+        return None
+
+    def _auto_detect_game_package(self) -> None:
+        """Auto-detect installed Ninja Must Die 3 package across all channels (官服/小米/B站/TapTap/华为等)."""
+        if self.game_package:
+            return
+        res = self._run_adb(["-s", self.serial, "shell", "pm list packages ninjamustdie3"], check=False)
+        pkgs = [
+            line.replace("package:", "").strip()
+            for line in res.stdout.decode("utf-8", errors="replace").splitlines()
+            if "ninjamustdie3" in line
+        ]
+        if pkgs:
+            # Prefer currently running foreground package if multiple channels installed
+            focus = self.get_foreground_focus()
+            chosen = pkgs[0]
+            for pkg in pkgs:
+                if pkg in focus:
+                    chosen = pkg
+                    break
+            self.game_package = chosen
+            # Resolve launcher activity cleanly
+            if not self.game_activity:
+                r2 = self._run_adb(
+                    ["-s", self.serial, "shell", "cmd package resolve-activity --brief", chosen],
+                    check=False,
+                )
+                lines = [l.strip() for l in r2.stdout.decode("utf-8", errors="replace").splitlines() if "/" in l]
+                if lines:
+                    self.game_activity = lines[-1].split("/", 1)[1]
+            logger.info("自动识别游戏渠道包名: %s (%s)", self.game_package, self.game_activity or "默认启动入口")
+        else:
+            self.game_package = "com.pandadastudio.ninjamustdie3"
+            logger.warning("未自动查到忍者必须死3安装包，使用默认包名: %s", self.game_package)
+
+    def connect(self) -> str:
+        """Resolve running emulator instance (LDPlayer or generic ADB) and connect."""
+        if not self.serial:
+            instances = self.list_instances()
+            chosen: Optional[EmulatorInstance] = None
+            if instances:
+                if self.instance_index >= 0:
+                    for inst in instances:
+                        if inst.index == self.instance_index:
+                            chosen = inst
+                            break
+                else:
+                    for inst in instances:
+                        if inst.running:
+                            chosen = inst
+                            break
+                if chosen is None and self.auto_launch_emulator:
+                    chosen = instances[0]
+
+            if chosen is not None:
+                if not chosen.running:
+                    if not self.auto_launch_emulator:
+                        raise RuntimeError(f"雷电模拟器实例 #{chosen.index} ({chosen.name}) 未运行，请先启动模拟器。")
+                    logger.info("正在自动启动雷电模拟器 #%d (%s)...", chosen.index, chosen.name)
+                    subprocess.Popen([self.ldconsole_path, "launch", "--index", str(chosen.index)])
+                    for _ in range(45):
+                        time.sleep(2.0)
+                        for ref in self.list_instances():
+                            if ref.index == chosen.index and ref.running:
+                                chosen = ref
+                                break
+                        if chosen.running:
+                            break
+                    if not chosen.running:
+                        raise RuntimeError("雷电模拟器启动超时。")
+                    time.sleep(10.0)
+                self.serial = f"127.0.0.1:{chosen.port}"
+                self.actual_w = chosen.width
+                self.actual_h = chosen.height
+                logger.info(
+                    "自动锁定雷电模拟器 #%d (%s) -> %s (%dx%d)",
+                    chosen.index,
+                    chosen.name,
+                    self.serial,
+                    chosen.width,
+                    chosen.height,
+                )
+            else:
+                # Generic emulator / USB ADB auto-discovery
+                found = self._detect_any_adb_device()
+                if not found:
+                    raise RuntimeError("未检测到正在运行的模拟器或 ADB 设备，请先打开模拟器（并确认已开启 ADB 调试）。")
+                self.serial = found
+                logger.info("自动连接到通用 ADB 设备: %s", self.serial)
+
+        res = self._run_adb(["connect", self.serial], check=False)
+        logger.debug("adb connect %s -> %s", self.serial, res.stdout.decode("utf-8", errors="replace").strip())
+        self._connected = True
+        self._auto_detect_game_package()
+        return self.serial
+
+    def ensure_connected(self) -> str:
+        if not self._connected or not self.serial:
+            return self.connect()
+        return self.serial
+
+    def _scale_xy(self, x: int, y: int) -> Tuple[int, int]:
+        """Map canonical 1280x720 coordinates proportionally to any actual emulator resolution."""
+        sx = int(round(x * self.actual_w / self.CANONICAL_W))
+        sy = int(round(y * self.actual_h / self.CANONICAL_H))
+        sx = max(0, min(self.actual_w - 1, sx))
+        sy = max(0, min(self.actual_h - 1, sy))
+        return sx, sy
+
+    def screencap(self) -> np.ndarray:
+        """Capture current screen as BGR numpy array normalized to 1280x720 regardless of window zoom or resolution."""
+        serial = self.ensure_connected()
+        raw = b""
+        for attempt in range(2):
+            try:
+                res = self._run_adb(["-s", serial, "exec-out", "screencap", "-p"], check=True, timeout=15.0)
+                raw = res.stdout
+                if raw.startswith(b"\x89PNG"):
+                    break
+            except Exception as e:
+                logger.warning("screencap attempt %d failed: %s", attempt + 1, e)
+                self._connected = False
+                serial = self.connect()
+
+        if not raw.startswith(b"\x89PNG"):
+            tmp = Path(tempfile.gettempdir()) / f"_nmd3_cap_{random.randint(1000, 9999)}.png"
+            self._run_adb(["-s", serial, "shell", "screencap", "-p", "/sdcard/_nmd3_cap.png"])
+            self._run_adb(["-s", serial, "pull", "/sdcard/_nmd3_cap.png", str(tmp)])
+            raw = tmp.read_bytes()
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            raise RuntimeError("截屏解码失败，请检查模拟器是否正常运行。")
+        h, w = img.shape[:2]
+        self.actual_w, self.actual_h = w, h
+
+        if not self._aspect_warned:
+            ratio = w / max(1, h)
+            if h > w:
+                logger.warning("检测到模拟器处于竖屏 (%dx%d)，请确保游戏在横屏 16:9 下运行！", w, h)
+                self._aspect_warned = True
+            elif abs(ratio - (16.0 / 9.0)) > 0.08:
+                logger.warning(
+                    "检测到非 16:9 模拟器分辨率 (%dx%d, 比例=%.2f)，推荐设为 16:9（如 1280x720 / 1600x900 / 1920x1080）以获得最佳点击精度。",
+                    w,
+                    h,
+                    ratio,
+                )
+                self._aspect_warned = True
+
+        if (w, h) != (self.CANONICAL_W, self.CANONICAL_H):
+            interp = cv2.INTER_AREA if w > self.CANONICAL_W else cv2.INTER_LINEAR
+            img = cv2.resize(img, (self.CANONICAL_W, self.CANONICAL_H), interpolation=interp)
+        return img
+
+    def screencap_fast(self) -> np.ndarray:
+        """RAW-framebuffer capture (~2x faster than PNG: ~0.27s vs ~0.52s on LDPlayer 9), normalized to 1280x720.
+        Used in latency-critical loops (召令悬赏 snatching / team-room Ready). Falls back to PNG screencap on any error.
+        """
+        serial = self.ensure_connected()
+        try:
+            res = self._run_adb(["-s", serial, "exec-out", "screencap"], check=True, timeout=8.0)
+            raw = res.stdout
+            w = int.from_bytes(raw[0:4], "little")
+            h = int.from_bytes(raw[4:8], "little")
+            if w <= 0 or h <= 0 or w > 8000 or h > 8000:
+                raise ValueError("bad raw header")
+            hdr = len(raw) - w * h * 4
+            if hdr not in (12, 16):
+                raise ValueError(f"unexpected raw header size {hdr}")
+            rgba = np.frombuffer(raw, dtype=np.uint8, offset=hdr).reshape(h, w, 4)
+            img = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+        except Exception as e:
+            logger.debug("screencap_fast fallback to PNG: %s", e)
+            return self.screencap()
+        self.actual_w, self.actual_h = w, h
+        if (w, h) != (self.CANONICAL_W, self.CANONICAL_H):
+            interp = cv2.INTER_AREA if w > self.CANONICAL_W else cv2.INTER_LINEAR
+            img = cv2.resize(img, (self.CANONICAL_W, self.CANONICAL_H), interpolation=interp)
+        return img
+
+    def tap(self, x: int, y: int, jitter: int = 5, delay_after: float | None = None) -> None:
+        serial = self.ensure_connected()
+        if jitter > 0:
+            # Clipped Gaussian offset mimics natural human finger touches clustered around button center
+            dx = int(round(max(-jitter, min(jitter, random.gauss(0.0, jitter * 0.45)))))
+            dy = int(round(max(-jitter, min(jitter, random.gauss(0.0, jitter * 0.45)))))
+            jx, jy = x + dx, y + dy
+        else:
+            jx, jy = x, y
+        sx, sy = self._scale_xy(jx, jy)
+        self._run_adb(["-s", serial, "shell", "input", "tap", str(sx), str(sy)])
+        logger.debug("TAP (%d, %d) [canonical (%d, %d) on %dx%d]", sx, sy, x, y, self.actual_w, self.actual_h)
+        if delay_after is not None:
+            if delay_after > 0:
+                time.sleep(delay_after)
+        elif self.action_delay_ms > 0:
+            base = self.action_delay_ms / 1000.0
+            time.sleep(max(0.05, base * random.uniform(0.82, 1.25)))
+
+    def swipe(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        duration_ms: int = 350,
+        delay_after: float = 0.6,
+        humanize: bool = True,
+    ) -> None:
+        serial = self.ensure_connected()
+        if humanize:
+            x1 += random.randint(-4, 4)
+            y1 += random.randint(-4, 4)
+            x2 += random.randint(-4, 4)
+            y2 += random.randint(-4, 4)
+            duration_ms = max(120, int(round(duration_ms * random.uniform(0.88, 1.15))))
+        sx1, sy1 = self._scale_xy(x1, y1)
+        sx2, sy2 = self._scale_xy(x2, y2)
+        self._run_adb(
+            ["-s", serial, "shell", "input", "swipe", str(sx1), str(sy1), str(sx2), str(sy2), str(duration_ms)]
+        )
+        logger.debug("SWIPE (%d,%d)->(%d,%d) %dms", sx1, sy1, sx2, sy2, duration_ms)
+        if delay_after > 0:
+            time.sleep(delay_after)
+
+    def _resolve_ld_instance_index(self) -> Optional[int]:
+        """Resolve current LDPlayer instance index (0, 1, 2...) for ldconsole actions."""
+        if not self.ldconsole_path or not Path(self.ldconsole_path).exists():
+            return None
+        if self.instance_index >= 0:
+            return self.instance_index
+        serial = self.serial or ""
+        m = re.search(r":(\d+)$", serial)
+        if m:
+            port = int(m.group(1))
+            if port >= 5555 and (port - 5555) % 2 == 0:
+                return (port - 5555) // 2
+        m_emu = re.search(r"emulator-(\d+)$", serial)
+        if m_emu:
+            port = int(m_emu.group(1))
+            if port >= 5554 and (port - 5554) % 2 == 0:
+                return (port - 5554) // 2
+        for inst in self.list_instances():
+            if inst.running:
+                return inst.index
+        return 0
+
+    def clear_focused_text(self, max_chars: int = 30) -> None:
+        """Clear any existing text in the currently focused Android/Unity input box."""
+        serial = self.ensure_connected()
+        # Move cursor to end (123=KEYCODE_MOVE_END), then send DEL (67) batch in one fast shell command
+        keys = ["123"] + ["67"] * max(8, min(60, max_chars))
+        self._run_adb(["-s", serial, "shell", "input", "keyevent"] + keys, check=False)
+
+    def input_text(self, text: str) -> None:
+        serial = self.ensure_connected()
+        safe = text.replace(" ", "%s")
+        self._run_adb(["-s", serial, "shell", "input", "text", safe])
+
+    def input_unicode_text(self, text: str) -> bool:
+        """Reliably input arbitrary Unicode (Chinese + English + digits) into the focused input field.
+        Uses LDPlayer's `ldconsole action --key call.input` when on LDPlayer (verified on Unity IME),
+        falling back to `adb input text` for pure ASCII or Windows clipboard + KEYCODE_PASTE (279).
+        """
+        val = (text or "").strip()
+        if not val:
+            return False
+        serial = self.ensure_connected()
+
+        # 1. LDPlayer native Unicode injection (supports full Chinese + ASCII seamlessly!)
+        ld_idx = self._resolve_ld_instance_index()
+        if ld_idx is not None and self.ldconsole_path:
+            try:
+                res = subprocess.run(
+                    [
+                        self.ldconsole_path,
+                        "action",
+                        "--index",
+                        str(ld_idx),
+                        "--key",
+                        "call.input",
+                        "--value",
+                        val,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                    timeout=10.0,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                if res.returncode == 0:
+                    logger.debug("ldconsole call.input (index=%d) -> %s", ld_idx, val)
+                    return True
+            except Exception as e:
+                logger.warning("ldconsole call.input 失败，尝试备用输入方式: %s", e)
+
+        # 2. Pure ASCII fallback via adb shell input text (works on MuMu / Nox / BlueStacks / USB)
+        if all(32 <= ord(ch) < 127 for ch in val):
+            self.input_text(val)
+            return True
+
+        # 3. Non-LDPlayer Unicode fallback: sync Windows clipboard + Android KEYCODE_PASTE (279)
+        try:
+            ps_val = val.replace("'", "''")
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", f"Set-Clipboard -Value '{ps_val}'"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5.0,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            time.sleep(0.25)
+            self._run_adb(["-s", serial, "shell", "input", "keyevent", "279"], check=False)
+            return True
+        except Exception as e:
+            logger.warning("剪贴板粘贴中文失败 (%s): %s", val, e)
+            return False
+
+    def keyevent(self, code: int | str) -> None:
+        serial = self.ensure_connected()
+        self._run_adb(["-s", serial, "shell", "input", "keyevent", str(code)])
+
+    def get_foreground_focus(self) -> str:
+        serial = self.ensure_connected()
+        res = self._run_adb(
+            ["-s", serial, "shell", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'"],
+            check=False,
+        )
+        return res.stdout.decode("utf-8", errors="replace")
+
+    def is_game_foreground(self) -> bool:
+        focus = self.get_foreground_focus()
+        # Allow channel SDK overlay windows (e.g. 小米游戏中心 exit dialog) so handle_global_popups can tap 再玩一会
+        if any(k in focus for k in ("ninjamustdie3", "xiaomi.gamecenter", "migamesdk")):
+            return True
+        if self.game_package:
+            return self.game_package in focus
+        return False
+
+    def launch_game(self) -> None:
+        serial = self.ensure_connected()
+        self._auto_detect_game_package()
+        if self.game_package and self.game_activity:
+            comp = f"{self.game_package}/{self.game_activity}"
+            logger.info("启动/切回游戏前台: %s", comp)
+            self._run_adb(["-s", serial, "shell", "am", "start", "-n", comp], check=False)
+        elif self.game_package:
+            logger.info("通过 Launcher 启动游戏: %s", self.game_package)
+            self._run_adb(
+                ["-s", serial, "shell", "monkey", "-p", self.game_package, "-c", "android.intent.category.LAUNCHER", "1"],
+                check=False,
+            )
+
+    def force_stop_game(self) -> None:
+        serial = self.ensure_connected()
+        if self.game_package:
+            logger.warning("强制停止游戏进程以重启: %s", self.game_package)
+            self._run_adb(["-s", serial, "shell", "am", "force-stop", self.game_package], check=False)

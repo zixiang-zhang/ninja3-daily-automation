@@ -1,0 +1,1216 @@
+"""Assembly Hall daily tasks: Unified Bounty Hall (C/D Books + Free Count + Auto-Join/Fight + 200 Dragon Blood), Workshop, Snow Realm."""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+from typing import List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from nmd3.tasks.base import BaseTask, TaskResult
+
+logger = logging.getLogger("nmd3.tasks.assembly")
+
+
+class BountyDailyTask(BaseTask):
+    task_id = "bounty_daily"
+    display_name = "悬赏令一站式(C/D奖册/免费次数/抢打悬赏/200龙血)"
+
+    def is_enabled(self) -> bool:
+        b = self.cfg.get("assembly", {}).get("bounty", {})
+        if not bool(b.get("enabled", True)):
+            return False
+        helper = str(b.get("helper_mode", "off")).upper()
+        return bool(
+            b.get("buy_cd_books_ninbi", True)
+            or b.get("claim_free_reward_count", True)
+            or b.get("claim_daily_200_blood", True)
+            or b.get("auto_join_daily", True)
+            or b.get("join_call_bounty", True)
+            or helper in ("A", "B", "C", "D")
+            or b.get("clear_own_s_bounty", False)
+        )
+
+    def _read_scroll_white_text(self, img: np.ndarray, roi: Tuple[int, int, int, int]) -> str:
+        """Read white-outlined text on beige parchment scrolls (e.g. 今日奖励剩余次数 / S悬赏:1 / SS+悬赏:1)."""
+        txt = self.nav.vision.read_text_concat(img, roi=roi)
+        if re.search(r"\d+", txt):
+            return txt
+        x1, y1, x2, y2 = roi
+        sub = img[y1:y2, x1:x2]
+        if sub.size == 0:
+            return txt
+        big = cv2.resize(sub, (0, 0), fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        hsv = cv2.cvtColor(big, cv2.COLOR_BGR2HSV)
+        wmask = ((hsv[:, :, 2] >= 210) & (hsv[:, :, 1] <= 50)).astype(np.uint8) * 255
+        inv = cv2.cvtColor(255 - wmask, cv2.COLOR_GRAY2BGR)
+        return self.nav.vision.read_text_concat(inv) or txt
+
+    def _read_daily_remaining(self, img) -> Optional[int]:
+        """Read '今日奖励剩余次数: N' inside 每日悬赏 scroll (top-left 75..345, 145..205)."""
+        txt = self._read_scroll_white_text(img, (75, 145, 345, 205))
+        m = re.search(r"(\d+)", txt)
+        return int(m.group(1)) if m else None
+
+    def _claim_free_daily_count(self) -> Tuple[bool, str]:
+        """Inside 每日悬赏 scroll, claim the 1 daily FREE reward count via '[+ 获取] -> 首次购买免费' (0 勾玉)."""
+        img = self.nav.capture()
+        top_txt = self.nav.vision.read_text_concat(img, roi=(250, 90, 520, 205))
+        has_free_badge = ("免费" in top_txt) or self.nav.vision.has_red_dot(img, (440, 88, 515, 155))
+        if not has_free_badge:
+            return True, "免费奖励次数今日已领"
+
+        rem_before = self._read_daily_remaining(img)
+        logger.info("[悬赏令] 检测到「每日首次免费」提示，点击「+ 获取」领取免费次数...")
+        self.nav.tap(380, 175, wait=1.2)
+        pop = self.nav.capture()
+        pop_txt = self.nav.vision.read_text_concat(pop, roi=(420, 140, 860, 545))
+        btn_roi = (500, 435, 780, 525)
+
+        claimed = False
+        if (
+            any(k in pop_txt for k in ("首次购买免费", "免费"))
+            and not self.nav.vision.has_paid_currency(pop, btn_roi, is_price_strip=False)
+        ):
+            self.nav.tap(637, 478, wait=1.3)
+            self.nav.dismiss_reward_popups(2)
+            pop_after = self.nav.capture()
+            after_txt = self.nav.vision.read_text_concat(pop_after, roi=(420, 140, 860, 545))
+            if "免费" not in after_txt or "0/4" not in after_txt:
+                claimed = True
+        else:
+            logger.info("[悬赏令] 购买奖励次数弹窗非免费或含勾玉(%s)，安全跳过。", pop_txt[:30])
+
+        # Always close 购买奖励次数 modal via its explicit X at (810, 170)
+        self.nav.tap(810, 170, wait=0.9)
+        img_after = self.nav.capture()
+        if self.nav.vision.has_text(img_after, ["购买奖励次数"], roi=(420, 140, 860, 260)):
+            self.nav.tap(810, 170, wait=0.9)
+            img_after = self.nav.capture()
+
+        rem_after = self._read_daily_remaining(img_after)
+        if claimed or (rem_before is not None and rem_after is not None and rem_after > rem_before):
+            return True, f"免费次数+1(剩余{rem_before}->{rem_after})"
+        return True, "免费次数已检查(非免费跳过)"
+
+    def _claim_200_dragon_blood(self, btn_xy: Tuple[int, int]) -> Tuple[bool, str]:
+        """Open bottom-left 每日任务 gift box, claim all available 200 Dragon Blood tasks, and strictly verify."""
+        self.nav.tap(btn_xy[0], btn_xy[1], wait=1.2)
+        pop = self.nav.capture()
+        if not self.nav.vision.has_text(pop, ["与好友组队", "与家族成员", "每日任务"], roi=(280, 150, 960, 500)):
+            self.nav.tap(btn_xy[0], btn_xy[1], wait=1.2)
+            pop = self.nav.capture()
+        if not self.nav.vision.has_text(pop, ["与好友组队", "与家族成员"], roi=(280, 190, 860, 500)):
+            return False, "未能打开悬赏200龙血弹窗"
+
+        claimed = 0
+        for _ in range(4):
+            box = self.nav.vision.find_text(pop, ["领取奖励", "领取", "直接完成", "完成"], roi=(760, 215, 1040, 520))
+            if box and "已领取" not in box.text and "已完成" not in box.text:
+                self.nav.tap(box.cx, box.cy, wait=1.1)
+                self.nav.dismiss_reward_popups(2)
+                claimed += 1
+                pop = self.nav.capture()
+            else:
+                break
+
+        right_txt = self.nav.vision.read_text_concat(pop, roi=(760, 215, 1040, 520))
+        done_count = right_txt.count("已领取") + right_txt.count("已完成")
+        # Close modal via X at (1020, 158)
+        self.nav.tap(1020, 158, wait=0.9)
+
+        if claimed > 0:
+            return True, f"200龙血任务领取{claimed}项(已领{done_count}/2)"
+        if done_count >= 2:
+            return True, "200龙血任务今日已全领(2/2)"
+        return True, f"200龙血任务已检查(当前已领{done_count}/2)"
+
+    def _is_call_scroll_fast(self, img: np.ndarray) -> bool:
+        """~2ms template check for the unique yellow '我的召令悬赏' button (bottom-right) -> we are on the 召令悬赏 board.
+        Verified: 0.96~1.0 on call boards, no match on daily board / hall / home / settlement / rooms.
+        """
+        return self.nav.vision.match_template(img, "call_my_btn", roi=(960, 610, 1270, 718), threshold=0.80) is not None
+
+    def _is_call_refresh_ready(self, img: np.ndarray) -> bool:
+        """<1ms template check for the '刷新' button text (1095..1230, 145..205).
+        Calibrated: 刷新=0.95..1.00, 04秒=0.67, 01秒=0.72, 00秒=0.25 -> threshold 0.85 fires on the EXACT frame 5s ends!
+        """
+        return (
+            self.nav.vision.match_template(img, "call_refresh_ready", roi=(1095, 145, 1230, 205), threshold=0.85)
+            is not None
+        )
+
+    def _is_in_bounty_team_room(self, img) -> bool:
+        txt = self.nav.vision.read_text_concat(img)
+        if any(k in txt for k in ("快捷加入", "创建队伍", "当前没有队伍", "我的召令悬赏")):
+            return False
+        return any(k in txt for k in ("离开队伍", "取消准备", "开始挑战", "开始战斗", "等待房主", "等待队长", "房间号", "踢出", "邀请好友", "世界招募")) or (
+            "准备" in txt
+        )
+
+    @staticmethod
+    def _find_green_ready_button(img: np.ndarray) -> Optional[Tuple[int, int]]:
+        """Locate the bright GREEN '准备' button in the lower half of a bounty team room via HSV mask."""
+        x1, y1, x2, y2 = 380, 490, 1265, 715
+        patch = img[y1:y2, x1:x2]
+        if patch.size == 0:
+            return None
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        green_mask = (
+            (hsv[:, :, 0] >= 35)
+            & (hsv[:, :, 0] <= 85)
+            & (hsv[:, :, 1] >= 85)
+            & (hsv[:, :, 2] >= 120)
+        ).astype(np.uint8)
+        num_labels, _labels, stats, centroids = cv2.connectedComponentsWithStats(green_mask, connectivity=8)
+        best_area = 2800
+        best_xy: Optional[Tuple[int, int]] = None
+        for i in range(1, num_labels):
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            w = int(stats[i, cv2.CC_STAT_WIDTH])
+            h = int(stats[i, cv2.CC_STAT_HEIGHT])
+            if area > best_area and w >= 85 and h >= 32:
+                best_area = area
+                best_xy = (x1 + int(round(centroids[i][0])), y1 + int(round(centroids[i][1])))
+        return best_xy
+
+    @staticmethod
+    def _find_bounty_join_plus_buttons(img: np.ndarray) -> List[Tuple[int, int]]:
+        """Ultra-fast (<2ms) HSV + shape detector for the bright golden diamond '+' join buttons on bounty cards.
+        Calibrated on real 1280x720 召令悬赏 screenshot (media_1797222835968: center=(398, 304), fill=0.52, white+=169px)
+        with 0 false positives across empty parchment scrolls, hall screens, and dimmed modals.
+        """
+        x1, y1, x2, y2 = 300, 210, 1235, 585
+        roi = img[y1:y2, x1:x2]
+        if roi.size == 0:
+            return []
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        gold = (
+            (hsv[:, :, 0] >= 15)
+            & (hsv[:, :, 0] <= 32)
+            & (hsv[:, :, 1] >= 135)
+            & (hsv[:, :, 2] >= 195)
+        ).astype(np.uint8)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+        closed = cv2.morphologyEx(gold, cv2.MORPH_CLOSE, kernel)
+        num, _labels, stats, centroids = cv2.connectedComponentsWithStats(closed, connectivity=8)
+        found: List[Tuple[int, int]] = []
+        for i in range(1, num):
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            bw = int(stats[i, cv2.CC_STAT_WIDTH])
+            bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+            bx = int(stats[i, cv2.CC_STAT_LEFT])
+            by = int(stats[i, cv2.CC_STAT_TOP])
+            if not (1300 <= area <= 7000 and 44 <= bw <= 108 and 44 <= bh <= 108):
+                continue
+            aspect = bw / max(1, bh)
+            fill_ratio = area / max(1, bw * bh)
+            if not (0.72 <= aspect <= 1.35 and 0.38 <= fill_ratio <= 0.80):
+                continue
+            cx_l = int(round(centroids[i][0]))
+            cy_l = int(round(centroids[i][1]))
+            # Verify bright white '+' inside the diamond center
+            c_hsv = hsv[max(0, cy_l - 14) : cy_l + 15, max(0, cx_l - 14) : cx_l + 15]
+            white_px = int(np.count_nonzero((c_hsv[:, :, 2] >= 225) & (c_hsv[:, :, 1] <= 75)))
+            gold_px = int(np.count_nonzero(gold[by : by + bh, bx : bx + bw]))
+            if white_px >= 55 and gold_px >= 950:
+                found.append((x1 + cx_l, y1 + cy_l))
+        # Sort top-to-bottom row, then left-to-right column
+        found.sort(key=lambda pt: (pt[1] // 140, pt[0]))
+        return found
+
+    # ---------------- SAFE READY (never cancels a ready state!) ----------------
+    _room_ready_taps: int = 0
+    _last_ready_tap_ts: float = 0.0
+
+    def _reset_room_ready_state(self) -> None:
+        self._room_ready_taps = 0
+        self._last_ready_tap_ts = 0.0
+
+    def _ready_button_state(self, img: np.ndarray) -> Tuple[str, Optional[Tuple[int, int]]]:
+        """Classify the team-room bottom button.
+        Returns ('already_ready', xy) when '取消准备'/'已准备'/bottom-right '取消' is visible (NEVER tap -> would cancel!),
+        ('ready_needed', xy) when a standalone '准备' is positively read, ('unknown_green', xy) when only a green
+        button is seen without readable text, or ('none', None).
+        """
+        bot_txt = self.nav.vision.read_text_concat(img, roi=(100, 440, 1270, 718))
+        right_btn_txt = self.nav.vision.read_text_concat(img, roi=(850, 560, 1265, 718))
+        g_xy = self._find_green_ready_button(img)
+        if (
+            "取消准备" in bot_txt
+            or "已准备" in bot_txt
+            or ("取消" in bot_txt and "准备" in bot_txt)
+            or "取消" in right_btn_txt
+        ):
+            return "already_ready", g_xy
+        box = self.nav.vision.find_text(img, ["准备"], roi=(100, 440, 1270, 718))
+        if box and "取消" not in box.text and "已" not in box.text:
+            return "ready_needed", (box.cx, box.cy)
+        if g_xy:
+            return "unknown_green", g_xy
+        return "none", None
+
+    def _tap_ready_immediately(self, img, label: str, fast_green_first: bool = False) -> bool:
+        """Press '准备' ONCE as fast as possible. Strict anti-cancel rules:
+        - Never tap when '取消准备' / '已准备' is visible (user or script already readied).
+        - A green button with unreadable text is tapped only if we have NOT tapped Ready in this room yet.
+        - A re-tap requires OCR to positively read a standalone '准备' AND >= 2.5s since our last tap.
+        Returns True when the room is (or was just made) ready.
+        """
+        state, xy = self._ready_button_state(img)
+        now = time.time()
+        if state == "already_ready":
+            return True
+        if xy is None:
+            return False
+        if state == "ready_needed":
+            if self._room_ready_taps > 0 and (now - self._last_ready_tap_ts) < 2.5:
+                return True  # Our tap is still taking effect -> do NOT tap again (would cancel!)
+            if self._room_ready_taps >= 3:
+                return False
+        elif state == "unknown_green":
+            if self._room_ready_taps > 0:
+                return True  # Already tapped once; unreadable green button could be '取消准备' -> leave it alone!
+        logger.info("[%s] 极速点击「准备」(%d, %d) [%s]", label, xy[0], xy[1], state)
+        self.nav.adb.tap(xy[0], xy[1], jitter=2, delay_after=0.0)
+        self._room_ready_taps += 1
+        self._last_ready_tap_ts = now
+        return True
+
+    def _fast_cap(self) -> np.ndarray:
+        """Latency-critical capture: RAW framebuffer, no foreground dumpsys, no global-popup OCR."""
+        self.nav.check_control()
+        try:
+            return self.nav.adb.screencap_fast()
+        except Exception:
+            return self.nav.adb.screencap()
+
+    def _wait_and_fight_in_team_room(
+        self,
+        combat_mode: str,
+        label: str,
+        wait_team_sec: int = 45,
+        first_img: Optional[np.ndarray] = None,
+        relay_slot: int = 1,
+    ) -> bool:
+        """Inside a joined bounty team room: press 准备 ONCE immediately (never cancel!), wait for combat, fight until settled.
+        NEVER taps avatars/other coordinates inside the room.
+        """
+        start_wait = time.time()
+        ready_confirmed = False
+        seen_room = False
+        img = first_img
+
+        while time.time() - start_wait < wait_team_sec:
+            if img is None:
+                img = self._fast_cap()
+            txt = self.nav.vision.read_text_concat(img)
+
+            # Kicked back / room disbanded -> back on the bounty board
+            if any(k in txt for k in ("快捷加入", "创建队伍", "当前没有队伍", "我的召令悬赏")) or self._is_call_scroll_fast(img):
+                logger.info("[%s] 队伍已解散或回到悬赏列表。", label)
+                return False
+
+            in_room = self._is_in_bounty_team_room(img) or self._find_green_ready_button(img) is not None
+            if in_room:
+                seen_room = True
+            elif not seen_room and time.time() - start_wait < 6.0:
+                # Still transitioning into the room -> wait, tap NOTHING
+                self.nav.sleep(0.15)
+                img = None
+                continue
+            if not in_room and self.nav.detect_page(img) not in ("bounty", "assembly", "home"):
+                # Confirm on a second frame so a transient toast/overlay never triggers combat taps in the room
+                self.nav.sleep(0.35)
+                img2 = self._fast_cap()
+                if not (self._is_in_bounty_team_room(img2) or self._find_green_ready_button(img2) is not None):
+                    logger.info("[%s] 检测到悬赏战斗开始！", label)
+                    b_cfg_now = self.cfg.get("assembly", {}).get("bounty", {})
+                    eff_relay = int(b_cfg_now.get("relay_slot", relay_slot))
+                    save_shot = bool(b_cfg_now.get("save_settlement_screenshots", True))
+                    self.combat.run_until_settled(
+                        mode=combat_mode,
+                        max_seconds=180,
+                        allow_free_relay=(eff_relay > 0),
+                        relay_slot=max(1, eff_relay),
+                        label=label,
+                        save_settlement=save_shot,
+                    )
+                    return True
+                img = img2
+                continue
+
+            if in_room:
+                if "取消准备" in txt or "已准备" in txt:
+                    if not ready_confirmed:
+                        ready_confirmed = True
+                        logger.info("[%s] 已核验处于「已准备」状态，等待队长开战...", label)
+                else:
+                    # Anti-cancel rules live inside _tap_ready_immediately (tap once; re-tap only on positive '准备' read)
+                    self._tap_ready_immediately(img, label)
+
+                # If we are the leader ('开始挑战' / '开始战斗') -> start!
+                btn_start = self.nav.vision.find_text(img, ["开始挑战", "开始战斗"], roi=(500, 480, 1265, 715))
+                if btn_start:
+                    logger.info("[%s] 检测到开始按钮「%s」，启动悬赏战斗...", label, btn_start.text)
+                    self.nav.tap(btn_start.cx, btn_start.cy, wait=2.0)
+
+            # Poll fast until ready confirmed; calmer once ready
+            self.nav.sleep(0.25 if not ready_confirmed else 0.8)
+            img = None
+
+        # Leader AFK timeout -> leave room cleanly so we don't hang forever!
+        logger.warning("[%s] 队伍等待开战超时 (%ds)，退出队伍换一队...", label, wait_team_sec)
+        img = self.nav.capture(check_drift=False)
+        if not self.nav.tap_text(["离开队伍", "退出队伍"], roi=(20, 0, 420, 710), wait=1.0, img=img):
+            self.nav.tap(60, 52, wait=1.0)
+        confirm = self.nav.capture(check_drift=False)
+        if self.nav.vision.has_text(confirm, ["离开队伍", "确定退出", "确认离开"], roi=(320, 220, 960, 580)):
+            self.nav.tap_text(["确定", "确认"], roi=(620, 440, 960, 600), wait=1.0, img=confirm)
+        return False
+
+    def _is_daily_board(self, img: np.ndarray) -> bool:
+        return self.nav.vision.has_text(img, ["快捷加入", "创建队伍"], roi=(600, 620, 1270, 718))
+
+    def _wait_leave_daily_board(self, timeout: float) -> Optional[np.ndarray]:
+        """After a join tap, poll fast frames (tapping nothing) until the 每日悬赏 board disappears; return that frame."""
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            img = self._fast_cap()
+            if not self._is_daily_board(img):
+                return img
+        return None
+
+    def _try_join_visible_card(
+        self, img: np.ndarray, target_grades: List[str], trust_in_game_filter: bool = False
+    ) -> bool:
+        """Locate golden diamond '+' join buttons (<2ms) on visible bounty cards and tap immediately!
+        When `trust_in_game_filter=True` (e.g. 召令悬赏 where ● S / ● SS+ checkboxes already filter cards),
+        skip slow OCR on stylized calligraphy S/SS+ icons and tap the '+' button immediately.
+        """
+        plus_pts = self._find_bounty_join_plus_buttons(img)
+        if not plus_pts:
+            return False
+        want_upper = {g.upper() for g in target_grades}
+        for px, py in plus_pts:
+            if trust_in_game_filter or not want_upper:
+                logger.info("[悬赏令] 极速锁定金色「+」加入按钮 (%d, %d)，立即抢队加入！", px, py)
+                self.nav.adb.tap(px, py, jitter=2, delay_after=0.0)
+                return True
+            # For 每日悬赏 where multiple grades may coexist, inspect the grade corner left of '+'
+            gx1 = max(0, px - 335)
+            gy1 = max(0, py - 105)
+            gx2 = max(gx1 + 20, px - 195)
+            gy2 = min(img.shape[0], py + 15)
+            grade_txt = self.nav.vision.read_text_concat(img, roi=(gx1, gy1, gx2, gy2)).upper()
+            if any(g in grade_txt for g in want_upper if g in ("D", "C", "B", "A", "S")):
+                logger.info("[悬赏令] 发现匹配悬赏队伍 (%s)，极速点击「+」(%d, %d) 抢队...", grade_txt[:15], px, py)
+                self.nav.adb.tap(px, py, jitter=2, delay_after=0.0)
+                return True
+        return False
+
+    def _run_daily_bounties(self, b_cfg: dict) -> Tuple[int, Optional[int]]:
+        """Auto-join & fight Daily Bounties until 今日奖励剩余次数 == 0 or max attempts reached.
+        Returns (bounties_completed, final_remaining).
+        """
+        target_grades = [str(g).upper() for g in b_cfg.get("target_grades", ["A", "S", "SS+"])]
+        daily_grades = [g for g in target_grades if g in ("D", "C", "B", "A")]
+        team_mode = str(b_cfg.get("team_mode", "quick_join"))
+        if team_mode == "call_only" or not daily_grades:
+            logger.info("[悬赏令] 当前配置跳过普通每日悬赏(team_mode=%s, daily_grades=%s)。", team_mode, daily_grades)
+            return 0, None
+        combat_mode = str(b_cfg.get("combat_mode", "auto"))
+        max_runs = int(b_cfg.get("max_daily_runs", 5))
+
+        completed = 0
+        consecutive_no_room = 0
+
+        for _attempt in range(max_runs + 4):
+            img = self.nav.capture(check_drift=False)
+            # Make sure we are on the 每日悬赏 scroll board
+            if not self.nav.vision.has_text(img, ["快捷加入", "创建队伍", "今日奖励剩余次数"]):
+                if self.nav.vision.has_text(img, ["每日悬赏", "召令悬赏"]):
+                    self.nav.tap(360, 400, wait=3.2)
+                    img = self.nav.capture(check_drift=False)
+                else:
+                    break
+
+            rem_before = self._read_daily_remaining(img)
+            if rem_before is not None and rem_before <= 0:
+                logger.info("[悬赏令] 今日每日悬赏奖励次数已全部打完 (剩余=0)。")
+                return completed, 0
+
+            logger.info("[悬赏令] 每日悬赏剩余 %s 次，尝试「%s」组队(目标=%s)...", rem_before, team_mode, "/".join(daily_grades))
+            joined = False
+            first_room_img: Optional[np.ndarray] = None
+            for _ref in range(6):
+                self._reset_room_ready_state()
+                if team_mode == "create_room":
+                    # Create own team room & call world recruitment
+                    cur_board = self._fast_cap()
+                    if self.nav.tap_text("创建队伍", roi=(740, 600, 1020, 718), wait=0.4, img=cur_board, check_drift=False):
+                        first_room_img = self._wait_leave_daily_board(3.5)
+                        if first_room_img is not None:
+                            self.nav.tap_text(["世界招募", "招募", "邀请"], roi=(100, 520, 900, 715), wait=0.8, img=first_room_img, check_drift=False)
+                            joined = True
+                            break
+                # 1. Primary: tap '快捷加入' (1115, 668), then WAIT (tap nothing) until we leave the board
+                self.nav.adb.tap(1115, 668, jitter=2, delay_after=0.0)
+                first_room_img = self._wait_leave_daily_board(3.0)
+                if first_room_img is not None:
+                    joined = True
+                    break
+                # 2. Still on board -> tap a visible matching card '+'
+                after = self._fast_cap()
+                if self._try_join_visible_card(after, daily_grades):
+                    first_room_img = self._wait_leave_daily_board(4.0)
+                    if first_room_img is not None:
+                        joined = True
+                        break
+                # 3. Only refresh when we are CONFIRMED still on the board (never tap (1148,174) inside a room = avatar!)
+                if self._is_daily_board(self._fast_cap()):
+                    self.nav.tap(1148, 174, wait=1.1)
+
+            if not joined:
+                consecutive_no_room += 1
+                logger.info("[悬赏令] 连续刷新未抢到匹配队伍 (%d/5)，等待刷新重试...", consecutive_no_room)
+                if consecutive_no_room >= 5:
+                    return completed, rem_before
+                self.nav.sleep(2.0)
+                continue
+
+            consecutive_no_room = 0
+            fought = self._wait_and_fight_in_team_room(
+                combat_mode, f"每日悬赏({'/'.join(daily_grades)})", wait_team_sec=60, first_img=first_room_img
+            )
+            if fought:
+                # Thoroughly clear BOTH '恭喜获得(点击空白处关闭)' AND 'A级每日悬赏(确定)' screens until back on 每日悬赏!
+                for _clr in range(6):
+                    self.nav.sleep(0.9)
+                    after_img = self.nav.capture(check_drift=False)
+                    after_txt = self.nav.vision.read_text_concat(after_img)
+                    if self.nav.vision.has_text(after_img, ["快捷加入", "创建队伍", "今日奖励剩余次数"]):
+                        break
+                    if any(k in after_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续")):
+                        self.nav.tap(640, 665, wait=0.8)
+                        continue
+                    if self.nav.tap_text(["确定", "返回", "离开队伍"], roi=(200, 500, 1080, 718), wait=1.0, img=after_img):
+                        continue
+                    self.nav.tap(640, 675, wait=0.8)
+
+                after_img = self.nav.capture(check_drift=False)
+                rem_after = self._read_daily_remaining(after_img)
+                if rem_before is not None and rem_after is not None and rem_after < rem_before:
+                    completed += 1
+                    logger.info("[悬赏令] 每日悬赏核验完成！剩余次数 %d -> %d。", rem_before, rem_after)
+                else:
+                    logger.info("[悬赏令] 本次悬赏结束 (剩余=%s)。", rem_after)
+                if completed >= max_runs or (rem_after is not None and rem_after <= 0):
+                    return completed, rem_after
+
+        final_rem = self._read_daily_remaining(self.nav.capture(check_drift=False))
+        return completed, final_rem
+
+    @staticmethod
+    def _is_call_grade_checked(img: np.ndarray, cx: int, cy: int) -> bool:
+        """Detect whether the circular S (878,172) or SS+ (980,172) filter toggle in 召令悬赏 is checked (● vs ○).
+        Measured on real 1280x720 screenshot: checked ● = ~267 dark px, unchecked ○ = ~6 dark px.
+        """
+        patch = img[cy - 9 : cy + 9, cx - 9 : cx + 9]
+        if patch.size == 0:
+            return False
+        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        dark_px = int(np.count_nonzero(gray < 110))
+        return dark_px >= 90
+
+    def _read_call_remaining_in_scroll(self, img: np.ndarray) -> Tuple[Optional[int], Optional[int]]:
+        """Read '剩余奖励次数: S悬赏: 1 / SS+悬赏: 1' top-left inside 召令悬赏 scroll."""
+        txt = self._read_scroll_white_text(img, (75, 145, 580, 202))
+        m_s = re.search(r"(?<!S)S\s*[^/\d]{0,5}(\d+)", txt, re.IGNORECASE)
+        m_ss = re.search(r"SS\+?\s*[^/\d]{0,6}(\d+)", txt, re.IGNORECASE)
+        return (int(m_s.group(1)) if m_s else None), (int(m_ss.group(1)) if m_ss else None)
+
+    def _set_call_filter(self, want_s: bool, want_ss: bool) -> Tuple[bool, bool]:
+        """Toggle the INDEPENDENT S (878,172) / SS+ (980,172) checkboxes to the wanted state and VERIFY each toggle."""
+        s_on = ss_on = False
+        for attempt in range(3):
+            cur = self._fast_cap()
+            if not self._is_call_scroll_fast(cur):
+                self.nav.sleep(0.4)
+                continue
+            s_on = self._is_call_grade_checked(cur, 878, 172)
+            ss_on = self._is_call_grade_checked(cur, 980, 172)
+            if (s_on, ss_on) == (want_s, want_ss):
+                if attempt:
+                    logger.info("[召令悬赏] 筛选已核验生效: S=%s, SS+=%s", s_on, ss_on)
+                return s_on, ss_on
+            logger.info("[召令悬赏] 当前筛选: S=%s, SS+=%s -> 目标 S=%s, SS+=%s", s_on, ss_on, want_s, want_ss)
+            if s_on != want_s:
+                self.nav.adb.tap(878, 172, jitter=2, delay_after=0.0)
+                self.nav.sleep(0.45)
+            if ss_on != want_ss:
+                self.nav.adb.tap(980, 172, jitter=2, delay_after=0.0)
+                self.nav.sleep(0.45)
+        logger.warning("[召令悬赏] 筛选勾选多次未生效 (S=%s, SS+=%s)，按当前状态继续。", s_on, ss_on)
+        return s_on, ss_on
+
+    def _is_on_call_bounty_scroll(self, img: np.ndarray) -> bool:
+        """Robust check that we are inside the unrolled 召令悬赏 scroll (template first, OCR fallback)."""
+        if self._is_call_scroll_fast(img):
+            return True
+        txt = self.nav.vision.read_text_concat(img)
+        return any(k in txt for k in ("我的召令", "当前没有队伍", "剩余奖励次数"))
+
+    def _clear_call_settlement(self) -> None:
+        """Clear post-battle settlement overlays (恭喜获得 / S级悬赏确定) cleanly back to 召令悬赏."""
+        for _clr in range(10):
+            self.nav.sleep(0.8)
+            c_img = self.nav.capture(check_drift=False)
+            if self._is_on_call_bounty_scroll(c_img):
+                return
+            c_txt = self.nav.vision.read_text_concat(c_img)
+            if any(k in c_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续")):
+                self.nav.tap(640, 665, wait=0.7)
+                continue
+            if self.nav.tap_text(["确定", "返回", "离开队伍"], roi=(200, 480, 1080, 718), wait=0.9, img=c_img):
+                continue
+            self.nav.tap(640, 675, wait=0.7)
+
+    def _join_call_room(self, px: int, py: int, label: str, combat_mode: str) -> Tuple[bool, bool]:
+        """Tap the gold '+' ONCE, then touch NOTHING while joining (no refresh / no avatar taps!).
+        Fast-fails (~0.8s) if a failure toast ('已满'/'解散'/'已开始'/'不存在') appears; waits patiently up to 5s
+        when '加入队伍成功' is shown so we never misfire during room transition.
+        Returns (entered_room, fought_to_settlement).
+        """
+        self._reset_room_ready_state()
+        self.nav.adb.tap(px, py, jitter=2, delay_after=0.0)
+        t_tap = time.time()
+        logger.info("[%s] 刷出队伍！立即点击金色「+」(%d, %d) 加入！", label, px, py)
+        img = None
+        saw_success_toast = False
+        toast_checked = False
+        while time.time() - t_tap < (5.0 if saw_success_toast else 2.4):
+            img = self._fast_cap()
+            if not self._is_call_scroll_fast(img):
+                logger.info("[%s] 已进入队伍房间 (+%.2fs)，立即准备！", label, time.time() - t_tap)
+                fought = self._wait_and_fight_in_team_room(combat_mode, label, wait_team_sec=60, first_img=img)
+                if fought:
+                    self._clear_call_settlement()
+                return True, fought
+
+            elapsed = time.time() - t_tap
+            # Inspect the small center toast strip once after 0.55s to distinguish '加入队伍成功' vs '队伍已满'
+            if elapsed >= 0.55 and not saw_success_toast and not toast_checked:
+                toast = self.nav.vision.read_text_concat(img, roi=(320, 225, 960, 295))
+                if "成功" in toast or "加入队伍" in toast:
+                    saw_success_toast = True
+                    logger.info("[%s] 检测到「%s」，等待房间打开(期间不乱点)...", label, toast[:20])
+                elif any(k in toast for k in ("已满", "满员", "解散", "开始", "不存在", "条件", "密码", "无法", "上限", "次数")):
+                    logger.info("[%s] 进房失败提示「%s」(+%.2fs)，立即继续刷新！", label, toast[:24], elapsed)
+                    return False, False
+                elif toast.strip():
+                    toast_checked = True
+        if img is not None:
+            self.nav.save_shot(img, "call_plus_after_fail")
+        logger.info("[%s] 点「+」后仍停留在召令列表 (+%.2fs, 队伍已满/已开)，继续刷新。", label, time.time() - t_tap)
+        return False, False
+
+    def _wait_call_scroll_unrolled(self, timeout: float = 6.0) -> None:
+        """Wait until BOTH bottom-right '我的召令悬赏' AND right-side '刷新/秒' are rendered (scroll fully unrolled)."""
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            img = self._fast_cap()
+            if self._is_call_scroll_fast(img):
+                if self._is_call_refresh_ready(img) or self.nav.vision.has_text(
+                    img, ["刷新", "秒"], roi=(1065, 145, 1230, 205)
+                ):
+                    self.nav.sleep(0.3)
+                    return
+            self.nav.sleep(0.15)
+
+    @staticmethod
+    def _detect_card_star_count(img: np.ndarray, px: int, py: int, vision=None) -> Optional[int]:
+        """Estimate the 1..6 star count on an SS+ bounty card left of its '+' button at (px, py).
+        Uses fast (<2ms) HSV bright gold/orange star-shape cluster detection across the card body,
+        plus optional OCR check for explicit 'X星'. Returns 1..6 or None if undetermined.
+        """
+        h, w = img.shape[:2]
+        x1 = max(0, px - 330)
+        y1 = max(0, py - 95)
+        x2 = max(x1 + 40, px - 42)
+        y2 = min(h, py + 72)
+
+        if vision is not None:
+            txt = vision.read_text_concat(img, roi=(x1, y1, x2, y2))
+            m = re.search(r"([1-6])\s*星", txt)
+            if m:
+                return int(m.group(1))
+            star_glyphs = txt.count("★") + txt.count("☆")
+            if 1 <= star_glyphs <= 6:
+                return star_glyphs
+
+        # Visual star row detector: SS+ cards display 1..6 small bright yellow/gold/orange stars horizontally
+        patch = img[y1:y2, x1:x2]
+        if patch.size == 0:
+            return None
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        # Bright gold/orange-yellow stars (distinct from muted beige parchment S < 95)
+        star_mask = (
+            (hsv[:, :, 0] >= 10)
+            & (hsv[:, :, 0] <= 34)
+            & (hsv[:, :, 1] >= 135)
+            & (hsv[:, :, 2] >= 190)
+        ).astype(np.uint8)
+        num, _labels, stats, centroids = cv2.connectedComponentsWithStats(star_mask, connectivity=8)
+        star_pts: List[Tuple[int, int]] = []
+        for i in range(1, num):
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            bw = int(stats[i, cv2.CC_STAT_WIDTH])
+            bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+            if not (45 <= area <= 520 and 10 <= bw <= 32 and 10 <= bh <= 32):
+                continue
+            aspect = bw / max(1, bh)
+            if not (0.65 <= aspect <= 1.50):
+                continue
+            star_pts.append((int(round(centroids[i][0])), int(round(centroids[i][1]))))
+
+        if not star_pts:
+            return None
+        # Group into horizontal rows (within 14px in Y) and pick the widest row of 1..6 stars
+        rows: List[List[Tuple[int, int]]] = []
+        for cx, cy in sorted(star_pts, key=lambda p: p[1]):
+            placed = False
+            for r in rows:
+                if abs(cy - r[0][1]) <= 14:
+                    r.append((cx, cy))
+                    placed = True
+                    break
+            if not placed:
+                rows.append([(cx, cy)])
+        # Filter each row by plausible horizontal star spacing (12..46px between adjacent stars)
+        best_count = 0
+        for r in rows:
+            r.sort(key=lambda p: p[0])
+            dedup = [r[0]]
+            for pt in r[1:]:
+                if pt[0] - dedup[-1][0] >= 12:
+                    dedup.append(pt)
+            if 1 <= len(dedup) <= 6 and len(dedup) > best_count:
+                # For multi-star rows, verify stars are reasonably close together (not random icons far apart)
+                if len(dedup) == 1 or all(dedup[j][0] - dedup[j - 1][0] <= 48 for j in range(1, len(dedup))):
+                    best_count = len(dedup)
+        return best_count if 1 <= best_count <= 6 else None
+
+    @staticmethod
+    def _get_allowed_ss_stars(b_cfg: dict) -> set[int]:
+        raw = b_cfg.get("ss_plus_allowed_stars")
+        if isinstance(raw, list):
+            return {int(s) for s in raw if 1 <= int(s) <= 6}
+        lo = max(1, min(6, int(b_cfg.get("ss_plus_min_star", 1))))
+        hi = max(lo, min(6, int(b_cfg.get("ss_plus_max_star", 6))))
+        return set(range(lo, hi + 1))
+
+    def _try_snatch_call_bounty(
+        self,
+        b_cfg: dict,
+        override_grades: Optional[List[str]] = None,
+        timeout_sec_override: Optional[int] = None,
+    ) -> Tuple[bool, str]:
+        """召令悬赏 (S=每日1次 / SS+=每周1次): refresh on the EXACT frame '刷新' lights up (5s CD), scan every raw
+        frame (~0.27s) for the gold '+', filter SS+ by 1~6 stars when configured, tap immediately, Ready once
+        (never cancel), auto-fight, and verify remaining count.
+        Returns (all_wanted_done, summary_msg).
+        """
+        raw_grades = override_grades if override_grades is not None else b_cfg.get("target_grades", ["A", "S", "SS+"])
+        target_grades = [str(g).upper() for g in raw_grades]
+        want_s_cfg = "S" in target_grades
+        allowed_stars = self._get_allowed_ss_stars(b_cfg)
+        want_ss_cfg = ("SS+" in target_grades) and bool(allowed_stars)
+        if not (want_s_cfg or want_ss_cfg):
+            return True, ""
+
+        need_star_filter = want_ss_cfg and allowed_stars != {1, 2, 3, 4, 5, 6}
+        star_desc = ",".join(f"{s}星" for s in sorted(allowed_stars)) if need_star_filter else "1~6星全选"
+
+        hall = self.nav.capture(check_drift=False)
+        call_txt = self.nav.vision.read_text_concat(hall, roi=(700, 485, 1140, 615))
+        m_s = re.search(r"(?<!S)S\s*[^/\d]{0,6}(\d+)", call_txt, re.IGNORECASE)
+        m_ss = re.search(r"SS\+?\s*[^/\d]{0,6}(\d+)", call_txt, re.IGNORECASE)
+        rem_s: Optional[int] = int(m_s.group(1)) if m_s else None
+        rem_ss: Optional[int] = int(m_ss.group(1)) if m_ss else None
+
+        # Only skip entering 召令悬赏 when OCR CONFIRMED 0 for every wanted grade!
+        if ((not want_s_cfg) or rem_s == 0) and ((not want_ss_cfg) or rem_ss == 0):
+            if want_ss_cfg and not want_s_cfg:
+                return True, f"每周SS+悬赏已完成(剩余0)，无需蹲守"
+            if want_s_cfg and not want_ss_cfg:
+                return True, f"每日S召令今日已清(剩余0，SS+剩余:{rem_ss if rem_ss is not None else '?'})"
+            return True, f"召令悬赏今日已清(S:{rem_s or 0}/SS+:{rem_ss or 0})"
+
+        hunt_budget_sec = int(
+            timeout_sec_override if timeout_sec_override is not None else b_cfg.get("call_bounty_timeout_sec", 90)
+        )
+        logger.info(
+            "[召令悬赏] 检测到剩余额度 (S=%s, SS+=%s)，进入召令悬赏 5秒卡点刷新 + 秒点「+」抢队 (目标=%s, SS+星级=%s, 限时=%ds)...",
+            rem_s,
+            rem_ss,
+            "/".join(g for g, ok in (("S", want_s_cfg), ("SS+", want_ss_cfg)) if ok),
+            star_desc,
+            hunt_budget_sec,
+        )
+        self.nav.tap(920, 400, wait=0.4)
+        self._wait_call_scroll_unrolled(timeout=6.0)
+
+        combat_mode = str(b_cfg.get("combat_mode", "auto"))
+        hunt_start = time.time()
+        snatched = 0
+        refreshes = 0
+        refreshes_since_sync = 0
+        last_refresh_ts = 0.0
+        need_sync = True
+        misses = 0
+        label = "召令悬赏"
+        cur_only_ss = False
+        skipped_star_cards = 0
+
+        while time.time() - hunt_start < hunt_budget_sec:
+            img = self._fast_cap()
+
+            if self._is_call_scroll_fast(img):
+                misses = 0
+                # 1. A room is visible -> check SS+ star filter (if narrowed) & tap '+' THIS frame!
+                if not need_sync:
+                    pts = self._find_bounty_join_plus_buttons(img)
+                    if pts:
+                        chosen_pt: Optional[Tuple[int, int]] = None
+                        for px, py in pts:
+                            if cur_only_ss and need_star_filter:
+                                self.nav.save_shot(img, "call_ss_plus_card")
+                                stars = self._detect_card_star_count(img, px, py)
+                                if stars is not None and stars not in allowed_stars:
+                                    skipped_star_cards += 1
+                                    logger.info(
+                                        "[%s] 检测到 %d星 SS+悬赏 (%d, %d)，不在勾选星级 [%s] 内，跳过！",
+                                        label,
+                                        stars,
+                                        px,
+                                        py,
+                                        star_desc,
+                                    )
+                                    continue
+                                if stars is not None:
+                                    logger.info("[%s] 命中目标 %d星 SS+悬赏 (%d, %d)！", label, stars, px, py)
+                            chosen_pt = (px, py)
+                            break
+
+                        if chosen_pt is not None:
+                            entered, fought = self._join_call_room(chosen_pt[0], chosen_pt[1], label, combat_mode)
+                            if fought:
+                                snatched += 1
+                                hunt_start = time.time()
+                            if entered:
+                                need_sync = True  # re-read remaining count & re-sync checkboxes
+                            continue
+
+                # 2. Sync pass: read remaining quota + set checkboxes (entry / after a fight / every ~50s)
+                if need_sync or refreshes_since_sync >= 10:
+                    rs_now, rss_now = self._read_call_remaining_in_scroll(img)
+                    # Anti-misread: a changed value must be confirmed on a 2nd frame, and counts never INCREASE mid-hunt
+                    if (rs_now is not None and rs_now != rem_s) or (rss_now is not None and rss_now != rem_ss):
+                        self.nav.sleep(0.3)
+                        rs2, rss2 = self._read_call_remaining_in_scroll(self._fast_cap())
+                        rs_now = rs_now if rs_now == rs2 else None
+                        rss_now = rss_now if rss_now == rss2 else None
+                    if rs_now is not None and (rem_s is None or rs_now <= rem_s):
+                        rem_s = rs_now
+                    if rss_now is not None and (rem_ss is None or rss_now <= rem_ss):
+                        rem_ss = rss_now
+                    eff_s = rem_s if rem_s is not None else (1 if want_s_cfg else 0)
+                    eff_ss = rem_ss if rem_ss is not None else (1 if want_ss_cfg else 0)
+                    need_s = want_s_cfg and eff_s > 0
+                    need_ss = want_ss_cfg and eff_ss > 0
+                    if not (need_s or need_ss):
+                        logger.info("[召令悬赏] 目标额度已全部打完！(S=%d, SS+=%d)", eff_s, eff_ss)
+                        break
+                    self._set_call_filter(need_s, need_ss)
+                    cur_only_ss = need_ss and not need_s
+                    label = f"召令悬赏({'/'.join(g for g, ok in (('S', need_s), ('SS+', need_ss)) if ok)})"
+                    need_sync = False
+                    refreshes_since_sync = 0
+                    continue
+
+                # 3. Exact 5s frame-locked refresh: tap (1148, 174) on the VERY FRAME '刷新' appears (<1ms template)!
+                now = time.time()
+                if (self._is_call_refresh_ready(img) and now - last_refresh_ts >= 1.2) or (now - last_refresh_ts >= 6.5):
+                    self.nav.adb.tap(1148, 174, jitter=2, delay_after=0.0)
+                    last_refresh_ts = now
+                    refreshes += 1
+                    refreshes_since_sync += 1
+                continue  # no sleep: each RAW capture already takes ~0.27s
+
+            # ---- Not on the 召令 board ----
+            misses += 1
+            if misses == 1:
+                continue  # transient animation / toast
+            if self._is_in_bounty_team_room(img) or self._find_green_ready_button(img) is not None:
+                self._reset_room_ready_state()
+                fought = self._wait_and_fight_in_team_room(combat_mode, label, wait_team_sec=60, first_img=img)
+                if fought:
+                    snatched += 1
+                    self._clear_call_settlement()
+                    hunt_start = time.time()
+                need_sync = True
+                misses = 0
+                continue
+            if self.nav.vision.has_text(img, ["每日悬赏", "召令悬赏"], roi=(150, 380, 1100, 620)):
+                self.nav.tap(920, 400, wait=0.4)  # back on 悬赏令 hall -> re-open 召令悬赏
+                self._wait_call_scroll_unrolled(timeout=6.0)
+                need_sync = True
+                misses = 0
+                continue
+            if misses >= 4:
+                self.nav.capture(check_drift=False)  # lets the global popup handler clear invites/rewards
+            if misses >= 8:
+                logger.warning("[召令悬赏] 多次未检测到召令列表界面，退出抢队循环。")
+                break
+            self.nav.sleep(0.3)
+
+        logger.info("[召令悬赏] 本轮共刷新 %d 次，参与 %d 场 (星级跳过 %d 次)。", refreshes, snatched, skipped_star_cards)
+        if self._is_call_scroll_fast(self._fast_cap()):
+            self.nav.tap(60, 52, wait=1.4)
+        final_s = rem_s if rem_s is not None else 0
+        final_ss = rem_ss if rem_ss is not None else 0
+        all_done = not ((want_s_cfg and final_s > 0) or (want_ss_cfg and final_ss > 0))
+        if want_ss_cfg and not want_s_cfg:
+            if all_done:
+                return True, f"SS+专蹲完成(参与{snatched}次, 星级={star_desc}, 剩余SS+:0)"
+            return False, f"SS+专蹲超时(刷新{refreshes}次, 星级={star_desc}, 仍剩SS+:{final_ss})"
+        if all_done:
+            return True, f"召令悬赏已全部打完(参与{snatched}次, 剩余S:{final_s}/SS+:{final_ss})"
+        return False, f"召令悬赏未抢满(已打{snatched}次, 仍剩S:{final_s}/SS+:{final_ss})"
+
+    def _run_helper_bounties(self, b_cfg: dict) -> int:
+        """Optional 悬赏帮打工具人: keep joining & fighting A/B/C/D bounties even when daily reward count is 0."""
+        helper_grade = str(b_cfg.get("helper_mode", "off")).upper()
+        if helper_grade not in ("A", "B", "C", "D"):
+            return 0
+        max_help = max(1, min(30, int(b_cfg.get("helper_max_runs", 5))))
+        combat_mode = str(b_cfg.get("combat_mode", "auto"))
+        relay_slot = int(b_cfg.get("relay_slot", 1))
+        helped = 0
+        logger.info("[悬赏帮打工具人] 开始自动帮打 %s 级悬赏 (最多 %d 场)...", helper_grade, max_help)
+        for idx in range(max_help):
+            joined_img = None
+            for _ref in range(6):
+                self._reset_room_ready_state()
+                self.nav.adb.tap(1115, 668, jitter=2, delay_after=0.0)
+                joined_img = self._wait_leave_daily_board(3.0)
+                if joined_img is not None:
+                    break
+                cur = self._fast_cap()
+                if self._try_join_visible_card(cur, [helper_grade]):
+                    joined_img = self._wait_leave_daily_board(4.0)
+                    if joined_img is not None:
+                        break
+                if self._is_daily_board(self._fast_cap()):
+                    self.nav.tap(1148, 174, wait=1.1)
+            if joined_img is None:
+                logger.info("[悬赏帮打工具人] 连续刷新未匹配到 %s 级队伍，提前结束帮打。", helper_grade)
+                break
+            fought = self._wait_and_fight_in_team_room(
+                combat_mode, f"悬赏帮打({helper_grade})第{idx + 1}场", wait_team_sec=60, first_img=joined_img, relay_slot=relay_slot
+            )
+            if fought:
+                helped += 1
+                for _clr in range(6):
+                    self.nav.sleep(0.85)
+                    after_img = self.nav.capture(check_drift=False)
+                    if self._is_daily_board(after_img):
+                        break
+                    after_txt = self.nav.vision.read_text_concat(after_img)
+                    if any(k in after_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续")):
+                        self.nav.tap(640, 665, wait=0.7)
+                        continue
+                    if self.nav.tap_text(["确定", "返回", "离开队伍"], roi=(200, 500, 1080, 718), wait=0.9, img=after_img):
+                        continue
+                    self.nav.tap(640, 675, wait=0.7)
+        return helped
+
+    def _clear_own_s_bounty(self, b_cfg: dict) -> str:
+        """Optional: open 召令悬赏 -> 我的召令悬赏 (1116, 668), if player owns S bounty scroll(s), open room & fight!"""
+        self.nav.tap(920, 400, wait=0.4)
+        self._wait_call_scroll_unrolled(timeout=6.0)
+        self.nav.tap(1116, 668, wait=1.5)  # 我的召令悬赏
+        img = self.nav.capture(check_drift=False)
+        txt = self.nav.vision.read_text_concat(img)
+        if "还未获得" in txt or "没有" in txt:
+            self.nav.tap(60, 52, wait=1.3)
+            return "背包无自持普通S悬赏"
+
+        combat_mode = str(b_cfg.get("combat_mode", "auto"))
+        relay_slot = int(b_cfg.get("relay_slot", 1))
+        cleared = 0
+        for _ in range(3):
+            cur = self.nav.capture(check_drift=False)
+            if "还未获得" in self.nav.vision.read_text_concat(cur):
+                break
+            # Look for '创建队伍' / '发起悬赏' / '使用' on an S scroll card
+            btn = self.nav.vision.find_text(cur, ["创建队伍", "发起悬赏", "悬赏", "开启"], roi=(150, 220, 1180, 620))
+            if not btn:
+                break
+            self.nav.tap(btn.cx, btn.cy, wait=1.6)
+            room = self.nav.capture(check_drift=False)
+            if self._is_in_bounty_team_room(room):
+                # Click 世界招募 if present to fill teammates quickly!
+                self.nav.tap_text(["世界招募", "招募", "邀请"], roi=(100, 520, 900, 715), wait=1.0, img=room)
+                if self._wait_and_fight_in_team_room(combat_mode, "清理自持S悬赏", wait_team_sec=60, relay_slot=relay_slot):
+                    cleared += 1
+                    self._clear_call_settlement()
+                    continue
+            break
+        self.nav.tap(60, 52, wait=1.3)
+        return f"清理自持S悬赏 {cleared} 场" if cleared else "已检查自持S悬赏"
+
+    def run(self) -> TaskResult:
+        b_cfg = self.cfg.get("assembly", {}).get("bounty", {})
+        self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("bounty_slot", 0)))
+        if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "bounty"}):
+            return TaskResult(self.display_name, "error", "无法进入集会所")
+
+        # Open 悬赏令 ONCE (right card at 1090, 400) — do ALL Bounty features right here!
+        self.nav.tap(1090, 400, wait=1.8)
+        self.nav.wait_stable(timeout=2.5, interval=0.35)
+        details: List[str] = []
+        has_unverified = False
+
+        # Step 1: Buy C/D Bounty Books with Ninbi from top-right 悬赏令商店 (strictly verified!)
+        if b_cfg.get("buy_cd_books_ninbi", True):
+            from nmd3.tasks.shop_summon import BountyShopBooksTask
+
+            ok_books, msg_books, _ = BountyShopBooksTask(self.nav, self.cfg).buy_books_in_current_bounty()
+            details.append(msg_books)
+            if not ok_books:
+                has_unverified = True
+
+        # Step 2: Enter 每日悬赏 scroll -> Claim Daily Free Count + Auto-Join/Fight Bounties + Optional Helper
+        want_free = bool(b_cfg.get("claim_free_reward_count", True))
+        want_fight = bool(b_cfg.get("auto_join_daily", True))
+        want_helper = str(b_cfg.get("helper_mode", "off")).upper() in ("A", "B", "C", "D")
+        if want_free or want_fight or want_helper:
+            self.nav.tap(360, 400, wait=3.4)  # Scroll unroll takes ~3s
+            if want_free:
+                _, free_msg = self._claim_free_daily_count()
+                details.append(free_msg)
+
+            if want_fight:
+                t_mode = str(b_cfg.get("team_mode", "quick_join"))
+                daily_grades_cfg = [str(g).upper() for g in b_cfg.get("target_grades", ["A", "S", "SS+"]) if str(g).upper() in ("D", "C", "B", "A")]
+                if t_mode == "call_only" or not daily_grades_cfg:
+                    details.append("普通每日悬赏已按设置跳过")
+                else:
+                    won_cnt, final_rem = self._run_daily_bounties(b_cfg)
+                    if final_rem is not None and final_rem > 0:
+                        has_unverified = True
+                        details.append(f"每日悬赏未打完(已打{won_cnt}次, 仍剩{final_rem}次)")
+                    elif won_cnt > 0:
+                        details.append(f"每日悬赏已全打完({won_cnt}次, 剩余0)")
+                    else:
+                        details.append("每日悬赏今日已打完(剩余0)")
+            else:
+                rem_now = self._read_daily_remaining(self.nav.capture(check_drift=False))
+                details.append(f"每日悬赏剩余{rem_now}次(打悬赏已关)")
+
+            # Optional 悬赏帮打工具人 (after daily rewards done)
+            if b_cfg.get("helper_mode", "off") in ("A", "B", "C", "D", "a", "b", "c", "d"):
+                helped = self._run_helper_bounties(b_cfg)
+                if helped:
+                    details.append(f"悬赏帮打({str(b_cfg.get('helper_mode')).upper()})×{helped}")
+
+            # Step 3 (inside 每日悬赏): Claim bottom-left 每日任务 200 Dragon Blood right here!
+            if b_cfg.get("claim_daily_200_blood", True):
+                ok_200, msg_200 = self._claim_200_dragon_blood((275, 672))
+                details.append(msg_200)
+                if not ok_200:
+                    has_unverified = True
+
+            # Exit 每日悬赏 scroll back to 悬赏令 hall
+            self.nav.tap(60, 52, wait=1.4)
+        elif b_cfg.get("claim_daily_200_blood", True):
+            # Claim 200 Dragon Blood directly from 悬赏令 hall bottom-left (150, 668)
+            ok_200, msg_200 = self._claim_200_dragon_blood((150, 668))
+            details.append(msg_200)
+            if not ok_200:
+                has_unverified = True
+
+        # Step 4: Optional 召令悬赏 (when camp_ss_plus_after_daily=True, hunt fast daily S here & defer rare SS+ to end!)
+        if b_cfg.get("enabled", True) and b_cfg.get("join_call_bounty", True):
+            raw_g = [str(g).upper() for g in b_cfg.get("target_grades", ["A", "S", "SS+"])]
+            if b_cfg.get("camp_ss_plus_after_daily", True):
+                mid_call_grades = [g for g in raw_g if g == "S"]
+            else:
+                mid_call_grades = [g for g in raw_g if g in ("S", "SS+")]
+            if mid_call_grades:
+                ok_call, call_msg = self._try_snatch_call_bounty(b_cfg, override_grades=mid_call_grades)
+                if call_msg:
+                    details.append(call_msg)
+                if not ok_call:
+                    has_unverified = True
+            elif "SS+" in raw_g and b_cfg.get("camp_ss_plus_after_daily", True):
+                details.append("SS+悬赏已安排在全部日常结束后专蹲")
+
+        # Step 4.5: Optional clear own S bounty scrolls in 我的召令悬赏
+        if b_cfg.get("enabled", True) and b_cfg.get("clear_own_s_bounty", False):
+            details.append(self._clear_own_s_bounty(b_cfg))
+
+        self.nav.return_home()
+        status = "partial" if has_unverified else "ok"
+        return TaskResult(self.display_name, status, "；".join(details), details=details)
+
+
+class CallBountyCampTask(BaseTask):
+    """Dedicated final-stage task: after ALL daily tasks finish, camp 召令悬赏 exclusively for rare weekly SS+
+    with 1~6 star selection, 5s frame-locked refresh, instant '+' join, anti-cancel Ready, and Auto-Combat.
+    """
+
+    task_id = "call_bounty_camp"
+    display_name = "日常结束专蹲SS+悬赏(1~6星筛选)"
+
+    def is_enabled(self) -> bool:
+        b = self.cfg.get("assembly", {}).get("bounty", {})
+        grades = {str(g).upper() for g in b.get("target_grades", ["A", "S", "SS+"])}
+        return bool(
+            b.get("enabled", True)
+            and b.get("join_call_bounty", True)
+            and b.get("camp_ss_plus_after_daily", True)
+            and "SS+" in grades
+            and BountyDailyTask._get_allowed_ss_stars(b)
+        )
+
+    def run(self) -> TaskResult:
+        b_cfg = self.cfg.get("assembly", {}).get("bounty", {})
+        camp_minutes = max(1, int(b_cfg.get("camp_ss_plus_minutes", 10)))
+        if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "bounty"}):
+            return TaskResult(self.display_name, "error", "无法进入集会所")
+
+        self.nav.tap(1090, 400, wait=1.8)
+        self.nav.wait_stable(timeout=2.5, interval=0.35)
+        helper = BountyDailyTask(self.nav, self.cfg)
+        ok_ss, msg_ss = helper._try_snatch_call_bounty(
+            b_cfg,
+            override_grades=["SS+"],
+            timeout_sec_override=camp_minutes * 60,
+        )
+        self.nav.return_home()
+        return TaskResult(self.display_name, "ok" if ok_ss else "partial", msg_ss or "SS+专蹲结束")
+
+
+class WorkshopDailyTask(BaseTask):
+    task_id = "workshop_daily"
+    display_name = "创意工坊每日地图(+10试炼)"
+
+    def is_enabled(self) -> bool:
+        return bool(self.cfg.get("assembly", {}).get("workshop_daily", {}).get("enabled", False))
+
+    def run(self) -> TaskResult:
+        w_cfg = self.cfg.get("assembly", {}).get("workshop_daily", {})
+        if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "workshop"}):
+            return TaskResult(self.display_name, "error", "无法进入集会所")
+
+        # Calibrated on exp_audit_asm_1.png, exp_d2_workshop.png, exp_d3_workshop_map.png:
+        # Assembly page 2 left-mid card '创意工坊' (410,400) -> first featured map (490,315) -> '单人挑战' (956,682)
+        self.nav.swipe(1100, 360, 300, 360, ms=420, wait=1.0)
+        img = self.nav.capture(check_drift=False)
+        if not self.nav.tap_text(["创意工坊", "合作玩法上线"], roi=(200, 100, 620, 620), wait=2.2, img=img):
+            self.nav.tap(410, 400, wait=2.2)
+
+        inner = self.nav.capture(check_drift=False)
+        if not self.nav.vision.has_text(inner, ["地图作品", "工坊挑战", "工坊赏金", "随机匹配"]):
+            self.nav.return_home()
+            return TaskResult(self.display_name, "error", "未能进入创意工坊页面")
+
+        # Optional timed 工坊赏金-通关挑战 mode (when bounty_challenge_minutes > 0), else 1 quick daily map!
+        bounty_mins = max(0, int(w_cfg.get("bounty_challenge_minutes", 0)))
+        combat_mode = str(w_cfg.get("combat_mode", "auto"))
+        max_run_sec = max(30, int(w_cfg.get("max_run_seconds", 90)))
+        runs_done = 0
+
+        if bounty_mins > 0:
+            deadline = time.time() + bounty_mins * 60.0
+            self.nav.tap_text("工坊赏金", roi=(60, 50, 1220, 260), wait=1.4, img=inner, check_drift=False)
+            while time.time() < deadline and runs_done < 20:
+                self.nav.check_control()
+                self.nav.tap(490, 315, wait=1.4, check_drift=False)
+                detail = self.nav.capture(check_drift=False)
+                if not self.nav.tap_text(["单人挑战", "开始挑战", "开始"], roi=(760, 620, 1100, 718), wait=2.2, img=detail, check_drift=False):
+                    self.nav.tap(956, 682, wait=2.2, check_drift=False)
+                self.nav.clear_expected_pages()
+                self.combat.run_until_settled(mode=combat_mode, max_seconds=max_run_sec, label=f"工坊赏金第{runs_done + 1}局")
+                runs_done += 1
+                self.nav.dismiss_reward_popups(2)
+                if self.nav.is_home():
+                    break
+            self.nav.return_home()
+            return TaskResult(self.display_name, "ok", f"创意工坊赏金限时({bounty_mins}分钟)完成 {runs_done} 局")
+
+        # Default: Open first featured map card at (490, 315) and tap '单人挑战' at (956, 682)
+        self.nav.tap(490, 315, wait=1.5)
+        detail = self.nav.capture(check_drift=False)
+        if not self.nav.tap_text(["单人挑战", "开始挑战", "开始"], roi=(760, 620, 1100, 718), wait=2.4, img=detail):
+            self.nav.tap(956, 682, wait=2.4)
+
+        self.nav.clear_expected_pages()
+        self.combat.run_until_settled(
+            mode=combat_mode,
+            max_seconds=max_run_sec,
+            label="创意工坊",
+        )
+        self.nav.return_home()
+        return TaskResult(self.display_name, "ok", "创意工坊单人地图已运行并结算")
+
+
+class SnowRealmEventTask(BaseTask):
+    task_id = "snow_realm_event"
+    display_name = "雪落忍界限时活动领奖"
+
+    def is_enabled(self) -> bool:
+        return bool(self.cfg.get("assembly", {}).get("snow_realm_event", {}).get("enabled", False))
+
+    def run(self) -> TaskResult:
+        if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "snow_realm"}):
+            return TaskResult(self.display_name, "error", "无法进入集会所")
+
+        # Calibrated on exp_audit_asm_0.png & exp_d2_snow_realm.png:
+        # Brush font '雪落忍界' sits at left card (375, 400) with countdown '结束' below
+        img = self.nav.capture(check_drift=False)
+        if not self.nav.vision.has_text(img, ["结束", "雪落"], roi=(180, 100, 560, 700)):
+            self.nav.return_home()
+            return TaskResult(self.display_name, "ok", "当前集会所无雪落忍界活动，跳过")
+
+        self.nav.tap(375, 400, wait=2.2)
+        sr_img = self.nav.capture(check_drift=False)
+        if not self.nav.vision.has_text(sr_img, ["活动剩余", "任务", "商店", "排行榜"]):
+            self.nav.return_home()
+            return TaskResult(self.display_name, "error", "未能进入雪落忍界界面")
+
+        # Open 任务 top-right at calibrated (1095, 88) and claim all completed free rewards
+        self.nav.tap(1095, 88, wait=1.3)
+        claimed = 0
+        for _ in range(5):
+            cur = self.nav.capture(check_drift=False)
+            box = self.nav.vision.find_text(cur, ["一键领取", "领取"], roi=(200, 140, 1180, 660))
+            if box and "已领取" not in box.text and not self.nav.vision.has_paid_currency(
+                cur, (max(0, box.x1 - 40), max(0, box.y1 - 20), min(1280, box.x2 + 40), min(720, box.y2 + 20))
+            ):
+                self.nav.tap(box.cx, box.cy, wait=1.0)
+                self.nav.dismiss_reward_popups(2)
+                claimed += 1
+            else:
+                break
+
+        # Close 任务 modal cleanly via top-right X (1190, 108) before returning home
+        self.nav.tap(1190, 108, wait=0.8)
+        self.nav.return_home()
+        return TaskResult(self.display_name, "ok", f"雪落忍界任务巡检完成，领取 {claimed} 项")

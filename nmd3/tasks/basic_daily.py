@@ -1,0 +1,1425 @@
+"""Basic daily tasks: Mail, Daily Sign-in, Friends Rice Balls, Rank Prestige, Battle Pass, Limited Events, Redeem Codes."""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from nmd3.core.gift_codes import GiftCodeLedger, classify_redeem_toast, collect_candidate_codes
+from nmd3.tasks.base import BaseTask, TaskResult
+
+logger = logging.getLogger("nmd3.tasks.basic")
+
+
+class MailClaimTask(BaseTask):
+    task_id = "mail_claim"
+    display_name = "邮件一键领取与未读消红"
+
+    # Left mail list row centers in 1280x720 (verified on exp_rd_mail_open.png)
+    MAIL_ROW_YS = (172, 254, 336, 418, 500, 582)
+
+    def is_enabled(self) -> bool:
+        return bool(self.cfg.get("daily", {}).get("mail_claim", True))
+
+    def _clear_unread_mail_rows(self) -> int:
+        """Click any unread text/title mails (red dot on right corner of left-list card) that 一键领取 cannot clear."""
+        read_cnt = 0
+        for scroll_pass in range(3):
+            found_on_page = False
+            for _round in range(6):
+                cur = self.nav.capture(check_drift=False)
+                tapped_row = False
+                for ry in self.MAIL_ROW_YS:
+                    # Red dot sits at top-right of each left-list mail card (x=358..404, y=ry-36..ry+8)
+                    dot_roi = (358, max(120, ry - 38), 404, min(615, ry + 10))
+                    if self.nav.vision.has_red_dot(cur, dot_roi, min_pixels=18):
+                        logger.info("[邮件] 检测到未读邮件红点 (y=%d)，点击阅读并检查附件...", ry)
+                        self.nav.tap(235, ry, wait=0.75, jitter=8)
+                        read_cnt += 1
+                        found_on_page = True
+                        tapped_row = True
+                        # If right mail body happens to have an individual '领取' button, claim it safely!
+                        body_img = self.nav.capture(check_drift=False)
+                        claim_btn = self.nav.vision.find_text(body_img, ["领取"], roi=(620, 520, 1140, 670))
+                        if claim_btn and "已领取" not in claim_btn.text:
+                            self.nav.tap(claim_btn.cx, claim_btn.cy, wait=0.9)
+                            self.nav.dismiss_reward_popups(2)
+                        break
+                if not tapped_row:
+                    break
+            if not found_on_page and scroll_pass == 0:
+                # Scroll once just in case an unread mail sits below the 6th row
+                prev = self.nav.capture(check_drift=False)
+                self.nav.swipe(235, 540, 235, 190, ms=420, wait=0.7)
+                nxt = self.nav.capture(check_drift=False)
+                if self.nav.vision.screen_diff(prev, nxt) < 1.5:
+                    break
+            elif not found_on_page:
+                break
+        return read_cnt
+
+    def run(self) -> TaskResult:
+        if not self.nav.goto_home_entry("mail", wait=1.4, expected_pages={"mail"}):
+            return TaskResult(self.display_name, "error", "无法打开邮件界面")
+
+        img = self.nav.capture()
+        if not self.nav.vision.has_text(img, ["邮件", "一键领取", "删除已读"]):
+            return TaskResult(self.display_name, "error", "未检测到邮件弹窗")
+
+        self.nav.human_pause(0.4, 0.75)
+        # Step 1: Click 一键领取 at (323, 628) for attachment mails
+        if not self.nav.tap_text("一键领取", roi=(220, 580, 430, 680), wait=1.25, img=img):
+            self.nav.tap(323, 628, wait=1.25)
+        self.nav.dismiss_reward_popups(max_clicks=3)
+
+        # Step 2: Tap any remaining unread pure-text/notice mails (e.g. 恭喜获得称号) to clear their red dots!
+        unread_cleared = self._clear_unread_mail_rows()
+
+        self.nav.human_pause(0.35, 0.65)
+        # Close mail popup
+        self.nav.tap(1170, 92, wait=0.85)
+        if unread_cleared > 0:
+            return TaskResult(self.display_name, "ok", f"已一键领取邮件并阅读清除 {unread_cleared} 封未读红点邮件")
+        return TaskResult(self.display_name, "ok", "已执行邮件一键领取与未读检查")
+
+
+class DailySignInTask(BaseTask):
+    task_id = "daily_signin"
+    display_name = "活动每日签到"
+
+    # Exact 5-column x centers in 1280x720 (verified against e06_activity.png)
+    COL_XS = [360, 560, 760, 960, 1160]
+
+    def is_enabled(self) -> bool:
+        return bool(self.cfg.get("daily", {}).get("daily_signin", True))
+
+    def _read_signin_count(self, img) -> int:
+        header = self.nav.vision.read_text_concat(img, roi=(540, 215, 930, 280))
+        m = re.search(r"(\d+)", header)
+        return int(m.group(1)) if m else -1
+
+    def run(self) -> TaskResult:
+        if not self.nav.goto_home_entry("activity", wait=1.5, expected_pages={"activity"}):
+            return TaskResult(self.display_name, "error", "无法打开活动界面")
+
+        img = self.nav.capture()
+        # Ensure 每日签到 tab is active
+        self.nav.tap_text("每日签到", roi=(10, 120, 260, 260), wait=0.8, img=img)
+        img = self.nav.capture()
+
+        days_before = self._read_signin_count(img)
+        if days_before < 0:
+            self.nav.clear_expected_pages()
+            self.nav.return_home()
+            return TaskResult(self.display_name, "error", "未识别到「本月累计签到」计数，拒绝假成功")
+        target_day = days_before + 1
+        target_row = (target_day - 1) // 5  # 0-based row (0=1..5, 1=6..10, 2=11..15...)
+        target_col = (target_day - 1) % 5
+        target_x = self.COL_XS[target_col]
+
+        target_txt = f"第{target_day}天"
+        below_txt = f"第{target_day + 5}天"
+        above_txt = f"第{target_day - 5}天" if target_day > 5 else ""
+
+        tapped_card = False
+        # Gentle zero-fling scroll (~1 row per step) to bring target_day cleanly into view
+        max_scrolls = max(1, target_row + 1)
+        for step in range(max_scrolls + 1):
+            cur = self.nav.capture()
+
+            # Method 1: Direct OCR match for "第{target_day}天"
+            box = self.nav.vision.find_text(cur, target_txt, roi=(250, 275, 1265, 690))
+            if box:
+                tap_y = min(675, box.cy + 85)
+                logger.info("[每日签到] 定位到 %s (%d, %d)，点击签到...", target_txt, box.cx, tap_y)
+                self.nav.tap(box.cx, tap_y, wait=1.3)
+                self.nav.dismiss_reward_popups(3)
+                tapped_card = True
+                break
+
+            # Method 2: Infer position directly ABOVE "第{target_day + 5}天" (handles top-clipped headers!)
+            below_box = self.nav.vision.find_text(cur, below_txt, roi=(250, 420, 1265, 715))
+            if below_box:
+                tap_y = max(315, below_box.cy - 135)
+                logger.info("[每日签到] 通过下方 %s 定位到 %s (%d, %d)，点击签到...", below_txt, target_txt, target_x, tap_y)
+                self.nav.tap(target_x, tap_y, wait=1.3)
+                self.nav.dismiss_reward_popups(3)
+                tapped_card = True
+                break
+
+            # Method 3: Infer position directly BELOW "第{target_day - 5}天" if near bottom
+            if above_txt:
+                above_box = self.nav.vision.find_text(cur, above_txt, roi=(250, 275, 1265, 480))
+                if above_box and above_box.cy < 360:
+                    tap_y = min(675, above_box.cy + 290)
+                    logger.info("[每日签到] 通过上方 %s 定位到 %s (%d, %d)，点击签到...", above_txt, target_txt, target_x, tap_y)
+                    self.nav.tap(target_x, tap_y, wait=1.3)
+                    self.nav.dismiss_reward_popups(3)
+                    tapped_card = True
+                    break
+
+            if step < max_scrolls:
+                # Slow 750ms drag avoids Android inertial overscroll!
+                self.nav.swipe(750, 565, 750, 355, ms=750, wait=0.8)
+
+        self.nav.clear_expected_pages()
+        after_img = self.nav.capture(check_drift=False)
+        days_after = self._read_signin_count(after_img) if self.nav.detect_page(after_img) == "activity" else -1
+        if self.nav.detect_page(after_img) == "activity":
+            self.nav.tap(1235, 45, wait=0.8)
+
+        if days_before >= 0 and days_after > days_before:
+            msg = f"签到成功！本月累计签到 {days_before} → {days_after} 次 ({target_txt})"
+        elif days_before >= 0 and days_after == days_before:
+            msg = f"今日已签到 (本月累计签到 {days_after} 次)"
+        elif tapped_card:
+            msg = f"已执行 {target_txt} 签到检查 (原累计 {days_before} 次)"
+        else:
+            msg = f"今日已签到 (当前累计 {days_before} 次)"
+        return TaskResult(self.display_name, "ok", msg)
+
+
+class FriendRiceBallTask(BaseTask):
+    task_id = "friend_rice_ball"
+    display_name = "好友饭团回赠与领取"
+
+    def is_enabled(self) -> bool:
+        d = self.cfg.get("daily", {})
+        return bool(d.get("friend_rice_ball", True) or d.get("friend_list_extra_send", True))
+
+    def run(self) -> TaskResult:
+        d = self.cfg.get("daily", {})
+        want_receive = bool(d.get("friend_rice_ball", True))
+        want_send = bool(d.get("friend_list_extra_send", True))
+        if not self.nav.goto_home_entry("friends", wait=1.5, expected_pages={"friends"}):
+            return TaskResult(self.display_name, "error", "无法打开好友界面")
+
+        details = []
+        if want_receive:
+            # Step 1: Open 收取饭团 popup at top-right (1216, 70) and verify opened
+            popup_ok = False
+            header_before = ""
+            img = None
+            for _ in range(2):
+                self.nav.tap(1216, 70, wait=1.2)
+                img = self.nav.capture()
+                header_before = self.nav.vision.read_text_concat(img, roi=(500, 20, 1120, 95))
+                if "收取饭团" in header_before or "今日已领取" in header_before:
+                    popup_ok = True
+                    break
+            if not popup_ok:
+                self.nav.return_home()
+                return TaskResult(self.display_name, "error", "未能打开「收取饭团」弹窗，拒绝假成功")
+
+            m_before = re.search(r"(\d+\s*/\s*\d+)", header_before)
+            before_str = m_before.group(1).replace(" ", "") if m_before else ""
+
+            # 全部回赠 at (425, 650)
+            if not self.nav.tap_text("全部回赠", roi=(280, 610, 560, 695), wait=1.0, img=img):
+                self.nav.tap(425, 650, wait=1.0)
+            self.nav.dismiss_reward_popups(2)
+            # 全部收取 at (912, 650)
+            if not self.nav.tap_text("全部收取", roi=(770, 610, 1060, 695), wait=1.2, img=img):
+                self.nav.tap(912, 650, wait=1.2)
+            self.nav.dismiss_reward_popups(2)
+
+            # Re-read header AFTER claiming so history logs real "0/15 → 15/15" proof!
+            after_pop = self.nav.capture()
+            header_after = self.nav.vision.read_text_concat(after_pop, roi=(500, 20, 1120, 95))
+            m_after = re.search(r"(\d+\s*/\s*\d+)", header_after)
+            after_str = m_after.group(1).replace(" ", "") if m_after else before_str
+
+            if before_str and after_str and before_str != after_str:
+                details.append(f"饭团今日已领取: {before_str} → {after_str}")
+            elif after_str:
+                details.append(f"饭团今日已领取: {after_str}")
+            else:
+                details.append(f"收取弹窗: {header_after or header_before}")
+
+            # Close popup by tapping outside left margin
+            self.nav.tap(60, 50, wait=0.8)
+
+        # Step 2: Optional extra send to friends in friend list who have bright orange send arrow
+        sent_count = 0
+        if want_send:
+            row_rois = [
+                (1140, 195, 1255, 280),
+                (1140, 295, 1255, 380),
+                (1140, 395, 1255, 480),
+                (1140, 495, 1255, 580),
+                (1140, 595, 1255, 680),
+            ]
+            for scroll_round in range(2):
+                cur = self.nav.capture()
+                hit_in_page = False
+                for r in row_rois:
+                    if self.nav.vision.has_orange_send_arrow(cur, r):
+                        cx = (r[0] + r[2]) // 2
+                        cy = (r[1] + r[3]) // 2
+                        self.nav.tap(cx, cy, wait=0.45)
+                        sent_count += 1
+                        hit_in_page = True
+                if not hit_in_page or sent_count >= 15:
+                    break
+                if scroll_round == 0:
+                    self.nav.swipe(700, 600, 700, 240, ms=400, wait=0.8)
+            details.append(f"列表补送: {sent_count}人")
+
+        self.nav.return_home()
+        return TaskResult(self.display_name, "ok", "；".join(details) or "已完成饭团互赠", details=details)
+
+
+class RankPrestigeTask(BaseTask):
+    task_id = "rank_prestige_claim"
+    display_name = "忍阶每日任务与声望宝箱"
+
+    def is_enabled(self) -> bool:
+        return bool(self.cfg.get("daily", {}).get("rank_prestige_claim", True))
+
+    def _open_next_rank_page(self) -> bool:
+        if not self.nav.goto_home_entry("rank", wait=1.5, expected_pages={"rank"}):
+            return False
+        img = self.nav.capture()
+        # IMPORTANT: If a rank reward/daily quest is ready, tapping 绝忍 may open 下一忍阶 directly!
+        # NEVER blindly tap (1150, 685) if already on 下一忍阶 (that hits a Main Quest '点击前往' button!).
+        if self.nav.vision.has_text(img, ["忍阶宝箱", "每日任务", "主线任务", "当前忍阶"]):
+            return True
+        if self.nav.tap_text("下一忍阶", roi=(980, 640, 1275, 718), wait=1.4, img=img):
+            chk = self.nav.capture()
+            return self.nav.vision.has_text(chk, ["忍阶宝箱", "每日任务", "主线任务", "当前忍阶"])
+        return False
+
+    def _read_active_daily_quests(self, img) -> List[Tuple[str, str, Tuple[int, int]]]:
+        """Parse blue 每日任务 cards strictly ABOVE '主线任务' in 下一忍阶 page.
+        Returns list of (quest_text, button_text, tap_xy).
+        """
+        full_panel = self.nav.vision.read_text_concat(img, roi=(600, 215, 1245, 560))
+        if "每日任务已完成" in full_panel:
+            return []
+
+        main_box = self.nav.vision.find_text(img, "主线任务", roi=(600, 240, 860, 660))
+        main_y = main_box.y1 if main_box else 460
+
+        quests: List[Tuple[str, str, Tuple[int, int]]] = []
+        # Each blue daily quest bar is ~80px tall starting at y=276
+        for slot_y1 in (276, 360, 444):
+            slot_y2 = slot_y1 + 80
+            if slot_y1 + 25 >= main_y:
+                break
+            q_txt = self.nav.vision.read_text_concat(img, roi=(612, slot_y1, 1055, min(slot_y2, main_y))).strip()
+            btn_txt = self.nav.vision.read_text_concat(img, roi=(1055, slot_y1, 1235, min(slot_y2, main_y))).strip()
+            if q_txt and len(q_txt) >= 3:
+                quests.append((q_txt, btn_txt, (1140, (slot_y1 + min(slot_y2, main_y)) // 2)))
+        return quests
+
+    def _claim_all_ready_on_rank_page(self) -> int:
+        claimed = 0
+        for _ in range(6):
+            cur = self.nav.capture()
+            box = self.nav.vision.find_text(cur, ["领取", "点击领取"], roi=(1040, 240, 1245, 690))
+            if box and "已领取" not in box.text and "已完成" not in box.text:
+                self.nav.tap(box.cx, box.cy, wait=1.0)
+                self.nav.dismiss_reward_popups(2)
+                claimed += 1
+            else:
+                break
+
+        # Check 忍阶宝箱 at (1156, 136) for red dot OR full progress (e.g. 1450/1450)
+        cur = self.nav.capture()
+        prog_txt = self.nav.vision.read_text_concat(cur, roi=(1050, 185, 1245, 232))
+        m = re.search(r"(\d+)\s*/\s*(\d+)", prog_txt)
+        chest_full = bool(m and int(m.group(1)) >= int(m.group(2)) > 0)
+        if chest_full or self.nav.vision.has_red_dot(cur, (1080, 75, 1245, 200)):
+            logger.info("[忍阶] 检测到忍阶宝箱可领取 (%s)，点击开启...", prog_txt)
+            self.nav.tap(1156, 136, wait=1.3)
+            self.nav.dismiss_reward_popups(3)
+            claimed += 1
+        return claimed
+
+    def _do_arena_run_from_rank(self, tap_xy: Tuple[int, int]) -> bool:
+        """Jump from 忍阶每日任务 '竞技场跑酷1次' -> run 1 classic arena match (auto-combat) until settled."""
+        logger.info("[忍阶每日任务] 点击前往执行「竞技场跑酷」...")
+        self.nav.clear_expected_pages()
+        self.nav.tap(tap_xy[0], tap_xy[1], wait=2.2)
+        self.nav.dismiss_reward_popups(2)
+        img = self.nav.capture(check_drift=False)
+        # If landed in 竞技场 lobby, tap 经典模式 at (1085, 635)
+        if self.nav.vision.has_text(img, ["经典模式", "疾风模式", "组别榜"]):
+            self.nav.tap(1085, 635, wait=1.8)
+            img = self.nav.capture(check_drift=False)
+        # Free blessing check at exact top-right '本次免费' (1168, 168) (strictly non-jade!)
+        fb = self.nav.vision.find_text(img, ["本次免费", "免费祝福", "免费"], roi=(1020, 120, 1265, 220))
+        if fb:
+            broi = (max(0, fb.x1 - 45), max(0, fb.y1 - 25), min(1279, fb.x2 + 45), min(719, fb.y2 + 25))
+            if not self.nav.vision.has_jade_icon(img, broi, min_pixels=50):
+                self.nav.tap(fb.cx, fb.cy, wait=1.2)
+                self.nav.dismiss_reward_popups(2)
+                img = self.nav.capture(check_drift=False)
+        # Tap 开始游戏 at (988, 628) (NEVER tap if jade icon inside button!)
+        start_btn = self.nav.vision.find_text(img, ["开始游戏", "开始游", "出发", "开始"], roi=(820, 560, 1245, 705))
+        if start_btn or self.nav.vision.has_text(img, ["备战道具", "饭团选择"]):
+            sx, sy = (start_btn.cx, start_btn.cy) if start_btn else (988, 628)
+            self.nav.tap(sx, sy, wait=4.0)
+            self.combat.run_until_settled(mode="auto", max_seconds=180, allow_free_relay=False, label="忍阶每日-竞技场")
+            return True
+        return False
+
+    def _do_3v3_from_rank(self, tap_xy: Tuple[int, int], remaining: int) -> Tuple[int, str]:
+        """Attempt casual 3V3 matches ('匹配模式', NEVER '排位模式'!) for 忍阶每日任务 when 3V3 is open (11:00~23:00)."""
+        from datetime import datetime
+
+        now_h = datetime.now().hour
+        if not (11 <= now_h < 23):
+            return 0, "3V3未开放(11:00~23:00)"
+
+        logger.info("[忍阶每日任务] 当前在3V3开放时段，点击前往「匹配模式」完成 %d 场3V3（绝不动排位分）...", remaining)
+        self.nav.clear_expected_pages()
+        self.nav.tap(tap_xy[0], tap_xy[1], wait=2.2)
+        self.nav.dismiss_reward_popups(2)
+        done = 0
+        for r in range(max(1, min(remaining, 3))):
+            img = self.nav.capture(check_drift=False)
+            if "下次开启时间" in self.nav.vision.read_text_concat(img):
+                return done, "3V3当前未开放"
+            # STRICTLY tap '匹配模式' (775, 492) — NEVER touch '排位模式' on the right!
+            m_btn = self.nav.vision.find_text(img, ["匹配模式", "开始匹配", "快速匹配"], roi=(560, 420, 960, 580))
+            if not m_btn:
+                if self.nav.vision.has_text(img, ["3V3决斗场", "排位模式", "卡包商店"]):
+                    self.nav.tap(775, 492, wait=2.0)
+                else:
+                    break
+            else:
+                self.nav.tap(m_btn.cx, m_btn.cy, wait=2.0)
+            # In match lobby ('单人匹配' at 652, 676) -> tap 单人匹配 / 开始匹配 / 确认 / 准备!
+            for _ in range(15):
+                chk = self.nav.capture(check_drift=False)
+                if self.nav.tap_text(["单人匹配", "开始匹配", "确认", "接受", "准备"], roi=(380, 420, 1220, 715), wait=1.5, img=chk):
+                    continue
+                if self.nav.detect_page(chk) not in ("duel", "mode_3v3", "home"):
+                    break
+                self.nav.sleep(2.0)
+            self.combat.run_until_settled(mode="auto", max_seconds=240, label=f"忍阶每日-3V3第{r + 1}场")
+            done += 1
+        return done, f"已参与3V3匹配 {done}场"
+
+    def run(self) -> TaskResult:
+        if not self._open_next_rank_page():
+            self.nav.return_home()
+            return TaskResult(self.display_name, "error", "无法打开忍阶「下一忍阶」界面")
+
+        details: List[str] = []
+        claimed = self._claim_all_ready_on_rank_page()
+
+        auto_do = bool(self.cfg.get("daily", {}).get("rank_auto_do_daily_quests", True))
+        if auto_do:
+            attempted_types = set()
+            for _pass in range(3):
+                cur = self.nav.capture()
+                quests = self._read_active_daily_quests(cur)
+                if not quests:
+                    break
+                did_any = False
+                for q_txt, btn_txt, tap_xy in quests:
+                    if "领取" in btn_txt:
+                        self.nav.tap(tap_xy[0], tap_xy[1], wait=1.0)
+                        self.nav.dismiss_reward_popups(2)
+                        claimed += 1
+                        did_any = True
+                        break
+                    if ("竞技场" in q_txt or "跑酷" in q_txt) and "arena" not in attempted_types:
+                        attempted_types.add("arena")
+                        if self._do_arena_run_from_rank(tap_xy):
+                            details.append("已完成忍阶每日-竞技场跑酷")
+                        did_any = True
+                        break
+                    if "3V3" in q_txt.upper() and "3v3" not in attempted_types:
+                        attempted_types.add("3v3")
+                        # User explicitly requested NOT automating 3V3 matches for now
+                        details.append("跳过3V3每日任务(暂不自动打3V3)")
+                        continue
+                if not did_any:
+                    break
+                # Re-open 下一忍阶 to claim newly completed prestige rewards!
+                if not self._open_next_rank_page():
+                    break
+                claimed += self._claim_all_ready_on_rank_page()
+
+        # Final strict check on 每日任务 completion
+        final_img = self.nav.capture(check_drift=False)
+        remaining_quests = self._read_active_daily_quests(final_img)
+        if claimed > 0:
+            details.insert(0, f"领取忍阶声望/宝箱 {claimed} 项")
+
+        self.nav.return_home()
+        if not remaining_quests:
+            details.append("忍阶每日任务已全部完成(已核验)")
+            return TaskResult(self.display_name, "ok", "；".join(details), details=details)
+
+        rem_names = [q for q, _, _ in remaining_quests]
+        if all("3V3" in q.upper() for q in rem_names):
+            details.append("其余忍阶每日任务与宝箱均已完成(已按安全策略跳过3V3)")
+            return TaskResult(self.display_name, "ok", "；".join(details), details=details)
+        details.append(f"剩余未完每日任务: {'、'.join(rem_names)}")
+        return TaskResult(self.display_name, "partial", "；".join(details), details=details)
+
+
+class BattlePassTask(BaseTask):
+    task_id = "battlepass_claim"
+    display_name = "战令每日试炼与奖励领取"
+
+    def is_enabled(self) -> bool:
+        return bool(self.cfg.get("daily", {}).get("battlepass_claim", True))
+
+    def run(self) -> TaskResult:
+        if not self.nav.goto_home_entry("battlepass", wait=1.6, expected_pages={"battlepass"}):
+            return TaskResult(self.display_name, "error", "无法打开战令界面")
+
+        details = []
+        # Step 1: Switch to 每日试炼 tab at (1150, 92) and verify loaded
+        self.nav.tap(1150, 92, wait=1.1)
+        img = self.nav.capture()
+        progress_txt = self.nav.vision.read_text_concat(img, roi=(330, 580, 520, 695))
+        if not progress_txt:
+            self.nav.tap(1150, 92, wait=1.2)
+            img = self.nav.capture()
+            progress_txt = self.nav.vision.read_text_concat(img, roi=(330, 580, 520, 695))
+        if not progress_txt:
+            self.nav.return_home()
+            return TaskResult(self.display_name, "error", "未能打开战令「每日试炼」页，拒绝假成功")
+        details.append(f"今日试炼进度: {progress_txt}")
+
+        # Tap all 5 daily milestone chests (10, 20, 30, 40, 50) if not already checked off
+        chest_xs = [707, 824, 940, 1055, 1172]
+        chest_claimed = 0
+        for cx in chest_xs:
+            check_roi = (cx + 5, 565, cx + 52, 610)
+            if not self.nav.vision.has_yellow_checkmark(img, check_roi, min_pixels=35):
+                self.nav.tap(cx, 615, wait=0.9)
+                self.nav.dismiss_reward_popups(2)
+                chest_claimed += 1
+                img = self.nav.capture()
+        if chest_claimed:
+            details.append(f"尝试领取试炼宝箱 {chest_claimed} 个")
+
+        # Step 2: Claim main Battle Pass rewards if mode == "all"
+        if self.cfg.get("daily", {}).get("battlepass_mode", "all") == "all":
+            # Switch to 试炼奖励 tab at (695, 92) and verify loaded
+            for _ in range(2):
+                self.nav.tap(695, 92, wait=1.0)
+                img = self.nav.capture()
+                if self.nav.vision.has_text(img, ["一键领取", "进阶战令", "获取经验"], roi=(450, 150, 1180, 718)):
+                    break
+            # Wide ROI (480, 600, 820, 718) so the red '1' badge never clips '一键领取' into '、领取'!
+            # Strictly x < 820 — NEVER touches yellow '进阶战令' (x=840..1030)!
+            claim_box = self.nav.vision.find_text(img, ["一键领取", "领取"], roi=(480, 600, 815, 718))
+            has_badge = self.nav.vision.has_red_dot(img, (655, 605, 775, 680), min_pixels=25)
+            if (claim_box and "已领取" not in claim_box.text and "进阶" not in claim_box.text) or has_badge:
+                tx, ty = (claim_box.cx, claim_box.cy) if claim_box else (642, 656)
+                logger.info("[战令] 检测到「试炼奖励」可一键领取 (%d, %d, red_badge=%s)，点击领取...", tx, ty, has_badge)
+                self.nav.tap(tx, ty, wait=1.3)
+                self.nav.dismiss_reward_popups(3)
+                details.append("已点击战令一键领取")
+
+        self.nav.return_home()
+        return TaskResult(self.display_name, "ok", "；".join(details), details=details)
+
+
+class LimitedEventTask(BaseTask):
+    task_id = "limited_event_claim"
+    display_name = "顶部限时活动与累充每日免费领"
+
+    # Left sidebar tab y-centers inside the top limited-event hub (verified on exp_d4_top_event.png / exp_d5_xiuluo.png)
+    SIDEBAR_SLOT_YS = (195, 297, 398, 498, 598)
+
+    def is_enabled(self) -> bool:
+        d = self.cfg.get("daily", {})
+        return bool(d.get("limited_event_claim", True) or d.get("cum_recharge_daily", True))
+
+    def _try_claim_cum_recharge_daily(self, cur) -> tuple[bool, str]:
+        """On a Cumulative Recharge tab ('累计充值'), safely claim ONLY the top-center free daily '可领取' button
+        at (745, 222) — NEVER touches '立即充值' or any ¥ milestone cards! (Verified on exp_d5_xiuluo.png)."""
+        page_txt = self.nav.vision.read_text_concat(cur, roi=(250, 90, 1180, 700))
+        if "累计充值" not in page_txt:
+            return False, ""
+        # Wide clean ROI (560, 165, 900, 285) reads '可领取' cleanly; corner dot sits at (805..842, 188..224)
+        btn_roi = (560, 165, 900, 285)
+        dot_roi = (805, 188, 842, 224)
+        btn_txt = self.nav.vision.read_text_concat(cur, roi=btn_roi)
+        has_dot = self.nav.vision.has_red_dot(cur, dot_roi, min_pixels=25)
+        if ("已领取" in btn_txt) and not has_dot:
+            return True, "累充每日免费奖励今日已领取"
+        if ("可领取" in btn_txt or "免费领取" in btn_txt or "领取" in btn_txt or has_dot) and "立即充值" not in btn_txt:
+            logger.info("[累充每日] 检测到累计充值页免费「可领取」按钮 (txt=%s, red_dot=%s)，安全领取...", btn_txt, has_dot)
+            self.nav.tap(745, 222, wait=1.3)
+            self.nav.dismiss_reward_popups(3)
+            after = self.nav.capture(check_drift=False)
+            after_txt = self.nav.vision.read_text_concat(after, roi=btn_roi)
+            after_dot = self.nav.vision.has_red_dot(after, dot_roi, min_pixels=25)
+            if "已领取" in after_txt or not after_dot:
+                return True, "已领取累充每日免费奖励(已核验)"
+            return True, "已点击累充每日免费奖励"
+        return True, "累充页今日无可领免费奖励"
+
+    def run(self) -> TaskResult:
+        d = self.cfg.get("daily", {})
+        want_limited = bool(d.get("limited_event_claim", True))
+        want_cum = bool(d.get("cum_recharge_daily", True))
+        if not self.nav.return_home():
+            return TaskResult(self.display_name, "error", "无法返回主界面")
+
+        # Tap top seasonal/limited event banner around (505, 52)
+        self.nav.tap(505, 52, wait=1.8)
+        img = self.nav.capture(check_drift=False)
+        if self.nav.is_home(img):
+            self.nav.tap(545, 52, wait=1.8)
+            img = self.nav.capture(check_drift=False)
+            if self.nav.is_home(img):
+                return TaskResult(self.display_name, "ok", "顶部限时活动当前未打开额外页，已跳过")
+
+        details: List[str] = []
+        claimed_limited = 0
+        cum_checked = False
+
+        # Step 1: Check left sidebar tabs for 累充每日免费奖励 (when enabled!) and safe free event tabs
+        if want_cum:
+            # First prioritize sidebar tabs carrying a white-ringed red dot, then scan remaining non-shop slots
+            slot_order: List[int] = []
+            for sy in self.SIDEBAR_SLOT_YS:
+                if self.nav.vision.has_red_dot_badge(img, (180, max(90, sy - 65), 245, min(700, sy + 15)), threshold=0.58):
+                    slot_order.append(sy)
+            for sy in self.SIDEBAR_SLOT_YS:
+                if sy not in slot_order:
+                    slot_order.append(sy)
+
+            for sy in slot_order:
+                tab_txt = self.nav.vision.read_text_concat(img, roi=(15, sy - 42, 225, sy + 42))
+                if any(skip in tab_txt for skip in ("特惠", "猫太")):
+                    continue
+                self.nav.tap(114, sy, wait=1.1)
+                cur = self.nav.capture(check_drift=False)
+                is_cum_tab, cum_msg = self._try_claim_cum_recharge_daily(cur)
+                if is_cum_tab:
+                    cum_checked = True
+                    details.append(cum_msg)
+                    break
+
+        # Step 2: General safe free claim scan on top limited-event screen (only when limited_event_claim=True!)
+        if want_limited:
+            for _ in range(4):
+                cur = self.nav.capture(check_drift=False)
+                # Never click inside cumulative recharge page if want_cum is OFF!
+                if not want_cum and "累计充值" in self.nav.vision.read_text_concat(cur, roi=(250, 90, 1180, 700)):
+                    break
+                boxes = self.nav.vision.find_all_text(cur, ["免费领取", "点击领取", "一键领取", "领取", "签到"])
+                clicked = False
+                for b in boxes:
+                    if any(bad in b.text for bad in ("已领取", "已签到", "购买", "充值", "累充", "首充", "龙玉", "勾玉", "解锁", "前往", "¥", "￥")):
+                        continue
+                    roi = (max(0, b.x1 - 30), max(0, b.y1 - 20), min(1280, b.x2 + 30), min(720, b.y2 + 20))
+                    if not self.nav.vision.is_safe_non_jade_roi(cur, roi, strict_no_jade=self.nav.strict_no_jade):
+                        continue
+                    self.nav.tap(b.cx, b.cy, wait=1.1)
+                    self.nav.dismiss_reward_popups(2)
+                    claimed_limited += 1
+                    clicked = True
+                    break
+                if not clicked:
+                    break
+            details.append(f"限时活动巡检领取 {claimed_limited} 项")
+        elif want_cum and not cum_checked:
+            details.append("当前活动未检测到累充免费栏，已安全跳过")
+
+        self.nav.return_home()
+        return TaskResult(self.display_name, "ok", "；".join(details) if details else "限时活动巡检完成", details=details)
+
+
+class RedeemCodeTask(BaseTask):
+    """Auto-fetch active gift codes (BWIKI Semantic MediaWiki API + custom URL + manual list),
+    skip already-redeemed/expired codes via persistent local ledger (`logs/redeemed_codes.json`),
+    enter Chinese & ASCII codes human-naturally inside Settings -> 兑换码 -> 确定,
+    and automatically close Settings & claim rewards from Mail when any code succeeds!"""
+
+    task_id = "redeem_codes"
+    display_name = "兑换码自动获取与兑换"
+
+    # Calibrated 1280x720 coordinates (verified on exp_redeem_modal.png & probe_5_after_ldconsole.png)
+    BTN_REDEEM_ICON = (165, 575)
+    INPUT_BOX_CENTER = (714, 347)
+    IME_BAR_CONFIRM = (1175, 655)
+    BTN_YELLOW_CONFIRM = (640, 535)
+    BTN_MODAL_DISMISS = (210, 148)
+    BTN_SETTINGS_CLOSE = (1166, 86)
+
+    def is_enabled(self) -> bool:
+        dcfg = self.cfg.get("daily", {})
+        if bool(dcfg.get("redeem_auto_fetch", True)):
+            return True
+        if str(dcfg.get("redeem_custom_url", "")).strip():
+            return True
+        codes = dcfg.get("redeem_codes") or []
+        return len([c for c in codes if str(c).strip()]) > 0
+
+    def _is_redeem_modal_open(self, img) -> bool:
+        lbl = self.nav.vision.read_text_concat(img, roi=(420, 310, 575, 380))
+        btn = self.nav.vision.read_text_concat(img, roi=(555, 495, 730, 575))
+        return ("兑换码" in lbl) and ("确定" in btn)
+
+    def _ensure_redeem_modal_open(self) -> bool:
+        img = self.nav.capture(check_drift=False)
+        if self._is_redeem_modal_open(img):
+            return True
+        for _ in range(2):
+            self.nav.tap(*self.BTN_REDEEM_ICON, wait=1.0, jitter=8)
+            img = self.nav.capture(check_drift=False)
+            if self._is_redeem_modal_open(img):
+                return True
+        return False
+
+    def _input_code_into_box(self, code: str) -> bool:
+        """Focus input box, wipe cached text, inject Chinese/ASCII code, close IME bar, and verify non-empty."""
+        for attempt in range(2):
+            self.nav.tap(*self.INPUT_BOX_CENTER, wait=0.85, jitter=8)
+            self.nav.adb.clear_focused_text(32)
+            self.nav.human_pause(0.25, 0.45)
+
+            ok = self.nav.adb.input_unicode_text(code)
+            if not ok:
+                return False
+            # Pause briefly like a human confirming what was pasted into the bottom bar
+            self.nav.human_pause(0.55, 0.95)
+
+            # Tap bottom-right white IME bar '确定' to commit text & dismiss IME bar cleanly
+            self.nav.tap(*self.IME_BAR_CONFIRM, wait=0.6, jitter=8)
+
+            # Verify text actually entered the in-game white box (placeholder '请输入兑换码' should be gone)
+            img = self.nav.capture(check_drift=False)
+            box_txt = self.nav.vision.read_text_concat(img, roi=(575, 320, 865, 375))
+            if box_txt and "请输入" not in box_txt:
+                return True
+            logger.warning("[兑换码] 第 %d 次输入 '%s' 未检测到输入框内容(box=%s)，重试...", attempt + 1, code, box_txt)
+            self.nav.human_pause(0.4, 0.7)
+        return False
+
+    def _read_submit_feedback(self, code: str) -> tuple[str, str, bool]:
+        """Poll rapidly after clicking yellow 确定 to capture the game toast/dialog feedback.
+        Returns `(status, toast_text, modal_still_open)`.
+        """
+        ignored_fragments = ("兑换码", "确定", "切换账号", "二级密码", "常见问题", "设置", "音乐", "音效", "画质")
+        best_status = "unknown"
+        best_msg = ""
+        modal_open = True
+
+        # Natural ~1.8s reading window split into 5 fast frames so transient toasts (~1.0s) are never missed
+        for frame_idx in range(5):
+            self.nav.sleep(0.36)
+            img = self.nav.adb.screencap_fast()
+            modal_open = self._is_redeem_modal_open(img)
+
+            # Primary toast area sits right above the white input box at y=200..305 (verified on probe_7_result_1.png)
+            toast_txt = self.nav.vision.read_text_concat(img, roi=(240, 195, 1040, 310))
+            st, norm = classify_redeem_toast(toast_txt)
+            if st != "unknown":
+                best_status, best_msg = st, norm
+                # Wait briefly so toast fades naturally like a human reading it
+                self.nav.human_pause(0.55, 0.95)
+                break
+
+            # Secondary check: in case a success/error dialog popped up in the center of the screen
+            if not modal_open:
+                center_boxes = self.nav.vision.ocr(img, roi=(260, 180, 1020, 560))
+                filtered = [
+                    b.text
+                    for b in center_boxes
+                    if b.text.strip()
+                    and b.text.strip() not in code
+                    and not any(ig == b.text.strip() for ig in ignored_fragments)
+                ]
+                joined = "".join(filtered)
+                st2, norm2 = classify_redeem_toast(joined)
+                if st2 != "unknown":
+                    best_status, best_msg = st2, norm2
+                    self.nav.human_pause(0.55, 0.95)
+                    break
+            elif toast_txt and len(toast_txt) >= 3 and not best_msg:
+                best_msg = toast_txt
+
+        return best_status, best_msg, modal_open
+
+    def run(self) -> TaskResult:
+        dcfg = self.cfg.get("daily", {})
+        manual_codes = [str(c).strip() for c in (dcfg.get("redeem_codes") or []) if str(c).strip()]
+        auto_fetch = bool(dcfg.get("redeem_auto_fetch", True))
+        include_permanent = bool(dcfg.get("redeem_include_permanent", True))
+        custom_url = str(dcfg.get("redeem_custom_url", "")).strip()
+        auto_claim_mail = bool(dcfg.get("redeem_auto_claim_mail", True))
+
+        ledger = GiftCodeLedger(self.nav.log_dir / "redeemed_codes.json")
+        candidates, src_stats = collect_candidate_codes(
+            manual_codes=manual_codes,
+            auto_fetch=auto_fetch,
+            custom_url=custom_url,
+            include_permanent=include_permanent,
+        )
+        if not candidates:
+            return TaskResult(self.display_name, "skipped", "未获取到任何可用兑换码（网络不可达或未配置）")
+
+        pending = [e for e in candidates if not ledger.is_handled(e.code)]
+        skipped_cnt = len(candidates) - len(pending)
+        logger.info(
+            "[兑换码] 汇总候选 %d 个 (BWIKI=%d / 手动=%d / 自定义=%d / 长期=%d)，跳过已处理 %d 个，待兑换 %d 个",
+            len(candidates),
+            src_stats["bwiki"],
+            src_stats["manual"],
+            src_stats["custom_url"],
+            src_stats["builtin"],
+            skipped_cnt,
+            len(pending),
+        )
+        if not pending:
+            return TaskResult(
+                self.display_name,
+                "ok",
+                f"已核对最新兑换码 {len(candidates)} 个，均已兑换/处理（本地台账自动去重，无需重复打开设置）",
+            )
+
+        # Record Home mail red-dot baseline before redeeming so we also catch mail arrival visually
+        if not self.nav.return_home():
+            return TaskResult(self.display_name, "error", "无法返回主界面打开设置")
+        home_before = self.nav.capture(check_drift=False)
+        mail_dot_before = self.nav.vision.has_red_dot_badge(
+            home_before, RedDotSweepTask.HOME_RED_DOT_ROIS["mail"], threshold=0.60
+        )
+
+        if not self.nav.goto_home_entry("settings", wait=1.35, expected_pages={"settings"}):
+            return TaskResult(self.display_name, "error", "无法打开设置界面")
+        self.nav.human_pause(0.5, 0.9)
+
+        ok_codes: List[str] = []
+        used_codes: List[str] = []
+        expired_codes: List[str] = []
+        invalid_codes: List[str] = []
+        unknown_codes: List[str] = []
+        details: List[str] = []
+
+        for idx, entry in enumerate(pending):
+            if not self._ensure_redeem_modal_open():
+                logger.warning("[兑换码] 无法打开兑换码输入弹窗，终止后续输入。")
+                break
+
+            self.nav.human_pause(0.4, 0.75)
+            logger.info("[兑换码] (%d/%d) 输入 [%s] %s ...", idx + 1, len(pending), entry.tag, entry.code)
+            if not self._input_code_into_box(entry.code):
+                logger.warning("[兑换码] 无法将 '%s' 填入输入框，跳过本条。", entry.code)
+                unknown_codes.append(entry.code)
+                continue
+
+            # Natural human pause after confirming text in the box before clicking yellow 确定
+            self.nav.human_pause(0.5, 0.9)
+            self.nav.tap(*self.BTN_YELLOW_CONFIRM, wait=0.0, jitter=7, humanize=False)
+
+            status, toast_msg, modal_open = self._read_submit_feedback(entry.code)
+            if status == "ok":
+                ok_codes.append(entry.code)
+                self.nav.save_shot(self.nav.capture(check_drift=False), f"redeem_ok_{entry.code[:8]}")
+                logger.info("[兑换码] 「%s」 -> 兑换成功！(提示: %s)", entry.code, toast_msg)
+            elif status == "used":
+                used_codes.append(entry.code)
+                logger.info("[兑换码] 「%s」 -> 已领取/已使用 (提示: %s)", entry.code, toast_msg)
+            elif status == "expired":
+                expired_codes.append(entry.code)
+                logger.info("[兑换码] 「%s」 -> 已过期/已失效 (提示: %s)", entry.code, toast_msg)
+            elif status == "invalid":
+                invalid_codes.append(entry.code)
+                logger.info("[兑换码] 「%s」 -> 无效礼包码 (提示: %s)", entry.code, toast_msg)
+            else:
+                unknown_codes.append(entry.code)
+                logger.info("[兑换码] 「%s」 -> 未识别到明确提示 (raw=%s)", entry.code, toast_msg or "空")
+
+            # Persist definitive outcomes immediately so future runs never retry them
+            if status in GiftCodeLedger.FINAL_STATUSES:
+                ledger.record(entry.code, status, toast=toast_msg, source=entry.source, tag=entry.tag)
+
+            # Dismiss any confirmation popup if modal closed onto a dialog
+            if not modal_open:
+                self.nav.dismiss_reward_popups(max_clicks=2)
+
+            if idx + 1 < len(pending):
+                self.nav.human_pause(0.65, 1.15)
+
+        # Human-like exit: close redeem modal -> pause -> tap Settings × -> back to Home
+        cur_img = self.nav.capture(check_drift=False)
+        if self._is_redeem_modal_open(cur_img):
+            self.nav.tap(*self.BTN_MODAL_DISMISS, wait=0.75, jitter=10)
+        self.nav.human_pause(0.45, 0.8)
+        self.nav.tap(*self.BTN_SETTINGS_CLOSE, wait=1.0, jitter=5)
+        self.nav.clear_expected_pages()
+        self.nav.return_home()
+
+        # Check Mail arrival & automatically open Mail to claim gift rewards!
+        mail_claimed_msg = ""
+        if auto_claim_mail:
+            self.nav.human_pause(0.9, 1.4)
+            home_after = self.nav.capture(check_drift=False)
+            mail_dot_after = self.nav.vision.has_red_dot_badge(
+                home_after, RedDotSweepTask.HOME_RED_DOT_ROIS["mail"], threshold=0.60
+            )
+            if ok_codes or (mail_dot_after and (not mail_dot_before or unknown_codes)):
+                logger.info(
+                    "[兑换码] 兑换成功 %d 个（邮箱红点=%s），自动前往邮箱一键领取奖励...",
+                    len(ok_codes),
+                    mail_dot_after,
+                )
+                mail_res = MailClaimTask(self.nav, self.cfg).run()
+                mail_claimed_msg = f"已自动前往邮箱收取({mail_res.summary})"
+                details.append(mail_claimed_msg)
+
+        if ok_codes:
+            details.insert(0, f"兑换成功 {len(ok_codes)} 个: {'、'.join(ok_codes)}")
+        if used_codes:
+            details.append(f"已领过 {len(used_codes)} 个")
+        if expired_codes:
+            details.append(f"已过期 {len(expired_codes)} 个")
+        if invalid_codes:
+            details.append(f"无效 {len(invalid_codes)} 个")
+        if unknown_codes:
+            details.append(f"未确认 {len(unknown_codes)} 个")
+        if skipped_cnt:
+            details.append(f"台账跳过 {skipped_cnt} 个")
+
+        summary = "；".join(details) if details else f"已处理 {len(pending)} 个兑换码"
+        return TaskResult(self.display_name, "ok", summary, details=details)
+
+
+class RedDotSweepTask(BaseTask):
+    """Private Chat Blessing Coin-Pouch Claimer & Clan Red-Envelope / Opportunistic Invite Helper.
+
+    1. Opens 聊天 -> 私聊: clicks EVERY friend avatar with a red unread number badge at its top-left
+       corner (zero-fling overlap scrolling + up to 2 Down/Up passes until `私聊` unread count hits 0),
+       and claims all unclaimed golden coin pouches (with automatic chat scroll-up when a friend has
+       an entire page or multiple pages of pouches!).
+    2. Switches to 聊天 -> 家族 (zero camping!):
+       - Claims any unclaimed 忍币红包 / 勾玉红包 (checks current page + scrolls up recent pages).
+       - If an active, non-expired, not-full 家族 S/SS+ 悬赏令 or 家族BOSS / 师徒BOSS happens to be
+         visible right on the latest page, opportunistically hops in, readies immediately, and fights!
+    Strictly ignores useless red dots on 背包 / 武器 / 宝物 / 忍者 / 秘卷 / 故事.
+    """
+
+    task_id = "red_dot_sweep"
+    display_name = "私聊祝福钱袋与家族红包"
+
+    # Calibrated Home screen useful red-dot ROIs (strictly ignores useless 背包/武器/宝物/忍者/秘卷!)
+    HOME_RED_DOT_ROIS = {
+        "mail": (1140, 10, 1188, 54),
+        "chat": (50, 415, 95, 455),
+        "patrol": (148, 224, 186, 260),
+    }
+
+    def detect_home_red_dots(self, home_img: np.ndarray) -> List[str]:
+        """Detect actionable Home red dots (mail / chat / patrol) for 24h daemon smart polling."""
+        active: List[str] = []
+        for key, roi in self.HOME_RED_DOT_ROIS.items():
+            if self.nav.vision.has_red_dot_badge(home_img, roi, threshold=0.58):
+                active.append(key)
+        return active
+
+    # Calibrated 1280x720 coords verified on exp_rd_chat_private.png & exp_pouch_after1.png
+    TAB_PRIVATE = (92, 38)
+    TAB_PRIVATE_BADGE_ROI = (142, 8, 186, 36)
+    CLOSE_CHAT_SKY = (775, 460)
+    # Right-side private-chat friend avatar column (x=733..872, y=68..645)
+    FRIEND_TAP_X = 802  # Dead-center of avatar, safely away from blue 'x' (858,86) and red block (678,108)
+    FRIEND_BADGE_STRIP = (740, 68, 764, 645)  # Clean left margin where ONLY red unread pills protrude (avatars start x>=760)
+
+    def is_enabled(self) -> bool:
+        return bool(self.cfg.get("daily", {}).get("red_dot_sweep", True))
+
+    @staticmethod
+    def find_unread_friend_badges(img: np.ndarray) -> List[Tuple[int, int]]:
+        """Detect EVERY red unread number badge at top-left of friend avatars in continuous Y (x=740..764, y=68..645).
+
+        Verified on exp_rd_chat_private.png:
+        - Real red unread number badges protrude into the solid blue left margin x=740..764 with:
+            h=18px, red_px=281..287, white_px=145..157 (white border + white numeral).
+        - Bright red/white avatar frames (e.g. Sakura, 破镜, JL大哥突然) stay inside x>=760 and have
+            h<=2px, red_px<=10 -> ZERO false positives at ANY arbitrary scrolled Y offset!
+
+        Returns list of `(badge_y1, avatar_tap_y)` sorted top-to-bottom.
+        """
+        x1, y1, x2, y2 = RedDotSweepTask.FRIEND_BADGE_STRIP
+        strip = img[y1:y2, x1:x2]
+        if strip.size == 0:
+            return []
+        hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+        red_mask = (
+            ((hsv[:, :, 0] <= 8) | (hsv[:, :, 0] >= 172))
+            & (hsv[:, :, 1] >= 160)
+            & (hsv[:, :, 2] >= 150)
+        )
+        white_mask = (hsv[:, :, 2] >= 220) & (hsv[:, :, 1] <= 50)
+        row_red = red_mask.sum(axis=1)
+
+        badges: List[Tuple[int, int]] = []
+        in_band = False
+        b_start = 0
+        gap = 0
+        n_rows = len(row_red)
+
+        def _commit_band(bs: int, be: int) -> None:
+            height = be - bs + 1
+            red_px = int(row_red[bs : be + 1].sum())
+            w_lo = max(0, bs - 3)
+            w_hi = min(n_rows, be + 4)
+            white_px = int(white_mask[w_lo:w_hi].sum())
+            if height >= 10 and red_px >= 100 and white_px >= 45:
+                abs_y1 = y1 + bs
+                tap_y = min(632, abs_y1 + 48)
+                badges.append((abs_y1, tap_y))
+
+        for row_i, cnt in enumerate(row_red):
+            if cnt >= 4:
+                if not in_band:
+                    in_band = True
+                    b_start = row_i
+                gap = 0
+            elif in_band:
+                gap += 1
+                if gap > 2:
+                    _commit_band(b_start, row_i - gap)
+                    in_band = False
+        if in_band:
+            _commit_band(b_start, n_rows - 1)
+        return badges
+
+    @staticmethod
+    def find_golden_pouches(img: np.ndarray) -> List[Tuple[int, int]]:
+        """Locate unclaimed golden coin-pouch (钱袋) click centers in Private Chat column x=485..605, y=105..635.
+        Verified on exp_rd_chat_private.png: unclaimed golden pouch = ~1846 px; claimed grayscale = 0 px!
+        Returns list of `(tap_x, tap_y)` sorted bottom-to-top (newest first).
+        """
+        x1, y1, x2, y2 = 485, 105, 605, 635
+        strip = img[y1:y2, x1:x2]
+        if strip.size == 0:
+            return []
+        hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+        gold_mask = (
+            (hsv[:, :, 0] >= 8)
+            & (hsv[:, :, 0] <= 32)
+            & (hsv[:, :, 1] >= 75)
+            & (hsv[:, :, 2] >= 90)
+        )
+        row_counts = gold_mask.sum(axis=1)
+        # Group contiguous vertical bands where rows contain golden pouch pixels
+        pouches: List[Tuple[int, int]] = []
+        in_band = False
+        b_start = 0
+        gap = 0
+        for row_i, cnt in enumerate(row_counts):
+            if cnt >= 6:
+                if not in_band:
+                    in_band = True
+                    b_start = row_i
+                gap = 0
+            elif in_band:
+                gap += 1
+                if gap > 14:
+                    b_end = row_i - gap
+                    total_px = int(row_counts[b_start : b_end + 1].sum())
+                    if total_px >= 320 and (b_end - b_start) >= 18:
+                        cy = y1 + (b_start + b_end) // 2
+                        pouches.append((542, cy))
+                    in_band = False
+        if in_band:
+            b_end = len(row_counts) - 1
+            total_px = int(row_counts[b_start : b_end + 1].sum())
+            if total_px >= 320 and (b_end - b_start) >= 18:
+                cy = y1 + (b_start + b_end) // 2
+                pouches.append((542, cy))
+
+        pouches.reverse()
+        return pouches
+
+    def _claim_visible_pouches_once(self) -> Tuple[int, bool, bool]:
+        """Claim all unclaimed golden coin pouches currently visible on the active chat page.
+        Returns `(claimed_count, cap_reached, had_unclaimed_failure)`.
+        """
+        claimed = 0
+        cap_reached = False
+        had_failure = False
+        for _ in range(6):
+            cur = self.nav.capture(check_drift=False)
+            pouches = [p for p in self.find_golden_pouches(cur) if 118 <= p[1] <= 622]
+            if not pouches:
+                break
+            px, py = pouches[0]
+            logger.info("[私聊钱袋] 发现未领取祝福钱袋 (%d, %d)，点击领取忍币...", px, py)
+            self.nav.tap(px, py, wait=0.72, jitter=6)
+
+            pop = self.nav.adb.screencap()
+            pop_txt = self.nav.vision.read_text_concat(pop, roi=(200, 80, 1080, 680))
+            if any(k in pop_txt for k in ("上限", "已满", "今日已达", "已达上限", "达到上限", "次数已用完", "明日再来")):
+                logger.info("[私聊钱袋] 检测到今日祝福钱袋领取上限提示 (%s)，后续仅清未读红点。", pop_txt[:35])
+                self.nav.dismiss_reward_popups(2)
+                cap_reached = True
+                break
+
+            if "恭喜获得" in pop_txt or "确定" in pop_txt or self.nav.vision.match_template(
+                pop, "btn_confirm_yellow", roi=(480, 580, 800, 710), threshold=0.75
+            ):
+                # Tap yellow 确定 at (640, 646) (verified on exp_pouch_after1.png!)
+                self.nav.tap(640, 646, wait=0.52, jitter=8)
+                self.nav.dismiss_reward_popups(2)
+                claimed += 1
+            else:
+                # Re-check whether pouch turned gray (auto-claimed without popup)
+                after = self.nav.capture(check_drift=False)
+                after_pouches = [p for p in self.find_golden_pouches(after) if 118 <= p[1] <= 622]
+                if len(after_pouches) < len(pouches):
+                    claimed += 1
+                else:
+                    # Avoid infinite loop on a stubborn/capped/expired pouch
+                    had_failure = True
+                    break
+        return claimed, cap_reached, had_failure
+
+    def _claim_pouches_in_current_chat(self) -> Tuple[int, bool, bool]:
+        """Claim ALL unclaimed golden coin pouches in the currently open friend chat,
+        automatically scrolling UP through chat history whenever pouches are found (handles
+        friends with an entire page + older pages full of blessing coin pouches!).
+
+        Returns `(total_claimed, cap_reached, had_unclaimed_failure)`.
+        """
+        total_claimed = 0
+        cap_reached = False
+        had_failure = False
+
+        # Page 0: claim all visible golden pouches at the bottom of the chat
+        c0, cap_reached, fail0 = self._claim_visible_pouches_once()
+        total_claimed += c0
+        if fail0 and c0 == 0:
+            had_failure = True
+
+        # Only scroll UP inside chat history if this friend actually had unclaimed golden pouches!
+        if c0 == 0 or cap_reached or had_failure:
+            return total_claimed, cap_reached, had_failure
+
+        # Keep scrolling UP (drag y=195 -> y=565, ~2.2 cards with ~1 card overlap) to claim stacked older pouches
+        empty_pages = 0
+        for page_i in range(10):
+            cur_before = self.nav.capture(check_drift=False)
+            if self.nav.detect_page(cur_before) != "chat":
+                break
+            prev_chat = cur_before[110:630, 80:650].copy()
+            # Swipe safely inside text column x=330 (away from pouches x=485..605 & right friend strip x=733..872)
+            self.nav.swipe(330, 195, 330, 565, ms=700, wait=0.55, humanize=False)
+            cur_after = self.nav.capture(check_drift=False)
+            if self.nav.vision.screen_diff(prev_chat, cur_after[110:630, 80:650]) < 1.8:
+                # Reached the very top of this friend's chat history
+                break
+
+            c_page, cap_reached, fail_page = self._claim_visible_pouches_once()
+            total_claimed += c_page
+            if cap_reached:
+                break
+            if fail_page and c_page == 0:
+                had_failure = True
+                break
+            if c_page > 0:
+                logger.info("[私聊钱袋] 向上翻页第 %d 页继续领取 %d 个祝福钱袋。", page_i + 1, c_page)
+                empty_pages = 0
+            else:
+                empty_pages += 1
+                # If friend already yielded a full page (3+) of pouches, tolerate 1 extra empty scroll-up
+                # in case claiming snapped chat back to bottom; otherwise stop after first empty page.
+                max_empty = 2 if total_claimed >= 3 else 1
+                if empty_pages >= max_empty:
+                    break
+
+        return total_claimed, cap_reached, had_failure
+
+    def _has_private_tab_unread(self, img: np.ndarray) -> bool:
+        """Check whether the top-left `私聊` tab still displays a red unread counter badge."""
+        return self.nav.vision.has_red_dot(img, self.TAB_PRIVATE_BADGE_ROI, min_pixels=15)
+
+    def _sweep_visible_unread(
+        self,
+        at_edge: bool,
+        cap_reached: bool,
+        consecutive_pouch_fails: int,
+        friends_checked: int,
+        max_friends: int,
+        initial_img: Optional[np.ndarray] = None,
+    ) -> Tuple[int, int, bool, int, np.ndarray]:
+        """Click every friend avatar with a red unread number badge currently visible on screen.
+        Returns `(delta_claimed, delta_friends, cap_reached, consecutive_pouch_fails, last_img)`.
+        """
+        delta_claimed = 0
+        delta_friends = 0
+        visited_badge_ys: List[int] = []
+        cur = initial_img if initial_img is not None else self.nav.capture(check_drift=False)
+
+        for step in range(8):
+            if friends_checked + delta_friends >= max_friends:
+                break
+            if step > 0:
+                cur = self.nav.capture()
+            if self.nav.detect_page(cur) != "chat":
+                break
+            badges = self.find_unread_friend_badges(cur)
+            # Pick first unvisited badge; leave edge-clipped bottom badges (y1 > 610) for next scroll unless at_edge
+            chosen: Optional[Tuple[int, int]] = None
+            for by1, tap_y in badges:
+                if (not at_edge) and by1 > 610:
+                    continue
+                if any(abs(by1 - vy) <= 14 for vy in visited_badge_ys):
+                    continue
+                chosen = (by1, tap_y)
+                break
+            if chosen is None:
+                break
+
+            by1, tap_y = chosen
+            visited_badge_ys.append(by1)
+            logger.info("[私聊清红点] 点击带红色未读数好友头像 (badge_y=%d -> tap_y=%d)...", by1, tap_y)
+            self.nav.tap(self.FRIEND_TAP_X, tap_y, wait=0.50 if cap_reached else 0.68, jitter=5)
+            delta_friends += 1
+
+            if not cap_reached:
+                c_now, hit_cap, failed = self._claim_pouches_in_current_chat()
+                delta_claimed += c_now
+                if hit_cap:
+                    cap_reached = True
+                elif c_now > 0:
+                    consecutive_pouch_fails = 0
+                elif failed:
+                    consecutive_pouch_fails += 1
+                    if consecutive_pouch_fails >= 3:
+                        logger.info("[私聊钱袋] 连续 3 次钱袋点击后未变灰，判定已达今日领取上限，继续清理剩余未读红点。")
+                        cap_reached = True
+
+        return delta_claimed, delta_friends, cap_reached, consecutive_pouch_fails, cur
+
+    def _sweep_clan_chat_opportunistic(self) -> Tuple[List[str], List[str]]:
+        """Pass through 聊天 -> 家族 once (ZERO camping!):
+        1) Claim unclaimed 忍币红包 / 勾玉红包 on the latest page.
+        2) If an active, non-gray, not-full S/SS+ 悬赏令 or 家族BOSS / 师徒BOSS happens to be visible on the
+           latest page right now, opportunistically join, ready immediately, and fight (max 1 quick run).
+        3) Scroll UP up to 4 recent pages (extending up to 8 if envelopes found) to grab any older unclaimed
+           忍币/勾玉红包 pushed up by system messages.
+
+        Returns `(clan_red_envelope_notes, opportunistic_runs)`.
+        """
+        from nmd3.tasks.region_hangup import (
+            RegionHangupTask,
+            claim_clan_red_envelope,
+            find_clan_red_envelopes,
+            is_card_visually_expired_gray,
+            match_clan_opportunistic_card,
+        )
+
+        envelope_notes: List[str] = []
+        opp_runs: List[str] = []
+
+        cur = self.nav.capture(check_drift=False)
+        if self.nav.detect_page(cur) != "chat":
+            return [], []
+
+        # Switch to 家族 tab (275, 38) — also collapses 私聊 right avatar strip cleanly!
+        self.nav.tap(275, 38, wait=0.95, jitter=6)
+        clan_img = self.nav.capture(check_drift=False)
+        if self.nav.detect_page(clan_img) != "chat":
+            return [], []
+
+        def _claim_envelopes_on_page(img_page: np.ndarray) -> Tuple[List[str], np.ndarray]:
+            claimed_notes: List[str] = []
+            tried_ys: List[int] = []
+            cur_p = img_page
+            for _ in range(5):
+                envs = find_clan_red_envelopes(cur_p, self.nav.vision)
+                chosen = None
+                for ex, ey, elabel in envs:
+                    if any(abs(ey - ty) <= 36 for ty in tried_ys):
+                        continue
+                    chosen = (ex, ey, elabel)
+                    break
+                if chosen is None:
+                    break
+                ex, ey, elabel = chosen
+                tried_ys.append(ey)
+                ok_env, env_note = claim_clan_red_envelope(self.nav, ex, ey, elabel)
+                if ok_env:
+                    claimed_notes.append(env_note.replace("成功领取", ""))
+                    logger.info("[家族红包] %s！", env_note)
+                else:
+                    logger.info("[家族红包] %s。", env_note)
+                cur_p = self.nav.capture(check_drift=False)
+                if self.nav.detect_page(cur_p) != "chat":
+                    break
+            return claimed_notes, cur_p
+
+        # Step 1: Claim any unclaimed 忍币/勾玉红包 visible on the latest page (Page 0)
+        n0, clan_img = _claim_envelopes_on_page(clan_img)
+        envelope_notes.extend(n0)
+
+        # Step 2: One-shot glance on Page 0 ONLY for live, not-full 家族 S/SS+ 悬赏 or 家族BOSS (ZERO camping!)
+        if self.nav.detect_page(clan_img) == "chat":
+            cards = RegionHangupTask.extract_chat_cards(clan_img, self.nav.vision)
+            for card in cards:
+                if is_card_visually_expired_gray(clan_img, card.y1, card.y2):
+                    continue
+                matched = match_clan_opportunistic_card(card.text, self.cfg)
+                if not matched:
+                    continue
+                _, label = matched
+                logger.info("[家族顺手蹭车] 最新消息发现未满[%s] (%s)，顺手进入参战！", label, card.text[:48])
+                self.nav.tap(card.tap_x, card.tap_y, wait=0.45, jitter=6)
+                helper = RegionHangupTask(self.nav, self.cfg)
+                outcome, note = helper._ready_and_fight_room(label, self.cfg.get("region", {}))
+                if outcome == "completed":
+                    opp_runs.append(label)
+                    logger.info("[家族顺手蹭车] 成功完成 %s！", label)
+                else:
+                    logger.info("[家族顺手蹭车] 未进入战斗: %s", note)
+                break  # Only 1 opportunistic join; never camp in Clan Chat!
+
+        # Step 3: If still on 家族 chat, scroll UP 4 recent pages (up to 8 if envelopes found) for pushed-up red packets
+        clan_img = self.nav.capture(check_drift=False)
+        if self.nav.detect_page(clan_img) == "chat":
+            max_hist_pages = 4
+            page_i = 0
+            while page_i < max_hist_pages and page_i < 8:
+                prev_chat = clan_img[90:635, 95:635].copy()
+                self.nav.swipe(330, 195, 330, 565, ms=700, wait=0.50, humanize=False)
+                clan_img = self.nav.capture(check_drift=False)
+                if self.nav.detect_page(clan_img) != "chat":
+                    break
+                if self.nav.vision.screen_diff(prev_chat, clan_img[90:635, 95:635]) < 1.8:
+                    break
+                n_hist, clan_img = _claim_envelopes_on_page(clan_img)
+                if n_hist:
+                    envelope_notes.extend(n_hist)
+                    max_hist_pages = min(8, page_i + 3)
+                page_i += 1
+
+        return envelope_notes, opp_runs
+
+    def run(self) -> TaskResult:
+        if not self.nav.goto_home_entry("chat", wait=1.25, expected_pages={"chat"}):
+            return TaskResult(self.display_name, "error", "无法打开主界面聊天窗口")
+
+        self.nav.human_pause(0.35, 0.65)
+        self.nav.tap(*self.TAB_PRIVATE, wait=1.1, jitter=6)
+
+        total_claimed = 0
+        friends_checked = 0
+        clan_envelope_notes: List[str] = []
+        clan_opp_runs: List[str] = []
+        cap_reached = False
+        consecutive_pouch_fails = 0
+        max_friends = 180
+        max_scrolls_per_dir = 75
+
+        try:
+            # 1. Check the currently open first friend's chat right away (including chat scroll-up if pouches found!)
+            c0, cap_reached, fail0 = self._claim_pouches_in_current_chat()
+            total_claimed += c0
+            friends_checked += 1
+            if fail0 and c0 == 0:
+                consecutive_pouch_fails += 1
+
+            # 2. Up to 2 full Down + Up sweep cycles with gentle overlap drags (dy=220px / 900ms -> >2 avatars overlap)
+            #    Stops IMMEDIATELY as soon as the top-left `私聊` tab red unread counter vanishes!
+            cur_img = self.nav.capture(check_drift=False)
+            for cycle in range(2):
+                if friends_checked >= max_friends or self.nav.detect_page(cur_img) != "chat":
+                    break
+
+                # --- Pass A: Sweep downward from current position to bottom ---
+                at_bottom = False
+                for _ in range(max_scrolls_per_dir):
+                    if friends_checked >= max_friends:
+                        break
+                    dc, df, cap_reached, consecutive_pouch_fails, cur_img = self._sweep_visible_unread(
+                        at_edge=at_bottom,
+                        cap_reached=cap_reached,
+                        consecutive_pouch_fails=consecutive_pouch_fails,
+                        friends_checked=friends_checked,
+                        max_friends=max_friends,
+                        initial_img=cur_img,
+                    )
+                    total_claimed += dc
+                    friends_checked += df
+
+                    if friends_checked >= max_friends or self.nav.detect_page(cur_img) != "chat":
+                        break
+                    if not self._has_private_tab_unread(cur_img):
+                        logger.info("[私聊清红点] 私聊页签红色未读数已全部清空！")
+                        break
+                    if at_bottom:
+                        break
+
+                    # Gentle 220px drag over 900ms (humanize=False for zero fling & >2 full avatars overlap)
+                    prev_strip = cur_img[70:645, 735:870].copy()
+                    self.nav.swipe(self.FRIEND_TAP_X, 520, self.FRIEND_TAP_X, 300, ms=900, wait=0.55, humanize=False)
+                    cur_img = self.nav.capture(check_drift=False)
+                    if self.nav.vision.screen_diff(prev_strip, cur_img[70:645, 735:870]) < 1.8:
+                        at_bottom = True
+
+                if (
+                    friends_checked >= max_friends
+                    or self.nav.detect_page(cur_img) != "chat"
+                    or not self._has_private_tab_unread(cur_img)
+                ):
+                    break
+
+                # --- Pass B: Sweep back upward to catch any re-ordered or newly arrived unread badges ---
+                logger.info("[私聊清红点] 第 %d 轮回扫：底部仍有未读红点，慢速向上清扫...", cycle + 1)
+                at_top = False
+                for _ in range(max_scrolls_per_dir):
+                    if friends_checked >= max_friends or self.nav.detect_page(cur_img) != "chat":
+                        break
+                    if not self._has_private_tab_unread(cur_img):
+                        logger.info("[私聊清红点] 私聊页签红色未读数已全部清空！")
+                        break
+                    prev_strip = cur_img[70:645, 735:870].copy()
+                    self.nav.swipe(self.FRIEND_TAP_X, 300, self.FRIEND_TAP_X, 520, ms=900, wait=0.55, humanize=False)
+                    cur_img = self.nav.capture(check_drift=False)
+                    if self.nav.vision.screen_diff(prev_strip, cur_img[70:645, 735:870]) < 1.8:
+                        at_top = True
+                    dc, df, cap_reached, consecutive_pouch_fails, cur_img = self._sweep_visible_unread(
+                        at_edge=True,
+                        cap_reached=cap_reached,
+                        consecutive_pouch_fails=consecutive_pouch_fails,
+                        friends_checked=friends_checked,
+                        max_friends=max_friends,
+                        initial_img=cur_img,
+                    )
+                    total_claimed += dc
+                    friends_checked += df
+                    if at_top or not self._has_private_tab_unread(cur_img):
+                        break
+
+            # 3. Switch to 家族 tab once: grab unclaimed 忍币/勾玉红包 + opportunistically join live not-full 悬赏/BOSS!
+            clan_envelope_notes, clan_opp_runs = self._sweep_clan_chat_opportunistic()
+        finally:
+            self.nav.clear_expected_pages()
+            cur_end = self.nav.capture(check_drift=False)
+            if self.nav.detect_page(cur_end) == "chat":
+                # Collapse 私聊 right avatar strip by tapping 家族 tab first, then tap safe blue sky
+                self.nav.tap(275, 38, wait=0.45, jitter=6)
+                self.nav.tap(*self.CLOSE_CHAT_SKY, wait=0.85, jitter=8)
+            self.nav.return_home()
+
+        cap_note = "（已达今日钱袋上限）" if cap_reached else ""
+        parts = [f"已巡检私聊 {friends_checked} 位好友，领取祝福钱袋 {total_claimed} 个{cap_note}"]
+        if clan_envelope_notes:
+            parts.append(f"领取家族红包 {len(clan_envelope_notes)} 个({'、'.join(clan_envelope_notes)})")
+        else:
+            parts.append("家族频道暂无未领红包")
+        if clan_opp_runs:
+            parts.append(f"顺手打家族未满车 {len(clan_opp_runs)} 场({'、'.join(clan_opp_runs)})")
+        summary = "；".join(parts)
+        return TaskResult(self.display_name, "ok", summary, details=parts)

@@ -1,0 +1,342 @@
+"""Village Trial (忍村试炼) resource-priority sweep-only task (dynamic scroll-invariant card detection, NEVER enters combat)."""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from nmd3.tasks.base import BaseTask, TaskResult
+
+logger = logging.getLogger("nmd3.tasks.village_trial")
+
+
+class VillageTrialTask(BaseTask):
+    task_id = "village_trial"
+    display_name = "忍村试炼资源优先级扫荡"
+
+    RESOURCE_TEMPLATES = {
+        "忍币": "vt_ninbi",
+        "随机纹石": "vt_stone",
+        "锤子": "vt_hammer",
+    }
+
+    # Strictly bounded Sweep ('扫荡') button region — NEVER overlaps '出发' (x >= 1015)!
+    SWEEP_OCR_ROI = (760, 595, 1005, 695)
+    SWEEP_YELLOW_ROI = (795, 612, 980, 670)
+    SWEEP_FALLBACK_XY = (888, 642)
+
+    def is_enabled(self) -> bool:
+        return bool(self.cfg.get("daily", {}).get("village_trial", {}).get("enabled", True))
+
+    def _read_rice_balls(self, img: np.ndarray) -> Optional[int]:
+        """Read top-right rice-ball balance (handles single-digit '0'/'5'/'6' and multi-digit '30'/'120' cleanly)."""
+        # Exclude the '+' icon on the right (x >= 1220) and rice icon on the left (x <= 1142)
+        sub = img[16:58, 1145:1218]
+        if sub.size == 0:
+            return None
+        big = cv2.resize(sub, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+        padded = cv2.copyMakeBorder(big, 32, 32, 48, 48, cv2.BORDER_CONSTANT, value=(15, 15, 15))
+        txt = self.nav.vision.read_text_concat(padded)
+        m = re.search(r"(\d+)", txt)
+        if m:
+            return int(m.group(1))
+        # Second pass with clean white-text binarization for crisp single digits ('5', '6', '0')
+        gray = cv2.cvtColor(padded, cv2.COLOR_BGR2GRAY)
+        _, bw = cv2.threshold(gray, 165, 255, cv2.THRESH_BINARY)
+        bw_bgr = cv2.cvtColor(bw, cv2.COLOR_GRAY2BGR)
+        txt2 = self.nav.vision.read_text_concat(bw_bgr)
+        m2 = re.search(r"(\d+)", txt2)
+        return int(m2.group(1)) if m2 else None
+
+    def _find_visible_cards(self, img: np.ndarray, target_res: str) -> List[Tuple[int, int, int, float]]:
+        """Dynamically locate ALL visible floor cards matching target_res across the full reward-icon strip.
+        Immune to scroll offset and orange selected-card glow!
+        Returns list of (cx, x1, x2, score) sorted rightmost-first (highest floor first).
+        """
+        tpl_name = self.RESOURCE_TEMPLATES.get(target_res)
+        if not tpl_name:
+            return []
+        tpl_full = self.nav.vision._load_template(tpl_name)
+        if tpl_full is None:
+            return []
+        # Trim 6px outer card background margin so selected orange cards match just as cleanly as unselected cards!
+        th, tw = tpl_full.shape[:2]
+        if th > 20 and tw > 20:
+            tpl = tpl_full[6:-6, 6:-6]
+        else:
+            tpl = tpl_full
+        h_t, w_t = tpl.shape[:2]
+
+        strip_y1, strip_y2 = 355, 485
+        strip = img[strip_y1:strip_y2, :]
+        if strip.shape[0] < h_t or strip.shape[1] < w_t:
+            return []
+
+        res = cv2.matchTemplate(strip, tpl, cv2.TM_CCOEFF_NORMED)
+        # Collect candidate peaks above threshold 0.68 and apply 1D non-maximum suppression (card width ~230px)
+        ys, xs = np.where(res >= 0.68)
+        candidates = [(float(res[y, x]), int(x + w_t // 2)) for y, x in zip(ys, xs)]
+        candidates.sort(key=lambda item: item[0], reverse=True)
+
+        peaks: List[Tuple[int, int, int, float]] = []
+        for score, cx in candidates:
+            if any(abs(cx - existing[0]) < 155 for existing in peaks):
+                continue
+            # Skip heavily clipped edge cards whose text/buttons are off-screen
+            if cx < 75 or cx > 1230:
+                continue
+            x1 = max(0, cx - 115)
+            x2 = min(1279, cx + 115)
+            peaks.append((cx, x1, x2, score))
+
+        # Highest floor sits on the right -> sort cx descending!
+        peaks.sort(key=lambda item: item[0], reverse=True)
+        return peaks
+
+    def _read_card_remaining(self, img: np.ndarray, x1: int, x2: int) -> int:
+        rem_roi = (x1, 495, x2, 578)
+        txt = self.nav.vision.read_text_concat(img, roi=rem_roi)
+        m = re.search(r"(\d+)", txt)
+        if m:
+            return int(m.group(1))
+        if re.search(r"次数[:：]?\s*[lI|]", txt):
+            return 1
+        # White-outlined text extraction fallback (handles orange glowing selected cards cleanly!)
+        sub = img[495:578, max(0, x1):min(img.shape[1], x2)]
+        if sub.size > 0:
+            big = cv2.resize(sub, (0, 0), fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            hsv = cv2.cvtColor(big, cv2.COLOR_BGR2HSV)
+            wmask = ((hsv[:, :, 2] >= 210) & (hsv[:, :, 1] <= 55)).astype(np.uint8) * 255
+            inv = cv2.cvtColor(255 - wmask, cv2.COLOR_GRAY2BGR)
+            txt2 = self.nav.vision.read_text_concat(inv)
+            m2 = re.search(r"(\d+)", txt2)
+            if m2:
+                return int(m2.group(1))
+        return 0
+
+    def _read_selected_remaining(self, img: np.ndarray) -> Optional[int]:
+        """Read the brown pill '剩余挑战次数: N' right above '出发' at (975, 560, 1265, 608)."""
+        txt = self.nav.vision.read_text_concat(img, roi=(975, 560, 1265, 608))
+        m = re.search(r"(\d+)", txt)
+        if m:
+            return int(m.group(1))
+        if re.search(r"次数[:：]?\s*[lI|]", txt):
+            return 1
+        return None
+
+    def _read_card_floor_name(self, img: np.ndarray, x1: int, x2: int) -> str:
+        raw = self.nav.vision.read_text_concat(img, roi=(x1 + 10, 200, x2 - 10, 265))
+        m = re.search(r"第?\s*(\d+)\s*关", raw)
+        if m:
+            return f"第{m.group(1)}关"
+        return raw or f"x={x1}"
+
+    def _find_sweep_button_xy(self, img: np.ndarray) -> Optional[Tuple[int, int]]:
+        """Locate the active yellow '扫荡' button (strictly x < 1005). Returns None if not sweepable (NEVER taps '出发'!)."""
+        x1, y1, x2, y2 = self.SWEEP_YELLOW_ROI
+        patch = img[y1:y2, x1:x2]
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        yellow_mask = (
+            (hsv[:, :, 0] >= 14)
+            & (hsv[:, :, 0] <= 40)
+            & (hsv[:, :, 1] >= 75)
+            & (hsv[:, :, 2] >= 165)
+        )
+        yellow_px = int(np.count_nonzero(yellow_mask))
+
+        box = self.nav.vision.find_text(img, ["扫荡", "扫"], roi=self.SWEEP_OCR_ROI)
+        if box and box.cx < 1000 and yellow_px >= 900:
+            return (min(max(box.cx, 815), 965), min(max(box.cy, 620), 664))
+        if yellow_px >= 1800 and self.nav.vision.has_text(img, ["出发", "每日5:00", "剩余挑战"], roi=(750, 555, 1275, 718)):
+            return self.SWEEP_FALLBACK_XY
+        return None
+
+    def run(self) -> TaskResult:
+        vt_cfg = self.cfg.get("daily", {}).get("village_trial", {})
+        priority: List[str] = list(
+            vt_cfg.get("resource_priority", ["忍币", "随机纹石", "忍币", "随机纹石", "锤子", "锤子"])
+        )
+
+        if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "village_trial"}):
+            return TaskResult(self.display_name, "error", "无法进入集会所")
+
+        # Swipe left on Assembly hall to reveal 忍村试炼
+        self.nav.swipe(1100, 360, 300, 360, ms=400, wait=0.9)
+        img = self.nav.capture()
+        if not self.nav.tap_text("忍村试炼", roi=(480, 100, 1050, 620), wait=1.8, img=img):
+            self.nav.tap(765, 400, wait=1.8)
+
+        img = self.nav.capture()
+        if not self.nav.vision.has_text(img, ["忍村试炼", "关卡列表", "战斗部署", "剩余挑战"]):
+            self.nav.return_home()
+            return TaskResult(self.display_name, "error", "未能进入忍村试炼界面")
+
+        rice = self._read_rice_balls(img)
+        if rice is not None and rice < 5:
+            self.nav.return_home()
+            return TaskResult(self.display_name, "ok", f"饭团不足({rice} < 5)，安全跳过忍村试炼")
+
+        swept_log: List[str] = []
+        stop_note = ""
+        skipped_unsweepable = 0
+        stop_out_of_rice = False
+        exhausted_resources = set()
+
+        for target_res in priority:
+            if stop_out_of_rice:
+                break
+            if target_res in exhausted_resources:
+                continue
+
+            img = self.nav.capture()
+            rice = self._read_rice_balls(img)
+            if rice is not None and rice < 5:
+                stop_note = f"饭团不足({rice})停止"
+                break
+
+            # Search up to 2 pages (highest floors first, only swipe left if not found on page 0!)
+            found_floor = False
+            did_swipe_left = False
+            for page in range(2):
+                cur = self.nav.capture()
+                cards = self._find_visible_cards(cur, target_res)
+                for cx, x1, x2, score in cards:
+                    card_rem = self._read_card_remaining(cur, x1, x2)
+                    if card_rem <= 0:
+                        continue
+
+                    floor_name = self._read_card_floor_name(cur, x1, x2)
+                    logger.info(
+                        "[忍村试炼] 命中目标资源「%s」-> %s (cx=%d, 相似度=%.2f, 剩余次数=%d)",
+                        target_res,
+                        floor_name,
+                        cx,
+                        score,
+                        card_rem,
+                    )
+                    # Select floor card cleanly at its dynamic center cx
+                    self.nav.tap(cx, 360, wait=1.0)
+                    sel_img = self.nav.capture()
+
+                    # Verify this floor actually has an active yellow '扫荡' button — NEVER tap '出发'!
+                    if self._find_sweep_button_xy(sel_img) is None:
+                        logger.info("[忍村试炼] %s 当前无可用「扫荡」按钮，安全跳过（绝不进入战斗）。", floor_name)
+                        skipped_unsweepable += 1
+                        continue
+
+                    # Sweep ALL remaining attempts on this BOSS floor using '扫荡' ONLY!
+                    sweeps_done = 0
+                    stagnant_tries = 0
+                    max_loops = max(card_rem, 3) + 1
+                    for _ in range(max_loops):
+                        rice_before = self._read_rice_balls(sel_img)
+                        if rice_before is not None and rice_before < 5:
+                            stop_out_of_rice = True
+                            stop_note = f"饭团不足({rice_before})停止"
+                            break
+
+                        rem_before = self._read_selected_remaining(sel_img)
+                        if rem_before is None:
+                            rem_before = self._read_card_remaining(sel_img, x1, x2)
+                        if rem_before <= 0:
+                            break
+
+                        sweep_xy = self._find_sweep_button_xy(sel_img)
+                        if not sweep_xy:
+                            break
+
+                        logger.info(
+                            "[忍村试炼] 点击「扫荡」(%d, %d) 扫荡 %s (剩余=%d, 饭团=%s)...",
+                            sweep_xy[0],
+                            sweep_xy[1],
+                            floor_name,
+                            rem_before,
+                            rice_before,
+                        )
+                        self.nav.tap(sweep_xy[0], sweep_xy[1], wait=1.3)
+                        after_tap = self.nav.adb.screencap()
+                        after_txt = self.nav.vision.read_text_concat(after_tap)
+
+                        # CRITICAL JADE SAFETY GUARD: if rice balls insufficient popup appears, CANCEL immediately!
+                        if any(k in after_txt for k in ("饭团不足", "购买饭团", "体力不足")) or self.nav.vision.has_jade_icon(
+                            after_tap, (480, 460, 960, 600), min_pixels=60
+                        ):
+                            logger.warning("[安全保护] 饭团不足，取消购买并停止忍村试炼扫荡！")
+                            self.nav.tap(470, 528, wait=0.8)  # 取消
+                            stop_out_of_rice = True
+                            stop_note = "饭团不足停止"
+                            break
+
+                        # Dismiss sweep reward dialog cleanly (strictly centered, never near '出发')
+                        self.nav.dismiss_reward_popups(4)
+                        sel_img = self.nav.capture()
+
+                        # Strict post-sweep verification: confirm remaining attempts decreased!
+                        rem_after = self._read_selected_remaining(sel_img)
+                        if rem_after is None:
+                            rem_after = self._read_card_remaining(sel_img, x1, x2)
+                        rice_after = self._read_rice_balls(sel_img)
+
+                        verified_decrement = (rem_after < rem_before) or (
+                            rice_before is not None and rice_after is not None and rice_after < rice_before
+                        )
+                        if verified_decrement:
+                            sweeps_done += 1
+                            stagnant_tries = 0
+                            logger.info(
+                                "[忍村试炼] %s 扫荡核验成功 (剩余 %d -> %d, 饭团 %s -> %s)。",
+                                floor_name,
+                                rem_before,
+                                rem_after,
+                                rice_before,
+                                rice_after,
+                            )
+                            if rem_after <= 0:
+                                break
+                        else:
+                            stagnant_tries += 1
+                            logger.warning(
+                                "[忍村试炼] 点击扫荡后次数未变化 (剩余=%d, 重试 %d/2)...",
+                                rem_after,
+                                stagnant_tries,
+                            )
+                            if self.nav.vision.has_text(sel_img, ["恭喜获得", "点击", "确定", "奖励"]):
+                                self.nav.tap(640, 645, wait=0.8)
+                                sel_img = self.nav.capture()
+                            if stagnant_tries >= 2:
+                                break
+
+                    if sweeps_done > 0:
+                        swept_log.append(f"{floor_name}({target_res})×{sweeps_done}")
+                    found_floor = True
+                    break
+
+                if found_floor or stop_out_of_rice:
+                    break
+                if page == 0:
+                    # Only swipe left if target_res was NOT available on the highest floors (page 0)
+                    self.nav.swipe(260, 360, 1080, 360, ms=450, wait=0.9)
+                    did_swipe_left = True
+
+            if not found_floor and not stop_out_of_rice:
+                exhausted_resources.add(target_res)
+                logger.info("[忍村试炼] 资源「%s」在当前高阶层已无剩余可扫次数，跳过后续重复项。", target_res)
+
+            # ONLY swipe back right if we actually swiped left during this slot!
+            if did_swipe_left and not stop_out_of_rice:
+                self.nav.swipe(1080, 360, 260, 360, ms=400, wait=0.7)
+
+        self.nav.return_home()
+        if swept_log:
+            summary = "已扫荡并核验: " + "、".join(swept_log) + (f" ({stop_note})" if stop_note else "")
+        elif stop_note:
+            summary = f"{stop_note}，安全跳过忍村试炼"
+        elif skipped_unsweepable > 0:
+            summary = f"无可用扫荡关卡（已安全跳过 {skipped_unsweepable} 个未解锁扫荡关卡，绝不进图）"
+        else:
+            summary = "今日可扫荡试炼次数已用完或无匹配关卡"
+        return TaskResult(self.display_name, "ok", summary, details=swept_log + ([stop_note] if stop_note else []))

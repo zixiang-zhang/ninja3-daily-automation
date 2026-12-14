@@ -1,0 +1,861 @@
+"""Global screen navigator, page classifier, mid-task drift guard, universal escape, and safety guardrails."""
+
+from __future__ import annotations
+
+import logging
+import random
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Iterable, Optional, Set
+
+import numpy as np
+
+from .adb_client import AdbClient
+from .vision import ROI, VisionEngine, imwrite_unicode
+
+logger = logging.getLogger("nmd3.nav")
+
+
+class StopRequested(Exception):
+    """Raised cleanly when user clicks Stop / Pause."""
+
+
+class KickedOfflineError(Exception):
+    """Raised when another device logged into the account (顶号)."""
+
+
+class PageDriftError(Exception):
+    """Raised when current screen unexpectedly drifted away from the active task's expected page(s)."""
+
+    def __init__(self, expected: Set[str], actual: str, note: str = ""):
+        self.expected = set(expected)
+        self.actual = actual
+        msg = f"检测到页面偏离 (期望={sorted(self.expected)}, 当前={actual})"
+        if note:
+            msg += f" {note}"
+        super().__init__(msg)
+
+
+class GameNavigator:
+    """High-level safe interaction layer on top of AdbClient + VisionEngine.
+
+    Features:
+    - Real-time page classifier (`detect_page`) across all 25+ Ninja Must Die 3 screens.
+    - Mid-task page-drift guard (`set_expected_pages` / `assert_page`): if user switches to
+      Friends/Backpack/Home/any wrong screen mid-task, immediately aborts blind clicks and
+      triggers automatic return-home + task checkpoint resume!
+    - Universal `return_home()` capable of escaping ANY screen, modal, combat pause, or stuck overlay.
+    - Hard resource safety guards (strict no 勾玉, no RMB, no cancelling cabin training, reject invites).
+    """
+
+    HOME_COORDS = {
+        "rank": (55, 65),
+        "battlepass": (55, 200),
+        "cabin": (140, 200),
+        "activity": (55, 285),
+        "patrol": (140, 285),
+        "friends": (55, 365),
+        "clan_war": (140, 365),
+        "chat": (55, 450),
+        "maotai": (140, 450),
+        "top_limited": (505, 52),
+        "mail": (1148, 42),
+        "notice": (1200, 42),
+        "settings": (1250, 42),
+        "shop": (574, 650),
+        "summon": (678, 650),
+        "squad": (152, 650),
+        "right_limited": (995, 160),
+        "story": (980, 300),
+        "clan": (1035, 455),
+        "assembly": (865, 595),
+        "duel": (1115, 610),
+    }
+
+    def __init__(
+        self,
+        adb: AdbClient,
+        vision: VisionEngine,
+        cfg: dict,
+        stop_check: Optional[Callable[[], bool]] = None,
+        pause_check: Optional[Callable[[], bool]] = None,
+        on_screenshot: Optional[Callable[[np.ndarray], None]] = None,
+    ):
+        self.adb = adb
+        self.vision = vision
+        self.cfg = cfg
+        self.safety = cfg.get("safety", {})
+        self.strict_no_jade: bool = bool(self.safety.get("strict_no_jade", True))
+        self.strict_no_rmb: bool = bool(self.safety.get("strict_no_rmb", True))
+        self.auto_reject_invite: bool = bool(self.safety.get("auto_reject_invite", True))
+
+        self._stop_check = stop_check
+        self._pause_check = pause_check
+        self._on_screenshot = on_screenshot
+
+        log_cfg = cfg.get("logging", {})
+        self.log_dir = Path(log_cfg.get("log_dir", "logs"))
+        self.save_rewards = bool(log_cfg.get("save_reward_screenshots", True))
+        self.save_errors = bool(log_cfg.get("save_error_screenshots", True))
+
+        self._last_img: Optional[np.ndarray] = None
+        self._last_capture_ts: float = 0.0
+        self._last_change_ts: float = time.time()
+        self._expected_pages: Optional[Set[str]] = None
+
+    # ---------- Cooperative control & expected-page drift guard ----------
+
+    def set_expected_pages(self, pages: Iterable[str]) -> None:
+        self._expected_pages = set(pages)
+
+    def clear_expected_pages(self) -> None:
+        self._expected_pages = None
+
+    def check_control(self) -> None:
+        if self._stop_check and self._stop_check():
+            raise StopRequested("用户请求停止任务")
+        while self._pause_check and self._pause_check():
+            if self._stop_check and self._stop_check():
+                raise StopRequested("用户请求停止任务")
+            time.sleep(0.3)
+
+    def sleep(self, seconds: float) -> None:
+        end = time.time() + seconds
+        while time.time() < end:
+            self.check_control()
+            time.sleep(min(0.25, max(0.0, end - time.time())))
+
+    def human_pause(self, min_s: float = 0.35, max_s: float = 0.85) -> None:
+        """Natural randomized human reaction/reading pause (interruptible via stop/pause)."""
+        lo = max(0.05, min(min_s, max_s))
+        hi = max(lo, max_s)
+        self.sleep(random.uniform(lo, hi))
+
+    def detect_page(self, img: np.ndarray) -> str:
+        """Classify current screen into a canonical page ID (fast template check + cached OCR)."""
+        # 1. Fast Home template check (<10ms)
+        m_shop = self.vision.match_template(img, "home_shop", roi=(500, 590, 640, 710), threshold=0.80)
+        m_summon = self.vision.match_template(img, "home_summon", roi=(610, 590, 745, 710), threshold=0.78)
+        m_mail = self.vision.match_template(img, "home_mail", roi=(1110, 10, 1185, 75), threshold=0.72)
+        if m_shop and m_summon and m_mail:
+            return "home"
+
+        # 2. Cached full-screen OCR (~80ms first time, 0ms thereafter on same frame)
+        txt = self.vision.read_text_concat(img)
+        if not txt:
+            return "unknown"
+
+        # Combat pause / return-home confirmation / relay / failure / chest settlement
+        if "确定返回" in txt or "回到主界面" in txt:
+            return "combat_confirm_exit"
+        if "回到游戏" in txt and ("关卡选择" in txt or "主界面" in txt):
+            return "combat_pause"
+        if "选择忍者接力" in txt:
+            return "combat_relay"
+        if "失败不消耗饭团" in txt or ("再来一次" in txt and ("失败" in txt or "返回" in txt)):
+            return "combat_result"
+        if "本局获得宝箱" in txt or ("分享和收藏" in txt and ("最高分" in txt or "经典模式" in txt or "疾风模式" in txt)):
+            return "combat_settle"
+        if any(k in txt for k in ("再抽一", "再抽十", "再抽", "再炼化")):
+            return "reward_modal"
+
+        # Modals on top of Home (Recharge / 龙玉充值)
+        if ("外观券" in txt and "龙玉" in txt) or any(k in txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉", "一大串龙玉")):
+            return "recharge_popup"
+        # Boss Lady Quiz MUST be checked before all other game screens because trivia questions mention
+        # 家族首领, 家族祈福, 忍村试炼, 悬赏令, 神秘商店, 通灵兽, etc.!
+        if any(k in txt for k in ("本周累计答对", "全部答完了")) or (
+            any(k in txt for k in ("老板娘问答", "娘问答"))
+            and not any(k in txt for k in ("组别榜", "周常挑战", "经典模式"))
+        ):
+            return "arena_quiz"
+        if "删除已读" in txt and "一键领取" in txt:
+            return "mail"
+        if "每日签到" in txt or "本月累计签到" in txt or "忍生纪念册" in txt:
+            return "activity"
+        # Check limited_event BEFORE maotai because the 雪寂寒芒现 hub has a '猫太酬宾礼' sidebar tab!
+        if any(k in txt for k in ("雪临特惠", "修罗之剑", "武器魂匣商店", "祈愿武器", "金钥匙特惠")) or (
+            "雪寂寒芒现" in txt and ("活动时间" in txt or "抽一次" in txt)
+        ):
+            return "limited_event"
+        if any(k in txt for k in ("猫太酬宾礼", "喵呜·首日礼", "喵呜·次日礼", "每日限购1个礼包")):
+            return "maotai"
+        if any(k in txt for k in ("游戏画质", "特效细节", "角色语音", "动态画质加载", "兑换码", "二级密码")):
+            return "settings"
+        if "不停服维护公告" in txt or "防沉迷系统公告" in txt or "维护游戏公平声明" in txt:
+            return "notice"
+
+        # Profile & top limited-event screens
+        if "个人信息" in txt and ("搭配" in txt or "录像收藏" in txt or "人气值" in txt):
+            return "profile"
+        # Friends & Chat & Backpack
+        if any(k in txt for k in ("好友列表", "添加好友", "收取饭团", "拜师请求", "好友请求")):
+            return "friends"
+        if "礼包" in txt and "碎片" in txt and ("货币" in txt or "全部" in txt or "道具" in txt):
+            return "backpack"
+        if (
+            any(k in txt for k in ("世界频道", "综合频道", "50个字符", "已开启筛选"))
+            or ("私聊" in txt and ("发送" in txt or "家族" in txt or "竞技场" in txt))
+            or ("发送" in txt and "世界" in txt and "家族" in txt)
+        ):
+            return "chat"
+
+        # Rank & Battle Pass
+        if any(k in txt for k in ("忍阶宝箱", "下一忍阶", "当前忍阶", "特殊忍阶", "忍阶预览")):
+            return "rank"
+        if any(k in txt for k in ("试炼奖励", "月度试炼", "每日试炼", "进阶战令", "今日试炼进度")):
+            return "battlepass"
+
+        # Cabin & Patrol
+        if any(k in txt for k in ("小屋商店", "小屋图鉴", "管理家具", "家具", "随机访问", "的小屋", "选择忍者", "选樨忍者", "开始修炼")):
+            return "cabin"
+        if any(k in txt for k in ("通灵兽巡逻", "领取巡逻奖励", "开始巡逻", "更换皮肤")):
+            return "patrol"
+
+        # Shop, Ninja/Weapon/Gear & Summon
+        # IMPORTANT: Check Summon 10-day sign-in ('结神符'/'限定十抽'/'连续登录') BEFORE ninja_gear,
+        # because Summon background has '武器回收' at top-right! Real 武器 screen has 武器等级/攻击力/主武器/副武器/武器炼化.
+        if any(k in txt for k in ("神龙契约", "神秘商店", "超值特惠", "限购商店", "外观商店", "推荐商店", "距离自动刷新")):
+            return "shop"
+        if any(k in txt for k in ("金钥宝库", "白银武库", "缘结神宫", "限定十抽", "十日签到", "结神符", "召唤一次", "召唤十次", "咒印炼化", "勾玉炼化")):
+            return "summon"
+        if (
+            "购买" not in txt
+            and any(
+                k in txt
+                for k in (
+                    "武器炼化",
+                    "武器等级",
+                    "主武器",
+                    "副武器",
+                    "攻击力",
+                    "得分加成",
+                    "已锁定",
+                    "宝物强化",
+                    "宝物合成",
+                    "秘卷装配",
+                    "切换流派",
+                    "忍者属性",
+                )
+            )
+        ):
+            return "ninja_gear"
+
+        # Clan & Clan Sub-screens (check Clan Hall BEFORE clan_prep because Right Hall shows a '备战副本 可挑战！' portal!)
+        if any(k in txt for k in ("家族祈福", "今日已祈福")):
+            return "clan_pray"
+        if any(k in txt for k in ("家族首领", "首领击杀")):
+            return "clan_boss"
+        if any(k in txt for k in ("在线成员", "在线咸员", "家族换装", "家族荣誉", "家族荣老", "家族秧", "家族商店")) or (
+            "声望" in txt and any(k in txt for k in ("副本", "已刷新", "巳刷新", "公告"))
+        ):
+            return "clan"
+        if any(k in txt for k in ("备战副本", "深渊冒险", "全族进度", "个人累计进度")):
+            return "clan_prep"
+
+        # Assembly & Sub-screens
+        if any(k in txt for k in ("每日悬赏", "召令悬赏", "我的召令悬赏", "我的召令", "当前没有队伍", "残卷兑换", "悬赏令商店", "悬赏令商", "悬赏奖册", "赏奖册", "与好友组队完成", "购买奖励次数", "快捷加入", "创建队伍")):
+            return "bounty"
+        if any(k in txt for k in ("忍村试炼", "关卡列表", "战斗部署", "剩余挑战次数")):
+            return "village_trial"
+        if "创意工坊" in txt and "集会所" not in txt:
+            return "workshop"
+        if "雪落忍界" in txt and ("单人模式" in txt or "多人模式" in txt):
+            return "snow_realm"
+        if any(k in txt for k in ("集会所", "四象探秘")):
+            return "assembly"
+
+        # Duel & Arena Sub-screens
+        if any(k in txt for k in ("猫猫抽奖", "竞技场商店", "升组奖励")):
+            return "arena_shop"
+        if any(k in txt for k in ("3V3决斗场", "匹配模式", "排位模式", "卡包商店", "单人匹配", "难度选择")):
+            return "mode_3v3"
+        if any(k in txt for k in ("组别榜", "周常挑战", "经典模式", "当前排名奖励", "备战道具", "随机祝福", "饭团选择")):
+            return "arena"
+        if "决斗场" in txt or ("竞技场" in txt and "赛事" in txt):
+            return "duel"
+
+        # Story & Squad screens
+        if any(k in txt for k in ("小队搭配", "方案列表", "一键上阵", "设为出战", "创建方案")):
+            return "squad"
+        if any(k in txt for k in ("普通关卡", "忍者之书", "训练所")):
+            return "story"
+
+        # Fallback home OCR check
+        if "商店" in txt and "召唤" in txt and any(k in txt for k in ("故事", "家族", "集会所", "决斗场")):
+            return "home"
+
+        return "unknown"
+
+    def assert_page(self, expected_pages: Iterable[str], img: Optional[np.ndarray] = None) -> np.ndarray:
+        """Verify current screen belongs to expected_pages; raise PageDriftError if drifted to another known page."""
+        if img is None:
+            img = self.capture(handle_interrupts=True, check_drift=False)
+        exp_set = set(expected_pages)
+        actual = self.detect_page(img)
+        if actual != "unknown" and actual not in exp_set:
+            raise PageDriftError(exp_set, actual)
+        return img
+
+    def capture(self, handle_interrupts: bool = True, check_drift: bool = True) -> np.ndarray:
+        """Capture current screen, clear global popups, and enforce expected-page drift guard."""
+        self.check_control()
+        if self.safety.get("crash_auto_restart", True) and not self.adb.is_game_foreground():
+            logger.warning("检测到游戏不在前台，尝试切回/启动游戏...")
+            self.adb.launch_game()
+            self.sleep(4.0)
+
+        img = self.adb.screencap()
+        if self._on_screenshot:
+            try:
+                self._on_screenshot(img)
+            except Exception:
+                pass
+
+        if self._last_img is not None:
+            if self.vision.screen_diff(self._last_img, img) > 0.8:
+                self._last_change_ts = time.time()
+            elif self.safety.get("freeze_auto_restart", False):
+                freeze_sec = max(60, int(self.safety.get("freeze_restart_seconds", 180)))
+                if time.time() - self._last_change_ts >= freeze_sec:
+                    logger.warning("[卡屏重启] 画面连续 %ds 无变化，强制重启游戏恢复...", freeze_sec)
+                    self._last_change_ts = time.time()
+                    self.adb.force_stop_game()
+                    self.sleep(3.0)
+                    self.adb.launch_game()
+                    self.sleep(10.0)
+                    img = self.adb.screencap()
+        self._last_img = img
+        self._last_capture_ts = time.time()
+
+        if handle_interrupts:
+            img = self.handle_global_popups(img)
+
+        if check_drift and self._expected_pages is not None:
+            actual = self.detect_page(img)
+            if actual not in ("unknown", "reward_modal") and actual not in self._expected_pages:
+                raise PageDriftError(self._expected_pages, actual)
+
+        return img
+
+    def _pre_action_drift_guard(self) -> None:
+        """Ultra-fast pre-tap / pre-swipe interference guard (~15ms raw framebuffer).
+
+        Prevents blind clicks on the wrong screen when the user manually presses Back to Home
+        or switches to another screen (e.g. 武器/好友/邮件) during a wait between actions!
+        """
+        if self._expected_pages is None or self.adb is None:
+            return
+        # Skip only if capture() ALREADY verified the live frame just moments ago (<0.12s)
+        if (time.time() - self._last_capture_ts) < 0.12:
+            return
+        img = self.adb.screencap_fast()
+        if img is None or img.size == 0:
+            return
+
+        # 1. Instant <4ms Home template check whenever task is NOT expecting Home
+        if "home" not in self._expected_pages:
+            m_shop = self.vision.match_template(img, "home_shop", roi=(500, 590, 640, 710), threshold=0.80)
+            m_summon = self.vision.match_template(img, "home_summon", roi=(610, 590, 745, 710), threshold=0.78)
+            m_mail = self.vision.match_template(img, "home_mail", roi=(1110, 10, 1185, 75), threshold=0.72)
+            if m_shop and m_summon and m_mail:
+                self._last_img = img
+                self._last_capture_ts = time.time()
+                raise PageDriftError(self._expected_pages, "home")
+
+        # 2. If screen visually jumped since last frame, classify full page (after clearing benign global popups)
+        if self._last_img is None or self.vision.screen_diff(self._last_img, img) > 5.0:
+            img = self.handle_global_popups(img)
+            actual = self.detect_page(img)
+            self._last_img = img
+            self._last_capture_ts = time.time()
+            if actual not in ("unknown", "reward_modal") and actual not in self._expected_pages:
+                raise PageDriftError(self._expected_pages, actual)
+        else:
+            self._last_capture_ts = time.time()
+
+    def save_shot(self, img: np.ndarray, prefix: str, subfolder: str = "rewards") -> Optional[Path]:
+        if subfolder == "rewards" and not self.save_rewards:
+            return None
+        if subfolder == "errors" and not self.save_errors:
+            return None
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = self.log_dir / subfolder / f"{ts}_{prefix}.png"
+        imwrite_unicode(path, img)
+        return path
+
+    def tap(
+        self,
+        x: int,
+        y: int,
+        wait: float = 0.8,
+        jitter: int = 5,
+        humanize: bool = True,
+        check_drift: bool = True,
+    ) -> None:
+        self.check_control()
+        if check_drift and humanize and self._expected_pages is not None:
+            self._pre_action_drift_guard()
+        self.adb.tap(x, y, jitter=jitter, delay_after=0.0)
+        if wait > 0:
+            if humanize:
+                # Natural human-like cadence variance instead of fixed metronomic waits
+                base_extra = min(0.22, max(0.0, self.adb.action_delay_ms / 1000.0) * 0.45)
+                actual_wait = wait * random.uniform(0.92, 1.22) + random.uniform(0.0, base_extra)
+                self.sleep(actual_wait)
+            else:
+                self.sleep(wait)
+
+    def swipe(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        ms: int = 380,
+        wait: float = 0.8,
+        humanize: bool = True,
+        check_drift: bool = True,
+    ) -> None:
+        self.check_control()
+        if check_drift and humanize and self._expected_pages is not None:
+            self._pre_action_drift_guard()
+        self.adb.swipe(x1, y1, x2, y2, duration_ms=ms, delay_after=0.0, humanize=humanize)
+        if wait > 0:
+            if humanize:
+                self.sleep(wait * random.uniform(0.92, 1.22))
+            else:
+                self.sleep(wait)
+
+    def tap_text(
+        self,
+        keywords: str | list[str],
+        roi: Optional[ROI] = None,
+        wait: float = 1.0,
+        img: Optional[np.ndarray] = None,
+        exact: bool = False,
+        check_drift: bool = True,
+    ) -> bool:
+        if img is None:
+            img = self.capture(check_drift=check_drift)
+        box = self.vision.find_text(img, keywords, roi=roi, exact=exact)
+        if box is None:
+            return False
+        self.tap(box.cx, box.cy, wait=wait, check_drift=check_drift)
+        return True
+
+    def safe_tap_non_jade(self, img: np.ndarray, btn_roi: ROI, wait: float = 1.0) -> bool:
+        if not self.vision.is_safe_non_jade_roi(img, btn_roi, strict_no_jade=self.strict_no_jade):
+            logger.warning("[安全拦截] 区域 %s 检测到勾玉或人民币价格，已拒绝点击！", btn_roi)
+            return False
+        cx = (btn_roi[0] + btn_roi[2]) // 2
+        cy = (btn_roi[1] + btn_roi[3]) // 2
+        self.tap(cx, cy, wait=wait)
+        return True
+
+    def wait_stable(self, timeout: float = 4.0, interval: float = 0.45, diff_thresh: float = 1.8) -> np.ndarray:
+        prev = self.capture(handle_interrupts=False, check_drift=False)
+        start = time.time()
+        while time.time() - start < timeout:
+            self.sleep(interval)
+            curr = self.capture(handle_interrupts=False, check_drift=False)
+            if self.vision.screen_diff(prev, curr) < diff_thresh:
+                return self.handle_global_popups(curr)
+            prev = curr
+        return self.handle_global_popups(prev)
+
+    def handle_global_popups(self, img: np.ndarray) -> np.ndarray:
+        """Inspect and safely clear unexpected global popups (invites, rewards, recharge, disconnects)."""
+        saved_exp = self._expected_pages
+        self._expected_pages = None
+        try:
+            return self._handle_global_popups_inner(img)
+        finally:
+            self._expected_pages = saved_exp
+
+    def _handle_global_popups_inner(self, img: np.ndarray) -> np.ndarray:
+        for _ in range(3):
+            handled = False
+
+            # Fast path: clean Home screen templates match -> no blocking modal
+            m_shop = self.vision.match_template(img, "home_shop", roi=(500, 590, 640, 710), threshold=0.80)
+            m_mail = self.vision.match_template(img, "home_mail", roi=(1110, 10, 1185, 75), threshold=0.72)
+            if m_shop and m_mail:
+                return img
+
+            # 1. Friend bounty / team invite popup
+            if self.auto_reject_invite:
+                m_reject = self.vision.match_template(img, "btn_reject", roi=(340, 470, 610, 590), threshold=0.80)
+                if m_reject:
+                    mid_txt = self.vision.read_text_concat(img, roi=(150, 180, 1130, 450))
+                    if any(k in mid_txt for k in ("来自好友", "悬赏", "邀请", "忽略该玩家")):
+                        logger.info("[防打断] 检测到好友悬赏/组队邀请，自动点击拒绝。")
+                        self.tap(m_reject[0], m_reject[1], wait=0.9)
+                        img = self.adb.screencap()
+                        handled = True
+                        continue
+
+            # 2. Universal "恭喜获得" reward popup (both centered and bottom-left '确定' + right '再抽一次')
+            m_confirm = self.vision.match_template(
+                img, "btn_confirm_yellow", roi=(150, 570, 780, 712), threshold=0.82
+            )
+            if m_confirm:
+                top_txt = self.vision.read_text_concat(img, roi=(380, 30, 900, 180))
+                if any(k in top_txt for k in ("恭喜获得", "获得奖励", "奖励")):
+                    logger.info("[弹窗] 自动关闭「恭喜获得」奖励弹窗。")
+                    self.tap(m_confirm[0], m_confirm[1], wait=0.8)
+                    img = self.adb.screencap()
+                    handled = True
+                    continue
+
+            # 3. Single fast cached full-screen OCR check
+            full_txt = self.vision.read_text_concat(img)
+
+            # Lottery/summon reward screen with '确定' on left and '再抽一次/十次' on right -> NEVER tap right!
+            if any(k in full_txt for k in ("再抽一", "再抽十", "再抽", "再炼化")):
+                logger.info("[弹窗] 检测到抽奖结算界面，点击左侧「确定」关闭（绝不再抽）...")
+                if not self.tap_text(["确定", "确认"], roi=(100, 560, 620, 718), wait=0.9, img=img):
+                    self.tap(330, 650, wait=0.9)
+                img = self.adb.screencap()
+                handled = True
+                continue
+
+            # Recharge / 勾玉购买 / 龙玉充值 popup guard (NEVER spend 龙玉 or RMB!)
+            if self.strict_no_rmb or self.strict_no_jade:
+                if any(k in full_txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉", "一大串龙玉")):
+                    logger.warning("[安全护栏] 检测到「龙玉充值」弹窗，立即拦截关闭！")
+                    self.tap(1186, 136, wait=0.8)
+                    img = self.adb.screencap()
+                    handled = True
+                    continue
+                if "外观券" in full_txt and "龙玉" in full_txt:
+                    logger.warning("[安全护栏] 检测到充值/勾玉购买弹窗，立即关闭！")
+                    self.tap(1144, 148, wait=0.8)
+                    img = self.adb.screencap()
+                    handled = True
+                    continue
+
+            # Channel SDK exit popup (e.g. 小米游戏中心 '退出游戏 / 再玩一会', OCR often reads '再玩一') -> ALWAYS tap right '再玩一会'!
+            if any(k in full_txt for k in ("再玩一", "再玩")) or ("退出游戏" in full_txt and "小米" in full_txt):
+                logger.warning("[防退出] 检测到渠道SDK退出提示，自动点击「再玩一会」(840, 608)！")
+                if not self.tap_text(["再玩一", "再玩", "继续游戏"], roi=(620, 520, 1080, 690), wait=0.9, img=img):
+                    self.tap(840, 608, wait=0.9)
+                img = self.adb.screencap()
+                handled = True
+                continue
+
+            # Sensitive confirmation guards (NEVER cancel training or buy rice balls with jade!)
+            if any(k in full_txt for k in ("取消修炼", "饭团不足", "购买饭团")):
+                logger.warning("[安全护栏] 检测到敏感确认框，自动点取消！")
+                self.tap(470, 528, wait=0.8)
+                img = self.adb.screencap()
+                handled = True
+                continue
+
+            # Kicked offline / reconnect / login prompt
+            if any(k in full_txt for k in ("其他设备登录", "异地登录", "已被迫下线", "顶号")):
+                logger.warning("[顶号检测] 账号在其他设备登录，触发顶号冷却机制！")
+                raise KickedOfflineError(full_txt)
+
+            if any(k in full_txt for k in ("网络异常", "重新连接", "连接断开", "服务器断开")):
+                logger.warning("[断线重连] 检测到网络断开提示，尝试点击确定重连...")
+                if not self.tap_text(["确定", "重连", "重试"], roi=(300, 440, 980, 620), wait=3.0, img=img):
+                    self.tap(640, 528, wait=3.0)
+                img = self.adb.screencap()
+                handled = True
+                continue
+
+            # Login screen recovery — NEVER false-trigger on Arena Prep / Workshop '开始游戏' button!
+            is_in_game_prep = any(
+                k in full_txt for k in ("备战道具", "随机祝福", "饭团选择", "经典模式", "疾风模式", "竞技场", "创意工坊", "忍村试炼", "悬赏")
+            )
+            if (
+                any(k in full_txt for k in ("进入游戏", "点击开始"))
+                or ("开始游戏" in full_txt and not is_in_game_prep)
+            ):
+                logger.info("[登录恢复] 检测到登录界面，点击进入游戏...")
+                self.tap(640, 580, wait=5.0)
+                img = self.adb.screencap()
+                handled = True
+                continue
+
+            if not handled:
+                break
+
+        return img
+
+    def is_home(self, img: Optional[np.ndarray] = None) -> bool:
+        if img is None:
+            img = self.adb.screencap()
+        return self.detect_page(img) == "home"
+
+    def return_home(self, max_steps: int = 14) -> bool:
+        """Universally escape from ANY screen, modal, combat pause, or stuck overlay back to Home."""
+        self.clear_expected_pages()
+        prev_img: Optional[np.ndarray] = None
+        stuck_count = 0
+
+        for step in range(max_steps):
+            img = self.capture(handle_interrupts=True, check_drift=False)
+            page = self.detect_page(img)
+            if page == "home":
+                return True
+
+            if prev_img is not None and self.vision.screen_diff(prev_img, img) < 1.5:
+                stuck_count += 1
+            else:
+                stuck_count = 0
+            prev_img = img
+
+            full_txt = self.vision.read_text_concat(img)
+            logger.debug("[回主界面 step=%d] 当前页面=%s stuck=%d", step + 1, page, stuck_count)
+
+            # Explicit cancel on channel SDK / in-game Exit Game dialog
+            if any(k in full_txt for k in ("再玩一", "再玩")) or ("退出游戏" in full_txt and "小米" in full_txt):
+                if not self.tap_text(["再玩一", "再玩", "继续游戏"], roi=(620, 520, 1080, 690), wait=0.9, img=img):
+                    self.tap(840, 608, wait=0.9)
+                continue
+            if "退出游戏" in full_txt:
+                if not self.tap_text(["再玩", "取消", "继续"], roi=(200, 440, 1080, 690), wait=0.8, img=img):
+                    self.tap(840, 608, wait=0.8)
+                continue
+            if any(k in full_txt for k in ("离开队伍", "解散队伍", "退出队伍")) and "确定" in full_txt:
+                self.tap_text(["确定", "确认"], roi=(620, 440, 960, 620), wait=1.0, img=img)
+                continue
+
+            # Page-specific exact exit actions
+            if page == "combat_confirm_exit":
+                self.tap(810, 528, wait=2.0)  # 确定返回主界面
+                continue
+            if page == "combat_pause":
+                self.tap(270, 110, wait=1.2)  # 主界面
+                continue
+            if page == "combat_relay":
+                # NEVER spend jade on relay while returning home -> tap 跳过 at (640, 695)
+                self.tap(640, 695, wait=1.4)
+                continue
+            if page == "combat_settle":
+                if "本局获得宝箱" in full_txt:
+                    self.tap(640, 595, wait=1.2)
+                else:
+                    self.tap(1038, 655, wait=1.5)
+                continue
+            if page == "combat_result":
+                # Tap blue '返回' on left — NEVER tap yellow '再来一次' on right!
+                if not self.tap_text(["返回", "离开", "退出"], roi=(340, 430, 670, 580), wait=1.5, img=img):
+                    self.tap(520, 505, wait=1.5)
+                continue
+            if page == "reward_modal":
+                # Tap left yellow '确定' — NEVER tap right '再抽一次/再抽十次'!
+                if not self.tap_text(["确定", "确认"], roi=(100, 560, 620, 718), wait=1.0, img=img):
+                    self.tap(330, 650, wait=1.0)
+                continue
+            if page == "recharge_popup":
+                if any(k in full_txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉")):
+                    self.tap(1186, 136, wait=0.8)
+                else:
+                    self.tap(1144, 148, wait=0.8)
+                continue
+            if page == "chat":
+                # Switch to 家族 tab (275, 38) first so 私聊 avatar strip (x=733..872) & 地区 筛选 panel collapse,
+                # then tap empty blue sky at (775, 460) — verified never clicks through to Home icons!
+                self.tap(275, 38, wait=0.45)
+                self.tap(775, 460, wait=0.85)
+                continue
+            if page == "mail":
+                self.tap(1170, 92, wait=0.8)
+                continue
+            if page == "notice":
+                self.tap(1168, 52, wait=0.8)
+                continue
+            if page == "settings":
+                in_redeem_modal = "请输入兑换码" in full_txt or (
+                    "兑换码" in self.vision.read_text_concat(img, roi=(420, 310, 570, 380))
+                    and "确定" in self.vision.read_text_concat(img, roi=(560, 500, 720, 570))
+                )
+                if in_redeem_modal:
+                    # Tap outside the black redeem band cleanly to close modal back to Settings
+                    self.tap(180, 145, wait=0.65)
+                else:
+                    self.tap(1166, 86, wait=0.85)
+                continue
+            if page == "activity":
+                self.tap(1235, 45, wait=0.8)
+                continue
+            if page == "maotai":
+                self.tap(640, 30, wait=0.8)
+                continue
+            if page == "summon":
+                if "限定十抽" in full_txt or "连续登录" in full_txt:
+                    self.tap(35, 360, wait=0.8)
+                elif "咒印炼化" in full_txt or "勾玉炼化" in full_txt:
+                    self.tap(60, 52, wait=1.1)  # Circular back arrow inside 咒印炼化
+                else:
+                    self.tap(38, 48, wait=1.1)  # Summon back chevron `<`
+                continue
+            if page == "shop":
+                if "月卡" in full_txt and "神龙契约" in full_txt and "每日领取" in full_txt:
+                    self.tap(640, 40, wait=0.8)
+                else:
+                    self.tap(60, 52, wait=1.1)
+                continue
+            if page == "cabin":
+                if "小屋商店" in full_txt and "主题" in full_txt:
+                    self.tap(1144, 72, wait=0.8)
+                else:
+                    self.tap(66, 52, wait=1.5)
+                continue
+            if page == "clan":
+                if "家族商店" in full_txt:
+                    self.tap(60, 52, wait=1.5)
+                else:
+                    self.tap(88, 62, wait=1.5)  # Clan Hall Home icon
+                continue
+            if page == "friends":
+                if "收取饭团" in full_txt and ("全部回赠" in full_txt or "全部收取" in full_txt):
+                    self.tap(60, 50, wait=0.8)
+                else:
+                    self.tap(60, 52, wait=1.1)
+                continue
+            if page == "profile":
+                self.tap(1164, 92, wait=0.8)
+                continue
+            if page == "limited_event":
+                self.tap(62, 60, wait=1.0)
+                continue
+            if page == "bounty" and "购买奖励次数" in full_txt:
+                self.tap(810, 170, wait=0.8)
+                continue
+            if page == "bounty" and "与好友组队完成" in full_txt:
+                self.tap(1020, 158, wait=0.8)
+                continue
+
+            # Stagnation breaker: try in-game back/X spots before ever touching Android BACK (which triggers channel SDK exit!)
+            if stuck_count >= 2:
+                logger.info("[回主界面] 检测到画面停滞(stuck=%d)，尝试多位置关闭...", stuck_count)
+                if stuck_count == 2:
+                    self.tap(60, 52, wait=0.6)
+                    self.tap(35, 360, wait=0.5)
+                    self.tap(1170, 92, wait=0.5)
+                    self.tap(1235, 45, wait=0.5)
+                elif stuck_count == 3:
+                    self.tap(38, 48, wait=0.6)
+                    self.tap(88, 62, wait=0.8)
+                    self.tap(640, 675, wait=0.6)
+                elif stuck_count == 4:
+                    self.tap(1038, 655, wait=0.6, check_drift=False)
+                    self.tap(330, 650, wait=0.6, check_drift=False)
+                elif stuck_count == 5:
+                    # Dismiss unknown centered/bottom overlays (red envelope modal, task modal ×, cabin dispatch bar)
+                    self.tap(200, 360, wait=0.5, check_drift=False)
+                    self.tap(640, 40, wait=0.5, check_drift=False)
+                    self.tap(1190, 108, wait=0.5, check_drift=False)
+                elif stuck_count == 6:
+                    # Single controlled Android BACK to break out of unknown modals (next loop cancels any SDK exit dialog!)
+                    self.adb.keyevent(4)
+                    self.sleep(0.9)
+                else:
+                    # Last resort: tap top-left back arrow again instead of spamming SDK exit keyevent(4)
+                    self.tap(60, 52, wait=1.0, check_drift=False)
+                continue
+
+            # Default: standard top-left circular back arrow (60, 52)
+            self.tap(60, 52, wait=1.1)
+
+        return self.is_home(self.capture(handle_interrupts=True, check_drift=False))
+
+    def dismiss_reward_popups(self, max_clicks: int = 4) -> None:
+        saved_exp = self._expected_pages
+        self._expected_pages = None
+        try:
+            for _ in range(max_clicks):
+                img = self.adb.screencap()
+                bot_txt = self.vision.read_text_concat(img, roi=(620, 560, 1180, 718))
+                if any(k in bot_txt for k in ("再抽一", "再抽十", "再抽", "再炼化")):
+                    if not self.tap_text(["确定", "确认"], roi=(100, 560, 620, 718), wait=0.9, img=img, check_drift=False):
+                        self.tap(330, 650, wait=0.9, check_drift=False)
+                    continue
+                m = self.vision.match_template(img, "btn_confirm_yellow", roi=(150, 570, 780, 712), threshold=0.80)
+                if m:
+                    self.tap(m[0], m[1], wait=0.8, check_drift=False)
+                    continue
+                top = self.vision.read_text_concat(img, roi=(380, 30, 900, 200))
+                bot_hint = self.vision.read_text_concat(img, roi=(360, 560, 920, 718))
+                if any(k in top for k in ("恭喜获得", "获得奖励", "签到成功", "领取成功")) or any(
+                    k in bot_hint for k in ("点击空白处", "点击屏幕继续", "点击任意")
+                ):
+                    if not self.tap_text(["确定", "确认"], roi=(100, 560, 780, 718), wait=0.8, img=img, check_drift=False):
+                        self.tap(640, 665, wait=0.8, check_drift=False)
+                    continue
+                break
+        finally:
+            self._expected_pages = saved_exp
+
+    def goto_home_entry(self, entry_key: str, wait: float = 1.6, expected_pages: Optional[Iterable[str]] = None) -> bool:
+        """Ensure we are on Home screen, tap a named Home icon (retrying once if still on Home), and lock drift guard."""
+        self.clear_expected_pages()
+        if not self.return_home():
+            logger.error("无法返回主界面，跳过入口: %s", entry_key)
+            return False
+        x, y = self.HOME_COORDS[entry_key]
+        for retry in range(4):
+            # Re-verify we are STILL on Home right before tapping HOME_COORDS (prevents tapping Chat's 发送 at 678,650!)
+            pre_img = self.adb.screencap_fast()
+            if pre_img is not None and not self.is_home(pre_img):
+                logger.warning("[入口保护] 即将点击 %s 前检测到已离开主界面(%s)，先返回主界面！", entry_key, self.detect_page(pre_img))
+                if not self.return_home():
+                    return False
+                continue
+
+            self.tap(x, y, wait=wait, check_drift=False)
+            img = self.wait_stable(timeout=2.5, interval=0.35)
+            actual = self.detect_page(img)
+            if actual != "home":
+                if expected_pages is None or actual == "unknown" or actual in expected_pages:
+                    if expected_pages is not None:
+                        self.set_expected_pages(expected_pages)
+                    return True
+                # Accidentally landed on a different known page (e.g. user moved screen mid-tap) -> return Home & retry!
+                logger.warning("[入口纠偏] 点击 %s 却进入 %s，返回主界面重试...", entry_key, actual)
+                if not self.return_home():
+                    return False
+                continue
+            if retry < 3:
+                logger.info("[入口重试] 点击 %s 后仍在主界面，重试一次...", entry_key)
+        return False
+
+    def switch_squad_preset(self, slot_index: int) -> bool:
+        """Switch active squad via Home -> 小队 (152, 650) -> preset slot 1..9 -> 一键上阵 (1130, 682).
+        Calibrated on real 1280x720 exp_m_squad.png (slots 1..6 y centers: 175, 278, 346, 414, 482, 550).
+        slot_index <= 0 is a no-op returning True.
+        """
+        if slot_index <= 0 or slot_index > 11:
+            return True
+        if not self.cfg.get("squad", {}).get("enabled", False):
+            return True
+        if not self.goto_home_entry("squad", wait=1.8, expected_pages={"squad"}):
+            logger.warning("[小队切换] 无法进入小队搭配界面，跳过切队。")
+            return False
+
+        img = self.capture(check_drift=False)
+        if not self.vision.has_text(img, ["小队搭配", "一键上阵", "方案列表", "设为出战"]):
+            self.return_home()
+            return False
+
+        # Slots 1..6 are directly visible on left column (x=115); slots 7..11 scroll down smoothly
+        slot_ys = [175, 278, 346, 414, 482, 550]
+        if slot_index <= 6:
+            tap_y = slot_ys[slot_index - 1]
+        else:
+            self.swipe(115, 540, 115, 180, ms=450, wait=0.8)
+            idx_after = min(5, slot_index - 6)
+            tap_y = slot_ys[idx_after]
+
+        logger.info("[小队切换] 选中预设小队位置 %d (115, %d) 并点击「一键上阵」...", slot_index, tap_y)
+        self.tap(115, tap_y, wait=0.7)
+        self.tap(1130, 682, wait=1.0)  # 一键上阵
+        self.dismiss_reward_popups(1)
+        self.tap(60, 52, wait=1.2)
+        self.clear_expected_pages()
+        return True

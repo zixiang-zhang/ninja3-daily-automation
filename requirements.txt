@@ -1,0 +1,7 @@
+opencv-python>=4.10.0
+numpy>=1.26.0
+pillow>=10.0.0
+pyyaml>=6.0
+adbutils>=2.0.0
+# Optional (Windows built-in WinRT Chinese OCR is used by default at ~80ms/frame):
+# paddleocr>=3.0.0

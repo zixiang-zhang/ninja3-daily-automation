@@ -1,0 +1,1175 @@
+"""Offline unit tests for config, vision safety guards, template matching, and quiz DB."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from typing import Optional
+
+BASE_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BASE_DIR))
+
+from nmd3.core.config import DEFAULT_CONFIG, deep_merge
+from nmd3.core.vision import VisionEngine, imread_unicode
+from nmd3.tasks.duel_arena import ArenaDailyTask
+from nmd3.tasks.shop_summon import MysteryShopTask
+
+
+def _optional_fixture_dir(env_var: str) -> Optional[Path]:
+    """Optional external screenshot directory for local visual regression checks (skipped cleanly on fresh clones)."""
+    raw = os.environ.get(env_var, "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    return p if p.exists() else None
+
+
+SCRATCH_DIR = _optional_fixture_dir("NMD3_TEST_SCRATCH")
+UPLOADS_DIR = _optional_fixture_dir("NMD3_TEST_UPLOADS")
+
+
+def test_config_merge():
+    merged = deep_merge(DEFAULT_CONFIG, {"daily": {"beast_patrol": {"location": "忍之谷"}}})
+    assert merged["daily"]["beast_patrol"]["location"] == "忍之谷"
+    assert merged["daily"]["beast_patrol"]["enabled"] is True
+    assert merged["safety"]["strict_no_jade"] is True
+
+
+def test_mystery_shop_matcher():
+    buy_cfg = DEFAULT_CONFIG["daily"]["mystery_shop"]["buy_items"]
+    t = MysteryShopTask(None, DEFAULT_CONFIG)
+    assert t._should_buy_title("水纹石", buy_cfg) is True
+    assert t._should_buy_title("C级悬赏奖册", buy_cfg) is True
+    assert t._should_buy_title("金钥匙", buy_cfg) is True
+    assert t._should_buy_title("复活人偶", buy_cfg) is True
+    assert t._should_buy_title("经验点", buy_cfg) is False
+    assert t._should_buy_title("牛奶", buy_cfg) is False
+
+
+def test_quiz_db_matching():
+    import tempfile
+
+    t = ArenaDailyTask(None, DEFAULT_CONFIG)
+    assert len(t._quiz_entries) >= 180, f"Expected >= 180 quiz entries, got {len(t._quiz_entries)}"
+    assert t._pick_quiz_answer("火属性克制什么属性？", ["水属性", "风属性", "雷属性", "无"]) == 1
+    assert t._pick_quiz_answer("小黑的元素属性是什么？", ["雷", "水", "火", "风"]) == 2
+    assert t._pick_quiz_answer("家族深渊挑战每周几开启？", ["周三", "周五20:00", "周六", "周日"]) == 1
+    # Verify real OCR-noisy Boss Lady Quiz questions from live gameplay!
+    assert t._pick_quiz_answer("第2/10问:隼白和其追随者在哪里集结，正式向武士宣战?", ["A.大名府", "B.忍村禁地", "C.忍神山"]) == 2
+    assert t._pick_quiz_answer("第3/10厑绫羽来自什么家族？", ["A.玉狐一族", "B.鹤之一族", "C.荆棘鸟家族"]) == 2
+    assert t._pick_quiz_answer("第5/10厑恶达摩可以和下列哪个宝物组成套装。", ["A.善·达摩", "B.仁王笼手", "C.寒冰卷轴"]) == 0
+    assert t._pick_quiz_answer("第6/10厑忍者在水面上奔跑的忍术，又被称为", ["A.忍法·水上漂", "B.瞬步", "C.踏空术"]) == 0
+    assert t._pick_quiz_answer("第7/10同：下列武器不属千“和之国四大神弓”的", ["A.祝融", "B.风宿·苍龙", "C.雷宿·麒麟"]) == 2
+    assert t._pick_quiz_answer("第8/10厑达成什么忍阶后，可以申讠青加入家族", ["A.中忍", "B.下忍", "C.上忍"]) == 0
+    assert t._pick_quiz_answer("第9/10厑青面鬼和赤面鬼是什么关系？", ["A.兄妹", "B.夫妻", "C.师徒"]) == 1
+    assert t._pick_quiz_answer("第10/10厑每日最多可以进行家族祈福多少次？", ["A.1次", "B.3次", "C.5次"]) == 2
+
+    # Verify Self-Learning Engine (wrong-answer elimination + green ✓ persistence + A/B/C shuffle resilience)
+    with tempfile.TemporaryDirectory() as td:
+        t._quiz_learned_path = Path(td) / "quiz_learned.json"
+        t._learned_entries = []
+        q_new = "第1/10问:测试自学习冷门新题这是哪座山？"
+        idx0, tag0 = t._pick_quiz_answer_ex(q_new, ["A.甲山", "B.乙山", "C.丙山"])
+        assert (idx0, tag0) == (0, "新题探索")
+        # Simulate A.甲山 turning RED ✗ -> record wrong option
+        assert t._record_quiz_learning(q_new, wrong_opt="A.甲山") is True
+        idx1, tag1 = t._pick_quiz_answer_ex(q_new, ["A.甲山", "B.乙山", "C.丙山"])
+        assert (idx1, tag1) == (1, "错题排除")
+        # Simulate C.丙山 turning GREEN ✓ -> lock in right answer permanently
+        assert t._record_quiz_learning(q_new, correct_opt="C.丙山", wrong_opt="B.乙山") is True
+        # Reload from disk and test with SHUFFLED option order!
+        t._learned_entries = t._load_learned_db()
+        idx2, tag2 = t._pick_quiz_answer_ex("第9/10向：测试自学习冷门新题这是哪座山", ["A.丙山", "B.甲山", "C.乙山"])
+        assert (idx2, tag2) == (0, "自学习命中")
+
+    # Verify green/red feedback color detector on real captured quiz feedback screenshot (optional fixture)
+    if SCRATCH_DIR:
+        fb_path = SCRATCH_DIR / "dbg_quiz_after1.png"
+        if fb_path.exists():
+            fb_img = imread_unicode(fb_path)
+            assert ArenaDailyTask._detect_feedback_colors(fb_img, 3) == (2, None)
+
+
+def test_templates_exist():
+    tpl_dir = BASE_DIR / "assets" / "templates"
+    required = ["home_shop.png", "home_summon.png", "home_mail.png", "vt_ninbi.png", "vt_stone.png", "vt_hammer.png", "btn_reject.png", "btn_confirm_yellow.png"]
+    for name in required:
+        img = imread_unicode(tpl_dir / name)
+        assert img is not None, f"Missing template: {name}"
+
+
+def test_win_ocr_accuracy():
+    v = VisionEngine(BASE_DIR / "assets" / "templates")
+    img = imread_unicode(BASE_DIR / "assets" / "templates" / "btn_reject.png")
+    assert img is not None
+    txt = v.read_text_concat(img)
+    assert "拒绝" in txt, f"Expected 拒绝 in {txt!r}"
+
+
+def test_all_tasks_instantiable():
+    from nmd3.core.runner import TASK_CLASSES, get_task_registry
+
+    assert len(TASK_CLASSES) == 24
+    assert "bounty_shop_books" in get_task_registry()
+    assert "call_bounty_camp" in get_task_registry()
+    assert "maotai_daily_gift" in get_task_registry()
+    assert "weekend_event" in get_task_registry()
+    seen_ids = set()
+    for cls in TASK_CLASSES:
+        assert cls.task_id not in seen_ids, f"Duplicate task_id: {cls.task_id}"
+        seen_ids.add(cls.task_id)
+        inst = cls(None, DEFAULT_CONFIG)
+        assert isinstance(inst.is_enabled(), bool)
+
+
+def test_ocr_normalization_and_page_classifier():
+    from nmd3.core.vision import normalize_game_text
+    from nmd3.core.navigator import GameNavigator
+
+    assert normalize_game_text("第13夭 今夭 由阝件 契绚 剌余") == "第13天 今天 邮件 契约 剩余"
+    assert normalize_game_text("机A级宝物") == "随机A级宝物"
+    assert normalize_game_text("9折水纹石") == "水纹石"
+    assert normalize_game_text("9折机D级宝物") == "随机D级宝物"
+
+    v = VisionEngine(BASE_DIR / "assets" / "templates")
+    nav = GameNavigator(adb=None, vision=v, cfg=DEFAULT_CONFIG)
+    if SCRATCH_DIR:
+        checks = [
+            ("s05_home.png", "home"),
+            ("e01_mail.png", "mail"),
+            ("e06_activity.png", "activity"),
+            ("e03_friends.png", "friends"),
+            ("e04_cabin.png", "cabin"),
+            ("e07c_shop_mystery.png", "shop"),
+            ("e08c_summon_silver.png", "summon"),
+            ("e09e_clan_wheel.png", "clan_pray"),
+            ("s01_bounty.png", "bounty"),
+            ("x09_village_floor.png", "village_trial"),
+            ("e11b_arena_inner.png", "arena"),
+            ("x10_quiz_real.png", "arena_quiz"),
+            ("e11c_arena_shop.png", "arena_shop"),
+            ("e04d_yard.png", "backpack"),
+            ("x11_settings.png", "settings"),
+        ]
+        for fname, expected in checks:
+            p = SCRATCH_DIR / fname
+            if p.exists():
+                actual = nav.detect_page(imread_unicode(p))
+                assert actual == expected, f"{fname}: expected {expected}, got {actual}"
+
+
+def test_longyu_and_paid_currency_guards():
+    import cv2
+    from nmd3.core.navigator import GameNavigator
+
+    v = VisionEngine(BASE_DIR / "assets" / "templates")
+    nav = GameNavigator(adb=None, vision=v, cfg=DEFAULT_CONFIG)
+
+    # 1. Verify 龙玉 templates exist
+    assert imread_unicode(BASE_DIR / "assets" / "templates" / "icon_longyu.png") is not None
+    assert imread_unicode(BASE_DIR / "assets" / "templates" / "icon_longyu_small.png") is not None
+
+    # 2. Verify 龙玉充值 screenshot is detected as recharge_popup & blocked by has_paid_currency
+    if UPLOADS_DIR:
+        ly_path = UPLOADS_DIR / "media_1797209782634_f7748597.jpg"
+        if ly_path.exists():
+            raw = imread_unicode(ly_path)
+            game = cv2.resize(raw[36:, :], (1280, 720))
+            assert nav.detect_page(game) == "recharge_popup"
+            assert v.has_longyu_icon(game, (620, 400, 750, 480), check_gold_pixels=True) is True
+            assert v.has_paid_currency(game, (620, 400, 750, 480), is_price_strip=True) is True
+
+    # 3. Verify 0 false positives on 6 忍币 slots in Mystery Shop & True on 2 勾玉 slots
+    if SCRATCH_DIR:
+        ms_path = SCRATCH_DIR / "e07c_shop_mystery.png"
+        if ms_path.exists():
+            ms = imread_unicode(ms_path)
+            flags = [v.has_paid_currency(ms, s[3], is_price_strip=True) for s in MysteryShopTask.SLOTS]
+            assert flags == [True, False, False, False, False, False, False, True], f"Unexpected flags: {flags}"
+
+        # 4. Verify white-ringed red-dot detector (zero false positives on red 活动 icon!)
+        rd_path = SCRATCH_DIR / "check_reddots_home.png"
+        if rd_path.exists():
+            rd_img = imread_unicode(rd_path)
+            assert v.has_red_dot_badge(rd_img, (1140, 10, 1188, 54), threshold=0.60) is True   # mail
+            assert v.has_red_dot_badge(rd_img, (58, 236, 112, 284), threshold=0.60) is False  # red activity icon (no dot)
+
+
+def test_call_bounty_plus_and_jade_ocr():
+    import cv2
+    from nmd3.tasks.assembly import BountyDailyTask
+
+    v = VisionEngine(BASE_DIR / "assets" / "templates")
+
+    # 1. Verify golden diamond '+' detector hits S card and returns 0 on empty scroll
+    if UPLOADS_DIR:
+        s_card = UPLOADS_DIR / "media_1797222835968_e625c059.jpg"
+        if s_card.exists():
+            raw = imread_unicode(s_card)
+            game = cv2.resize(raw[28:604, :], (1280, 720), interpolation=cv2.INTER_CUBIC)
+            pts = BountyDailyTask._find_bounty_join_plus_buttons(game)
+            assert len(pts) == 1, f"Expected 1 gold '+' button, got {pts}"
+            assert 375 <= pts[0][0] <= 420 and 285 <= pts[0][1] <= 335, f"Unexpected '+' pos: {pts[0]}"
+            assert BountyDailyTask._is_call_grade_checked(game, 878, 172) is True
+            assert BountyDailyTask._is_call_grade_checked(game, 980, 172) is True
+            assert BountyDailyTask._find_green_ready_button(game) is None
+            # '01秒' must NOT trigger call_refresh_ready template
+            assert v.match_template(game, "call_refresh_ready", roi=(1095, 145, 1230, 205), threshold=0.85) is None
+            assert v.match_template(game, "call_my_btn", roi=(960, 610, 1270, 718), threshold=0.80) is not None
+
+    if SCRATCH_DIR:
+        live_s0 = SCRATCH_DIR / "live_call_s0.png"
+        if live_s0.exists():
+            ls0 = imread_unicode(live_s0)
+            assert v.match_template(ls0, "call_refresh_ready", roi=(1095, 145, 1230, 205), threshold=0.85) is not None
+            assert v.match_template(ls0, "call_my_btn", roi=(960, 610, 1270, 718), threshold=0.80) is not None
+
+        empty_call = SCRATCH_DIR / "exp_bounty_call_unrolled.png"
+        if empty_call.exists():
+            ec = imread_unicode(empty_call)
+            assert BountyDailyTask._find_bounty_join_plus_buttons(ec) == []
+            assert BountyDailyTask._is_call_grade_checked(ec, 878, 172) is False
+            assert BountyDailyTask._is_call_grade_checked(ec, 980, 172) is True
+
+        # 2. Verify Home screen 勾玉 white-mask OCR accuracy (no clipping of 6544 -> 65)
+        stuck_home = SCRATCH_DIR / "dbg_stuck_now.png"
+        if stuck_home.exists():
+            res = v.read_home_resources(imread_unicode(stuck_home))
+            assert res.get("勾玉") == "6544", f"Expected 勾玉=6544, got {res}"
+
+    # 3. Verify RMB text guard does NOT false-block '随机元素锤' while catching '¥6'/'30元'/'充值'/'龙玉'
+    assert v._has_rmb_price_text("随机元素锤") is False
+    assert v._has_rmb_price_text("火元素纹石") is False
+    assert v._has_rmb_price_text("6元礼包") is True
+    assert v._has_rmb_price_text("¥30") is True
+    assert v._has_rmb_price_text("龙玉充值") is True
+
+    # 4. Verify HistoryStore tracks 'partial' count and renders △ icon cleanly
+    import tempfile
+    from datetime import datetime
+    from nmd3.core.history import HistoryStore
+    from nmd3.tasks.base import TaskResult
+
+    with tempfile.TemporaryDirectory() as td:
+        hs = HistoryStore(td)
+        now = datetime.now()
+        rec = hs.append_run(
+            mode="单测",
+            started_at=now,
+            finished_at=now,
+            results=[TaskResult("T1", "ok", "完成"), TaskResult("T2", "partial", "部分完成")],
+        )
+        assert rec["stats"] == {"ok": 1, "partial": 1, "skipped": 0, "error": 0}
+        detail_txt = hs.format_record_detail(rec)
+        assert "部分 1 项" in detail_txt and "△ T2" in detail_txt
+
+    # 5. Verify SS+ 1~6 star config parser & limited_event vs maotai page classifier
+    assert BountyDailyTask._get_allowed_ss_stars({"ss_plus_allowed_stars": [1, 2, 3, 4]}) == {1, 2, 3, 4}
+    assert BountyDailyTask._get_allowed_ss_stars({"ss_plus_allowed_stars": []}) == set()
+    assert BountyDailyTask._get_allowed_ss_stars({"ss_plus_min_star": 2, "ss_plus_max_star": 6}) == {2, 3, 4, 5, 6}
+    from nmd3.core.navigator import GameNavigator
+
+    nav = GameNavigator(adb=None, vision=v, cfg=DEFAULT_CONFIG)
+    if SCRATCH_DIR:
+        ev_shot = SCRATCH_DIR / "probe_limited_ev.png"
+        if ev_shot.exists():
+            assert nav.detect_page(imread_unicode(ev_shot)) == "limited_event"
+        mt_shot = SCRATCH_DIR / "exp_gap2_maotai.png"
+        if mt_shot.exists():
+            assert nav.detect_page(imread_unicode(mt_shot)) == "maotai"
+        sq_shot = SCRATCH_DIR / "exp_m_squad.png"
+        if sq_shot.exists():
+            assert nav.detect_page(imread_unicode(sq_shot)) == "squad"
+
+    # 6. Verify 26-ninja fragment matcher & config preset CRUD
+    assert MysteryShopTask._matches_jade_ninja_fragment("极刃·血影碎片", {"极刃血影": True, "神炎小椒": False}) is True
+    assert MysteryShopTask._matches_jade_ninja_fragment("雷纹石", {"极刃血影": True}) is False
+    from nmd3.core.config import delete_preset, list_presets, load_preset, rename_preset, save_preset
+
+    with tempfile.TemporaryDirectory() as pd:
+        save_preset(DEFAULT_CONFIG, pd, "专蹲SS+")
+        assert list_presets(pd) == ["专蹲SS+"]
+        assert rename_preset(pd, "专蹲SS+", "大号全日常") == "大号全日常"
+        assert list_presets(pd) == ["大号全日常"]
+        loaded = load_preset(pd, "大号全日常")
+        assert loaded["assembly"]["bounty"]["camp_ss_plus_after_daily"] is True
+        assert "summon_free_gold" not in loaded["daily"]
+        assert delete_preset(pd, "大号全日常") is True
+        assert list_presets(pd) == []
+
+
+def test_gift_code_fetcher_and_ledger():
+    import tempfile
+    from nmd3.core.gift_codes import (
+        GiftCodeLedger,
+        classify_redeem_toast,
+        parse_bwiki_ask_json,
+        parse_bwiki_usable_html,
+        parse_custom_codes_payload,
+    )
+
+    # 1. BWIKI Semantic MediaWiki JSON parser (preserves lowercase ASCII from `兑换码` printout!)
+    sample_ask = {
+        "query": {
+            "results": {
+                "Ut26nbww": {
+                    "printouts": {
+                        "标签": ["长期"],
+                        "兑换码": ["ut26nbww"],
+                        "时间": ["20210101"],
+                        "过期时间戳": [],
+                    }
+                },
+                "刃间飘雪联动版本1210上线": {
+                    "printouts": {
+                        "标签": ["每周"],
+                        "兑换码": ["刃间飘雪联动版本1210上线"],
+                        "时间": ["20261207"],
+                        "过期时间戳": ["1797206400"],
+                    }
+                },
+            }
+        }
+    }
+    parsed = parse_bwiki_ask_json(sample_ask)
+    assert [e.code for e in parsed] == ["ut26nbww", "刃间飘雪联动版本1210上线"]
+    assert parsed[1].tag == "每周" and parsed[1].expire_ts == 1797206400
+
+    # 2. BWIKI HTML fallback parser reads ONLY 2nd resp-tab-content ('可用')
+    sample_html = (
+        '<div class="resp-tab-content"><span>每周</span><font class="BOX-zt">旧过期码</font></div>'
+        '<div class="resp-tab-content">'
+        '<span>长期</span><a class="clickCopy"></a><font class="BOX-zt">忍3B站高能常伴</font>'
+        '<span>每周</span><a class="clickCopy"></a><font class="BOX-zt">本周新码</font>'
+        "</div>"
+        '<div class="resp-tab-content"><span>活动</span><font class="BOX-zt">历史码</font></div>'
+    )
+    html_parsed = parse_bwiki_usable_html(sample_html)
+    assert [e.code for e in html_parsed] == ["忍3B站高能常伴", "本周新码"]
+
+    # 3. Custom URL payload parser (JSON list, JSON object, plain-text with comments)
+    assert [e.code for e in parse_custom_codes_payload('["码A", {"code": "码B"}]')] == ["码A", "码B"]
+    assert [e.code for e in parse_custom_codes_payload('{"codes": ["abc123", "中文码"]}')] == ["abc123", "中文码"]
+    txt_parsed = parse_custom_codes_payload("# 注释\n忍3测试码，码2\n// skip\n码3 # inline")
+    assert [e.code for e in txt_parsed] == ["忍3测试码", "码2", "码3"]
+
+    # 4. Toast classifier
+    assert classify_redeem_toast("兑换成功，奖励已发放至邮箱")[0] == "ok"
+    assert classify_redeem_toast("该礼包码已领取")[0] == "used"
+    assert classify_redeem_toast("相同类型的礼包码不可重复使用")[0] == "used"
+    assert classify_redeem_toast("礼包码已过期")[0] == "expired"
+    assert classify_redeem_toast("无效的礼包码")[0] == "invalid"
+    assert classify_redeem_toast("")[0] == "unknown"
+
+    # 5. Persistent GiftCodeLedger
+    with tempfile.TemporaryDirectory() as td:
+        lp = Path(td) / "redeemed_codes.json"
+        ledger = GiftCodeLedger(lp)
+        assert ledger.is_handled("ut26nbww") is False
+        ledger.record("ut26nbww", "ok", "兑换成功", "bwiki", "长期")
+        ledger.record("未知码", "unknown", "", "manual", "手动")
+        # Reload from disk
+        ledger2 = GiftCodeLedger(lp)
+        assert ledger2.is_handled("ut26nbww") is True
+        assert ledger2.is_handled("未知码") is False  # unknown is retried next time
+        assert ledger2.summary_counts()["ok"] == 1
+        assert ledger2.clear() == 2
+        assert ledger2.is_handled("ut26nbww") is False
+
+
+def test_region_hangup_classifier_and_filter():
+    from nmd3.core.config import DEFAULT_CONFIG
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.core.vision import VisionEngine, imread_unicode
+    from nmd3.tasks.region_hangup import RegionHangupTask, match_region_card, parse_boss_level
+
+    rcfg = DEFAULT_CONFIG["region"]
+
+    # 1. Boss level parser
+    assert parse_boss_level("精英首领 Lv.110 点击加入") == 110
+    assert parse_boss_level("首领讨伐 95级 助战") == 95
+    assert parse_boss_level("地区首领 130 立即加入") == 130
+    assert parse_boss_level("随便聊聊天") is None
+
+    # 2. Positive matches
+    assert match_region_card("家族首领 困难 点击加入 1/5", rcfg) == ("clan_boss", "家族BOSS")
+    assert match_region_card("师徒BOSS 邀请你一起挑战 点击加入", rcfg) == ("mentor_boss", "师徒BOSS")
+    assert match_region_card("精英首领 Lv.110 前往助战", rcfg) == ("story_boss", "首领BOSS(Lv.110)")
+    assert match_region_card("讨伐鬼族 组队 点击加入", rcfg) == ("weekend_ghost_hunt", "讨伐鬼族")
+
+    # 3. Level out-of-range & hard rejections (expired / 3V3 / clan invite / plain chat)
+    assert match_region_card("精英首领 Lv.60 前往助战", rcfg) is None
+    assert match_region_card("精英首领 Lv.150 前往助战", rcfg) is None
+    assert match_region_card("家族首领 超时失效", rcfg) is None
+    assert match_region_card("家族邀请 奇诺家族欢迎 人数:20/80", rcfg) is None
+    assert match_region_card("3V3 排位组队 点击加入", rcfg) is None
+    assert match_region_card("一身烟味的我，怎么敢靠近一身奶味的你", rcfg) is None
+
+    # 4. Opt-in seasonal event toggle
+    assert match_region_card("异鬼入侵 组队 点击加入", rcfg) is None
+    rcfg_ev = {**rcfg, "seasonal_events": {**rcfg["seasonal_events"], "异鬼活动": True}}
+    assert match_region_card("异鬼入侵 组队 点击加入", rcfg_ev) == ("event:异鬼活动", "异鬼活动")
+
+    # 5. Pixel-calibrated 筛选 radio detector & Chat page classifier on real screenshots
+    if SCRATCH_DIR:
+        v = VisionEngine(BASE_DIR / "assets" / "templates")
+        nav = GameNavigator(adb=None, vision=v, cfg=DEFAULT_CONFIG)
+        f1 = SCRATCH_DIR / "exp_chat_f1_after_tap_3v3.png"
+        f2 = SCRATCH_DIR / "exp_chat_f2_after_tap_act.png"
+        if f1.exists():
+            img1 = imread_unicode(f1)
+            assert nav.detect_page(img1) == "chat"
+            assert RegionHangupTask._is_radio_checked(img1, *RegionHangupTask.RADIO_3V3) is False
+            assert RegionHangupTask._is_radio_checked(img1, *RegionHangupTask.RADIO_ACTIVITY) is True
+        if f2.exists():
+            img2 = imread_unicode(f2)
+            assert RegionHangupTask._is_radio_checked(img2, *RegionHangupTask.RADIO_3V3) is False
+            assert RegionHangupTask._is_radio_checked(img2, *RegionHangupTask.RADIO_ACTIVITY) is False
+
+
+def test_all_toggles_on_off_isolation():
+    """Verify EVERY master switch and sub-toggle strictly obeys: OFF -> never executes, ON -> executes."""
+    import copy
+    from nmd3.core.runner import TASK_CLASSES
+    from nmd3.tasks.assembly import BountyDailyTask, CallBountyCampTask, SnowRealmEventTask, WorkshopDailyTask
+    from nmd3.tasks.basic_daily import (
+        BattlePassTask,
+        DailySignInTask,
+        FriendRiceBallTask,
+        LimitedEventTask,
+        MailClaimTask,
+        RankPrestigeTask,
+        RedDotSweepTask,
+        RedeemCodeTask,
+    )
+    from nmd3.tasks.cabin_patrol import BeastPatrolTask, NinjaCabinTrainingTask
+    from nmd3.tasks.clan import ClanDailyTask
+    from nmd3.tasks.duel_arena import ArenaDailyTask, Mode3v3Task
+    from nmd3.tasks.region_hangup import RegionHangupTask
+    from nmd3.tasks.shop_summon import (
+        BountyShopBooksTask,
+        MaotaiGiftTask,
+        MysteryShopTask,
+        ShenlongContractTask,
+        SummonFreeTask,
+    )
+    from nmd3.tasks.village_trial import VillageTrialTask
+    from nmd3.tasks.weekend_events import WeekendEventTask
+
+    class _FailIfCalledNav:
+        def __getattr__(self, name):
+            raise AssertionError(f"Disabled task unexpectedly touched nav.{name}!")
+
+    nav = _FailIfCalledNav()
+
+    # 1. Build an ALL-OFF config and verify EVERY SINGLE ONE of the 24 tasks skips with zero nav calls!
+    off_cfg = copy.deepcopy(DEFAULT_CONFIG)
+    for k in (
+        "mail_claim",
+        "daily_signin",
+        "friend_rice_ball",
+        "friend_list_extra_send",
+        "rank_prestige_claim",
+        "rank_auto_do_daily_quests",
+        "battlepass_claim",
+        "limited_event_claim",
+        "cum_recharge_daily",
+        "red_dot_sweep",
+        "redeem_auto_fetch",
+        "shenlong_contract",
+        "maotai_daily_gift",
+        "summon_free_silver",
+        "summon_free_shrine",
+        "summon_free_seal_refine",
+        "summon_10day_signin",
+        "ninja_cabin_training",
+    ):
+        off_cfg["daily"][k] = False
+    off_cfg["daily"]["redeem_codes"] = []
+    off_cfg["daily"]["redeem_custom_url"] = ""
+    off_cfg["daily"]["mystery_shop"]["enabled"] = False
+    off_cfg["daily"]["beast_patrol"]["enabled"] = False
+    off_cfg["daily"]["village_trial"]["enabled"] = False
+    off_cfg["assembly"]["bounty"]["enabled"] = False
+    off_cfg["assembly"]["weekend_events"]["enabled"] = False
+    off_cfg["assembly"]["workshop_daily"]["enabled"] = False
+    off_cfg["assembly"]["snow_realm_event"]["enabled"] = False
+    off_cfg["duel"]["arena"]["enabled"] = False
+    off_cfg["duel"]["mode_3v3"]["enabled"] = False
+    off_cfg["clan"]["enabled"] = False
+    off_cfg["region"]["enabled"] = False
+
+    for cls in TASK_CLASSES:
+        t = cls(nav, off_cfg)
+        assert t.is_enabled() is False, f"{cls.__name__} stayed enabled when turned OFF!"
+        res = t.execute()
+        assert res.status == "skipped", f"{cls.__name__} did not skip when OFF: {res}"
+
+    # 2. Verify Bounty master OFF overrides sub-toggles, and master ON + all sub OFF -> False, each sub ON -> True!
+    b_off = copy.deepcopy(DEFAULT_CONFIG)
+    b_off["assembly"]["bounty"]["enabled"] = False
+    assert BountyDailyTask(nav, b_off).is_enabled() is False
+    assert BountyShopBooksTask(nav, b_off).is_enabled() is False
+    assert CallBountyCampTask(nav, b_off).is_enabled() is False
+
+    b_empty = copy.deepcopy(DEFAULT_CONFIG)
+    for k in (
+        "buy_cd_books_ninbi",
+        "claim_free_reward_count",
+        "claim_daily_200_blood",
+        "auto_join_daily",
+        "join_call_bounty",
+        "clear_own_s_bounty",
+    ):
+        b_empty["assembly"]["bounty"][k] = False
+    b_empty["assembly"]["bounty"]["helper_mode"] = "off"
+    assert BountyDailyTask(nav, b_empty).is_enabled() is False
+    for k, val in (
+        ("buy_cd_books_ninbi", True),
+        ("claim_free_reward_count", True),
+        ("claim_daily_200_blood", True),
+        ("auto_join_daily", True),
+        ("join_call_bounty", True),
+        ("clear_own_s_bounty", True),
+        ("helper_mode", "A"),
+    ):
+        c_one = copy.deepcopy(b_empty)
+        c_one["assembly"]["bounty"][k] = val
+        assert BountyDailyTask(nav, c_one).is_enabled() is True, f"Bounty failed to enable for {k}={val}"
+
+    # 3. Verify Clan master ON + all sub OFF -> False; each sub ON -> True
+    cl_empty = copy.deepcopy(DEFAULT_CONFIG)
+    for k in ("pray_free", "boss_claim_and_run", "prep_dungeon", "clan_war", "abyss_enabled"):
+        cl_empty["clan"][k] = False
+    cl_empty["clan"]["pray_jade_count"] = 0
+    assert ClanDailyTask(nav, cl_empty).is_enabled() is False
+    for k, val in (
+        ("pray_free", True),
+        ("pray_jade_count", 2),
+        ("boss_claim_and_run", True),
+        ("prep_dungeon", True),
+        ("clan_war", True),
+        ("abyss_enabled", True),
+    ):
+        c_one = copy.deepcopy(cl_empty)
+        c_one["clan"][k] = val
+        assert ClanDailyTask(nav, c_one).is_enabled() is True, f"Clan failed to enable for {k}={val}"
+
+    # 4. Verify Arena master ON + all sub OFF -> False; each sub ON -> True
+    ar_empty = copy.deepcopy(DEFAULT_CONFIG)
+    for k in (
+        "claim_daily_rank_reward",
+        "claim_weekly_challenge",
+        "boss_lady_quiz",
+        "cat_lottery_enabled",
+        "run_arena_enabled",
+    ):
+        ar_empty["duel"]["arena"][k] = False
+    assert ArenaDailyTask(nav, ar_empty).is_enabled() is False
+    for k in (
+        "claim_daily_rank_reward",
+        "claim_weekly_challenge",
+        "boss_lady_quiz",
+        "cat_lottery_enabled",
+        "run_arena_enabled",
+    ):
+        c_one = copy.deepcopy(ar_empty)
+        c_one["duel"]["arena"][k] = True
+        assert ArenaDailyTask(nav, c_one).is_enabled() is True, f"Arena failed to enable for {k}"
+
+    # 5. Verify Mode3v3 requires BOTH enabled AND claim_rewards_only
+    m3_cfg = copy.deepcopy(DEFAULT_CONFIG)
+    m3_cfg["duel"]["mode_3v3"]["enabled"] = True
+    m3_cfg["duel"]["mode_3v3"]["claim_rewards_only"] = False
+    assert Mode3v3Task(nav, m3_cfg).is_enabled() is False
+    m3_cfg["duel"]["mode_3v3"]["claim_rewards_only"] = True
+    assert Mode3v3Task(nav, m3_cfg).is_enabled() is True
+
+    # 6. Verify SummonFreeTask ignores legacy daily_silver_key when all 4 summon switches are OFF
+    su_empty = copy.deepcopy(DEFAULT_CONFIG)
+    for k in ("summon_free_silver", "summon_free_shrine", "summon_free_seal_refine", "summon_10day_signin"):
+        su_empty["daily"][k] = False
+    su_empty["daily"]["daily_silver_key"] = True  # legacy key must NOT leak!
+    assert SummonFreeTask(nav, su_empty).is_enabled() is False
+    for k in ("summon_free_silver", "summon_free_shrine", "summon_free_seal_refine", "summon_10day_signin"):
+        c_one = copy.deepcopy(su_empty)
+        c_one["daily"][k] = True
+        assert SummonFreeTask(nav, c_one).is_enabled() is True, f"Summon failed to enable for {k}"
+
+    # 7. Verify MysteryShop requires at least 1 buy item or ninja fragment when enabled
+    ms_empty = copy.deepcopy(DEFAULT_CONFIG)
+    for k in ms_empty["daily"]["mystery_shop"]["buy_items"]:
+        ms_empty["daily"]["mystery_shop"]["buy_items"][k] = False
+    for k in ms_empty["daily"]["mystery_shop"]["jade_ninja_fragments"]:
+        ms_empty["daily"]["mystery_shop"]["jade_ninja_fragments"][k] = False
+    assert MysteryShopTask(nav, ms_empty).is_enabled() is False
+    ms_frag = copy.deepcopy(ms_empty)
+    ms_frag["daily"]["mystery_shop"]["jade_ninja_fragments"]["极刃血影"] = True
+    assert MysteryShopTask(nav, ms_frag).is_enabled() is True
+
+    # 8. Verify LimitedEvent + CumRecharge isolation
+    le_off = copy.deepcopy(DEFAULT_CONFIG)
+    le_off["daily"]["limited_event_claim"] = False
+    le_off["daily"]["cum_recharge_daily"] = False
+    assert LimitedEventTask(nav, le_off).is_enabled() is False
+    le_cum = copy.deepcopy(le_off)
+    le_cum["daily"]["cum_recharge_daily"] = True
+    assert LimitedEventTask(nav, le_cum).is_enabled() is True
+
+    # 9. Verify FriendRiceBall + ExtraSend isolation
+    fr_off = copy.deepcopy(DEFAULT_CONFIG)
+    fr_off["daily"]["friend_rice_ball"] = False
+    fr_off["daily"]["friend_list_extra_send"] = False
+    assert FriendRiceBallTask(nav, fr_off).is_enabled() is False
+    fr_send = copy.deepcopy(fr_off)
+    fr_send["daily"]["friend_list_extra_send"] = True
+    assert FriendRiceBallTask(nav, fr_send).is_enabled() is True
+
+    # 10. Verify RegionHangup master + all sub-targets + seasonal toggles isolation
+    rg_empty = copy.deepcopy(DEFAULT_CONFIG)
+    for k in ("clan_boss", "mentor_boss", "story_boss", "weekend_ghost_hunt", "auto_shout_enabled"):
+        rg_empty["region"][k] = False
+    for k in rg_empty["region"]["seasonal_events"]:
+        rg_empty["region"]["seasonal_events"][k] = False
+    assert RegionHangupTask(nav, rg_empty).is_enabled() is False
+    rg_ev = copy.deepcopy(rg_empty)
+    rg_ev["region"]["seasonal_events"]["镜界百器"] = True
+    assert RegionHangupTask(nav, rg_ev).is_enabled() is True
+
+
+    # 11. Verify Private Chat golden coin-pouch & continuous-Y unread badge detectors on real screenshots
+    p_before = (SCRATCH_DIR / "exp_rd_chat_private.png") if SCRATCH_DIR else None
+    p_after = (SCRATCH_DIR / "exp_pouch_after2.png") if SCRATCH_DIR else None
+    if p_before and p_before.exists():
+        img_before = imread_unicode(p_before)
+        pouches = RedDotSweepTask.find_golden_pouches(img_before)
+        assert len(pouches) == 1 and 500 <= pouches[0][1] <= 580, f"Unexpected pouches: {pouches}"
+        badges = RedDotSweepTask.find_unread_friend_badges(img_before)
+        # Must detect exact 3 unread number badges (常春藤歌/破镜/slot5) and 0 false positives on Sakura's red border!
+        assert len(badges) == 3, f"Expected 3 unread badges, got {badges}"
+        assert 315 <= badges[0][0] <= 328 and 363 <= badges[0][1] <= 376, f"Bad badge 0: {badges[0]}"
+        assert 438 <= badges[1][0] <= 452 and 486 <= badges[1][1] <= 500, f"Bad badge 1: {badges[1]}"
+        assert 562 <= badges[2][0] <= 576 and 610 <= badges[2][1] <= 624, f"Bad badge 2: {badges[2]}"
+    if p_after and p_after.exists():
+        img_after = imread_unicode(p_after)
+        pouches2 = RedDotSweepTask.find_golden_pouches(img_after)
+        assert len(pouches2) == 0, f"Claimed screenshot should have 0 golden pouches, got {pouches2}"
+
+    # 12. Verify multi-page chat scroll-up pouch claiming ("一整页全是钱袋，往上翻还有钱袋")
+    if p_before and p_before.exists() and p_after and p_after.exists():
+        import numpy as np
+
+        img_pouch = imread_unicode(p_before)
+        img_empty = imread_unicode(p_after)
+        # Create a visually distinct page-1 image (shifted chat area slightly so screen_diff >= 1.8)
+        img_pouch_p1 = img_pouch.copy()
+        img_pouch_p1[120:460, 100:460] = 255 - img_pouch_p1[120:460, 100:460]
+
+        class _FakeAdb:
+            def screencap(self):
+                return img_empty
+
+        class _FakeNav:
+            def __init__(self):
+                self.vision = VisionEngine(BASE_DIR / "assets" / "templates")
+                self.adb = _FakeAdb()
+                self.pages = [img_pouch.copy(), img_pouch_p1.copy(), img_empty.copy()]
+                self.page_idx = 0
+                self.claimed_on_page = {0: False, 1: False}
+                self.swipes = []
+
+            def capture(self, check_drift=False):
+                if self.page_idx in self.claimed_on_page and self.claimed_on_page[self.page_idx]:
+                    out = img_empty.copy()
+                    if self.page_idx == 1:
+                        out[120:460, 100:460] = 255 - out[120:460, 100:460]
+                    return out
+                return self.pages[self.page_idx]
+
+            def detect_page(self, img):
+                return "chat"
+
+            def tap(self, x, y, wait=0.0, jitter=0):
+                if 485 <= x <= 605:
+                    self.claimed_on_page[self.page_idx] = True
+
+            def dismiss_reward_popups(self, n=2):
+                pass
+
+            def swipe(self, x1, y1, x2, y2, ms=700, wait=0.0, humanize=True):
+                self.swipes.append((x1, y1, x2, y2, ms, humanize))
+                if y2 > y1 and self.page_idx + 1 < len(self.pages):
+                    self.page_idx += 1
+
+        fnav = _FakeNav()
+        task_rd = RedDotSweepTask(fnav, DEFAULT_CONFIG)
+        claimed_cnt, hit_cap, had_fail = task_rd._claim_pouches_in_current_chat()
+        assert claimed_cnt == 2, f"Expected 2 pouches claimed across 2 scrolled-up pages, got {claimed_cnt}"
+        assert hit_cap is False and had_fail is False
+        assert len(fnav.swipes) == 2 and fnav.swipes[0][:4] == (330, 195, 330, 565) and fnav.swipes[0][5] is False
+
+    # 13. Verify Clan Chat red-envelope detector & opportunistic S/SS+/BOSS card parser (zero camping, zero false positives)
+    from nmd3.tasks.region_hangup import (
+        find_clan_red_envelopes,
+        is_card_visually_expired_gray,
+        is_team_full_or_expired,
+        match_clan_opportunistic_card,
+        parse_red_envelope_result_modal,
+        segment_chat_cards,
+    )
+
+    v_clan = VisionEngine(BASE_DIR / "assets" / "templates")
+    assert is_team_full_or_expired("s级赏令 般若 队伍人数：2/5 超时尖效") is True
+    assert is_team_full_or_expired("S级悬赏令 队伍人数：5/5") is True
+    assert is_team_full_or_expired("S级悬赏令 队伍人数：2/5 点击加入") is False
+
+    # Active not-full Clan S / SS+ / BOSS accepted; full / expired / 3V3 / disallowed stars rejected
+    assert match_clan_opportunistic_card("S级悬赏令 般若 忍阶限制 上忍 队伍人数：2/5", DEFAULT_CONFIG) == (
+        "clan_bounty_s",
+        "家族S悬赏",
+    )
+    assert match_clan_opportunistic_card("SS+级悬赏令 3星 队伍人数：1/5", DEFAULT_CONFIG) == (
+        "clan_bounty_ss_plus",
+        "家族SS+(3星)悬赏",
+    )
+    assert match_clan_opportunistic_card("S级悬赏令 般若 队伍人数：5/5", DEFAULT_CONFIG) is None
+    assert match_clan_opportunistic_card("s级赏令 般若 队伍人数：2/5 超时尖效", DEFAULT_CONFIG) is None
+    assert match_clan_opportunistic_card("3V3 排位组队 1/3 点击加入", DEFAULT_CONFIG) is None
+    assert match_clan_opportunistic_card("家族首领 困难 队伍人数：2/5 点击加入", DEFAULT_CONFIG) == (
+        "clan_boss",
+        "家族BOSS",
+    )
+    cfg_star = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_star["assembly"]["bounty"]["ss_plus_allowed_stars"] = [1, 2, 3, 4]
+    assert match_clan_opportunistic_card("SS+级悬赏令 5星 队伍人数：1/5", cfg_star) is None
+
+    # Real Clan Chat screenshots: exact 2-card segmentation + 0 false-positive red envelopes + gray expired guard
+    if SCRATCH_DIR:
+        clan0 = SCRATCH_DIR / "chk_after_2506_home.png"
+        if clan0.exists():
+            c0_img = imread_unicode(clan0)
+            bands = segment_chat_cards(c0_img)
+            assert len(bands) == 2, f"Expected 2 bounty card bands, got {bands}"
+            assert all(is_card_visually_expired_gray(c0_img, y1, y2) for y1, y2 in bands)
+            cards0 = RegionHangupTask.extract_chat_cards(c0_img, v_clan)
+            assert len(cards0) == 2
+            assert all(match_clan_opportunistic_card(c.text, DEFAULT_CONFIG) is None for c in cards0)
+            assert find_clan_red_envelopes(c0_img, v_clan) == []
+
+        clan1 = SCRATCH_DIR / "exp_clan_chat_1.png"
+        rp_modal = SCRATCH_DIR / "exp_clan_redpacket_modal.png"
+        if clan1.exists() and rp_modal.exists():
+            c1_img = imread_unicode(clan1)
+            assert find_clan_red_envelopes(c1_img, v_clan) == []
+            # Composite official crimson red-envelope patch onto Clan Chat & verify exact detection
+            rp_img = imread_unicode(rp_modal)
+            synth = c1_img.copy()
+            patch = rp_img[175:285, 130:355]  # 225x110 official NMD3 crimson red envelope body
+            synth[320:430, 180:405] = patch
+            envs = find_clan_red_envelopes(synth, v_clan)
+            assert len(envs) == 1, f"Expected 1 red envelope on synthetic Clan Chat, got {envs}"
+            assert 180 <= envs[0][0] <= 405 and 320 <= envs[0][1] <= 430, f"Unexpected env center: {envs[0]}"
+
+        # 14. Verify REAL live Clan red-envelope lifecycle screenshots (unclaimed -> opened x660 modal -> claimed 已拆开)
+        rp_live_0 = SCRATCH_DIR / "exp_real_rp_0_chat.png"
+        rp_live_1 = SCRATCH_DIR / "exp_real_rp_1_opened.png"
+        rp_live_2 = SCRATCH_DIR / "exp_real_rp_2_after.png"
+        if rp_live_0.exists():
+            e0 = find_clan_red_envelopes(imread_unicode(rp_live_0), v_clan)
+            assert len(e0) == 1 and 520 <= e0[0][0] <= 590 and 470 <= e0[0][1] <= 540, f"Unexpected real envelope: {e0}"
+        if rp_live_1.exists():
+            parsed_rp = parse_red_envelope_result_modal(imread_unicode(rp_live_1), v_clan)
+            assert parsed_rp == (True, "忍币红包 x660"), f"Unexpected modal parse: {parsed_rp}"
+        if rp_live_2.exists():
+            e2 = find_clan_red_envelopes(imread_unicode(rp_live_2), v_clan)
+            assert e2 == [], f"Claimed '已拆开' red envelope must return [], got {e2}"
+
+    # 15. Verify Cabin 3x white-mask timer OCR & Clan Hall/Right-Room typo-resilient detectors
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.tasks.cabin_patrol import NinjaCabinTrainingTask
+    from nmd3.tasks.clan import ClanDailyTask
+
+    nav_clan = GameNavigator(adb=None, vision=v_clan, cfg=DEFAULT_CONFIG)
+    clan_task = ClanDailyTask(nav_clan, DEFAULT_CONFIG)
+    if SCRATCH_DIR:
+        cab_run = SCRATCH_DIR / "e04_cabin.png"
+        cab_idle = SCRATCH_DIR / "dbg_cabin_now.png"
+        if cab_run.exists():
+            running, dot, ttxt = NinjaCabinTrainingTask.read_cabin_training_status(imread_unicode(cab_run), v_clan)
+            assert running is True and dot is False and ttxt == "19小时28分", f"Bad cabin active status: {(running, dot, ttxt)}"
+        cab_run2 = SCRATCH_DIR / "dbg_cabin_stuck_now.png"
+        if cab_run2.exists():
+            r2, d2, t2 = NinjaCabinTrainingTask.read_cabin_training_status(imread_unicode(cab_run2), v_clan)
+            assert r2 is True and d2 is False and t2 == "22小时59分", f"Bad cabin 22h status: {(r2, d2, t2)}"
+        if cab_idle.exists():
+            img_cab_idle = imread_unicode(cab_idle)
+            running2, dot2, ttxt2 = NinjaCabinTrainingTask.read_cabin_training_status(img_cab_idle, v_clan)
+            assert running2 is False and dot2 is True, f"Bad cabin idle status: {(running2, dot2, ttxt2)}"
+            cab_mod = SCRATCH_DIR / "dbg_cabin_modal.png"
+            if cab_mod.exists():
+                img_cab_mod = imread_unicode(cab_mod)
+                assert NinjaCabinTrainingTask.is_dispatch_modal_open(img_cab_mod, v_clan) is True
+                portrait = NinjaCabinTrainingTask.extract_icon_portrait(img_cab_idle)
+                m_slot = NinjaCabinTrainingTask.match_ninja_in_select_bar(img_cab_mod, portrait)
+                assert m_slot is not None and 70 <= m_slot[0] <= 145 and m_slot[2] >= 0.80, f"Bad ninja match: {m_slot}"
+
+        cl_left = SCRATCH_DIR / "dbg_clan_enter.png"
+        cl_right = SCRATCH_DIR / "dbg_clan_after_arrow.png"
+        if cl_left.exists():
+            img_l = imread_unicode(cl_left)
+            assert nav_clan.detect_page(img_l) == "clan"
+            assert clan_task._is_clan_hall(img_l) is True
+            assert clan_task._is_clan_right_room(img_l) is False
+        if cl_right.exists():
+            img_r = imread_unicode(cl_right)
+            assert nav_clan.detect_page(img_r) == "clan"
+            assert clan_task._is_clan_hall(img_r) is True
+            assert clan_task._is_clan_right_room(img_r) is True
+        cl_boss = SCRATCH_DIR / "dbg_cl_s3.png"
+        if cl_boss.exists():
+            img_b = imread_unicode(cl_boss)
+            assert nav_clan.detect_page(img_b) == "clan_boss"
+            assert clan_task._is_clan_hall(img_b) is False
+            assert clan_task._is_clan_right_room(img_b) is False
+        cl_after_boss = SCRATCH_DIR / "dbg_clan_after_boss.png"
+        if cl_after_boss.exists():
+            img_ab = imread_unicode(cl_after_boss)
+            assert clan_task._is_clan_hall(img_ab) is True
+            assert clan_task._is_clan_right_room(img_ab) is True
+
+    # 16. Verify 武器 screen is NEVER misclassified as 'summon' & Pre-Tap Drift Guard aborts BEFORE touching Home!
+    import cv2
+    from nmd3.core.navigator import PageDriftError
+
+    if UPLOADS_DIR:
+        for w_fn in ("media_1797248733246_afb731bd.jpg", "media_1797248740650_27956294.jpg"):
+            wp = UPLOADS_DIR / w_fn
+            if wp.exists():
+                raw = imread_unicode(wp)
+                # Crop LDPlayer top title bar (~32px) and resize to canonical 1280x720
+                game_w = cv2.resize(raw[32:, :], (1280, 720))
+                assert nav_clan.detect_page(game_w) == "ninja_gear", f"{w_fn} misclassified as {nav_clan.detect_page(game_w)}"
+
+    if SCRATCH_DIR:
+        home_shot = SCRATCH_DIR / "s05_home.png"
+        if home_shot.exists():
+            home_img = imread_unicode(home_shot)
+
+            class _MockDriftAdb:
+                def __init__(self):
+                    self.taps = []
+                    self.action_delay_ms = 0
+
+                def screencap_fast(self):
+                    return home_img
+
+                def screencap(self):
+                    return home_img
+
+                def tap(self, x, y, jitter=0, delay_after=0.0):
+                    self.taps.append((x, y))
+
+            mock_adb = _MockDriftAdb()
+            drift_nav = GameNavigator(adb=mock_adb, vision=v_clan, cfg=DEFAULT_CONFIG)
+            drift_nav.set_expected_pages({"summon"})
+            drift_nav._last_capture_ts = 0.0  # Simulate post-wait gap when user manually backed out to Home!
+            raised = False
+            try:
+                drift_nav.tap(130, 565, wait=0.1)
+            except PageDriftError as pe:
+                raised = (pe.actual == "home" and "summon" in pe.expected)
+            assert raised is True, "Pre-tap drift guard failed to intercept Home drift!"
+            assert mock_adb.taps == [], f"Pre-tap guard MUST block blind tap on Home! Got taps={mock_adb.taps}"
+
+    # 17. Verify Chat screen is detected cleanly & Pre-Tap Drift Guard blocks tapping 发送 when user switches to Chat!
+    if UPLOADS_DIR:
+        chat_up = UPLOADS_DIR / "media_1797250155597_b13ebdd8.jpg"
+        if chat_up.exists():
+            raw_c = imread_unicode(chat_up)
+            game_c = cv2.resize(raw_c[32:, :], (1280, 720))
+            assert nav_clan.detect_page(game_c) == "chat"
+            assert nav_clan.is_home(game_c) is False
+
+            class _MockChatAdb:
+                def __init__(self):
+                    self.taps = []
+                    self.action_delay_ms = 0
+
+                def screencap_fast(self):
+                    return game_c
+
+                def screencap(self):
+                    return game_c
+
+                def tap(self, x, y, jitter=0, delay_after=0.0):
+                    self.taps.append((x, y))
+
+            c_adb = _MockChatAdb()
+            c_nav = GameNavigator(adb=c_adb, vision=v_clan, cfg=DEFAULT_CONFIG)
+            c_nav.set_expected_pages({"summon"})
+            c_nav._last_capture_ts = 0.0
+            raised_chat = False
+            try:
+                c_nav.tap(678, 650, wait=0.1)
+            except PageDriftError as pe:
+                raised_chat = (pe.actual == "chat")
+            assert raised_chat is True, "Pre-tap drift guard failed to intercept Chat drift!"
+            assert c_adb.taps == [], f"Must NEVER click Chat 发送 button! Got taps={c_adb.taps}"
+
+    # 18. Verify Summon 10-day popup (with background '武器回收') stays 'summon' AND BaseTask self-heals unknown exceptions!
+    if SCRATCH_DIR:
+        s10_shot = SCRATCH_DIR / "dbg_end_2913.png"
+        if s10_shot.exists():
+            assert nav_clan.detect_page(imread_unicode(s10_shot)) == "summon", "Summon 10-day popup misclassified!"
+
+    from nmd3.tasks.base import BaseTask, TaskResult
+
+    class _DummyNav:
+        def __init__(self):
+            self.adb = None
+            self.safety = {}
+            self.home_calls = 0
+
+        def clear_expected_pages(self):
+            pass
+
+        def return_home(self, max_steps=14):
+            self.home_calls += 1
+            return True
+
+    class _FlakyTask(BaseTask):
+        task_id = "_flaky"
+        display_name = "偶发异常自愈测试"
+
+        def __init__(self, nav, cfg, fail_times=1):
+            super().__init__(nav, cfg)
+            self.fail_times = fail_times
+            self.calls = 0
+
+        def is_enabled(self):
+            return True
+
+        def run(self):
+            self.calls += 1
+            if self.calls <= self.fail_times:
+                raise RuntimeError("模拟未知意外崩溃")
+            return TaskResult(self.display_name, "ok", "恢复成功")
+
+    dn1 = _DummyNav()
+    r_heal = _FlakyTask(dn1, DEFAULT_CONFIG, fail_times=1).execute(force=True)
+    assert r_heal.status == "ok" and "1次异常自愈" in r_heal.summary and dn1.home_calls == 1
+
+    dn2 = _DummyNav()
+    r_escape = _FlakyTask(dn2, DEFAULT_CONFIG, fail_times=99).execute(force=True)
+    assert r_escape.status == "error" and "已安全跳出" in r_escape.summary and dn2.home_calls == 3
+
+
+def test_subcontrols_daemon_and_gui_roundtrip_ablation():
+    """Verify every newly wired sub-control, daemon red-dot helper, shop handoff, and live GUI save/load round-trip."""
+    import copy
+    import tempfile
+    import numpy as np
+    from nmd3.tasks.assembly import BountyDailyTask, CallBountyCampTask, WorkshopDailyTask
+    from nmd3.tasks.basic_daily import RedDotSweepTask
+    from nmd3.tasks.cabin_patrol import BeastPatrolTask
+    from nmd3.tasks.region_hangup import match_clan_opportunistic_card
+    from nmd3.tasks.shop_summon import ShenlongContractTask
+
+    class _FailNav:
+        def __getattr__(self, name):
+            raise AssertionError(f"Should NOT touch nav.{name} when sub-option is disabled!")
+
+    # 1. Bounty team_mode='call_only', empty daily grades, and empty SS+ stars ablation
+    fnav = _FailNav()
+    b_task = BountyDailyTask(fnav, DEFAULT_CONFIG)
+    assert b_task._run_daily_bounties({"team_mode": "call_only", "target_grades": ["A", "S"]}) == (0, None)
+    assert b_task._run_daily_bounties({"team_mode": "quick_join", "target_grades": ["S", "SS+"]}) == (0, None)
+    assert b_task._try_snatch_call_bounty({"target_grades": ["A"]}) == (True, "")
+    assert b_task._try_snatch_call_bounty({"target_grades": ["SS+"], "ss_plus_allowed_stars": []}) == (True, "")
+
+    c_nostar = copy.deepcopy(DEFAULT_CONFIG)
+    c_nostar["assembly"]["bounty"]["ss_plus_allowed_stars"] = []
+    assert CallBountyCampTask(fnav, c_nostar).is_enabled() is False
+    c_noss = copy.deepcopy(DEFAULT_CONFIG)
+    c_noss["assembly"]["bounty"]["target_grades"] = ["A", "S"]
+    assert CallBountyCampTask(fnav, c_noss).is_enabled() is False
+    c_nocamp = copy.deepcopy(DEFAULT_CONFIG)
+    c_nocamp["assembly"]["bounty"]["camp_ss_plus_after_daily"] = False
+    assert CallBountyCampTask(fnav, c_nocamp).is_enabled() is False
+
+    # 2. Clan opportunistic matcher strictly honors bounty & boss switches
+    c_nob = copy.deepcopy(DEFAULT_CONFIG)
+    c_nob["assembly"]["bounty"]["enabled"] = False
+    assert match_clan_opportunistic_card("S级悬赏令 般若 队伍人数：2/5", c_nob) is None
+    assert match_clan_opportunistic_card("SS+级悬赏令 3星 队伍人数：1/5", c_nob) is None
+
+    c_nocall = copy.deepcopy(DEFAULT_CONFIG)
+    c_nocall["assembly"]["bounty"]["join_call_bounty"] = False
+    assert match_clan_opportunistic_card("S级悬赏令 般若 队伍人数：2/5", c_nocall) is None
+
+    c_only_s = copy.deepcopy(DEFAULT_CONFIG)
+    c_only_s["assembly"]["bounty"]["target_grades"] = ["S"]
+    assert match_clan_opportunistic_card("S级悬赏令 般若 队伍人数：2/5", c_only_s) == ("clan_bounty_s", "家族S悬赏")
+    assert match_clan_opportunistic_card("SS+级悬赏令 3星 队伍人数：1/5", c_only_s) is None
+    assert match_clan_opportunistic_card("SS+级悬赏令 3星 队伍人数：1/5", c_nostar) is None
+
+    c_noboss = copy.deepcopy(DEFAULT_CONFIG)
+    c_noboss["region"]["clan_boss"] = False
+    c_noboss["clan"]["boss_claim_and_run"] = False
+    assert match_clan_opportunistic_card("家族首领 困难 队伍人数：2/5 点击加入", c_noboss) is None
+
+    # 3. Daemon home red-dot detector exists & returns clean dict without raising
+    v = VisionEngine(BASE_DIR / "assets" / "templates")
+
+    class _DummyVisionNav:
+        def __init__(self, vision):
+            self.vision = vision
+
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+    rd_dots = RedDotSweepTask(_DummyVisionNav(v), DEFAULT_CONFIG).detect_home_red_dots(blank)
+    assert isinstance(rd_dots, list) and rd_dots == [], f"Blank image should have no red dots, got {rd_dots}"
+    from nmd3.core.runner import get_task_registry
+
+    reg = get_task_registry()
+    for tid in ("mail_claim", "red_dot_sweep", "beast_patrol", "ninja_cabin_training"):
+        assert tid in reg, f"Daemon target task {tid} missing from registry!"
+
+    # 4. WorkshopDailyTask ON/OFF & bounty_challenge_minutes wiring
+    c_ws_off = copy.deepcopy(DEFAULT_CONFIG)
+    c_ws_off["assembly"]["workshop_daily"]["enabled"] = False
+    c_ws_off["assembly"]["workshop_daily"]["bounty_challenge_minutes"] = 15
+    assert WorkshopDailyTask(fnav, c_ws_off).is_enabled() is False
+    c_ws_on = copy.deepcopy(c_ws_off)
+    c_ws_on["assembly"]["workshop_daily"]["enabled"] = True
+    assert WorkshopDailyTask(fnav, c_ws_on).is_enabled() is True
+
+    # 5. BeastPatrolTask respects duration_hours & extra_food toggles (verified via mock nav)
+    assert BeastPatrolTask(fnav, DEFAULT_CONFIG).is_enabled() is True
+    c_pat_off = copy.deepcopy(DEFAULT_CONFIG)
+    c_pat_off["daily"]["beast_patrol"]["enabled"] = False
+    assert BeastPatrolTask(fnav, c_pat_off).is_enabled() is False
+
+    # 6. ShenlongContractTask stay_in_shop handoff avoids redundant return_home()
+    class _MockShopNav:
+        def __init__(self):
+            self.vision = v
+            self.return_home_calls = 0
+
+        def detect_page(self, img):
+            return "shop"
+
+        def set_expected_pages(self, pages):
+            pass
+
+        def goto_home_entry(self, entry, wait=1.5, expected_pages=None):
+            return True
+
+        def capture(self, check_drift=True):
+            return blank
+
+        def tap(self, x, y, wait=0.0, jitter=0):
+            pass
+
+        def swipe(self, *args, **kwargs):
+            pass
+
+        def tap_text(self, *args, **kwargs):
+            return False
+
+        def dismiss_reward_popups(self, n=2):
+            pass
+
+        def return_home(self):
+            self.return_home_calls += 1
+            return True
+
+    sn1 = _MockShopNav()
+    t_sh1 = ShenlongContractTask(sn1, DEFAULT_CONFIG)
+    t_sh1.stay_in_shop = True
+    t_sh1.run()
+    assert sn1.return_home_calls == 0, "stay_in_shop=True must keep Shop open for MysteryShopTask!"
+    sn2 = _MockShopNav()
+    t_sh2 = ShenlongContractTask(sn2, DEFAULT_CONFIG)
+    t_sh2.stay_in_shop = False
+    t_sh2.run()
+    assert sn2.return_home_calls == 1, "stay_in_shop=False must return Home!"
+
+    # 7. Headless GUI instantiation + 3-theme switch + full widget -> YAML round-trip ablation!
+    import run_gui
+    from nmd3.core.config import load_config, save_config
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_cfg_path = Path(td) / "config.yaml"
+        tmp_cfg = copy.deepcopy(DEFAULT_CONFIG)
+        tmp_cfg["logging"]["log_dir"] = td
+        save_config(tmp_cfg, tmp_cfg_path)
+        orig_cfg_path = run_gui.CONFIG_PATH
+        try:
+            run_gui.CONFIG_PATH = tmp_cfg_path
+            app = run_gui.Nmd3AssistantGUI()
+            app.withdraw()
+            try:
+                assert len(app._pages) == 8, f"Expected 8 GUI pages, got {list(app._pages.keys())}"
+                # Test switching all 3 themes without Tk/PIL errors
+                for th in ("绯樱暮雪", "幽夜水墨", "雪月青岚"):
+                    app._theme_var.set(th)
+                    app._on_theme_change()
+                    assert app.theme_name == th
+
+                # Ablate critical multi-value & mapped widgets -> save -> reload YAML -> verify exact values!
+                for g in ("D", "C", "B", "A", "S", "SS+"):
+                    app.vars[f"assembly.bounty.grade_{g}"].set(False)
+                for s in range(1, 7):
+                    app.vars[f"assembly.bounty.ss_star_{s}"].set(False)
+                app.vars["daily.beast_patrol.duration_label"].set("8小时(夜间)")
+                app.vars["daily.beast_patrol.extra_food"].set(True)
+                app.vars["assembly.bounty.team_mode_label"].set("仅打召令(不打普通每日)")
+                app.vars["assembly.workshop_daily.bounty_challenge_minutes"].set(20)
+                app.vars["daily.battlepass_mode_label"].set("仅每日试炼")
+                app.vars["daily.daily_silver_key_policy_label"].set("仅免费")
+                app.vars["daily.mystery_shop.max_buy_per_slot_label"].set("最多2个")
+                app.vars["daily.mail_claim"].set(False)
+                app._save_ui_to_config(silent=True)
+
+                reloaded = load_config(tmp_cfg_path)
+                assert reloaded["assembly"]["bounty"]["target_grades"] == []
+                assert reloaded["assembly"]["bounty"]["ss_plus_allowed_stars"] == []
+                assert reloaded["daily"]["beast_patrol"]["duration_hours"] == 8
+                assert reloaded["daily"]["beast_patrol"]["extra_food"] is True
+                assert reloaded["assembly"]["bounty"]["team_mode"] == "call_only"
+                assert reloaded["assembly"]["workshop_daily"]["bounty_challenge_minutes"] == 20
+                assert reloaded["daily"]["battlepass_mode"] == "daily_only"
+                assert reloaded["daily"]["daily_silver_key_policy"] == "free_only"
+                assert reloaded["daily"]["mystery_shop"]["max_buy_per_slot"] == 2
+                assert reloaded["daily"]["mail_claim"] is False
+                assert reloaded["ui"]["theme"] == "雪月青岚"
+            finally:
+                app.destroy()
+                import logging
+
+                for h in list(logging.getLogger().handlers):
+                    logging.getLogger().removeHandler(h)
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+        finally:
+            run_gui.CONFIG_PATH = orig_cfg_path
+
+
+if __name__ == "__main__":
+    test_config_merge()
+    test_mystery_shop_matcher()
+    test_quiz_db_matching()
+    test_templates_exist()
+    test_win_ocr_accuracy()
+    test_all_tasks_instantiable()
+    test_ocr_normalization_and_page_classifier()
+    test_longyu_and_paid_currency_guards()
+    test_call_bounty_plus_and_jade_ocr()
+    test_gift_code_fetcher_and_ledger()
+    test_region_hangup_classifier_and_filter()
+    test_all_toggles_on_off_isolation()
+    test_subcontrols_daemon_and_gui_roundtrip_ablation()
+    print("ALL OFFLINE UNIT & ABLATION TESTS PASSED!")

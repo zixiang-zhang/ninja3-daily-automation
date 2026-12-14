@@ -1,0 +1,1016 @@
+"""Province-agnostic Region Chat hangup & BOSS/Activity recruitment auto-joiner.
+
+Opens Home -> 聊天 -> 4th top tab (地区频道, automatically adapts to ANY province/region such as
+福建省/广东省/浙江省/北京市/etc.), calibrates the right-side 筛选 panel (ALWAYS turns 3V3 OFF and
+keeps 活动玩法 ON), watches live recruitment cards for:
+  - 家族BOSS (家族首领/家族副本)
+  - 师徒BOSS (师徒首领/师徒挑战)
+  - 首领BOSS (with configurable level filter, default 90~130)
+  - 讨伐鬼族 (周末活动)
+  - Opt-in seasonal rotating events (镜界百器/异鬼活动/拟态特训/天权演武/幽狱永镇/海音长鸣/逆袭悬赏/藏宝图/深渊军团)
+Also supports optional clan-chat scanning and scheduled region auto-shout (自动喊话).
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from nmd3.tasks.base import BaseTask, CombatAdapter, TaskResult
+
+logger = logging.getLogger("nmd3.tasks.region")
+
+
+# Hard-rejected card tokens (expired/full/non-combat/3V3 credit-risk)
+CARD_REJECT_KEYWORDS = (
+    "超时失效",
+    "超时尖效",
+    "超时",
+    "已失效",
+    "已过期",
+    "已满",
+    "队伍已满",
+    "房间已满",
+    "已开始",
+    "已结束",
+    "已解散",
+    "已完成",
+    "家族邀请",
+    "加入家族",
+    "拜师",
+    "收徒",
+    "3V3",
+    "3v3",
+    "排位",
+    "决胜峡路",
+    "武道大会",
+    "切磋",
+    "悬赏令",
+    "发红包",
+    "通过召唤",
+    "合成SS",
+    "获得皮肤",
+    "获得头像",
+    "获得忍者",
+    "获得SSR",
+)
+
+# Hard-rejected tokens for Clan Chat opportunistic bounty/BOSS cards (allows 悬赏令, blocks expired/full/3V3)
+CLAN_EXPIRED_OR_BAD_TOKENS = (
+    "超时失效",
+    "超时尖效",
+    "超时",
+    "已失效",
+    "已过期",
+    "已满",
+    "队伍已满",
+    "房间已满",
+    "已开始",
+    "已结束",
+    "已解散",
+    "已完成",
+    "已领取",
+    "已领完",
+    "手慢了",
+    "家族邀请",
+    "加入家族",
+    "拜师",
+    "收徒",
+    "3V3",
+    "3v3",
+    "排位",
+    "决胜峡路",
+    "武道大会",
+    "切磋",
+    "发红包",
+    "红包数量",
+    "通过召唤",
+    "合成SS",
+    "获得皮肤",
+    "获得头像",
+    "获得忍者",
+    "获得SSR",
+)
+
+# Join/invite cues that distinguish real clickable recruitment cards from plain player chat messages
+CARD_ACTION_CUES = (
+    "点击加入",
+    "立即加入",
+    "加入队伍",
+    "前往助战",
+    "协助",
+    "助战",
+    "申请加入",
+    "点击进入",
+    "点击参与",
+    "邀请你",
+    "一起挑战",
+    "组队",
+    "人数",
+    "难度",
+    "Lv.",
+    "LV.",
+    "lv.",
+    "级",
+)
+
+JOIN_BUTTON_WORDS = ("点击加入", "立即加入", "加入队伍", "前往助战", "点击进入", "点击参与", "协助", "助战", "加入")
+
+
+@dataclass
+class ChatCard:
+    y1: int
+    y2: int
+    text: str
+    tap_x: int
+    tap_y: int
+    signature: str
+
+
+def is_team_full_or_expired(card_text: str) -> bool:
+    """Return True if a chat recruitment card is expired, already ended, or has a full team (e.g. 5/5)."""
+    txt = re.sub(r"\s+", "", card_text or "")
+    if any(
+        bad in txt
+        for bad in ("超时", "失效", "尖效", "已过期", "已结束", "已满", "已开始", "已解散", "已完成", "已领完", "已领取", "手慢了")
+    ):
+        return True
+    # Check team member ratio like 5/5, 3/3, 4/4 (ignore dates like 12/14 or timestamps)
+    for m in re.finditer(r"(\d{1,2})\s*/\s*(\d{1,2})", txt):
+        cur_n, max_n = int(m.group(1)), int(m.group(2))
+        if 1 <= max_n <= 10 and cur_n >= max_n:
+            return True
+    return False
+
+
+def segment_chat_cards(img: np.ndarray) -> List[Tuple[int, int]]:
+    """Pixel-exact vertical card segmentation inside Chat panel (x=100..610, y=80..640).
+
+    Separates distinct chat bubbles / bounty cards / red envelopes from the cream chat background
+    (R>225, G>220, B>195), ensuring tall cards like S/SS+ 悬赏令 (180~215px tall with a 92px portrait
+    gap between title and '队伍人数') are NEVER split into two halves!
+    """
+    roi = img[80:640, 100:610]
+    if roi.size == 0:
+        return []
+    is_bg = (roi[:, :, 2] > 225) & (roi[:, :, 1] > 220) & (roi[:, :, 0] > 195)
+    non_bg = (~is_bg).sum(axis=1)
+    bands: List[Tuple[int, int]] = []
+    in_b = False
+    s = 0
+    gap = 0
+    for i, cnt in enumerate(non_bg):
+        if cnt >= 180:
+            if not in_b:
+                in_b = True
+                s = i
+            gap = 0
+        elif in_b:
+            gap += 1
+            if gap > 6:
+                e = i - gap
+                if e - s >= 28:
+                    bands.append((80 + s, 80 + e))
+                in_b = False
+    if in_b and (len(non_bg) - 1 - s) >= 28:
+        bands.append((80 + s, 80 + len(non_bg) - 1))
+    return bands
+
+
+def is_card_visually_expired_gray(img: np.ndarray, y1: int, y2: int) -> bool:
+    """Detect pure-grayscale expired bounty/invite cards in Clan Chat (verified: expired mean_S=1.9, p90_S=4.0)."""
+    ry1 = max(85, y1 + 45)
+    ry2 = min(635, y2 - 30)
+    if ry2 - ry1 < 25:
+        return False
+    patch = img[ry1:ry2, 410:590]
+    if patch.size == 0:
+        return False
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    mean_s = float(hsv[:, :, 1].mean())
+    p90_s = float(np.percentile(hsv[:, :, 1], 90))
+    mean_v = float(hsv[:, :, 2].mean())
+    return mean_s < 10.0 and p90_s < 18.0 and 75.0 <= mean_v <= 185.0
+
+
+def find_clan_red_envelopes(img: np.ndarray, vision) -> List[Tuple[int, int, str]]:
+    """Locate unclaimed 忍币红包 / 勾玉红包 cards in Clan Chat (x=85..650, y=85..635).
+
+    Real-game calibrated on exp_real_rp_0_chat.png (unclaimed: vivid crimson H=176, S=193, V=197 + '点击拆开')
+    and exp_real_rp_2_after.png (claimed: dark muted maroon + '已拆开' -> 0 false positives!):
+    1. Calibrated crimson/scarlet red-envelope pixel block detector (handles both left-side clanmate
+       envelopes x=88..252 and right-side self envelopes x=482..646, excluding avatars x<82 / x>652).
+    2. OCR verification excluding '已拆开'/'已领取'/'已领完'/'已过期'/'发红包'/bounty cards, plus
+       fallback OCR scan for '点击拆开'/'忍币红包'/'勾玉红包'/'家族红包' in case of special artwork.
+
+    Returns list of `(tap_x, tap_y, label)` sorted bottom-to-top (newest first).
+    """
+    reject_tokens = (
+        "已拆开",
+        "已领取",
+        "已领完",
+        "已被领完",
+        "已过期",
+        "手慢了",
+        "已失效",
+        "超时",
+        "失效",
+        "尖效",
+        "发红包",
+        "红包数量",
+        "当前拥有",
+        "领取了",
+        "悬赏令",
+        "级赏令",
+        "队伍人数",
+        "点击加入",
+        "加入家族",
+        "离开家族",
+    )
+    results: List[Tuple[int, int, str]] = []
+    seen_ys: List[int] = []
+
+    # Pass 1: Crimson/scarlet red-envelope rectangular block detector (covers both left & right envelopes)
+    x1, y1, x2, y2 = 85, 85, 650, 635
+    strip = img[y1:y2, x1:x2]
+    if strip.size > 0:
+        hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+        red_mask = (
+            ((hsv[:, :, 0] <= 14) | (hsv[:, :, 0] >= 166))
+            & (hsv[:, :, 1] >= 120)
+            & (hsv[:, :, 2] >= 135)
+        )
+        row_red = red_mask.sum(axis=1)
+        in_band = False
+        b_start = 0
+        gap = 0
+
+        def _commit_env(bs: int, be: int) -> None:
+            height = be - bs + 1
+            total_px = int(row_red[bs : be + 1].sum())
+            if height < 42 or total_px < 2200:
+                return
+            abs_y1, abs_y2 = y1 + bs, y1 + be
+            sub_mask = red_mask[bs : be + 1]
+            xs = np.where(sub_mask.any(axis=0))[0]
+            if len(xs) == 0:
+                return
+            span_w = int(xs[-1] - xs[0] + 1)
+            if span_w < 85:
+                return
+            cx = max(130, min(585, x1 + int((xs[0] + xs[-1]) // 2)))
+            cy = max(112, min(615, (abs_y1 + abs_y2) // 2))
+            card_roi = (max(85, x1 + int(xs[0]) - 15), max(80, abs_y1 - 24), min(660, x1 + int(xs[-1]) + 15), min(640, abs_y2 + 24))
+            card_txt = re.sub(r"\s+", "", vision.read_text_concat(img, roi=card_roi))
+            if any(bad in card_txt for bad in reject_tokens):
+                return
+            label = "勾玉红包" if "勾玉" in card_txt else ("忍币红包" if "忍币" in card_txt else "家族红包")
+            seen_ys.append(cy)
+            results.append((cx, cy, label))
+
+        for row_i, cnt in enumerate(row_red):
+            if cnt >= 45:
+                if not in_band:
+                    in_band = True
+                    b_start = row_i
+                gap = 0
+            elif in_band:
+                gap += 1
+                if gap > 14:
+                    _commit_env(b_start, row_i - gap)
+                    in_band = False
+        if in_band:
+            _commit_env(b_start, len(row_red) - 1)
+
+    # Pass 2: Fallback OCR scan for explicit '点击拆开' / special non-crimson red envelopes
+    boxes = vision.ocr(img, roi=(85, 85, 650, 635))
+    for b in boxes:
+        bt = re.sub(r"\s+", "", b.text)
+        if not any(k in bt for k in ("点击拆开", "忍币红包", "勾玉红包", "家族红包", "领取红包")):
+            continue
+        cy = max(112, min(615, b.cy - 40 if "点击拆开" in bt else b.cy))
+        cx = max(130, min(585, b.cx))
+        if any(abs(cy - sy) <= 55 for sy in seen_ys):
+            continue
+        near_txt = re.sub(
+            r"\s+",
+            "",
+            vision.read_text_concat(img, roi=(max(85, cx - 100), max(80, cy - 110), min(660, cx + 100), min(640, cy + 110))),
+        )
+        if any(bad in near_txt for bad in reject_tokens):
+            continue
+        label = "勾玉红包" if "勾玉" in near_txt else ("忍币红包" if "忍币" in near_txt else "家族红包")
+        seen_ys.append(cy)
+        results.append((cx, cy, label))
+
+    results.reverse()  # Newest (bottom) first
+    return results
+
+
+def parse_red_envelope_result_modal(img: np.ndarray, vision) -> Optional[Tuple[bool, str]]:
+    """Inspect the centered red-envelope result popup (x=410..870, y=65..660, verified on exp_real_rp_1_opened.png).
+
+    Returns:
+      - `(True, '忍币红包 x660')` / `(True, '勾玉红包 x88')` if a reward result popup is open,
+      - `(False, '已领完/无法领取')` if an empty/late popup is open,
+      - `None` if no red-envelope result modal is currently visible.
+    """
+    modal_txt = re.sub(r"\s+", "", vision.read_text_concat(img, roi=(400, 60, 880, 670)))
+    if not modal_txt:
+        return None
+    if any(k in modal_txt for k in ("发红包", "红包数量", "当前拥有")):
+        return None
+    is_rp_modal = (
+        ("来自" in modal_txt and any(k in modal_txt for k in ("红包", "详情", "詳情", "恭喜发财", "手慢了", "领完")))
+        or any(k in modal_txt for k in ("忍币红包", "勾玉红包", "领取详情", "颌取詳情", "手慢了"))
+    )
+    if not is_rp_modal:
+        return None
+    if any(k in modal_txt for k in ("手慢了", "已领完", "已被领完", "已过期", "忍阶不足", "无法领取")):
+        return False, "红包已领完或条件不符"
+    kind = "勾玉红包" if "勾玉" in modal_txt else ("忍币红包" if "忍币" in modal_txt else "家族红包")
+    m_amt = re.search(r"[xX×]\s*(\d+)", modal_txt)
+    if m_amt:
+        return True, f"{kind} x{m_amt.group(1)}"
+    if any(k in modal_txt for k in ("来自", "领取详情", "颌取詳情", "恭喜获得", "手气")):
+        return True, kind
+    return None
+
+
+def claim_clan_red_envelope(nav, cx: int, cy: int, label: str = "家族红包") -> Tuple[bool, str]:
+    """Safely tap and claim a Clan Chat 忍币红包 / 勾玉红包 (strictly guards against 发红包 modal!).
+
+    Verified live on exp_real_rp_0_chat.png -> exp_real_rp_1_opened.png -> exp_real_rp_2_after.png:
+    - Single tap on the red envelope claims it immediately and displays the centered result modal
+      (e.g. '忍币红包 x660 / 来自 xxx / 领取详情 >') on top of the dimmed Chat drawer.
+    - Tapping dimmed left margin (200, 360) cleanly closes the modal back into 聊天 -> 家族.
+
+    Returns `(claimed_ok, detail_note)`.
+    """
+    # Safety clamp: never tap bottom input bar / 发红包 icon (y > 635)
+    safe_y = max(112, min(615, cy))
+    safe_x = max(130, min(585, cx))
+    logger.info("[家族红包] 发现未领取%s (%d, %d)，点击拆开...", label, safe_x, safe_y)
+    nav.tap(safe_x, safe_y, wait=0.95, jitter=6)
+
+    pop = nav.adb.screencap()
+    pop_txt = re.sub(r"\s+", "", nav.vision.read_text_concat(pop))
+
+    # Ironclad guard: NEVER interact with the 发红包 send modal!
+    if any(k in pop_txt for k in ("发红包", "红包数量", "当前拥有")):
+        logger.warning("[家族红包] 误入发红包弹窗，立即安全退出（绝不发送）！")
+        nav.tap(640, 42, wait=0.7)
+        if nav.detect_page(nav.adb.screencap()) != "chat":
+            nav.adb.keyevent(4)
+            nav.sleep(0.6)
+        return False, "误入发红包界面已取消"
+
+    # Check if the centered red-envelope result popup opened immediately (verified NMD3 behavior!)
+    parsed = parse_red_envelope_result_modal(pop, nav.vision)
+    claimed_ok = False
+    note = f"{label}未领到"
+
+    if parsed is not None:
+        claimed_ok, parsed_desc = parsed
+        note = f"成功领取{parsed_desc}" if claimed_ok else parsed_desc
+    else:
+        # Fallback if some special event red envelope has a separate '开'/'拆' confirmation button
+        open_box = nav.vision.find_text(pop, ["开", "拆开", "拆", "抢红包", "立即领取"], roi=(420, 220, 860, 580))
+        if open_box and "详情" not in open_box.text:
+            nav.tap(open_box.cx, open_box.cy, wait=0.95, jitter=6)
+            pop = nav.adb.screencap()
+            parsed2 = parse_red_envelope_result_modal(pop, nav.vision)
+            if parsed2 is not None:
+                claimed_ok, parsed_desc = parsed2
+                note = f"成功领取{parsed_desc}" if claimed_ok else parsed_desc
+            else:
+                pop_txt = re.sub(r"\s+", "", nav.vision.read_text_concat(pop))
+                if any(k in pop_txt for k in ("手慢了", "已领完", "已被领完", "已领取", "已过期", "忍阶不足")):
+                    note = f"{label}已领完或条件不符"
+                elif any(k in pop_txt for k in ("恭喜获得", "手气", "抢到了", "获得忍币", "获得勾玉", "领取成功")):
+                    claimed_ok = True
+                    note = f"成功领取{label}"
+        else:
+            if any(k in pop_txt for k in ("手慢了", "已领完", "已被领完", "已领取", "已过期", "忍阶不足")):
+                note = f"{label}已领完或条件不符"
+            elif any(k in pop_txt for k in ("恭喜获得", "手气", "抢到了", "领取了")):
+                claimed_ok = True
+                note = f"成功领取{label}"
+
+    # Cleanly dismiss the centered red-envelope result popup back to 聊天 -> 家族
+    for _ in range(3):
+        cur = nav.adb.screencap()
+        cur_txt = re.sub(r"\s+", "", nav.vision.read_text_concat(cur))
+        if any(k in cur_txt for k in ("发红包", "红包数量", "当前拥有")):
+            nav.tap(640, 42, wait=0.6)
+            continue
+        if parse_red_envelope_result_modal(cur, nav.vision) is not None:
+            # Verified on exp_real_rp_1_opened.png -> exp_real_rp_2_after.png: dimmed left area closes modal!
+            nav.tap(200, 360, wait=0.65, jitter=8)
+            continue
+        if nav.detect_page(cur) == "chat":
+            break
+        if nav.vision.match_template(cur, "btn_confirm_yellow", roi=(420, 560, 860, 712), threshold=0.75):
+            nav.tap(640, 646, wait=0.6, jitter=8)
+        else:
+            nav.tap(200, 360, wait=0.6, jitter=8)
+
+    return claimed_ok, note
+
+
+def match_clan_opportunistic_card(card_text: str, cfg: Dict) -> Optional[Tuple[str, str]]:
+    """Match an ACTIVE, NOT-FULL Clan Chat S/SS+ bounty or BOSS card for opportunistic joining (zero camping).
+
+    Respects user's `assembly.bounty` grade/star settings and `region` BOSS toggles, and strictly blocks 3V3,
+    expired cards (`超时失效`/`超时尖效`), and full teams (`5/5`).
+    """
+    txt = re.sub(r"\s+", "", card_text or "")
+    if len(txt) < 4:
+        return None
+    if is_team_full_or_expired(txt) or any(bad in txt for bad in CLAN_EXPIRED_OR_BAD_TOKENS):
+        return None
+
+    # 1. Opportunistic Clan S / SS+ / SS / A Bounty cards (strictly honors user's target_grades & call-bounty toggle!)
+    bcfg = cfg.get("assembly", {}).get("bounty", {})
+    if bool(bcfg.get("enabled", True)) and bool(bcfg.get("join_call_bounty", True)):
+        upper = txt.upper()
+        is_bounty = any(k in txt for k in ("悬赏令", "级赏令", "悬赏")) or (
+            "忍阶限制" in txt and "队伍人数" in txt
+        )
+        if is_bounty:
+            allowed_raw = bcfg.get("target_grades", bcfg.get("allowed_grades", ["S", "SS+"]))
+            allowed_grades = {str(g).upper() for g in allowed_raw} if isinstance(allowed_raw, (list, tuple, set)) else set()
+
+            # Determine card bounty grade (check SS+ before SS before S!)
+            grade: Optional[str] = None
+            if "SS+" in upper or "SS十" in upper or "SS＋" in upper:
+                grade = "SS+"
+            elif re.search(r"(?<![A-Z])SS(?:级|悬|赏)", upper):
+                grade = "SS"
+            elif re.search(r"(?<![A-Z])S(?:级|悬|赏)", upper):
+                grade = "S"
+            elif re.search(r"(?<![A-Z])A(?:级|悬|赏)", upper):
+                grade = "A"
+
+            if grade == "SS+" and "SS+" in allowed_grades:
+                # Honor user's SS+ 1~6 star filter (explicit empty list [] strictly disables SS+)
+                allowed_stars_raw = bcfg.get("ss_plus_allowed_stars")
+                if isinstance(allowed_stars_raw, (list, tuple, set)):
+                    allowed_stars = {int(s) for s in allowed_stars_raw if 1 <= int(s) <= 6}
+                else:
+                    lo = int(bcfg.get("ss_plus_min_star", 1))
+                    hi = int(bcfg.get("ss_plus_max_star", 6))
+                    allowed_stars = set(range(min(lo, hi), max(lo, hi) + 1))
+                if not allowed_stars:
+                    return None
+                m_star = re.search(r"([1-6])\s*星", txt)
+                if m_star:
+                    star = int(m_star.group(1))
+                    if star not in allowed_stars:
+                        return None
+                    return "clan_bounty_ss_plus", f"家族SS+({star}星)悬赏"
+                return "clan_bounty_ss_plus", "家族SS+悬赏"
+            if grade == "SS" and ("SS" in allowed_grades or "SS+" in allowed_grades):
+                return "clan_bounty_ss", "家族SS悬赏"
+            if grade == "S" and "S" in allowed_grades:
+                return "clan_bounty_s", "家族S悬赏"
+            if grade == "A" and "A" in allowed_grades:
+                return "clan_bounty_a", "家族A悬赏"
+            return None
+
+    # 2. Opportunistic Clan BOSS / Mentor BOSS / Weekend Ghost Hunt / enabled seasonal events
+    rcfg = cfg.get("region", {})
+    return match_region_card(card_text, rcfg)
+
+
+def parse_boss_level(text: str) -> Optional[int]:
+    """Extract boss level integer (e.g. 'Lv.110', '120级', '首领100') from a recruitment card string."""
+    s = text or ""
+    # Priority 1: explicit Lv.NNN or NNN级
+    m = re.search(r"(?:Lv\.?|LV\.?|lv\.?|等级[:：\s]*)\s*(\d{2,3})", s)
+    if m:
+        return int(m.group(1))
+    m2 = re.search(r"(\d{2,3})\s*级", s)
+    if m2:
+        return int(m2.group(1))
+    # Priority 2: number right next to 首领/BOSS (e.g. '首领110', 'BOSS 95')
+    m3 = re.search(r"(?:首领|BOSS|Boss|boss)[^\d]{0,6}(\d{2,3})(?!\s*/\s*\d)", s)
+    if m3:
+        return int(m3.group(1))
+    return None
+
+
+def match_region_card(card_text: str, rcfg: Dict) -> Optional[Tuple[str, str]]:
+    """Determine if a Region/Clan chat card matches enabled hangup targets.
+
+    Returns `(category_key, display_label)` or `None` if rejected / unmatched.
+    """
+    txt = re.sub(r"\s+", "", card_text or "")
+    if len(txt) < 4:
+        return None
+
+    # 1. Hard safety & dead-card rejections (NEVER tap expired/full cards, clan invites, or 3V3!)
+    if is_team_full_or_expired(txt) or any(bad in txt for bad in CARD_REJECT_KEYWORDS):
+        return None
+
+    # Must look like a real recruitment card (has at least one recruitment/boss cue)
+    has_card_cue = any(cue in txt for cue in CARD_ACTION_CUES) or any(
+        k in txt for k in ("家族首领", "家族BOSS", "师徒首领", "师徒BOSS", "讨伐鬼族", "地区首领")
+    )
+    if not has_card_cue:
+        return None
+
+    # 2. 家族BOSS
+    if bool(rcfg.get("clan_boss", True)):
+        if any(k in txt for k in ("家族首领", "家族BOSS", "家族Boss", "家族boss", "家族副本")):
+            return "clan_boss", "家族BOSS"
+
+    # 3. 师徒BOSS
+    if bool(rcfg.get("mentor_boss", True)):
+        if "师徒" in txt and any(k in txt for k in ("首领", "BOSS", "Boss", "boss", "副本", "挑战", "修行", "加入", "协助")):
+            return "mentor_boss", "师徒BOSS"
+
+    # 4. 讨伐鬼族 (周末活动)
+    if bool(rcfg.get("weekend_ghost_hunt", True)):
+        if any(k in txt for k in ("讨伐鬼族", "鬼族讨伐", "鬼族入侵", "鬼族首领")):
+            return "weekend_ghost_hunt", "讨伐鬼族"
+
+    # 5. Seasonal rotating events (only enabled ones!)
+    seasonal = rcfg.get("seasonal_events") or {}
+    if isinstance(seasonal, dict):
+        for ev_name, enabled in seasonal.items():
+            if not enabled:
+                continue
+            key = str(ev_name).strip()
+            # Match full name or core 2~4 char stem (e.g. '异鬼活动' -> '异鬼')
+            stem = key.replace("活动", "")
+            if key in txt or (len(stem) >= 2 and stem in txt):
+                return f"event:{key}", key
+
+    # 6. 首领BOSS (with configurable level filter, default 90 ~ 130)
+    if bool(rcfg.get("story_boss", True)):
+        is_boss_card = any(
+            k in txt for k in ("地区首领", "首领讨伐", "精英首领", "首领BOSS", "首领Boss", "首领挑战", "故事首领")
+        ) or ("首领" in txt and any(c in txt for c in ("点击加入", "立即加入", "加入队伍", "协助", "助战", "Lv", "级", "人数")))
+        if is_boss_card:
+            lv = parse_boss_level(txt)
+            min_lv = int(rcfg.get("story_boss_min_level", 90))
+            max_lv = int(rcfg.get("story_boss_max_level", 130))
+            if min_lv > max_lv:
+                min_lv, max_lv = max_lv, min_lv
+            if lv is not None:
+                if min_lv <= lv <= max_lv:
+                    return "story_boss", f"首领BOSS(Lv.{lv})"
+                return None
+            # If card says 地区首领/首领讨伐 without explicit Lv number, accept only if min_lv <= 90
+            if any(k in txt for k in ("地区首领", "首领讨伐", "精英首领")):
+                return "story_boss", "首领BOSS"
+
+    return None
+
+
+class RegionHangupTask(BaseTask):
+    """Province-agnostic Region Chat BOSS & Activity recruitment monitor + optional auto-shout."""
+
+    task_id = "region_hangup"
+    display_name = "地区频道首领/活动玩法挂机"
+
+    # Calibrated 1280x720 coordinates verified on exp_chat_1_open.png, exp_chat_2_region.png, exp_chat_f1/f2/f3
+    TAB_PRIVATE = (92, 38)
+    TAB_CLAN = (275, 38)
+    TAB_ARENA = (458, 38)
+    TAB_REGION = (641, 38)  # 4th top tab: ALWAYS the player's current Region/Province (福建省/广东省/etc.)!
+
+    BTN_FILTER_ICON = (760, 218)  # Yellow funnel icon when collapsed
+    BTN_FILTER_COLLAPSE = (925, 215)  # '<' arrow inside expanded 筛选 header
+    RADIO_3V3 = (766, 267)  # 3V3 checkbox circle center
+    RADIO_ACTIVITY = (766, 330)  # 活动玩法 checkbox circle center
+
+    INPUT_CHAT_BOX = (195, 682)  # <最多输入50个字符>
+    IME_BAR_CONFIRM = (1175, 655)
+    BTN_CHAT_SEND = (635, 682)  # Yellow 发送 button
+    CLOSE_CHAT_EMPTY_SKY = (775, 460)  # Verified safe blue sky right of chat drawer (never clicks through!)
+
+    def is_enabled(self) -> bool:
+        rcfg = self.cfg.get("region", {})
+        if not bool(rcfg.get("enabled", True)):
+            return False
+        has_target = any(
+            bool(rcfg.get(k, False))
+            for k in ("clan_boss", "mentor_boss", "story_boss", "weekend_ghost_hunt", "auto_shout_enabled")
+        )
+        seasonal = rcfg.get("seasonal_events") or {}
+        if isinstance(seasonal, dict) and any(bool(v) for v in seasonal.values()):
+            has_target = True
+        return has_target
+
+    @staticmethod
+    def _is_radio_checked(img: np.ndarray, cx: int, cy: int) -> bool:
+        """Detect filled dark-brown dot (◉) vs hollow cream circle (○) inside the 筛选 radio button (<1ms)."""
+        patch = img[max(0, cy - 5) : min(720, cy + 6), max(0, cx - 5) : min(1280, cx + 6)]
+        if patch.size == 0:
+            return False
+        # Unchecked center is bright cream (~225-245); checked brown dot is dark (~75-115)
+        return float(np.mean(patch)) < 165.0
+
+    def _is_filter_panel_expanded(self, img: np.ndarray) -> bool:
+        txt = self.nav.vision.read_text_concat(img, roi=(735, 195, 955, 365))
+        return ("活动" in txt and "玩法" in txt) or ("3V3" in txt.upper() and "筛选" in txt)
+
+    def _ensure_region_filter_activity_only(self) -> None:
+        """Ensure Region Chat filter has 3V3=OFF (protects 3V3 credit!) and 活动玩法=ON."""
+        img = self.nav.capture(check_drift=False)
+        if not self._is_filter_panel_expanded(img):
+            # Tap yellow funnel icon to expand 筛选 panel
+            self.nav.tap(*self.BTN_FILTER_ICON, wait=0.75, jitter=5)
+            img = self.nav.capture(check_drift=False)
+            if not self._is_filter_panel_expanded(img):
+                logger.debug("[地区挂机] 未检测到右侧筛选面板展开，跳过筛选切换。")
+                return
+
+        v3_on = self._is_radio_checked(img, *self.RADIO_3V3)
+        act_on = self._is_radio_checked(img, *self.RADIO_ACTIVITY)
+        logger.info("[地区挂机] 筛选面板状态: 3V3=%s, 活动玩法=%s", v3_on, act_on)
+
+        if v3_on:
+            logger.info("[地区挂机] 自动取消勾选「3V3」筛选（严格保护3V3信誉分）...")
+            self.nav.tap(*self.RADIO_3V3, wait=0.7, jitter=4)
+            img = self.nav.capture(check_drift=False)
+            act_on = self._is_radio_checked(img, *self.RADIO_ACTIVITY)
+
+        if not act_on:
+            logger.info("[地区挂机] 自动开启勾选「活动玩法」筛选...")
+            self.nav.tap(*self.RADIO_ACTIVITY, wait=0.7, jitter=4)
+
+        # Collapse filter panel cleanly so screen stays tidy
+        self.nav.human_pause(0.3, 0.55)
+        self.nav.tap(*self.BTN_FILTER_COLLAPSE, wait=0.55, jitter=4)
+
+    def _open_region_chat(self) -> Tuple[bool, str]:
+        """Open Home -> 聊天 -> 4th tab (Region, province-agnostic) and return `(ok, region_name)`."""
+        if not self.nav.goto_home_entry("chat", wait=1.25, expected_pages={"chat"}):
+            return False, ""
+        self.nav.human_pause(0.35, 0.65)
+
+        img = self.nav.capture(check_drift=False)
+        region_name = self.nav.vision.read_text_concat(img, roi=(555, 16, 725, 58)) or "地区频道"
+
+        # Tap 4th top tab (province-agnostic fixed coordinates!)
+        self.nav.tap(*self.TAB_REGION, wait=1.1, jitter=8)
+        self.nav.human_pause(0.3, 0.55)
+        self._ensure_region_filter_activity_only()
+        return True, region_name
+
+    @staticmethod
+    def extract_chat_cards(img: np.ndarray, vision) -> List[ChatCard]:
+        """Group OCR boxes inside the chat message pane (x=95..725, y=85..645) into logical cards.
+
+        Uses pixel-exact non-cream card segmentation first so tall cards like S/SS+ 悬赏令
+        (with a 92px portrait gap between title and '队伍人数') are NEVER split in half!
+        """
+        boxes = vision.ocr(img, roi=(95, 85, 725, 645))
+        if not boxes:
+            return []
+        boxes_sorted = sorted(boxes, key=lambda b: (b.y1, b.x1))
+
+        card_bands = segment_chat_cards(img)
+        band_groups: List[Tuple[int, int, List]] = [(by1, by2, []) for by1, by2 in card_bands]
+        leftovers: List = []
+
+        for b in boxes_sorted:
+            placed = False
+            for by1, by2, grp in band_groups:
+                if (by1 - 6) <= b.cy <= (by2 + 6):
+                    grp.append(b)
+                    placed = True
+                    break
+            if not placed:
+                leftovers.append(b)
+
+        # Attach sender/timestamp header lines sitting directly above a visual card (e.g. '素郁 [族员] 17:16')
+        truly_outside: List = []
+        for b in leftovers:
+            attached = False
+            for by1, by2, grp in band_groups:
+                if (by1 - 38) <= b.cy < (by1 - 6):
+                    grp.append(b)
+                    attached = True
+                    break
+            if not attached:
+                truly_outside.append(b)
+
+        # Fallback vertical-gap grouping for any OCR boxes outside visual card bands (e.g. white text bubbles)
+        fallback_groups: List[List] = []
+        for b in truly_outside:
+            if not fallback_groups:
+                fallback_groups.append([b])
+                continue
+            prev_max_y = max(item.y2 for item in fallback_groups[-1])
+            if b.y1 - prev_max_y <= 52:
+                fallback_groups[-1].append(b)
+            else:
+                fallback_groups.append([b])
+
+        merged_items: List[Tuple[int, int, List]] = []
+        for by1, by2, grp in band_groups:
+            if grp:
+                merged_items.append((by1, by2, grp))
+        for grp in fallback_groups:
+            merged_items.append((min(i.y1 for i in grp), max(i.y2 for i in grp), grp))
+        merged_items.sort(key=lambda item: item[0])
+
+        cards: List[ChatCard] = []
+        for y1, y2, grp in merged_items:
+            text = " ".join(item.text.strip() for item in grp if item.text.strip())
+            if not text:
+                continue
+
+            # Prefer explicit join button box inside this card (avoiding left avatar x < 110!)
+            tap_x = 380
+            tap_y = max(112, min(618, (y1 + y2) // 2))
+            for item in grp:
+                if item.cx >= 120 and any(w in item.text for w in JOIN_BUTTON_WORDS):
+                    tap_x, tap_y = item.cx, max(112, min(618, item.cy))
+                    break
+            else:
+                # Otherwise tap safely inside the horizontal center of the card body (x=220..540)
+                body_boxes = [item for item in grp if item.cx >= 130]
+                if body_boxes:
+                    tap_x = max(180, min(540, int(sum(it.cx for it in body_boxes) / len(body_boxes))))
+                    tap_y = max(112, min(618, (y1 + y2) // 2))
+
+            sig = re.sub(r"\d{2}[:：]\d{2}", "", text)[:36]
+            cards.append(ChatCard(y1=y1, y2=y2, text=text, tap_x=tap_x, tap_y=tap_y, signature=sig))
+
+        # Newest cards sit at the bottom of the chat list -> check bottom-up!
+        cards.reverse()
+        return cards
+
+    def _extract_chat_cards(self, img: np.ndarray) -> List[ChatCard]:
+        return self.extract_chat_cards(img, self.nav.vision)
+
+    def _maybe_send_shout(self, text: str) -> None:
+        """Send an optional region shout naturally using Unicode input."""
+        msg = (text or "").strip()[:50]
+        if not msg:
+            return
+        logger.info("[地区挂机] 发送地区自动喊话: %s", msg)
+        self.nav.tap(*self.INPUT_CHAT_BOX, wait=0.8, jitter=8)
+        self.nav.adb.clear_focused_text(50)
+        self.nav.human_pause(0.25, 0.45)
+        if not self.nav.adb.input_unicode_text(msg):
+            self.nav.tap(*self.IME_BAR_CONFIRM, wait=0.5)
+            return
+        self.nav.human_pause(0.5, 0.85)
+        self.nav.tap(*self.IME_BAR_CONFIRM, wait=0.55, jitter=8)
+        self.nav.human_pause(0.4, 0.75)
+        self.nav.tap(*self.BTN_CHAT_SEND, wait=0.9, jitter=6)
+
+    @staticmethod
+    def _find_green_ready_button(img: np.ndarray) -> Optional[Tuple[int, int]]:
+        """Fast HSV detector for the bright green 准备 button in bottom-right (x=920..1265, y=560..705)."""
+        x1, y1, x2, y2 = 920, 560, 1265, 705
+        roi = img[y1:y2, x1:x2]
+        if roi.size == 0:
+            return None
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        mask = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] >= 110) & (hsv[:, :, 2] >= 120)
+        if int(mask.sum()) < 1600:
+            return None
+        ys, xs = np.where(mask)
+        return x1 + int(xs.mean()), y1 + int(ys.mean())
+
+    def _ready_and_fight_room(self, label: str, rcfg: Dict) -> Tuple[str, str]:
+        """Handle joining a BOSS/Bounty/Activity team room: rapid Ready (never cancel!), wait for start, auto-combat.
+
+        Returns `(outcome, note)` where outcome ∈ {'completed', 'full_or_closed', 'cap_reached', 'timeout'}.
+        """
+        self.nav.clear_expected_pages()
+        wait_timeout = max(25, int(rcfg.get("room_wait_timeout_sec", 90)))
+        combat_mode = str(rcfg.get("combat_mode", "auto"))
+        relay_slot = int(rcfg.get("relay_slot", 1))
+        save_settle = bool(self.cfg.get("assembly", {}).get("bounty", {}).get("save_settlement_screenshots", False))
+        combat = CombatAdapter(self.nav)
+
+        # Quick check right after clicking the recruitment card (toast or room screen)
+        self.nav.sleep(1.0)
+        img = self.nav.adb.screencap_fast()
+        full_txt = self.nav.vision.read_text_concat(img)
+
+        if any(k in full_txt for k in ("协助次数已达上限", "助战次数已满", "奖励次数已用完", "今日次数已达上限")):
+            return "cap_reached", f"{label} 今日协助/奖励次数已达上限"
+        if any(k in full_txt for k in ("队伍已满", "房间已满", "房间不存在", "队伍已解散", "已开始", "已过期", "超时失效", "忍阶不足")):
+            return "full_or_closed", "房间已满或已失效"
+        if self.nav.detect_page(img) == "chat":
+            # Still sitting on chat -> card was already dead or unclickable
+            return "full_or_closed", "卡片未进入房间"
+
+        # Wait inside room -> click Ready -> wait for combat start
+        logger.info("[组队房间] 已进入「%s」组队房间，迅速准备并等待开战...", label)
+        room_start = time.time()
+        pressed_ready = False
+
+        while time.time() - room_start < wait_timeout:
+            self.nav.check_control()
+            cur = self.nav.adb.screencap_fast()
+            page = self.nav.detect_page(cur)
+            txt = self.nav.vision.read_text_concat(cur)
+
+            if page == "home" or page == "chat":
+                return "full_or_closed", "队伍已解散或返回主界面"
+            if page in ("combat_settle", "combat_result"):
+                if save_settle or "悬赏" not in label:
+                    self.nav.save_shot(cur, f"chat_{label[:6]}_settle")
+                self.nav.return_home()
+                return "completed", f"完成 {label}"
+
+            # Check if battle has actually started (UI overlays gone + combat indicators / boss HP / pause icon)
+            if self._looks_like_in_combat(cur, txt):
+                logger.info("[组队房间] 「%s」已进入战斗，启动自动战斗适配器(%s)...", label, combat_mode)
+                combat.run_until_settled(
+                    mode=combat_mode,
+                    max_seconds=210,
+                    allow_free_relay=(relay_slot > 0),
+                    relay_slot=max(1, relay_slot),
+                    label=label,
+                    save_settlement_screenshot=save_settle,
+                )
+                self.nav.return_home()
+                return "completed", f"完成 {label} 战斗与结算"
+
+            # Press green 准备 button cleanly (NEVER click 取消准备 / 已准备 / 取消!)
+            if not pressed_ready:
+                btn_roi = (920, 560, 1265, 705)
+                btn_txt = self.nav.vision.read_text_concat(cur, roi=btn_roi)
+                if "取消" not in btn_txt and "已准备" not in btn_txt:
+                    ready_box = self.nav.vision.find_text(cur, ["准备", "出战", "开始挑战"], roi=btn_roi)
+                    if ready_box and "取消" not in ready_box.text and "已准备" not in ready_box.text:
+                        self.nav.tap(ready_box.cx, ready_box.cy, wait=0.7, jitter=6, humanize=False)
+                        pressed_ready = True
+                        logger.info("[组队房间] 已点击「%s」完成准备！", ready_box.text)
+                        continue
+                    green_pt = self._find_green_ready_button(cur)
+                    if green_pt is not None:
+                        self.nav.tap(green_pt[0], green_pt[1], wait=0.7, jitter=6, humanize=False)
+                        pressed_ready = True
+                        logger.info("[组队房间] 已点击绿色准备按钮 %s 完成准备！", green_pt)
+                        continue
+            self.nav.sleep(0.8)
+
+        logger.warning("[组队房间] 房间等待超过 %ds 未开战，自动退出防卡死。", wait_timeout)
+        self.nav.return_home()
+        return "timeout", "房主长时间未开战已自动退房"
+
+    def _looks_like_in_combat(self, img: np.ndarray, full_txt: str) -> bool:
+        """Detect transition from lobby/room into active combat stage."""
+        if any(k in full_txt for k in ("准备", "取消准备", "退出队伍", "开始战斗", "发送", "私聊", "50个字符")):
+            return False
+        # Combat has pause icon top-left and/or dark HUD without lobby/home buttons
+        if self.nav.vision.has_text(img, ["BOSS", "接力", "忍术", "得分", "距离", "伤害"], roi=(0, 0, 1280, 160)):
+            return True
+        page = self.nav.detect_page(img)
+        if page in ("combat_relay", "combat_pause"):
+            return True
+        return False
+
+    def run(self) -> TaskResult:
+        rcfg = self.cfg.get("region", {})
+        duration_min = max(1, min(120, int(rcfg.get("duration_minutes", 3))))
+        max_runs = max(1, int(rcfg.get("max_runs", 5)))
+        watch_clan = bool(rcfg.get("watch_clan_chat", True)) and bool(rcfg.get("clan_boss", True))
+        shout_enabled = bool(rcfg.get("auto_shout_enabled", False))
+        shout_text = str(rcfg.get("auto_shout_text", "")).strip()
+        shout_interval = max(30, int(rcfg.get("auto_shout_interval_sec", 90)))
+
+        ok_open, region_name = self._open_region_chat()
+        if not ok_open:
+            return TaskResult(self.display_name, "error", "无法打开主界面聊天窗口")
+
+        logger.info(
+            "[地区挂机] 已进入「%s」(自动关闭3V3/保留活动玩法)，计划蹲守 %d 分钟 / 最多 %d 场...",
+            region_name,
+            duration_min,
+            max_runs,
+        )
+
+        deadline = time.time() + duration_min * 60.0
+        last_shout_ts = 0.0
+        last_clan_peek_ts = time.time()
+        tried_cards: Dict[str, float] = {}  # signature -> expiry timestamp
+        completed_runs: List[str] = []
+        clan_envelopes_claimed = 0
+        cap_notes: List[str] = []
+        scans = 0
+
+        try:
+            while time.time() < deadline and len(completed_runs) < max_runs:
+                self.nav.check_control()
+                scans += 1
+                now = time.time()
+
+                # Re-ensure chat drawer is open on Region tab
+                cur = self.nav.capture(check_drift=False)
+                if self.nav.detect_page(cur) != "chat":
+                    ok_reopen, _ = self._open_region_chat()
+                    if not ok_reopen:
+                        break
+                    cur = self.nav.capture(check_drift=False)
+
+                # Optional periodic auto-shout in Region Chat
+                if shout_enabled and shout_text and (now - last_shout_ts >= shout_interval):
+                    self._maybe_send_shout(shout_text)
+                    last_shout_ts = time.time()
+                    cur = self.nav.capture(check_drift=False)
+
+                # Scan current Region Chat cards (newest at bottom first)
+                cards = self._extract_chat_cards(cur)
+                joined_any = False
+                for card in cards:
+                    if tried_cards.get(card.signature, 0.0) > now:
+                        continue
+                    match = match_region_card(card.text, rcfg)
+                    if not match:
+                        continue
+                    cat_key, label = match
+                    logger.info("[地区挂机] 发现可加入招募卡片 [%s]: %s", label, card.text[:50])
+                    tried_cards[card.signature] = now + 75.0
+                    self.nav.tap(card.tap_x, card.tap_y, wait=0.4, jitter=6)
+
+                    outcome, note = self._ready_and_fight_room(label, rcfg)
+                    joined_any = True
+                    if outcome == "completed":
+                        completed_runs.append(label)
+                        logger.info("[地区挂机] 成功完成 %s (%d/%d)!", label, len(completed_runs), max_runs)
+                    elif outcome == "cap_reached":
+                        cap_notes.append(note)
+                        logger.info("[地区挂机] %s，停止继续蹲守。", note)
+                        deadline = 0.0  # Stop immediately once daily cap reached
+                    else:
+                        logger.info("[地区挂机] 加入尝试未成行: %s", note)
+                    break
+
+                if joined_any:
+                    continue
+
+                # Brief opportunistic peek into 家族 tab every ~25s (ZERO camping!):
+                # grab any unclaimed 忍币/勾玉红包, and if an active not-full 家族悬赏/家族BOSS is visible, join it!
+                if watch_clan and (now - last_clan_peek_ts >= 25.0) and time.time() < deadline:
+                    last_clan_peek_ts = now
+                    self.nav.tap(*self.TAB_CLAN, wait=1.0, jitter=8)
+                    clan_img = self.nav.capture(check_drift=False)
+                    # 1) Opportunistic Clan red envelopes
+                    for ex, ey, elabel in find_clan_red_envelopes(clan_img, self.nav.vision)[:2]:
+                        ok_env, env_note = claim_clan_red_envelope(self.nav, ex, ey, elabel)
+                        if ok_env:
+                            clan_envelopes_claimed += 1
+                            logger.info("[地区挂机] 顺手在家族频道%s！", env_note)
+                        clan_img = self.nav.capture(check_drift=False)
+                    # 2) Opportunistic not-full Clan S/SS+ bounty or Clan BOSS on current screen
+                    for card in self._extract_chat_cards(clan_img):
+                        if tried_cards.get(card.signature, 0.0) > time.time():
+                            continue
+                        if is_card_visually_expired_gray(clan_img, card.y1, card.y2):
+                            continue
+                        match = match_clan_opportunistic_card(card.text, self.cfg)
+                        if match:
+                            tried_cards[card.signature] = time.time() + 75.0
+                            logger.info("[地区挂机] 顺手在家族频道发现未满[%s]: %s", match[1], card.text[:50])
+                            self.nav.tap(card.tap_x, card.tap_y, wait=0.4, jitter=6)
+                            outcome, note = self._ready_and_fight_room(match[1], rcfg)
+                            if outcome == "completed":
+                                completed_runs.append(match[1])
+                            elif outcome == "cap_reached":
+                                cap_notes.append(note)
+                                if not match[0].startswith("clan_bounty"):
+                                    deadline = 0.0
+                            break
+                    if time.time() < deadline and self.nav.detect_page(self.nav.capture(check_drift=False)) == "chat":
+                        self.nav.tap(*self.TAB_REGION, wait=0.9, jitter=8)
+
+                # Natural polling cadence (~2.5s ~ 3.8s between scans)
+                self.nav.human_pause(2.5, 3.8)
+        finally:
+            # Always close Chat drawer cleanly via safe blue sky & return Home
+            self.nav.clear_expected_pages()
+            cur_end = self.nav.capture(check_drift=False)
+            if self.nav.detect_page(cur_end) == "chat":
+                self.nav.tap(*self.CLOSE_CHAT_EMPTY_SKY, wait=0.9, jitter=8)
+            self.nav.return_home()
+
+        details: List[str] = [f"地区频道: {region_name}（已屏蔽3V3，仅看活动玩法）"]
+        if clan_envelopes_claimed:
+            details.append(f"顺手领家族红包 {clan_envelopes_claimed} 个")
+        if completed_runs:
+            details.append(f"蹭车/参战完成 {len(completed_runs)} 场: {'、'.join(completed_runs)}")
+        else:
+            details.append(f"巡逻扫描 {scans} 次（当前时段未刷出可加入的首领/活动招募卡片）")
+        if cap_notes:
+            details.extend(cap_notes)
+
+        return TaskResult(self.display_name, "ok", "；".join(details), details=details)

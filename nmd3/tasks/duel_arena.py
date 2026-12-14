@@ -1,0 +1,682 @@
+"""Duel & Arena daily tasks: Settlement, Weekly Challenge, Boss Lady Quiz (Full DB + Self-Learning), optional Cat Lottery, Arena Run, 3V3 Rewards."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from datetime import datetime
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from nmd3.tasks.base import BaseTask, TaskResult
+
+logger = logging.getLogger("nmd3.tasks.duel")
+
+
+class ArenaDailyTask(BaseTask):
+    task_id = "arena_daily"
+    display_name = "竞技场日常(问答/领奖/跑图)"
+
+    # Exact verified 1280x720 regions for Boss Lady Quiz (老板娘问答)
+    QUIZ_BUBBLE_ROI = (395, 85, 1245, 305)
+    QUIZ_OPTION_BANDS: List[Tuple[int, int, int, int, Tuple[int, int]]] = [
+        (600, 324, 1220, 405, (910, 366)),  # Option A
+        (600, 407, 1220, 488, (910, 448)),  # Option B
+        (600, 490, 1220, 572, (910, 532)),  # Option C
+    ]
+    # Tight inner fill rectangles for option color feedback (green ✓ = ~30,000 px, unselected beige = 0 px)
+    QUIZ_COLOR_BANDS: List[Tuple[int, int, int, int]] = [
+        (640, 336, 1180, 400),
+        (640, 418, 1180, 482),
+        (640, 500, 1180, 564),
+    ]
+    QUIZ_DONE_KEYWORDS = (
+        "全部答完了",
+        "答完了",
+        "明天再来",
+        "明日再来",
+        "再来哦",
+        "已答完",
+        "本周累计答对",
+        "今日答题已",
+        "今日问答已",
+    )
+
+    def __init__(self, nav, cfg):
+        super().__init__(nav, cfg)
+        assets_dir = Path(__file__).resolve().parents[2] / "assets"
+        self._quiz_db_path = assets_dir / "quiz_db.json"
+        self._quiz_learned_path = assets_dir / "quiz_learned.json"
+        self._quiz_entries: List[Dict] = self._load_quiz_db()
+        self._learned_entries: List[Dict] = self._load_learned_db()
+
+    def _load_quiz_db(self) -> List[Dict]:
+        if not self._quiz_db_path.exists():
+            return []
+        try:
+            data = json.loads(self._quiz_db_path.read_text(encoding="utf-8"))
+            return data.get("entries", [])
+        except Exception as e:
+            logger.warning("加载老板娘题库失败: %s", e)
+            return []
+
+    def _load_learned_db(self) -> List[Dict]:
+        if not self._quiz_learned_path.exists():
+            return []
+        try:
+            data = json.loads(self._quiz_learned_path.read_text(encoding="utf-8"))
+            return data.get("learned", [])
+        except Exception as e:
+            logger.warning("加载老板娘自学习题库失败: %s", e)
+            return []
+
+    def _save_learned_db(self) -> None:
+        try:
+            self._quiz_learned_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "description": "老板娘问答自动学习题库 (脚本根据游戏绿色✓/红色✗反馈自动沉淀，越答越准)",
+                "learned": self._learned_entries,
+            }
+            self._quiz_learned_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as e:
+            logger.warning("保存老板娘自学习题库失败: %s", e)
+
+    @staticmethod
+    def _normalize_quiz_question(text: str) -> str:
+        """Strip '第3/10问:' prefix and OCR punctuation noise for clean fuzzy matching."""
+        s = re.sub(r"^第\s*\d+\s*/\s*\d+\s*[问向题題厑同]?\s*[:：]?", "", text.strip())
+        s = re.sub(r"[\s，。？！、：:；;“”\"'‘’【】\[\]（）()·•\.\-—~]", "", s)
+        return s.upper()
+
+    @staticmethod
+    def _normalize_quiz_option(text: str) -> str:
+        """Strip leading 'A.' / 'B、' / 'c·' option letters so learned answers survive A/B/C shuffling."""
+        s = re.sub(r"^[A-Da-d]\s*[\.\、\·\•\:：\s]+", "", text.strip())
+        s = re.sub(r"[\s，。？！、：:；;“”\"'‘’【】\[\]（）()·•]", "", s)
+        return s.upper()
+
+    @staticmethod
+    def _text_similarity(a: str, b: str) -> float:
+        if not a or not b:
+            return 0.0
+        if a == b:
+            return 1.0
+        if len(a) >= 6 and len(b) >= 6 and (a in b or b in a):
+            return 0.90
+        return SequenceMatcher(None, a, b).ratio()
+
+    def _find_learned_record(self, q_norm: str) -> Optional[Dict]:
+        best_rec: Optional[Dict] = None
+        best_sim = 0.72
+        for rec in self._learned_entries:
+            rec_q = self._normalize_quiz_question(str(rec.get("q", "")))
+            sim = self._text_similarity(q_norm, rec_q)
+            if sim > best_sim:
+                best_sim = sim
+                best_rec = rec
+        return best_rec
+
+    def _match_option_index(self, target_clean: str, options: List[str]) -> Optional[int]:
+        if not target_clean:
+            return None
+        best_idx: Optional[int] = None
+        best_sim = 0.70
+        for idx, opt in enumerate(options):
+            opt_clean = self._normalize_quiz_option(opt)
+            if not opt_clean:
+                continue
+            if target_clean == opt_clean or (len(target_clean) >= 2 and (target_clean in opt_clean or opt_clean in target_clean)):
+                return idx
+            sim = SequenceMatcher(None, target_clean, opt_clean).ratio()
+            if sim > best_sim:
+                best_sim = sim
+                best_idx = idx
+        return best_idx
+
+    def _record_quiz_learning(
+        self,
+        question: str,
+        correct_opt: Optional[str] = None,
+        wrong_opt: Optional[str] = None,
+    ) -> bool:
+        """Persist a newly discovered correct answer (green ✓) or eliminated wrong answer (red ✗)."""
+        q_norm = self._normalize_quiz_question(question)
+        if len(q_norm) < 4:
+            return False
+
+        ans_clean = self._normalize_quiz_option(correct_opt) if correct_opt else ""
+        wrong_clean = self._normalize_quiz_option(wrong_opt) if wrong_opt else ""
+        if not ans_clean and not wrong_clean:
+            return False
+
+        rec = self._find_learned_record(q_norm)
+        changed = False
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        if rec is None:
+            rec = {
+                "q": q_norm,
+                "answer": ans_clean,
+                "wrong": [wrong_clean] if (wrong_clean and wrong_clean != ans_clean) else [],
+                "updated_at": now_str,
+            }
+            self._learned_entries.append(rec)
+            changed = True
+        else:
+            if ans_clean and rec.get("answer") != ans_clean:
+                rec["answer"] = ans_clean
+                # Remove from wrong list if previously misrecorded
+                rec["wrong"] = [w for w in rec.get("wrong", []) if w != ans_clean]
+                rec["updated_at"] = now_str
+                changed = True
+            if wrong_clean and wrong_clean != rec.get("answer") and wrong_clean not in rec.get("wrong", []):
+                rec.setdefault("wrong", []).append(wrong_clean)
+                rec["updated_at"] = now_str
+                changed = True
+
+        if changed:
+            self._save_learned_db()
+        return changed
+
+    @classmethod
+    def _detect_feedback_colors(cls, img: np.ndarray, num_opts: int = 3) -> Tuple[Optional[int], Optional[int]]:
+        """Detect which option bar (0/1/2) turned bright GREEN (✓ correct) or RED (✗ wrong) after tapping.
+        Measured on real 1280x720 screenshot: green correct bar = ~30,355 px, unselected beige = 0 px.
+        Returns (green_idx, red_idx).
+        """
+        green_idx: Optional[int] = None
+        green_best = 3500
+        red_idx: Optional[int] = None
+        red_best = 3500
+
+        for idx, (x1, y1, x2, y2) in enumerate(cls.QUIZ_COLOR_BANDS[:num_opts]):
+            patch = img[y1:y2, x1:x2]
+            if patch.size == 0:
+                continue
+            hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+            g_px = int(
+                np.count_nonzero(
+                    (hsv[:, :, 0] >= 30) & (hsv[:, :, 0] <= 82) & (hsv[:, :, 1] >= 70) & (hsv[:, :, 2] >= 120)
+                )
+            )
+            r_px = int(
+                np.count_nonzero(
+                    ((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 165)) & (hsv[:, :, 1] >= 80) & (hsv[:, :, 2] >= 120)
+                )
+            )
+            if g_px > green_best:
+                green_best = g_px
+                green_idx = idx
+            if r_px > red_best:
+                red_best = r_px
+                red_idx = idx
+
+        return green_idx, red_idx
+
+    def is_enabled(self) -> bool:
+        a = self.cfg.get("duel", {}).get("arena", {})
+        if not bool(a.get("enabled", True)):
+            return False
+        return bool(
+            a.get("claim_daily_rank_reward", True)
+            or a.get("claim_weekly_challenge", True)
+            or a.get("boss_lady_quiz", True)
+            or a.get("cat_lottery_enabled", False)
+            or a.get("run_arena_enabled", True)
+        )
+
+    def _pick_quiz_answer_ex(self, question: str, options: List[str]) -> Tuple[int, str]:
+        """3-Tier Answer Engine:
+        Tier 1: Self-learned verified answer (quiz_learned.json)
+        Tier 2: Built-in official DB (quiz_db.json: exact_q fuzzy + keyword rules)
+        Tier 3: Wrong-answer elimination filter (skip previously red ✗ options)
+        Returns (best_option_index, match_source_tag).
+        """
+        q_norm = self._normalize_quiz_question(question)
+        q_clean = question.replace(" ", "").upper()
+
+        # Tier 1: Self-learned verified answer
+        learned_rec = self._find_learned_record(q_norm)
+        if learned_rec and learned_rec.get("answer"):
+            l_idx = self._match_option_index(str(learned_rec["answer"]), options)
+            if l_idx is not None:
+                return l_idx, "自学习命中"
+
+        # Tier 2: Built-in official quiz_db.json (exact_q fuzzy + keyword rules)
+        best_idx = 0
+        best_score = 0.0
+
+        for entry in self._quiz_entries:
+            a_kws = [self._normalize_quiz_option(k) for k in entry.get("a", []) if k]
+            if not a_kws:
+                continue
+
+            # Check exact_q fuzzy similarity first
+            exact_q = self._normalize_quiz_question(str(entry.get("exact_q", "")))
+            exact_sim = self._text_similarity(q_norm, exact_q) if exact_q else 0.0
+
+            # Check keyword rules
+            q_kws = [k.upper() for k in entry.get("q", []) if k]
+            kw_score = 0.0
+            if q_kws and q_kws[0] in q_clean:
+                q_hits = sum(1 for kw in q_kws if kw in q_clean)
+                if len(q_kws) == 1 or q_hits >= 2:
+                    q_ratio = q_hits / len(q_kws)
+                    full_bonus = 40.0 if q_hits == len(q_kws) else 0.0
+                    kw_score = full_bonus + q_ratio * 30.0 + q_hits * 10.0
+
+            if exact_sim < 0.70 and kw_score <= 0.0:
+                continue
+
+            q_base = (exact_sim * 120.0 if exact_sim >= 0.70 else 0.0) + kw_score
+
+            for idx, opt in enumerate(options):
+                opt_clean = self._normalize_quiz_option(opt)
+                a_hits = sum(1 for ak in a_kws if ak and (ak in opt_clean or opt_clean in ak))
+                if a_hits > 0:
+                    score = q_base + a_hits * 12.0
+                    if score > best_score:
+                        best_score = score
+                        best_idx = idx
+
+        if best_score > 0.0:
+            return best_idx, "题库命中"
+
+        # Tier 3: Smart wrong-answer elimination (avoid any option that previously turned RED ✗)
+        if learned_rec and learned_rec.get("wrong"):
+            wrong_list = [str(w) for w in learned_rec.get("wrong", [])]
+            for idx, opt in enumerate(options):
+                opt_clean = self._normalize_quiz_option(opt)
+                is_known_wrong = any(
+                    w == opt_clean or (len(w) >= 2 and (w in opt_clean or opt_clean in w))
+                    for w in wrong_list
+                )
+                if not is_known_wrong:
+                    return idx, "错题排除"
+
+        return 0, "新题探索"
+
+    def _pick_quiz_answer(self, question: str, options: List[str]) -> int:
+        """Backward-compatible wrapper returning the best option index (0-based)."""
+        idx, _ = self._pick_quiz_answer_ex(question, options)
+        return idx
+
+    def _read_quiz_bubble(self, img) -> str:
+        """Read Boss Lady question bubble with orange-to-black ink enhancement + 2x upscale (fixes '3/10' OCR)."""
+        x1, y1, x2, y2 = self.QUIZ_BUBBLE_ROI
+        sub = img[y1:y2, x1:x2].copy()
+        # Orange text like '3/10' has high R and low B -> darken to crisp black ink on white bubble
+        orange_mask = (sub[:, :, 2] > 140) & (sub[:, :, 0] < 120)
+        sub[orange_mask] = (30, 30, 30)
+        big = cv2.resize(sub, (0, 0), fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        return self.nav.vision.read_text_concat(big)
+
+    def _parse_question_number(self, bubble_txt: str) -> Optional[Tuple[int, int]]:
+        """Parse '第2/10问' (or OCR '第2/10向') -> (2, 10)."""
+        m = re.search(r"第\s*(\d+)\s*/\s*(\d+)", bubble_txt)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+        return None
+
+    def _read_option_bands(self, img) -> List[Tuple[str, Tuple[int, int]]]:
+        """Read the 3 clean horizontal option slots (A / B / C) from the white options card."""
+        opts: List[Tuple[str, Tuple[int, int]]] = []
+        for x1, y1, x2, y2, tap_xy in self.QUIZ_OPTION_BANDS:
+            txt = self.nav.vision.read_text_concat(img, roi=(x1, y1, x2, y2)).strip()
+            if txt:
+                opts.append((txt, tap_xy))
+        return opts
+
+    def _is_quiz_done_screen(self, img, bubble_txt: str) -> bool:
+        if any(k in bubble_txt for k in self.QUIZ_DONE_KEYWORDS):
+            return True
+        bot_txt = self.nav.vision.read_text_concat(img, roi=(380, 560, 1260, 715))
+        if any(k in bot_txt for k in ("本周累计答对", "累计答对", "每周一")):
+            if self._parse_question_number(bubble_txt) is None and not self._read_option_bands(img):
+                return True
+        return False
+
+    def _do_boss_lady_quiz(self) -> Tuple[str, bool]:
+        """Complete ALL daily Boss Lady Quiz questions (typically 10/10), auto-learn from green/red feedback,
+        verify completion, and claim weekly chests. Returns (summary_msg, verified_complete).
+        """
+        # Tap 老板娘问答 top-right at (1090, 58)
+        self.nav.tap(1090, 58, wait=1.6)
+        img = self.nav.capture()
+        if not self.nav.vision.has_text(img, ["老板娘", "问答", "准备好了", "累计答对", "第"], roi=(40, 0, 1260, 700)):
+            self.nav.tap(1090, 58, wait=1.6)
+            img = self.nav.capture()
+
+        answered = 0
+        learned_new = 0
+        total_expected: Optional[int] = None
+        last_q_num: Optional[int] = None
+        verified_done = False
+        empty_polls = 0
+
+        # Up to 30 iterations: handles intro ("准备好了"), all 10 questions, reward claim, and transitions
+        for _ in range(30):
+            img = self.nav.capture()
+            bubble_txt = self._read_quiz_bubble(img)
+
+            # 1. Check explicit completion screen FIRST
+            if self._is_quiz_done_screen(img, bubble_txt):
+                verified_done = True
+                logger.info("[老板娘问答] 已核验今日问答全部答完 (%s)。", bubble_txt[:40])
+                break
+
+            # 2. Handle intro prompt ("准备好了吗？" / "准备好了" / "开始答题") — NEVER count as an answered question!
+            intro_box = self.nav.vision.find_text(img, ["准备好了", "开始答题", "进入问答"], roi=(550, 310, 1250, 620))
+            if intro_box and self._parse_question_number(bubble_txt) is None:
+                logger.info("[老板娘问答] 点击开始按钮「%s」进入答题...", intro_box.text)
+                self.nav.tap(intro_box.cx, intro_box.cy, wait=1.6)
+                empty_polls = 0
+                continue
+
+            # 3. Read current question number and A/B/C options
+            q_info = self._parse_question_number(bubble_txt)
+            q_num = q_info[0] if q_info else None
+            if q_info:
+                total_expected = q_info[1]
+
+            # If still displaying the green/red feedback of the question we JUST answered, wait for transition!
+            if q_num is not None and last_q_num is not None and q_num == last_q_num:
+                empty_polls += 1
+                if empty_polls <= 6:
+                    self.nav.sleep(0.7)
+                    continue
+
+            opts = self._read_option_bands(img)
+            if not opts:
+                self.nav.dismiss_reward_popups(2)
+                empty_polls += 1
+                if empty_polls >= 5:
+                    chk = self.nav.capture()
+                    chk_bubble = self._read_quiz_bubble(chk)
+                    if self._is_quiz_done_screen(chk, chk_bubble):
+                        verified_done = True
+                    break
+                self.nav.sleep(0.8)
+                continue
+
+            # Guard against non-question single button like "准备好了" / "继续" / "领取奖励"
+            if len(opts) == 1 and any(k in opts[0][0] for k in ("准备好了", "开始", "继续", "下一题", "确定", "领取奖励", "领奖")):
+                logger.info("[老板娘问答] 点击流程/领奖按钮「%s」...", opts[0][0])
+                self.nav.tap(opts[0][1][0], opts[0][1][1], wait=1.5)
+                self.nav.dismiss_reward_popups(3)
+                empty_polls = 0
+                continue
+
+            empty_polls = 0
+            opt_texts = [t for t, _ in opts]
+            chosen_idx, tag = self._pick_quiz_answer_ex(bubble_txt, opt_texts)
+            chosen_txt, chosen_xy = opts[chosen_idx]
+            logger.info(
+                "[老板娘问答] %s (%s) -> 选择「%s」(%d, %d)",
+                bubble_txt[:55],
+                tag,
+                chosen_txt,
+                chosen_xy[0],
+                chosen_xy[1],
+            )
+            # Tap chosen option, then wait 0.75s right into the green ✓ / red ✗ feedback window to auto-learn!
+            self.nav.tap(chosen_xy[0], chosen_xy[1], wait=0.75)
+            answered += 1
+            if q_num is not None:
+                last_q_num = q_num
+
+            # SELF-LEARNING FEEDBACK CAPTURE: inspect which option turned GREEN ✓ or RED ✗
+            try:
+                fb_img = self.nav.adb.screencap()
+                g_idx, r_idx = self._detect_feedback_colors(fb_img, num_opts=len(opts))
+                correct_txt = opt_texts[g_idx] if (g_idx is not None and g_idx < len(opt_texts)) else None
+                wrong_txt = opt_texts[r_idx] if (r_idx is not None and r_idx < len(opt_texts)) else None
+                if correct_txt or wrong_txt:
+                    if self._record_quiz_learning(bubble_txt, correct_opt=correct_txt, wrong_opt=wrong_txt):
+                        learned_new += 1
+                        if correct_txt:
+                            logger.info(
+                                "[老板娘自学习] 沉淀正确答案: 「%s」 -> 「%s」",
+                                self._normalize_quiz_question(bubble_txt)[:30],
+                                self._normalize_quiz_option(correct_txt),
+                            )
+                        elif wrong_txt:
+                            logger.info(
+                                "[老板娘自学习] 记录错项避坑: 「%s」 排除「%s」",
+                                self._normalize_quiz_question(bubble_txt)[:30],
+                                self._normalize_quiz_option(wrong_txt),
+                            )
+            except Exception as e:
+                logger.debug("自学习反馈识别跳过: %s", e)
+
+            # Wait up to 3.6s for the game to finish the ✓/✗ feedback animation and advance to next question or done
+            for _w in range(6):
+                self.nav.sleep(0.6)
+                nxt = self.nav.capture()
+                nxt_bubble = self._read_quiz_bubble(nxt)
+                if self._is_quiz_done_screen(nxt, nxt_bubble):
+                    verified_done = True
+                    break
+                nxt_info = self._parse_question_number(nxt_bubble)
+                if nxt_info and q_num is not None and nxt_info[0] != q_num:
+                    break
+                if self.nav.vision.has_text(nxt, ["恭喜获得", "获得奖励"], roi=(380, 30, 900, 200)):
+                    self.nav.dismiss_reward_popups(2)
+                    break
+
+            if verified_done:
+                break
+
+        # Claim the 3 weekly cumulative chests along the bottom (x=830, 1005, 1188, y=635) after quiz finishes
+        for cx in (830, 1005, 1188):
+            self.nav.tap(cx, 635, wait=0.7)
+            self.nav.dismiss_reward_popups(2)
+
+        # Back to Arena main screen and wait for animation to settle
+        self.nav.tap(60, 52, wait=1.6)
+        self.nav.wait_stable(timeout=2.5, interval=0.35)
+
+        learn_note = f"，自学习沉淀{learned_new}题" if learned_new > 0 else ""
+        if verified_done:
+            if answered > 0:
+                tot = f"/{total_expected}" if total_expected else ""
+                return f"问答已全部答完并核验(本次答{answered}{tot}题{learn_note})", True
+            return "今日问答已核验全部答完", True
+        return f"问答未核验全部答完(本次仅答{answered}题{learn_note})", False
+
+    def _do_cat_lottery(self, draws: int, claim_chests: bool) -> str:
+        # Tap 竞技商店 at (1216, 58) and verify 猫猫抽奖 opened
+        self.nav.tap(1216, 58, wait=1.8)
+        img = self.nav.capture()
+        if not self.nav.vision.has_text(img, ["猫猫抽奖", "抽1次", "竞技场商店"]):
+            self.nav.tap(1216, 58, wait=1.8)
+            img = self.nav.capture()
+
+        # Read Arena coin count bottom-right (1020, 650, 1220, 715)
+        coin_txt = self.nav.vision.read_text_concat(img, roi=(1000, 650, 1220, 718))
+        m = re.search(r"(\d+)", coin_txt)
+        coins = int(m.group(1)) if m else 0
+
+        done = 0
+        for _ in range(max(0, draws)):
+            if coins < 200:
+                break
+            # Tap 200 抽1次 at (1026, 308)
+            btn_roi = (880, 270, 1175, 355)
+            if not self.nav.vision.has_jade_icon(img, btn_roi, min_pixels=60):
+                self.nav.tap(1026, 308, wait=2.2)
+                self.nav.dismiss_reward_popups(3)
+                done += 1
+                coins -= 200
+                img = self.nav.capture()
+
+        if claim_chests:
+            # Tap 一键领取 at (1185, 574)
+            self.nav.tap(1185, 574, wait=1.0)
+            self.nav.dismiss_reward_popups(2)
+
+        self.nav.tap(60, 52, wait=1.2)
+        return f"猫猫抽奖{done}次(剩余币~{coins})"
+
+    def run(self) -> TaskResult:
+        a_cfg = self.cfg.get("duel", {}).get("arena", {})
+        self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("arena_slot", 0)))
+        if not self.nav.goto_home_entry("duel", wait=1.5, expected_pages={"duel", "arena", "arena_quiz", "arena_shop"}):
+            return TaskResult(self.display_name, "error", "无法进入决斗场")
+
+        # Open 竞技场 at (430, 400)
+        self.nav.tap(430, 400, wait=2.0)
+        # Clear any Monday weekly settlement / daily rank reward popup automatically
+        self.nav.dismiss_reward_popups(3)
+
+        details = []
+        has_unverified = False
+        img = self.nav.capture()
+
+        # 1. Claim daily rank reward bar if claimable
+        if a_cfg.get("claim_daily_rank_reward", True):
+            if self.nav.tap_text(["领取", "结算"], roi=(150, 390, 880, 480), wait=1.1, img=img):
+                self.nav.dismiss_reward_popups(2)
+                details.append("已领排行榜奖励")
+                img = self.nav.capture()
+
+        # 2. Claim completed Weekly Challenge rewards on right panel (900, 170, 1255, 465)
+        if a_cfg.get("claim_weekly_challenge", True):
+            wc_claimed = 0
+            for _ in range(3):
+                cur = self.nav.capture()
+                box = self.nav.vision.find_text(cur, "领取", roi=(1110, 180, 1260, 465))
+                if box:
+                    self.nav.tap(box.cx, box.cy, wait=1.0)
+                    self.nav.dismiss_reward_popups(2)
+                    wc_claimed += 1
+                else:
+                    break
+            if wc_claimed:
+                details.append(f"周常领奖x{wc_claimed}")
+
+        # 3. Boss Lady Quiz (must finish ALL 10/10 questions, auto-learn, and verify completion!)
+        if a_cfg.get("boss_lady_quiz", True):
+            quiz_msg, quiz_ok = self._do_boss_lady_quiz()
+            details.append(quiz_msg)
+            if not quiz_ok:
+                has_unverified = True
+
+        # 4. Cat Lottery (DEFAULT OFF — never spend Arena coins unless explicitly enabled!)
+        if a_cfg.get("cat_lottery_enabled", False):
+            details.append(
+                self._do_cat_lottery(
+                    int(a_cfg.get("cat_lottery_draws", 1)),
+                    bool(a_cfg.get("cat_lottery_claim_chests", False)),
+                )
+            )
+
+        # 5. Arena Run (uses live-verified 经典模式(1085,635) -> 随机祝福本次免费(1168,168) -> 开始游戏(988,628) + Auto-Combat!)
+        run_count = max(1, int(a_cfg.get("run_count", 1))) if a_cfg.get("run_arena_enabled", False) else 0
+        difficulty = str(a_cfg.get("difficulty", "经典模式"))
+        runs_done = 0
+        if run_count > 0:
+            self.nav.clear_expected_pages()
+        for r in range(run_count):
+            img = self.nav.capture(check_drift=False)
+            if difficulty == "疾风模式":
+                self.nav.tap(1085, 562, wait=1.8)
+            else:
+                self.nav.tap(1085, 635, wait=1.8)
+
+            prep = self.nav.capture(check_drift=False)
+            # Free blessing check at exact top-right '本次免费' (1168, 168) (strictly non-jade!)
+            if a_cfg.get("free_blessing", True):
+                fb = self.nav.vision.find_text(prep, ["本次免费", "免费祝福", "免费"], roi=(1020, 120, 1265, 220))
+                if fb:
+                    broi = (max(0, fb.x1 - 45), max(0, fb.y1 - 25), min(1279, fb.x2 + 45), min(719, fb.y2 + 25))
+                    if not self.nav.vision.has_jade_icon(prep, broi, min_pixels=50):
+                        logger.info("[竞技场] 领取「随机祝福 - 本次免费」(%d, %d)...", fb.cx, fb.cy)
+                        self.nav.tap(fb.cx, fb.cy, wait=1.2)
+                        self.nav.dismiss_reward_popups(2)
+                        prep = self.nav.capture(check_drift=False)
+
+            # Optional Arena prep buffs (开场冲刺 / 替身卷轴 / 复活人偶 — strictly non-jade, default OFF)
+            for opt_key, kw_label, row_roi in (
+                ("use_opening_sprint", "开场冲刺", (760, 225, 1255, 315)),
+                ("use_substitute_scroll", "替身卷轴", (760, 325, 1255, 415)),
+                ("use_resurrection_doll", "复活人偶", (760, 420, 1255, 535)),
+            ):
+                if a_cfg.get(opt_key, False):
+                    if self.nav.vision.has_text(prep, kw_label, roi=row_roi) and not self.nav.vision.has_paid_currency(
+                        prep, (1080, row_roi[1], 1255, row_roi[3]), is_price_strip=False
+                    ):
+                        logger.info("[竞技场] 勾选备战道具「%s」...", kw_label)
+                        self.nav.tap(1168, (row_roi[1] + row_roi[3]) // 2, wait=0.8)
+                        prep = self.nav.capture(check_drift=False)
+
+            # Start run ('开始游戏' at 988, 628; verify non-jade & guard against riceball/ticket jade popups)
+            start_btn = self.nav.vision.find_text(prep, ["开始游戏", "开始游", "出发", "开始"], roi=(820, 560, 1245, 705))
+            if start_btn or self.nav.vision.has_text(prep, ["备战道具", "饭团选择"]):
+                sx, sy = (start_btn.cx, start_btn.cy) if start_btn else (988, 628)
+                s_roi = (max(0, sx - 90), max(0, sy - 35), min(1279, sx + 90), min(719, sy + 35))
+                if self.nav.vision.has_paid_currency(prep, s_roi, is_price_strip=False):
+                    logger.warning("[安全拦截] 竞技场开始按钮区域检测到勾玉/付费标识，停止跑图！")
+                    break
+                self.nav.tap(sx, sy, wait=2.2)
+                after_start = self.nav.adb.screencap_fast()
+                after_s_txt = self.nav.vision.read_text_concat(after_start)
+                if any(k in after_s_txt for k in ("饭团不足", "购买饭团", "体力不足", "门票不足")):
+                    logger.warning("[安全保护] 竞技场门票/饭团不足，取消购买并停止跑图！")
+                    self.nav.tap(470, 528, wait=0.8)
+                    break
+                self.nav.sleep(1.8)
+                self.combat.run_until_settled(
+                    mode=str(a_cfg.get("combat_mode", "auto")),
+                    max_seconds=180,
+                    allow_free_relay=bool(a_cfg.get("free_relay", True)),
+                    allow_paid_relay=bool(a_cfg.get("allow_paid_relay", False)),
+                    relay_slot=int(a_cfg.get("relay_slot", 1)),
+                    label=f"竞技场第{r + 1}次",
+                )
+                runs_done += 1
+        if runs_done > 0:
+            details.append(f"竞技场跑图x{runs_done}")
+
+        self.nav.return_home()
+        status = "partial" if has_unverified else "ok"
+        return TaskResult(self.display_name, status, "；".join(details) or "竞技场日常完成", details=details)
+
+
+class Mode3v3Task(BaseTask):
+    task_id = "mode_3v3"
+    display_name = "3V3奖励领取"
+
+    def is_enabled(self) -> bool:
+        m3 = self.cfg.get("duel", {}).get("mode_3v3", {})
+        return bool(m3.get("enabled", False) and m3.get("claim_rewards_only", True))
+
+    def run(self) -> TaskResult:
+        if not self.nav.goto_home_entry("duel", wait=1.5, expected_pages={"duel", "mode_3v3"}):
+            return TaskResult(self.display_name, "error", "无法进入决斗场")
+
+        img = self.nav.capture()
+        if "下次开启时间" in self.nav.vision.read_text_concat(img, roi=(640, 580, 935, 695)):
+            self.nav.return_home()
+            return TaskResult(self.display_name, "ok", "3V3当前未开放(11:00~23:00)，跳过")
+
+        self.nav.tap(770, 400, wait=2.0)
+        claimed = 0
+        for _ in range(3):
+            cur = self.nav.capture()
+            if self.nav.tap_text(["领取", "一键领取", "充电站"], roi=(50, 100, 1230, 680), wait=1.2, img=cur):
+                self.nav.dismiss_reward_popups(2)
+                claimed += 1
+            else:
+                break
+
+        self.nav.return_home()
+        return TaskResult(self.display_name, "ok", f"3V3奖励检查完毕，领取 {claimed} 项")

@@ -1,0 +1,485 @@
+"""Computer vision, lightning-fast Windows Native Chinese OCR (~80ms), optional PaddleOCR, and safety guards."""
+
+from __future__ import annotations
+
+import atexit
+import hashlib
+import json
+import logging
+import os
+import re
+import subprocess
+import tempfile
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+
+logger = logging.getLogger("nmd3.vision")
+
+ROI = Tuple[int, int, int, int]  # (x1, y1, x2, y2)
+
+
+@dataclass
+class TextBox:
+    text: str
+    score: float
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+
+    @property
+    def cx(self) -> int:
+        return (self.x1 + self.x2) // 2
+
+    @property
+    def cy(self) -> int:
+        return (self.y1 + self.y2) // 2
+
+
+def crop(img: np.ndarray, roi: Optional[ROI]) -> Tuple[np.ndarray, int, int]:
+    if roi is None:
+        return img, 0, 0
+    h, w = img.shape[:2]
+    x1 = max(0, min(w - 1, int(roi[0])))
+    y1 = max(0, min(h - 1, int(roi[1])))
+    x2 = max(x1 + 1, min(w, int(roi[2])))
+    y2 = max(y1 + 1, min(h, int(roi[3])))
+    return img[y1:y2, x1:x2], x1, y1
+
+
+def imread_unicode(path: str | Path) -> Optional[np.ndarray]:
+    p = Path(path)
+    if not p.exists():
+        return None
+    data = np.fromfile(str(p), dtype=np.uint8)
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
+
+
+def imwrite_unicode(path: str | Path, img: np.ndarray) -> bool:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    ext = p.suffix or ".png"
+    ok, buf = cv2.imencode(ext, img)
+    if not ok:
+        return False
+    buf.tofile(str(p))
+    return True
+
+
+def normalize_game_text(text: str) -> str:
+    """Fix recurring WinRT OCR glyph confusions on Ninja Must Die 3's stylized Chinese font."""
+    if not text:
+        return ""
+    replacements = [
+        ("由阝件", "邮件"),
+        ("由阝亻牛", "邮件"),
+        ("一鍵", "一键"),
+        ("剌余", "剩余"),
+        ("剩舍", "剩余"),
+        ("圳余", "剩余"),
+        ("鼍赏", "悬赏"),
+        ("是赏", "悬赏"),
+        ("扫落", "扫荡"),
+        ("扫满", "扫荡"),
+        ("扫汤", "扫荡"),
+        ("返 回", "返回"),
+        ("确 定", "确定"),
+        ("开始游蜮", "开始游戏"),
+        ("极娘问答", "老板娘问答"),
+        ("板娘问答", "老板娘问答"),
+        ("向题", "问题"),
+        ("契绚", "契约"),
+        ("迸度", "进度"),
+        ("铫战", "挑战"),
+        ("祧战", "挑战"),
+        ("隧机", "随机"),
+        ("第]0", "第10"),
+        ("第[0", "第10"),
+        ("今夭", "今天"),
+        ("明夭", "明天"),
+        ("夭后", "天后"),
+        ("夭", "天"),
+    ]
+    out = text
+    for old, new in replacements:
+        if old in out:
+            out = out.replace(old, new)
+    # Fix Mystery Shop '9折' corner ribbon clipping the character '随' on '随机X级宝物' / '随机元素锤' / '随机石'
+    out = re.sub(r"^[56789]折", "", out)
+    out = re.sub(r"(?<!随)机([SABCD]级宝物|元素锤|纹石|石)", r"随机\1", out)
+    return out
+
+
+class WinOcrBackend:
+    """Persistent Windows WinRT zh-Hans-CN OCR worker (~60-120ms per frame, 100% offline)."""
+
+    def __init__(self):
+        self._worker_script = Path(__file__).resolve().parent / "win_ocr_worker.ps1"
+        self._proc: Optional[subprocess.Popen] = None
+        self._lock = threading.Lock()
+        self._tmp_dir = Path(tempfile.gettempdir()) / "nmd3_ocr_tmp"
+        self._tmp_dir.mkdir(parents=True, exist_ok=True)
+        self._tmp_files = [
+            self._tmp_dir / f"ocr_{os.getpid()}_{id(self)}_0.png",
+            self._tmp_dir / f"ocr_{os.getpid()}_{id(self)}_1.png",
+        ]
+        self._tmp_slot = 0
+        atexit.register(self.close)
+
+    def _ensure_started(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+        logger.info("启动 Windows 原生高速中文 OCR 引擎 (WinRT zh-Hans-CN)...")
+        self._proc = subprocess.Popen(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(self._worker_script),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            creationflags=flags,
+        )
+        ready = self._proc.stdout.readline().strip()
+        if ready != "READY":
+            err = self._proc.stderr.read() if self._proc.stderr else ""
+            raise RuntimeError(f"WinOCR worker failed to start: {ready!r} {err[:200]}")
+        logger.info("Windows 原生 OCR 引擎就绪。")
+
+    def recognize(self, bgr_img: np.ndarray) -> List[TextBox]:
+        with self._lock:
+            self._ensure_started()
+            h, w = bgr_img.shape[:2]
+            scale = 1.0
+            # Upscale tiny cropped ROIs so WinRT OCR reads small numbers/glyphs accurately
+            if min(h, w) < 120:
+                scale = 2.0
+                work = cv2.resize(bgr_img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_CUBIC)
+            else:
+                work = bgr_img
+
+            # Write fast uncompressed PNG (level 1 = <3ms) into ping-pong temp slot (avoids any Windows handle race)
+            ok, buf = cv2.imencode(".png", work, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            if not ok:
+                return []
+            tmp_file = self._tmp_files[self._tmp_slot]
+            self._tmp_slot ^= 1
+            tmp_file.write_bytes(buf.tobytes())
+
+            assert self._proc is not None and self._proc.stdin and self._proc.stdout
+            self._proc.stdin.write(str(tmp_file) + "\n")
+            self._proc.stdin.flush()
+            line = self._proc.stdout.readline().strip()
+            if not line:
+                return []
+            try:
+                raw_items = json.loads(line)
+            except json.JSONDecodeError:
+                return []
+
+            boxes: List[TextBox] = []
+            for item in raw_items:
+                txt = normalize_game_text(str(item.get("text", "")).strip())
+                if not txt:
+                    continue
+                boxes.append(
+                    TextBox(
+                        text=txt,
+                        score=0.95,
+                        x1=int(round(item["x1"] / scale)),
+                        y1=int(round(item["y1"] / scale)),
+                        x2=int(round(item["x2"] / scale)),
+                        y2=int(round(item["y2"] / scale)),
+                    )
+                )
+            return boxes
+
+    def close(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                if self._proc.stdin:
+                    self._proc.stdin.write("QUIT\n")
+                    self._proc.stdin.flush()
+                self._proc.wait(timeout=2.0)
+            except Exception:
+                self._proc.kill()
+        self._proc = None
+        for f in self._tmp_files:
+            try:
+                if f.exists():
+                    f.unlink()
+            except OSError:
+                pass
+
+
+class VisionEngine:
+    """Hybrid OpenCV + fast WinRT OCR engine tailored for 1280x720 NMD3."""
+
+    def __init__(self, templates_dir: str | Path | None = None):
+        self.templates_dir = Path(templates_dir) if templates_dir else None
+        self._template_cache: dict[str, np.ndarray] = {}
+        self._win_ocr: Optional[WinOcrBackend] = None
+        self._ocr_cache_key: Optional[Tuple[Tuple[int, ...], bytes, Optional[ROI]]] = None
+        self._ocr_cache_val: List[TextBox] = []
+
+    def _get_win_ocr(self) -> WinOcrBackend:
+        if self._win_ocr is None:
+            self._win_ocr = WinOcrBackend()
+        return self._win_ocr
+
+    def ocr(self, img: np.ndarray, roi: Optional[ROI] = None, min_score: float = 0.45) -> List[TextBox]:
+        """Run fast OCR on full image or ROI; coordinates returned in canonical 1280x720 space."""
+        sub, ox, oy = crop(img, roi)
+        step = 2 if (roi is not None and min(sub.shape[:2]) <= 260) else 8
+        sig = hashlib.blake2b(np.ascontiguousarray(sub[::step, ::step]), digest_size=16).digest()
+        cache_key = (img.shape, sig, roi)
+        if self._ocr_cache_key == cache_key:
+            return self._ocr_cache_val
+
+        raw_boxes = self._get_win_ocr().recognize(sub)
+        boxes = [
+            TextBox(b.text, b.score, b.x1 + ox, b.y1 + oy, b.x2 + ox, b.y2 + oy)
+            for b in raw_boxes
+            if b.score >= min_score
+        ]
+        self._ocr_cache_key = cache_key
+        self._ocr_cache_val = boxes
+        return boxes
+
+    def find_text(
+        self,
+        img: np.ndarray,
+        keywords: str | Sequence[str],
+        roi: Optional[ROI] = None,
+        exact: bool = False,
+        min_score: float = 0.45,
+    ) -> Optional[TextBox]:
+        if isinstance(keywords, str):
+            keywords = [keywords]
+        boxes = self.ocr(img, roi=roi, min_score=min_score)
+        for box in boxes:
+            for kw in keywords:
+                if exact:
+                    if box.text == kw:
+                        return box
+                else:
+                    if kw in box.text:
+                        return box
+        return None
+
+    def find_all_text(
+        self,
+        img: np.ndarray,
+        keywords: str | Sequence[str],
+        roi: Optional[ROI] = None,
+        min_score: float = 0.45,
+    ) -> List[TextBox]:
+        if isinstance(keywords, str):
+            keywords = [keywords]
+        out: List[TextBox] = []
+        for box in self.ocr(img, roi=roi, min_score=min_score):
+            if any(kw in box.text for kw in keywords):
+                out.append(box)
+        return out
+
+    def has_text(self, img: np.ndarray, keywords: str | Sequence[str], roi: Optional[ROI] = None) -> bool:
+        return self.find_text(img, keywords, roi=roi) is not None
+
+    def read_text_concat(self, img: np.ndarray, roi: Optional[ROI] = None) -> str:
+        boxes = self.ocr(img, roi=roi)
+        return " ".join(b.text for b in boxes)
+
+    def read_home_resources(self, img: np.ndarray) -> dict[str, str]:
+        """Read top-bar 饭团 / 忍币 / 勾玉 from the Home screen for before/after audit proof."""
+        res: dict[str, str] = {}
+        # Verified coordinates on 1280x720 Home screen:
+        # 饭团 number: (735, 16, 815, 64), 忍币: (870, 16, 975, 64), 勾玉: (1022, 20, 1104, 58)
+        for name, roi, white_first in (
+            ("饭团", (735, 16, 815, 64), False),
+            ("忍币", (870, 16, 975, 64), False),
+            ("勾玉", (1022, 20, 1104, 58), True),
+        ):
+            sub, _, _ = crop(img, roi)
+            if sub.size == 0:
+                continue
+            val: Optional[str] = None
+            modes = ("white", "raw") if white_first else ("raw", "white")
+            for mode in modes:
+                if mode == "white":
+                    big = cv2.resize(sub, (0, 0), fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
+                    hsv = cv2.cvtColor(big, cv2.COLOR_BGR2HSV)
+                    wm = ((hsv[:, :, 2] >= 195) & (hsv[:, :, 1] <= 70)).astype(np.uint8) * 255
+                    padded = cv2.copyMakeBorder(
+                        cv2.cvtColor(255 - wm, cv2.COLOR_GRAY2BGR),
+                        20,
+                        20,
+                        30,
+                        30,
+                        cv2.BORDER_CONSTANT,
+                        value=(255, 255, 255),
+                    )
+                else:
+                    big = cv2.resize(sub, (0, 0), fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+                    padded = cv2.copyMakeBorder(big, 20, 20, 30, 30, cv2.BORDER_CONSTANT, value=(20, 20, 20))
+                txt = " ".join(b.text for b in self._get_win_ocr().recognize(padded))
+                m = re.search(r"(\d+(?:\.\d+)?万?)", txt)
+                if m:
+                    val = m.group(1)
+                    break
+            if val:
+                res[name] = val
+        return res
+
+    # ---------- Template matching ----------
+
+    def _load_template(self, name: str) -> Optional[np.ndarray]:
+        if name in self._template_cache:
+            return self._template_cache[name]
+        if self.templates_dir is None:
+            return None
+        path = self.templates_dir / (name if name.endswith(".png") else f"{name}.png")
+        tpl = imread_unicode(path)
+        if tpl is not None:
+            self._template_cache[name] = tpl
+        return tpl
+
+    def match_template(
+        self,
+        img: np.ndarray,
+        template_name: str,
+        roi: Optional[ROI] = None,
+        threshold: float = 0.80,
+    ) -> Optional[Tuple[int, int, float]]:
+        tpl = self._load_template(template_name)
+        if tpl is None:
+            return None
+        sub, ox, oy = crop(img, roi)
+        th, tw = tpl.shape[:2]
+        sh, sw = sub.shape[:2]
+        if sh < th or sw < tw:
+            return None
+        res = cv2.matchTemplate(sub, tpl, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if max_val >= threshold:
+            cx = ox + max_loc[0] + tw // 2
+            cy = oy + max_loc[1] + th // 2
+            return cx, cy, float(max_val)
+        return None
+
+    # ---------- Color & Safety Visual Detectors ----------
+
+    @staticmethod
+    def has_jade_icon(img: np.ndarray, roi: ROI, min_pixels: int = 85) -> bool:
+        """Detect the signature bright emerald-green 勾玉 currency icon inside ROI."""
+        sub, _, _ = crop(img, roi)
+        hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, np.array([58, 105, 110]), np.array([92, 255, 255]))
+        green_pixels = int(cv2.countNonZero(mask))
+        return green_pixels >= min_pixels
+
+    def has_red_dot_badge(self, img: np.ndarray, roi: ROI, threshold: float = 0.60) -> bool:
+        """Detect the signature white-ringed orange-red notification badge (zero false positives on red icons!)."""
+        if self.match_template(img, "icon_red_dot", roi=roi, threshold=threshold):
+            return True
+        return False
+
+    @staticmethod
+    def has_red_dot(img: np.ndarray, roi: ROI, min_pixels: int = 35) -> bool:
+        """Detect red notification badge inside ROI."""
+        sub, _, _ = crop(img, roi)
+        hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+        m1 = cv2.inRange(hsv, np.array([0, 165, 150]), np.array([10, 255, 255]))
+        m2 = cv2.inRange(hsv, np.array([170, 165, 150]), np.array([179, 255, 255]))
+        red_pixels = int(cv2.countNonZero(cv2.bitwise_or(m1, m2)))
+        return red_pixels >= min_pixels
+
+    @staticmethod
+    def has_orange_send_arrow(img: np.ndarray, roi: ROI, min_pixels: int = 80) -> bool:
+        """Detect the bright saturated orange-red arrow on an unsent friend rice ball icon."""
+        sub, _, _ = crop(img, roi)
+        hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, np.array([5, 210, 210]), np.array([18, 255, 255]))
+        return int(cv2.countNonZero(mask)) >= min_pixels
+
+    @staticmethod
+    def has_yellow_checkmark(img: np.ndarray, roi: ROI, min_pixels: int = 45) -> bool:
+        """Detect golden/yellow checkmark circle on claimed sign-in or sent friend icons."""
+        sub, _, _ = crop(img, roi)
+        hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, np.array([20, 150, 175]), np.array([34, 255, 255]))
+        return int(cv2.countNonZero(mask)) >= min_pixels
+
+    @staticmethod
+    def mean_brightness(img: np.ndarray, roi: ROI) -> float:
+        sub, _, _ = crop(img, roi)
+        gray = cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY)
+        return float(gray.mean())
+
+    @staticmethod
+    def screen_diff(img1: np.ndarray, img2: np.ndarray, roi: Optional[ROI] = None) -> float:
+        s1, _, _ = crop(img1, roi)
+        s2, _, _ = crop(img2, roi)
+        if s1.shape != s2.shape:
+            return 255.0
+        return float(cv2.absdiff(s1, s2).mean())
+
+    def has_longyu_icon(self, img: np.ndarray, roi: ROI, check_gold_pixels: bool = False) -> bool:
+        """Detect the golden-yellow 龙玉 (1:1 RMB) icon via template matching and optional gold-pixel guard."""
+        if self.match_template(img, "icon_longyu", roi=roi, threshold=0.68):
+            return True
+        if self.match_template(img, "icon_longyu_small", roi=roi, threshold=0.68):
+            return True
+        if check_gold_pixels:
+            sub, _, _ = crop(img, roi)
+            hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+            gold = cv2.inRange(hsv, np.array([15, 115, 175]), np.array([34, 255, 255]))
+            if int(cv2.countNonZero(gold)) >= 120:
+                return True
+        return False
+
+    @staticmethod
+    def _has_rmb_price_text(txt: str) -> bool:
+        """Detect RMB currency markers ('¥', '￥', '6元', '充值', '首充', '龙玉') WITHOUT false-matching '随机元素锤'."""
+        if any(sym in txt for sym in ("¥", "￥", "充值", "首充", "龙玉")):
+            return True
+        return re.search(r"\d+\s*元|元\s*购", txt) is not None
+
+    def has_rmb_symbol(self, img: np.ndarray, roi: Optional[ROI] = None) -> bool:
+        txt = self.read_text_concat(img, roi=roi)
+        return self._has_rmb_price_text(txt)
+
+    def has_paid_currency(self, img: np.ndarray, roi: ROI, is_price_strip: bool = False) -> bool:
+        """Unified hard guard: True if ROI shows 勾玉, 龙玉 (1:1 RMB), or ¥ RMB."""
+        if self.has_jade_icon(img, roi, min_pixels=70):
+            return True
+        if self.has_longyu_icon(img, roi, check_gold_pixels=is_price_strip):
+            return True
+        txt = self.read_text_concat(img, roi=roi)
+        if self._has_rmb_price_text(txt) or "勾玉" in txt:
+            return True
+        return False
+
+    def is_safe_non_jade_roi(self, img: np.ndarray, roi: ROI, strict_no_jade: bool = True) -> bool:
+        """Hard safety check: returns False if ROI contains 勾玉, 龙玉 (1:1 RMB), or RMB price."""
+        if strict_no_jade and self.has_jade_icon(img, roi):
+            return False
+        if self.has_longyu_icon(img, roi, check_gold_pixels=False):
+            return False
+        txt = self.read_text_concat(img, roi=roi)
+        if self._has_rmb_price_text(txt):
+            return False
+        if strict_no_jade and "勾玉" in txt:
+            return False
+        return True

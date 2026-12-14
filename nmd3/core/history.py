@@ -1,0 +1,135 @@
+"""Persistent structured execution history ledger (JSON + readable daily audit report)."""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from nmd3.tasks.base import TaskResult
+
+logger = logging.getLogger("nmd3.history")
+
+
+class HistoryStore:
+    """Stores structured per-run and per-task execution records for full auditability."""
+
+    MAX_RECORDS = 200
+
+    def __init__(self, log_dir: str | Path):
+        self.log_dir = Path(log_dir)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.json_path = self.log_dir / "history.json"
+        self.report_path = self.log_dir / "history_report.txt"
+
+    def load_all(self) -> List[Dict[str, Any]]:
+        if not self.json_path.exists():
+            return []
+        try:
+            data = json.loads(self.json_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception as e:
+            logger.warning("读取历史记录失败: %s", e)
+            return []
+
+    def clear(self) -> None:
+        self.json_path.write_text("[]", encoding="utf-8")
+
+    def append_run(
+        self,
+        mode: str,
+        started_at: datetime,
+        finished_at: datetime,
+        results: List[TaskResult],
+        resources_before: Optional[Dict[str, str]] = None,
+        resources_after: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        duration = round((finished_at - started_at).total_seconds(), 1)
+        ok_cnt = sum(1 for r in results if r.status == "ok")
+        partial_cnt = sum(1 for r in results if r.status == "partial")
+        skip_cnt = sum(1 for r in results if r.status == "skipped")
+        err_cnt = sum(1 for r in results if r.status == "error")
+
+        record: Dict[str, Any] = {
+            "run_id": started_at.strftime("%Y%m%d_%H%M%S"),
+            "started_at": started_at.strftime("%Y-%m-%d %H:%M:%S"),
+            "finished_at": finished_at.strftime("%Y-%m-%d %H:%M:%S"),
+            "duration_sec": duration,
+            "mode": mode,
+            "stats": {"ok": ok_cnt, "partial": partial_cnt, "skipped": skip_cnt, "error": err_cnt},
+            "resources_before": resources_before or {},
+            "resources_after": resources_after or {},
+            "tasks": [
+                {
+                    "name": r.name,
+                    "status": r.status,
+                    "duration_sec": r.duration_sec,
+                    "summary": r.summary,
+                    "details": list(r.details),
+                }
+                for r in results
+            ],
+        }
+
+        records = self.load_all()
+        records.insert(0, record)  # newest first
+        records = records[: self.MAX_RECORDS]
+        tmp_path = self.json_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_path.replace(self.json_path)
+
+        # Also append a clean human-readable block to history_report.txt
+        self._append_text_report(record)
+        return record
+
+    def _append_text_report(self, rec: Dict[str, Any]) -> None:
+        lines = [
+            "========================================================================",
+            f"执行时间: {rec['started_at']} ~ {rec['finished_at']}  (耗时 {rec['duration_sec']}s | 模式: {rec['mode']})",
+            f"结果统计: 成功 {rec['stats']['ok']} | 部分 {rec['stats'].get('partial', 0)} | 跳过 {rec['stats']['skipped']} | 异常 {rec['stats']['error']}",
+        ]
+        rb, ra = rec.get("resources_before") or {}, rec.get("resources_after") or {}
+        if rb or ra:
+            res_parts = []
+            for k in ("饭团", "忍币", "勾玉"):
+                v1, v2 = rb.get(k, "?"), ra.get(k, "?")
+                if v1 != "?" or v2 != "?":
+                    res_parts.append(f"{k}: {v1} → {v2}" if v1 != v2 else f"{k}: {v2}")
+            if res_parts:
+                lines.append("资源变化: " + " | ".join(res_parts))
+        lines.append("明细清单:")
+        for t in rec["tasks"]:
+            if t["status"] == "skipped":
+                continue
+            tag = {"ok": "✔", "error": "✘", "partial": "△"}.get(t["status"], "•")
+            lines.append(f"  {tag} [{t['name']}] ({t['duration_sec']}s) {t['summary']}")
+        lines.append("")
+        with self.report_path.open("a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+
+    @staticmethod
+    def format_record_detail(rec: Dict[str, Any]) -> str:
+        lines = [
+            f"执行时间: {rec.get('started_at', '')} ~ {rec.get('finished_at', '')}",
+            f"运行模式: {rec.get('mode', '')}    总耗时: {rec.get('duration_sec', 0)} 秒",
+            f"执行统计: 成功 {rec.get('stats', {}).get('ok', 0)} 项 | 部分 {rec.get('stats', {}).get('partial', 0)} 项 | 跳过 {rec.get('stats', {}).get('skipped', 0)} 项 | 异常 {rec.get('stats', {}).get('error', 0)} 项",
+        ]
+        rb, ra = rec.get("resources_before") or {}, rec.get("resources_after") or {}
+        if rb or ra:
+            parts = []
+            for k in ("饭团", "忍币", "勾玉"):
+                v1, v2 = rb.get(k, "-"), ra.get(k, "-")
+                parts.append(f"{k}: {v1} → {v2}" if v1 != v2 else f"{k}: {v2}")
+            lines.append("资源快照: " + "   ".join(parts))
+        lines.append("-" * 64)
+        for t in rec.get("tasks", []):
+            tag = {"ok": "✔", "partial": "△", "skipped": "○", "error": "✘"}.get(t["status"], "•")
+            lines.append(f"{tag} {t['name']} ({t['duration_sec']}s)")
+            lines.append(f"    结果: {t['summary']}")
+            if t.get("details"):
+                for d in t["details"]:
+                    if d and d not in t["summary"]:
+                        lines.append(f"    - {d}")
+        return "\n".join(lines)

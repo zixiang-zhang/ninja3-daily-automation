@@ -1,0 +1,334 @@
+"""Configuration loader, schema, and defaults for NMD3 Daily Assistant."""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+import yaml
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "emulator": {
+        "ldplayer_dir": "",  # 留空 = 自动搜索本机雷电/MuMu/夜神/BlueStacks/系统ADB
+        "instance_index": -1,  # -1 = 自动锁定正在运行的模拟器实例
+        "serial": "",  # 留空 = 自动连接对应端口
+        "auto_launch_emulator": False,
+        "auto_launch_game": True,
+        "game_package": "",  # 留空 = 自动识别官服/小米/B站/TapTap/华为等渠道包名
+        "game_activity": "",  # 留空 = 自动解析启动入口
+        "expected_width": 1280,
+        "expected_height": 720,
+    },
+    "safety": {
+        "strict_no_jade": True,  # Hard-block any action spending 勾玉
+        "strict_no_rmb": True,  # Hard-block any ¥ / recharge action
+        "auto_reject_invite": True,  # Auto-click 拒绝 on friend bounty invites
+        "crash_auto_restart": True,  # Auto-relaunch game if crashed
+        "kicked_relogin_minutes": 60,  # Cooldown minutes after 顶号重登
+        "freeze_auto_restart": False,  # 卡屏自动重启游戏 (默认关，适合无人值守挂机时按需开启)
+        "freeze_restart_seconds": 180,  # Restart if screen unchanged while running
+        "max_drift_retries": 5,  # Auto-escape & resume task if page drifts away mid-task
+        "action_delay_ms": 250,  # Base delay jitter for human-like pacing
+    },
+    "squad": {
+        # Per-mode squad preset slot (0 = 不切换/保持当前小队, 1~9 = 对应小队搭配预设位置)
+        "enabled": False,
+        "default_slot": 0,
+        "bounty_slot": 0,
+        "arena_slot": 0,
+        "clan_prep_slot": 0,
+        "clan_abyss_slot": 0,
+        "weekend_slot": 0,
+    },
+    "schedule": {
+        "mode": "once",  # "once" or "daemon"
+        "daemon_poll_minutes": 15,  # Re-check patrol/cabin/reset timers in daemon mode
+        "daily_reset_hour": 5,  # Game resets daily at 05:00
+        "daily_reset_minute": 5,
+    },
+    "daily": {
+        # Basic claims & social
+        "mail_claim": True,
+        "daily_signin": True,
+        "friend_rice_ball": True,  # 饭团回赠领取 + 好友列表补送
+        "friend_list_extra_send": True,
+        "rank_prestige_claim": True,
+        "rank_auto_do_daily_quests": True,  # 自动前往完成忍阶每日任务(如竞技场跑酷/3V3开放时段)后再领声望与宝箱  # 忍阶声望 & 忍阶宝箱
+        "battlepass_claim": True,  # 战令每日试炼进度奖励 + 试炼奖励一键领取
+        "battlepass_mode": "all",  # "all" or "daily_only"
+        "limited_event_claim": True,  # 顶部限时活动 / 极刃血影 / 十日签到
+        "red_dot_sweep": True,  # 私聊祝福钱袋(支持向上翻页全领) + 家族红包 + 路过家族顺手进S/SS+/BOSS(绝不蹲守)
+        "redeem_auto_fetch": True,  # 自动联网从官方 BWIKI 拉取每周/活动/长期有效兑换码并本地去重
+        "redeem_include_permanent": True,  # 首次顺带尝试经典长期通用兑换码 (每码只试一次)
+        "redeem_auto_claim_mail": True,  # 只要有兑换码兑换成功，自动叉掉设置去邮箱一键领取
+        "redeem_custom_url": "",  # 可选：自定义兑换码在线接口/文本 URL
+        "redeem_codes": [],  # 可选：手动填写的兑换码列表
+        "shenlong_contract": True,  # 神龙契约每日领取
+        "maotai_daily_gift": False,  # 猫太酬宾礼自动购买 (默认关，有龙玉购买需求且关闭全局禁RMB/龙玉时生效)
+        "cum_recharge_daily": True,  # 累充每日奖励(免费领取)
+        # Summon & Shop
+        "summon_free_silver": True,  # 白银武库每日免费+忍币抽 (免费|4000|8000)
+        "summon_free_shrine": True,  # 每日御灵符 / 缘结神宫免费单抽(仅识别「免费」时抽，绝不花结神符/勾玉)
+        "summon_free_seal_refine": True,  # 金钥宝库 → 咒印炼化每日免费1次 (严格跳过60勾玉)
+        "summon_10day_signin": True,  # 召唤内十日签到 / 极刃血影签到
+        "daily_silver_key_policy": "free_4000_8000",  # "free_only", "free_4000", "free_4000_8000"
+        "mystery_shop": {
+            "enabled": True,
+            "free_refresh": True,
+            "jade_refresh_count": 0,  # 0 = 仅免费刷新; 1~5 = 勾玉刷新次数 (需关闭全局禁勾玉)
+            "allow_jade_items": False,  # False = 仅买忍币商品; True = 也用勾玉买已勾选商品 (需关闭全局禁勾玉)
+            "max_buy_per_slot": 0,  # 0 = 默认全买(如3/3买满3个); >0 = 单格最多购买个数
+            "buy_items": {
+                "属性石": True,
+                "悬赏令": True,
+                "悬赏奖册": True,
+                "宝物": True,
+                "锤子": True,
+                "外观券": True,
+                "银钥匙": True,
+                "金钥匙": True,
+                "复活人偶": True,
+                "神龙之血": True,
+                "图卷": True,
+                "经验点": False,
+                "鱼子酱": False,
+                "肥美羊腿": False,
+                "炭烧牛排": False,
+                "牛奶": False,
+                "碎片": False,
+            },
+            # 26位主力忍者碎片精确按需勾玉购买列表 (默认全关；仅勾选的忍者碎片会在关闭全局禁勾玉后用勾玉购买)
+            "jade_ninja_fragments": {
+                "龙焰小黑": False,
+                "雷兽阿力": False,
+                "超威阿力": False,
+                "神乐琳": False,
+                "雪舞琳": False,
+                "鬼狩苍牙": False,
+                "绯斩苍牙": False,
+                "神炎小椒": False,
+                "星闪小椒": False,
+                "双焰小椒": False,
+                "瞬翎伊鹤": False,
+                "霜刃伊鹤": False,
+                "龙吟洛青": False,
+                "奔雷银枭": False,
+                "雷羿银枭": False,
+                "猫太老板娘": False,
+                "剑心卫鲤": False,
+                "冰羽兮兰": False,
+                "寒绡兮兰": False,
+                "鬼斩紫原": False,
+                "夜叉隼白": False,
+                "风铭戌时": False,
+                "乘霄戌时": False,
+                "樱火荧": False,
+                "月晖小夜": False,
+                "极刃血影": False,
+            },
+        },
+        # Cabin & Beast Patrol
+        "ninja_cabin_training": True,  # 小屋忍者修炼: 倒计时中绝不取消, 完成后领取并沿用原角色继续修炼
+        "beast_patrol": {
+            "enabled": True,
+            "location": "忍村",  # 忍村(2小时), 忍之谷(4小时), 竹叶寨(8小时), 雾之湖等
+            "duration_hours": 2,
+            "extra_food": False,
+        },
+        # Village Trial (忍村试炼)
+        "village_trial": {
+            "enabled": True,
+            # Priority list of 6 resource slots, matching highest BOSS floor with remaining attempts
+            "resource_priority": ["忍币", "随机纹石", "忍币", "随机纹石", "锤子", "锤子"],
+            "allow_manual_combat_idle": False,  # 忍村试炼仅扫荡，绝不进入战斗
+        },
+    },
+    "assembly": {
+        "bounty": {
+            "enabled": True,
+            "buy_cd_books_ninbi": True,  # 悬赏商店忍币购买 C/D 级悬赏奖册
+            "claim_free_reward_count": True,  # 领取每日悬赏首次免费奖励次数 (0勾玉)
+            "claim_daily_200_blood": True,  # 悬赏令左下角每日任务 200 龙血
+            "auto_join_daily": True,  # 自动抢/打每日悬赏 (快捷加入陌生人队伍 + 进图挂机)
+            "join_call_bounty": True,  # 顺带持续刷新抢召令悬赏 (每日S=1 / 每周SS+=1)
+            "call_bounty_timeout_sec": 90,
+            "camp_ss_plus_after_daily": True,  # 所有日常结束后专门蹲守每周 SS+ 悬赏 (不阻塞主日常进度)
+            "camp_ss_plus_minutes": 10,  # 尾置专蹲 SS+ 悬赏限时(分钟，1~120)
+            "max_daily_runs": 5,
+            "target_grades": ["A", "S", "SS+"],
+            "ss_plus_allowed_stars": [1, 2, 3, 4, 5, 6],  # SS+ 允许加入的星级 (1~6星自由勾选)
+            "ss_plus_min_star": 1,
+            "ss_plus_max_star": 6,
+            "team_mode": "quick_join",  # quick_join / create_room / call_only
+            "helper_mode": "off",  # 悬赏帮打工具人: "off", "A", "B", "C", "D" (每日次数打完后继续帮打)
+            "helper_max_runs": 5,  # 单轮帮打上限场次
+            "clear_own_s_bounty": False,  # 清理自己背包里的普通S召令悬赏
+            "save_settlement_screenshots": True,  # 保存悬赏结算截图至 logs/rewards
+            "relay_slot": 1,  # 悬赏接力槽位 (0=不接力, 1=位置1, 2=位置2)
+            "combat_mode": "auto",  # "auto" (自动开大招/主副武器/连携/通灵兽/跳翻), "idle" (纯挂机)
+        },
+        "weekend_events": {
+            "enabled": True,  # 集会所周末轮换活动自动领奖/结算 (同屏竞速/多人竞速/忍界乱斗/光影忍法帖/忍者委托/讨伐鬼族)
+            "auto_play_matches": False,  # False = 仅领活动/结算奖励; True = 活动开放时自动打局完成任务
+            "max_matches": 4,
+            "combat_mode": "auto",
+        },
+        "workshop_daily": {
+            "enabled": False,  # 游玩工坊地图 (+10试炼点)
+            "bounty_challenge_minutes": 0,  # 工坊赏金通关挑战限时(分钟, 0=关闭)
+            "combat_mode": "auto",
+            "max_run_seconds": 90,
+        },
+        "snow_realm_event": {
+            "enabled": False,  # 限时活动 雪落忍界 每日/单人
+            "combat_mode": "auto",
+        },
+    },
+    "duel": {
+        "arena": {
+            "enabled": True,
+            "claim_daily_rank_reward": True,  # 每日排行榜奖励 / 竞技场结算
+            "claim_weekly_challenge": True,  # 周常挑战已完成的奖励
+            "boss_lady_quiz": True,  # 老板娘问答自动答题 (内置题库 + 10题全答完核验 + 领箱)
+            "cat_lottery_enabled": False,  # 竞技场商店猫猫抽奖 (默认关闭，不花竞技币)
+            "cat_lottery_draws": 1,
+            "cat_lottery_claim_chests": False,
+            "run_arena_enabled": True,  # 参加竞技场 (+5试炼点/首次进组/忍阶声望)
+            "difficulty": "经典模式",  # 经典模式 / 疾风模式
+            "run_count": 1,  # 0 = only claim/quiz/lottery; 1 = run 1 match
+            "free_blessing": True,
+            "use_opening_sprint": False,  # 竞技场开场冲刺(消耗道具/忍币，默认关)
+            "use_substitute_scroll": False,  # 竞技场替身卷轴(消耗道具/忍币，默认关)
+            "use_resurrection_doll": False,  # 竞技场复活人偶(默认关)
+            "free_relay": True,
+            "relay_slot": 1,  # 接力位置 (1=位置1, 2=位置2)
+            "allow_paid_relay": False,  # False = 仅用每日免费接力; True = 允许消耗勾玉接力 (需关闭全局禁勾玉)
+            "combat_mode": "auto",  # "auto" (自动开大/武器/连携/通灵兽/跳翻), "idle" (纯挂机)
+        },
+        "mode_3v3": {
+            "enabled": False,
+            "claim_rewards_only": True,  # 仅领限定活动奖励 / 赛季充电站奖励
+        },
+    },
+    "clan": {
+        "enabled": True,
+        "pray_free": True,  # 家族祈福 (默认仅 0/5 免费时抽 1 次, 遇 30 勾玉立即跳过)
+        "pray_jade_count": 0,  # 0 = 仅免费; 1~4 = 额外勾玉祈福次数 (需关闭全局禁勾玉)
+        "boss_claim_and_run": True,  # 家族首领奖励领取 / 可挑战时进图(idle占位)
+        "prep_dungeon": True,  # 备战副本奖励领取 / 进图(idle占位)
+        "clan_war": True,  # 家族战奖励领取 / 混团本参战箱子(到点开启时)
+        "abyss_enabled": False,  # 深渊挑战 (周五 20:00-21:00)
+        "abyss_auto_leave_if_leader": True,
+        "abyss_auto_leave_timeout_sec": 90,
+    },
+    "region": {
+        # 聊天 -> 地区频道(自动适配任意省市，位于顶部第4标签) + 筛选(自动关闭3V3/保留活动玩法)
+        "enabled": True,
+        "duration_minutes": 3,  # 单轮日常中在地区频道蹲守时长(分钟, 1~120)
+        "max_runs": 5,  # 单轮最多蹭车/参与场次
+        "clan_boss": True,  # 蹲守 家族BOSS / 家族首领 招募卡片
+        "mentor_boss": True,  # 蹲守 师徒BOSS / 师徒首领 招募卡片
+        "story_boss": True,  # 蹲守 首领BOSS (按等级区间过滤)
+        "story_boss_min_level": 90,  # 首领BOSS最低等级 (默认 90)
+        "story_boss_max_level": 130,  # 首领BOSS最高等级 (默认 130)
+        "weekend_ghost_hunt": True,  # 蹲守 讨伐鬼族(周末活动) 招募卡片
+        "watch_clan_chat": True,  # 顺带轮询「家族」聊天频道里的家族BOSS招募
+        "room_wait_timeout_sec": 90,  # 进房准备后房主长时间不开战则自动退房
+        "combat_mode": "auto",  # "auto" (自动开大/武器/连携/通灵兽/跳翻), "idle"
+        "relay_slot": 1,  # 接力位置 (0=不接力, 1=位置1, 2=位置2)
+        "auto_shout_enabled": False,  # 地区频道定时自动喊话 (默认关)
+        "auto_shout_text": "",  # 自动喊话内容 (最多50字)
+        "auto_shout_interval_sec": 90,  # 喊话间隔(秒, 最低30)
+        # 限时轮换活动招募 (默认全关，轮到对应活动时在GUI勾选启用即可)
+        "seasonal_events": {
+            "镜界百器": False,
+            "异鬼活动": False,
+            "拟态特训": False,
+            "天权演武": False,
+            "幽狱永镇": False,
+            "海音长鸣": False,
+            "逆袭悬赏": False,
+            "藏宝图": False,
+            "深渊军团": False,
+        },
+    },
+    "ui": {
+        "theme": "雪月青岚",  # "雪月青岚" (唯美青瓷浅色) / "绯樱暮雪" (樱粉唯美) / "幽夜水墨" (深色水墨)
+    },
+    "logging": {
+        "level": "INFO",
+        "save_reward_screenshots": True,
+        "save_error_screenshots": True,
+        "log_dir": "logs",
+    },
+}
+
+
+def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    """Recursively merge override into a copy of base."""
+    result = copy.deepcopy(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(result.get(k), dict):
+            result[k] = deep_merge(result[k], v)
+        else:
+            result[k] = copy.deepcopy(v)
+    return result
+
+
+def load_config(path: str | Path) -> Dict[str, Any]:
+    cfg_path = Path(path)
+    if not cfg_path.exists():
+        save_config(DEFAULT_CONFIG, cfg_path)
+        return copy.deepcopy(DEFAULT_CONFIG)
+    with cfg_path.open("r", encoding="utf-8") as f:
+        user_cfg = yaml.safe_load(f) or {}
+    return deep_merge(DEFAULT_CONFIG, user_cfg)
+
+
+def save_config(cfg: Dict[str, Any], path: str | Path) -> None:
+    cfg_path = Path(path)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    with cfg_path.open("w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
+
+
+def list_presets(presets_dir: str | Path) -> list[str]:
+    pdir = Path(presets_dir)
+    if not pdir.exists():
+        return []
+    return sorted(p.stem for p in pdir.glob("*.yaml") if p.is_file())
+
+
+def save_preset(cfg: Dict[str, Any], presets_dir: str | Path, name: str) -> Path:
+    safe_name = "".join(ch for ch in name.strip() if ch not in r'\/:*?"<>|') or "默认配置"
+    target = Path(presets_dir) / f"{safe_name}.yaml"
+    save_config(cfg, target)
+    return target
+
+
+def load_preset(presets_dir: str | Path, name: str) -> Dict[str, Any]:
+    target = Path(presets_dir) / f"{name}.yaml"
+    return load_config(target)
+
+
+def delete_preset(presets_dir: str | Path, name: str) -> bool:
+    target = Path(presets_dir) / f"{name}.yaml"
+    if target.exists():
+        target.unlink()
+        return True
+    return False
+
+
+def rename_preset(presets_dir: str | Path, old_name: str, new_name: str) -> Optional[str]:
+    safe_new = "".join(ch for ch in new_name.strip() if ch not in r'\/:*?"<>|')
+    if not safe_new:
+        return None
+    src = Path(presets_dir) / f"{old_name}.yaml"
+    dst = Path(presets_dir) / f"{safe_new}.yaml"
+    if not src.exists():
+        return None
+    if dst.exists() and dst != src:
+        dst.unlink()
+    src.rename(dst)
+    return safe_new

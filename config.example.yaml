@@ -1,0 +1,236 @@
+emulator:
+  ldplayer_dir: ''
+  instance_index: -1
+  serial: ''
+  auto_launch_emulator: false
+  auto_launch_game: true
+  game_package: ''
+  game_activity: ''
+  expected_width: 1280
+  expected_height: 720
+safety:
+  strict_no_jade: true
+  strict_no_rmb: true
+  auto_reject_invite: true
+  crash_auto_restart: true
+  kicked_relogin_minutes: 60
+  freeze_auto_restart: false
+  freeze_restart_seconds: 180
+  max_drift_retries: 5
+  action_delay_ms: 250
+squad:
+  enabled: false
+  default_slot: 0
+  bounty_slot: 0
+  arena_slot: 0
+  clan_prep_slot: 0
+  clan_abyss_slot: 0
+  weekend_slot: 0
+schedule:
+  mode: once
+  daemon_poll_minutes: 15
+  daily_reset_hour: 5
+  daily_reset_minute: 5
+daily:
+  mail_claim: true
+  daily_signin: true
+  friend_rice_ball: true
+  friend_list_extra_send: true
+  rank_prestige_claim: true
+  rank_auto_do_daily_quests: true
+  battlepass_claim: true
+  battlepass_mode: all
+  limited_event_claim: true
+  red_dot_sweep: true
+  redeem_auto_fetch: true
+  redeem_include_permanent: true
+  redeem_auto_claim_mail: true
+  redeem_custom_url: ''
+  redeem_codes: []
+  shenlong_contract: true
+  maotai_daily_gift: false
+  cum_recharge_daily: true
+  summon_free_silver: true
+  summon_free_shrine: true
+  summon_free_seal_refine: true
+  summon_10day_signin: true
+  daily_silver_key_policy: free_4000_8000
+  mystery_shop:
+    enabled: true
+    free_refresh: true
+    jade_refresh_count: 0
+    allow_jade_items: false
+    max_buy_per_slot: 0
+    buy_items:
+      属性石: true
+      悬赏令: true
+      悬赏奖册: true
+      宝物: true
+      锤子: true
+      外观券: true
+      银钥匙: true
+      金钥匙: true
+      复活人偶: true
+      神龙之血: true
+      图卷: true
+      经验点: false
+      鱼子酱: false
+      肥美羊腿: false
+      炭烧牛排: false
+      牛奶: false
+      碎片: false
+    jade_ninja_fragments:
+      龙焰小黑: false
+      雷兽阿力: false
+      超威阿力: false
+      神乐琳: false
+      雪舞琳: false
+      鬼狩苍牙: false
+      绯斩苍牙: false
+      神炎小椒: false
+      星闪小椒: false
+      双焰小椒: false
+      瞬翎伊鹤: false
+      霜刃伊鹤: false
+      龙吟洛青: false
+      奔雷银枭: false
+      雷羿银枭: false
+      猫太老板娘: false
+      剑心卫鲤: false
+      冰羽兮兰: false
+      寒绡兮兰: false
+      鬼斩紫原: false
+      夜叉隼白: false
+      风铭戌时: false
+      乘霄戌时: false
+      樱火荧: false
+      月晖小夜: false
+      极刃血影: false
+  ninja_cabin_training: true
+  beast_patrol:
+    enabled: true
+    location: 忍村
+    duration_hours: 2
+    extra_food: false
+  village_trial:
+    enabled: true
+    resource_priority:
+    - 忍币
+    - 随机纹石
+    - 忍币
+    - 随机纹石
+    - 锤子
+    - 锤子
+    allow_manual_combat_idle: false
+assembly:
+  bounty:
+    enabled: true
+    buy_cd_books_ninbi: true
+    claim_free_reward_count: true
+    claim_daily_200_blood: true
+    auto_join_daily: true
+    join_call_bounty: true
+    call_bounty_timeout_sec: 90
+    camp_ss_plus_after_daily: true
+    camp_ss_plus_minutes: 10
+    max_daily_runs: 5
+    target_grades:
+    - A
+    - S
+    - SS+
+    ss_plus_allowed_stars:
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    ss_plus_min_star: 1
+    ss_plus_max_star: 6
+    team_mode: quick_join
+    helper_mode: 'off'
+    helper_max_runs: 5
+    clear_own_s_bounty: false
+    save_settlement_screenshots: true
+    relay_slot: 1
+    combat_mode: auto
+  weekend_events:
+    enabled: true
+    auto_play_matches: false
+    max_matches: 4
+    combat_mode: auto
+  workshop_daily:
+    enabled: false
+    bounty_challenge_minutes: 0
+    combat_mode: auto
+    max_run_seconds: 90
+  snow_realm_event:
+    enabled: false
+    combat_mode: auto
+duel:
+  arena:
+    enabled: true
+    claim_daily_rank_reward: true
+    claim_weekly_challenge: true
+    boss_lady_quiz: true
+    cat_lottery_enabled: false
+    cat_lottery_draws: 1
+    cat_lottery_claim_chests: false
+    run_arena_enabled: true
+    difficulty: 经典模式
+    run_count: 1
+    free_blessing: true
+    use_opening_sprint: false
+    use_substitute_scroll: false
+    use_resurrection_doll: false
+    free_relay: true
+    relay_slot: 1
+    allow_paid_relay: false
+    combat_mode: auto
+  mode_3v3:
+    enabled: false
+    claim_rewards_only: true
+clan:
+  enabled: true
+  pray_free: true
+  pray_jade_count: 0
+  boss_claim_and_run: true
+  prep_dungeon: true
+  clan_war: true
+  abyss_enabled: false
+  abyss_auto_leave_if_leader: true
+  abyss_auto_leave_timeout_sec: 90
+region:
+  enabled: true
+  duration_minutes: 3
+  max_runs: 5
+  clan_boss: true
+  mentor_boss: true
+  story_boss: true
+  story_boss_min_level: 90
+  story_boss_max_level: 130
+  weekend_ghost_hunt: true
+  watch_clan_chat: true
+  room_wait_timeout_sec: 90
+  combat_mode: auto
+  relay_slot: 1
+  auto_shout_enabled: false
+  auto_shout_text: ''
+  auto_shout_interval_sec: 90
+  seasonal_events:
+    镜界百器: false
+    异鬼活动: false
+    拟态特训: false
+    天权演武: false
+    幽狱永镇: false
+    海音长鸣: false
+    逆袭悬赏: false
+    藏宝图: false
+    深渊军团: false
+ui:
+  theme: 雪月青岚
+logging:
+  level: INFO
+  save_reward_screenshots: true
+  save_error_screenshots: true
+  log_dir: logs
