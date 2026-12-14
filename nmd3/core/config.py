@@ -76,7 +76,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "enabled": True,
             "free_refresh": True,
             "jade_refresh_count": 0,  # 0 = 仅免费刷新; 1~5 = 勾玉刷新次数 (设>0即直接生效)
-            "allow_jade_items": False,  # False = 上方常规项仅花忍币(不影响下方勾玉碎片); True = 上方勾选常规项也可用勾玉买
+            "allow_jade_items": False,  # False = 第一区道具只买忍币标价(不影响第三区勾玉碎片); True = 第一区已勾选道具刷出勾玉价也买
             "max_buy_per_slot": 0,  # 0 = 默认全买(如3/3买满3个); >0 = 单格最多购买个数
             "buy_items": {
                 "属性石": True,
