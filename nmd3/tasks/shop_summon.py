@@ -922,84 +922,62 @@ class ShopAllInOneTask(BaseTask):
 
     @staticmethod
     def inspect_weekly_free_card(img, vision) -> Tuple[str, Optional[Tuple[int, int]]]:
-        """Inspect '每周免费福利' card (far-right of 限购商店→每周特惠, x=890..1098, y=118..368).
-        Calibrated on exp_hub_02_shop_tab2_限购商店_swipeR.png: sold-out brightness ~75.3 & '已购买'.
+        """Inspect '每周免费福利' (1w Ninbi bag) in 限购商店→每周特惠:
+        - When UNCLAIMED: sits on the FAR LEFT (page 0), bright beige card (covers both top & bottom rows!).
+        - When CLAIMED: shifts to the FAR RIGHT as a dimmed dark card (brightness ~75.3 & '已购买').
         Returns (state, tap_xy) where state in ('sold_out', 'claimable', 'not_found').
         """
-        title_box = vision.find_text(img, ["每周免费福利", "每周免费", "免费福利"], roi=(20, 110, 1098, 390))
+        title_box = vision.find_text(img, ["每周免费福利", "每周免费", "免费福利"], roi=(10, 110, 1098, 520))
         if not title_box:
             return "not_found", None
-        x1 = max(20, title_box.cx - 102)
+        x1 = max(10, title_box.cx - 102)
         x2 = min(1098, title_box.cx + 102)
         y1 = max(110, title_box.y1 - 12)
         y2 = min(635, y1 + 250)
         body_bright = vision.mean_brightness(img, (x1 + 15, y1 + 55, x2 - 15, min(y2 - 55, y1 + 185)))
         bot_roi = (x1, max(y1 + 140, y2 - 75), x2, y2)
         bot_txt = vision.read_text_concat(img, roi=bot_roi)
-        if body_bright < 140 or any(k in bot_txt for k in ("已购买", "已领取", "已售")):
+        if body_bright < 140 or any(k in bot_txt for k in ("已购买", "己购买", "已领取", "已售")):
             return "sold_out", None
         if vision.has_paid_currency(img, bot_roi, is_price_strip=True):
             return "not_found", None
         return "claimable", (title_box.cx, (y1 + y2) // 2)
 
     def _claim_limit_shop_free_gifts(self) -> str:
-        """Inside 限购商店, check 每周特惠 (每周免费福利) & 每日特惠 for any genuinely free cards."""
-        claimed: List[str] = []
-        already_weekly = False
-
-        # 1. 每周特惠 (1190, 220) -> swipe left twice to far-right '每周免费福利'
+        """Inside 限购商店→每周特惠 (1190, 220):
+        1. Check PAGE 0 (far-left initial view) FIRST — unclaimed '每周免费福利' (1w Ninbi bag) sits bright on the left!
+        2. Only swipe left (up to 2 pages) if not on page 0, to verify it already moved right as dark '已购买'.
+        (Skips 每日特惠 completely since it has no free items.)
+        """
         self.nav.tap(1190, 220, wait=1.0)
-        for _ in range(2):
-            self.nav.swipe(960, 380, 150, 380, ms=420, wait=0.7)
-        img_wk = self.nav.capture()
-        wk_state, wk_xy = self.inspect_weekly_free_card(img_wk, self.nav.vision)
-        if wk_state == "claimable" and wk_xy:
-            logger.info("[限购商店] 发现「每周免费福利」(%d, %d)，安全领取...", wk_xy[0], wk_xy[1])
-            self.nav.tap(wk_xy[0], wk_xy[1], wait=1.0)
-            pop = self.nav.capture()
-            btn = self.nav.vision.find_text(pop, ["免费", "购买", "领取", "确定"], roi=(420, 440, 860, 715))
-            if btn:
-                b_roi = (max(400, btn.x1 - 75), max(420, btn.y1 - 20), min(880, btn.x2 + 45), min(718, btn.y2 + 20))
-                if not self.nav.vision.has_paid_currency(pop, b_roi, is_price_strip=False):
-                    self.nav.tap(btn.cx, btn.cy, wait=1.2)
-                    self.nav.dismiss_reward_popups(3)
-                    claimed.append("每周免费福利")
-                else:
-                    self.nav.tap(150, 150, wait=0.6)
-            else:
-                self.nav.dismiss_reward_popups(2)
-                after = self.nav.capture()
-                if self.inspect_weekly_free_card(after, self.nav.vision)[0] == "sold_out":
-                    claimed.append("每周免费福利")
-        elif wk_state == "sold_out":
-            already_weekly = True
-
-        # 2. 每日特惠 (1190, 145) -> scan initial & right page for any free card (strictly zero ¥/勾玉/龙玉!)
-        self.nav.tap(1190, 145, wait=0.9)
-        for sw in range(2):
-            img_d = self.nav.capture()
-            d_state, d_xy = self.inspect_weekly_free_card(img_d, self.nav.vision)
-            if d_state == "claimable" and d_xy:
-                logger.info("[限购商店] 每日特惠发现免费福利 (%d, %d)，安全领取...", d_xy[0], d_xy[1])
-                self.nav.tap(d_xy[0], d_xy[1], wait=1.0)
+        for page_idx in range(3):
+            img_wk = self.nav.capture()
+            wk_state, wk_xy = self.inspect_weekly_free_card(img_wk, self.nav.vision)
+            if wk_state == "claimable" and wk_xy:
+                logger.info("[限购商店] 第%d页发现亮起「每周免费福利」(%d, %d)，安全领取...", page_idx, wk_xy[0], wk_xy[1])
+                self.nav.tap(wk_xy[0], wk_xy[1], wait=1.0)
                 pop = self.nav.capture()
                 btn = self.nav.vision.find_text(pop, ["免费", "购买", "领取", "确定"], roi=(420, 440, 860, 715))
-                if btn and not self.nav.vision.has_paid_currency(
-                    pop, (max(400, btn.x1 - 75), max(420, btn.y1 - 20), min(880, btn.x2 + 45), min(718, btn.y2 + 20)), is_price_strip=False
-                ):
-                    self.nav.tap(btn.cx, btn.cy, wait=1.2)
-                    self.nav.dismiss_reward_popups(3)
-                    claimed.append("每日免费福利")
-                else:
+                if btn:
+                    b_roi = (max(400, btn.x1 - 75), max(420, btn.y1 - 20), min(880, btn.x2 + 45), min(718, btn.y2 + 20))
+                    if not self.nav.vision.has_paid_currency(pop, b_roi, is_price_strip=False):
+                        self.nav.tap(btn.cx, btn.cy, wait=1.2)
+                        self.nav.dismiss_reward_popups(3)
+                        return "已领取每周免费福利(1万忍币)"
+                    logger.warning("[安全拦截] 每周免费福利确认框出现非免费标识，已取消！")
                     self.nav.tap(150, 150, wait=0.6)
-            if sw == 0:
+                    return "每周免费福利拦截跳过"
+                self.nav.dismiss_reward_popups(3)
+                after = self.nav.capture()
+                st_after = self.inspect_weekly_free_card(after, self.nav.vision)[0]
+                if st_after in ("sold_out", "not_found"):
+                    return "已领取每周免费福利(1万忍币)"
+                return "每周免费福利已点击"
+            if wk_state == "sold_out":
+                return "限购每周免费福利本周已领"
+            if page_idx < 2:
                 self.nav.swipe(960, 380, 150, 380, ms=420, wait=0.7)
-
-        if claimed:
-            return f"限购免费领({'、'.join(claimed)})"
-        if already_weekly:
-            return "限购每周免费福利本周已领"
-        return "限购免费福利已检查"
+        return "限购每周免费福利已检查"
 
     def _buy_limit_ss_scroll_with_blood(self) -> str:
         """Inside 限购商店→宝物养成 (1190, 535): dream-chase 2000 神龙之血 → 随机SS未鉴定图卷 (1x / 神龙2x)."""

@@ -818,7 +818,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g2, c2, "daily.summon_10day_signin", "十日 / 极刃血影签到", d["summon_10day_signin"], 3, 1)
         self._add_circle(g2, c2, "daily.limited_event_claim", "顶部限时活动领奖", d["limited_event_claim"], 3, 2)
 
-        self._add_circle(g2, c2, "daily.limit_shop_free_claim", "限购商店免费福利 (每周/每日)", d.get("limit_shop_free_claim", True), 4, 0)
+        self._add_circle(g2, c2, "daily.limit_shop_free_claim", "限购商店 · 每周免费福利(1万忍币)", d.get("limit_shop_free_claim", True), 4, 0)
         self._add_circle(g2, c2, "daily.limit_shop_ss_scroll_blood", "追梦: 2000龙血换SS图卷(神龙2次)", d.get("limit_shop_ss_scroll_blood", False), 4, 1, columnspan=2)
 
         # ----- Section 3: 神秘商店 (Master switch ON blue divider + 3-tier inline layout!) -----
