@@ -1486,24 +1486,10 @@ class Nmd3AssistantGUI(tk.Tk):
 
         self._add_circle(bg, c1, "assembly.bounty.save_settlement_screenshots", "悬赏结算截图", b.get("save_settlement_screenshots", True), 2, 1)
 
-        DashedDivider(c1.body, t, "尾置无限专蹲 SS+ 与定时任务穿插")
-        camp_row = tk.Frame(c1.body, bg=t["surface"])
-        camp_row.pack(fill="x", pady=(0, 4))
-        c1.register_toggle(
-            CircleToggle(
-                camp_row,
-                "其他日常完成后回头专蹲本周 SS+",
-                self._get_bool_var("assembly.bounty.camp_ss_plus_after_daily", b.get("camp_ss_plus_after_daily", True)),
-                self.icons,
-                t,
-            )
-        ).pack(side="left", padx=(6, 12))
-        tk.Label(camp_row, text="专蹲上限(分, 0=不限):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-        self._make_spin(camp_row, self._get_int_var("assembly.bounty.camp_ss_plus_minutes", int(b.get("camp_ss_plus_minutes", 0))), 0, 180, 5, 4).pack(side="left")
         self._make_note(
             c1.body,
-            "说明：勾选 D/C/B/A/S 会在「悬赏一站式」持续蹲至次数归 0 并领 200 龙血；勾选 SS+ 或「帮打工具人」会等其他快捷日常全清后再回头无限蹲守，期间按「引擎设置」间隔自动穿插定时任务后继续蹲。",
-        ).pack(fill="x", padx=6, pady=(2, 0))
+            "说明：勾选 D/C/B/A/S 会持续蹲至次数归 0 并领 200 龙血；勾选 SS+ 或「帮打工具人」会自动在其他快捷日常全清后再回头无限蹲守，期间按「引擎设置」间隔穿插巡检定时任务。",
+        ).pack(fill="x", padx=6, pady=(6, 0))
 
         # 2. 竞技场一站式
         v_a = self._get_bool_var("duel.arena.enabled", a["enabled"])
@@ -2024,10 +2010,12 @@ class Nmd3AssistantGUI(tk.Tk):
                 s_ev_now[ev_k] = bool(s_cfgs_now[ev_k]["enabled"])
         # Region uses per-category auto-cap stop; clear any legacy global max_runs cap when saving from GUI
         self.cfg.setdefault("region", {})["max_runs"] = 0
-        # Bounty daily/S/SS+/helper now drive directly off target_grades & helper_enabled without artificial caps!
+        # Bounty daily/S/SS+/helper drive directly off target_grades & helper_enabled without redundant toggles or caps!
         b_save = self.cfg.setdefault("assembly", {}).setdefault("bounty", {})
         b_save["auto_join_daily"] = True
         b_save["join_call_bounty"] = True
+        b_save["camp_ss_plus_after_daily"] = True
+        b_save["camp_ss_plus_minutes"] = 0
         b_save["call_bounty_timeout_sec"] = 0
         b_save["max_daily_runs"] = 0
         b_save["helper_max_runs"] = 0

@@ -1189,7 +1189,6 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert app._helper_dropdown._val_lbl.cget("text") == "A/S/SS+"
                 app._helper_dropdown.close_popup()
                 assert app._helper_dropdown._popup is None
-                app.vars["assembly.bounty.camp_ss_plus_minutes"].set(0)
                 app.vars["assembly.workshop_daily.bounty_challenge_minutes"].set(20)
                 app.vars["daily.battlepass_mode_label"].set("仅每日试炼")
                 app.vars["daily.daily_silver_key_policy_label"].set("仅免费")
