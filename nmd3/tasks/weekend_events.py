@@ -17,8 +17,13 @@ class WeekendEventTask(BaseTask):
 
     task_id = "weekend_event"
     display_name = "周末活动领奖与自动任务(轮换通用)"
+    hub_key = "assembly"
 
     KNOWN_EVENTS = ("同屏竞速", "多人竞速", "忍界乱斗", "光影忍法帖", "忍者委托", "讨伐鬼族", "逆袭悬赏", "藏宝图", "深渊军团")
+
+    def required_squad_slot(self) -> int:
+        sq = self.cfg.get("squad", {})
+        return int(sq.get("weekend_slot", 0)) if bool(sq.get("enabled", False)) else 0
 
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("assembly", {}).get("weekend_events", {}).get("enabled", True))
@@ -50,12 +55,14 @@ class WeekendEventTask(BaseTask):
         w_cfg = self.cfg.get("assembly", {}).get("weekend_events", {})
         self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("weekend_slot", 0)))
 
-        if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly"}):
+        if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
-        # Swipe to Assembly page 2 (exp_m_asm1.png: far right card x=975..1265 hosts the rotating Weekend Event!)
-        self.nav.swipe(1100, 360, 200, 360, ms=450, wait=1.0)
+        # Swipe to Assembly page 2 (far right card x=975..1265 hosts the rotating Weekend Event!) if not already there
         img = self.nav.capture(check_drift=False)
+        if not self.nav.vision.has_text(img, ["忍村试炼", "创意工坊", "已结算", "已结束"] + list(self.KNOWN_EVENTS), roi=(400, 100, 1278, 695)):
+            self.nav.swipe(1100, 360, 200, 360, ms=450, wait=0.95)
+            img = self.nav.capture(check_drift=False)
         right_card_roi = (965, 100, 1278, 695)
         card_txt = self.nav.vision.read_text_concat(img, roi=right_card_roi)
         has_dot = self.nav.vision.has_red_dot_badge(img, (1210, 100, 1278, 175), threshold=0.58)
@@ -63,7 +70,7 @@ class WeekendEventTask(BaseTask):
         is_settled = "已结算" in card_txt or "已结束" in card_txt
 
         if not matched_name and not has_dot and not is_settled:
-            self.nav.return_home()
+            self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "ok", "当前集会所未检测到开放/待领奖的周末活动，跳过")
 
         label = matched_name or "周末活动"
@@ -112,5 +119,5 @@ class WeekendEventTask(BaseTask):
                 claimed_after = self._claim_visible_free_rewards()
                 details.append(f"自动完成{played}局" + (f"并领奖{claimed_after}项" if claimed_after else ""))
 
-        self.nav.return_home()
+        self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
         return TaskResult(self.display_name, "ok", "；".join(details) or f"{label}已检查完毕", details=details)

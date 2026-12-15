@@ -924,6 +924,48 @@ class GameNavigator:
                 logger.info("[入口重试] 点击 %s 后仍在主界面，重试一次...", entry_key)
         return False
 
+    def enter_or_reuse_hub(
+        self,
+        hub_entry: str,
+        wait: float = 1.5,
+        expected_pages: Optional[Iterable[str]] = None,
+    ) -> bool:
+        """Reuse an already-open hub lobby (e.g. 集会所 / 决斗场 / 聊天 / 商店) seamlessly without returning Home!
+        Falls back to `goto_home_entry()` if not currently inside `hub_entry`.
+        """
+        cur = (
+            self._last_img
+            if (self._last_img is not None and (time.time() - self._last_capture_ts) < 1.2)
+            else self.capture(handle_interrupts=True, check_drift=False)
+        )
+        if cur is not None and self.detect_page(cur) == hub_entry:
+            logger.info("[无缝衔接] 已在「%s」同一入口大厅内，直接切入下一板块无需退回主界面！", hub_entry)
+            if expected_pages is not None:
+                self.set_expected_pages(expected_pages)
+            return True
+        return self.goto_home_entry(hub_entry, wait=wait, expected_pages=expected_pages)
+
+    def exit_to_hub_or_home(self, hub_page: str, stay_in_hub: bool, max_steps: int = 5) -> bool:
+        """When `stay_in_hub=True`, step back cleanly ONLY to the shared hub lobby (`hub_page`, e.g. 集会所/决斗场/聊天)
+        so the immediately following task reuses the same entry without exiting to Home!
+        When `stay_in_hub=False`, return all the way to Home as usual.
+        """
+        if not stay_in_hub:
+            return self.return_home()
+        self.clear_expected_pages()
+        for _ in range(max_steps):
+            cur = self.capture(handle_interrupts=True, check_drift=False)
+            pg = self.detect_page(cur)
+            if pg == hub_page:
+                return True
+            if pg == "home":
+                return True
+            if pg == "combat_settle":
+                self.tap(640, 675, wait=1.1, check_drift=False)
+                continue
+            self.tap(60, 52, wait=1.2, check_drift=False)
+        return self.detect_page(self.capture(handle_interrupts=True, check_drift=False)) in (hub_page, "home")
+
     def switch_squad_preset(self, slot_index: int) -> bool:
         """Switch active squad via Home -> 小队 (152, 650) -> preset slot 1..9 -> 一键上阵 (1130, 682).
         Calibrated on real 1280x720 exp_m_squad.png (slots 1..6 y centers: 175, 278, 346, 414, 482, 550).

@@ -580,6 +580,7 @@ class RegionHangupTask(BaseTask):
 
     task_id = "region_hangup"
     display_name = "地区频道首领/活动玩法挂机"
+    hub_key = "chat"
 
     # Calibrated 1280x720 coordinates verified on exp_chat_1_open.png, exp_chat_2_region.png, exp_chat_f1/f2/f3
     TAB_PRIVATE = (92, 38)
@@ -653,8 +654,8 @@ class RegionHangupTask(BaseTask):
         self.nav.tap(*self.BTN_FILTER_COLLAPSE, wait=0.55, jitter=4)
 
     def _open_region_chat(self) -> Tuple[bool, str]:
-        """Open Home -> 聊天 -> 4th tab (Region, province-agnostic) and return `(ok, region_name)`."""
-        if not self.nav.goto_home_entry("chat", wait=1.25, expected_pages={"chat"}):
+        """Open (or seamlessly reuse!) 聊天 -> 4th tab (Region, province-agnostic) and return `(ok, region_name)`."""
+        if not self.nav.enter_or_reuse_hub("chat", wait=1.25, expected_pages={"chat"}):
             return False, ""
         self.nav.human_pause(0.35, 0.65)
 

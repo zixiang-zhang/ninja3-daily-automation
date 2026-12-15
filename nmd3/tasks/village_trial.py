@@ -17,6 +17,7 @@ logger = logging.getLogger("nmd3.tasks.village_trial")
 class VillageTrialTask(BaseTask):
     task_id = "village_trial"
     display_name = "忍村试炼资源优先级扫荡"
+    hub_key = "assembly"
 
     RESOURCE_TEMPLATES = {
         "忍币": "vt_ninbi",
@@ -161,23 +162,27 @@ class VillageTrialTask(BaseTask):
             vt_cfg.get("resource_priority", ["忍币", "随机纹石", "忍币", "随机纹石", "锤子", "锤子"])
         )
 
-        if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "village_trial"}):
+        if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "village_trial"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
-        # Swipe left on Assembly hall to reveal 忍村试炼
-        self.nav.swipe(1100, 360, 300, 360, ms=400, wait=0.9)
-        img = self.nav.capture()
-        if not self.nav.tap_text("忍村试炼", roi=(480, 100, 1050, 620), wait=1.8, img=img):
-            self.nav.tap(765, 400, wait=1.8)
+        # Swipe left on Assembly hall to reveal 忍村试炼 only if not already on page 2
+        asm_img = self.nav.capture(check_drift=False)
+        if not self.nav.vision.has_text(asm_img, ["忍村试炼"], roi=(480, 100, 1050, 620)):
+            self.nav.swipe(1100, 360, 300, 360, ms=400, wait=0.9)
+            img = self.nav.capture()
+        else:
+            img = asm_img
+        if not self.nav.tap_text("忍村试炼", roi=(480, 100, 1050, 620), wait=1.6, img=img):
+            self.nav.tap(765, 400, wait=1.6)
 
         img = self.nav.capture()
         if not self.nav.vision.has_text(img, ["忍村试炼", "关卡列表", "战斗部署", "剩余挑战"]):
-            self.nav.return_home()
+            self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "error", "未能进入忍村试炼界面")
 
         rice = self._read_rice_balls(img)
         if rice is not None and rice < 5:
-            self.nav.return_home()
+            self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "ok", f"饭团不足({rice} < 5)，安全跳过忍村试炼")
 
         swept_log: List[str] = []
@@ -330,7 +335,7 @@ class VillageTrialTask(BaseTask):
             if did_swipe_left and not stop_out_of_rice:
                 self.nav.swipe(1080, 360, 260, 360, ms=400, wait=0.7)
 
-        self.nav.return_home()
+        self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
         if swept_log:
             summary = "已扫荡并核验: " + "、".join(swept_log) + (f" ({stop_note})" if stop_note else "")
         elif stop_note:

@@ -21,6 +21,11 @@ logger = logging.getLogger("nmd3.tasks.duel")
 class ArenaDailyTask(BaseTask):
     task_id = "arena_daily"
     display_name = "竞技场一站式(结算/问答/清周常跑图)"
+    hub_key = "duel"
+
+    def required_squad_slot(self) -> int:
+        sq = self.cfg.get("squad", {})
+        return int(sq.get("arena_slot", 0)) if bool(sq.get("enabled", False)) else 0
 
     # Right-side 周常挑战 3 rows on Arena main screen (calibrated on exp_hub2_arena_inner.png)
     WEEKLY_ROW_BANDS = [(170, 260), (265, 355), (360, 450)]
@@ -674,7 +679,7 @@ class ArenaDailyTask(BaseTask):
     def run(self) -> TaskResult:
         a_cfg = self.cfg.get("duel", {}).get("arena", {})
         self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("arena_slot", 0)))
-        if not self.nav.goto_home_entry("duel", wait=1.5, expected_pages={"duel", "arena", "arena_quiz", "arena_shop"}):
+        if not self.nav.enter_or_reuse_hub("duel", wait=1.5, expected_pages={"duel", "arena", "arena_quiz", "arena_shop"}):
             return TaskResult(self.display_name, "error", "无法进入决斗场")
 
         # Open 竞技场 at (430, 400)
@@ -786,7 +791,7 @@ class ArenaDailyTask(BaseTask):
                         if wc_c2:
                             details.append(f"周常领奖x{wc_c2}")
 
-        self.nav.return_home()
+        self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
         status = "partial" if has_unverified else "ok"
         return TaskResult(self.display_name, status, "；".join(details) or "竞技场日常完成", details=details)
 
@@ -794,13 +799,14 @@ class ArenaDailyTask(BaseTask):
 class Mode3v3Task(BaseTask):
     task_id = "mode_3v3"
     display_name = "3V3奖励领取"
+    hub_key = "duel"
 
     def is_enabled(self) -> bool:
         m3 = self.cfg.get("duel", {}).get("mode_3v3", {})
         return bool(m3.get("enabled", False) and m3.get("claim_rewards_only", True))
 
     def run(self) -> TaskResult:
-        if not self.nav.goto_home_entry("duel", wait=1.5, expected_pages={"duel", "mode_3v3"}):
+        if not self.nav.enter_or_reuse_hub("duel", wait=1.5, expected_pages={"duel", "mode_3v3"}):
             return TaskResult(self.display_name, "error", "无法进入决斗场")
 
         img = self.nav.capture()

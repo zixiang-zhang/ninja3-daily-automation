@@ -18,6 +18,11 @@ logger = logging.getLogger("nmd3.tasks.assembly")
 class BountyDailyTask(BaseTask):
     task_id = "bounty_daily"
     display_name = "悬赏一站式(除SS+外全打满/全0秒退/200龙血)"
+    hub_key = "assembly"
+
+    def required_squad_slot(self) -> int:
+        sq = self.cfg.get("squad", {})
+        return int(sq.get("bounty_slot", 0)) if bool(sq.get("enabled", False)) else 0
 
     @staticmethod
     def read_hall_remaining_counts(img: np.ndarray, vision) -> Tuple[Optional[int], Optional[int], Optional[int]]:
@@ -1009,10 +1014,13 @@ class BountyDailyTask(BaseTask):
     def run(self) -> TaskResult:
         b_cfg = self.cfg.get("assembly", {}).get("bounty", {})
         self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("bounty_slot", 0)))
-        if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "bounty"}):
+        if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "bounty"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
-        # Open 悬赏令 ONCE (right card at 1090, 400) — inspect ALL remaining counts right on the Hall first!
+        # Open 悬赏令 ONCE (right card at 1090, 400; swipe right first if Assembly stayed on Page 2)
+        asm_cur = self.nav.capture(check_drift=False)
+        if self.nav.vision.has_text(asm_cur, ["忍村试炼", "创意工坊"], roi=(300, 100, 1200, 620)):
+            self.nav.swipe(250, 360, 1100, 360, ms=420, wait=0.8)
         self.nav.tap(1090, 400, wait=1.5)
         hall_img = self.nav.capture(check_drift=False)
         if not self.nav.vision.has_text(hall_img, ["每日悬赏", "召令悬赏"], roi=(150, 350, 1150, 650)):
@@ -1125,7 +1133,7 @@ class BountyDailyTask(BaseTask):
         if b_cfg.get("clear_own_s_bounty", False):
             details.append(self._clear_own_s_bounty(b_cfg))
 
-        self.nav.return_home()
+        self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
         status = "partial" if has_unverified else "ok"
         return TaskResult(self.display_name, status, "；".join(details), details=details)
 
@@ -1170,25 +1178,28 @@ class CallBountyCampTask(BaseTask):
 class WorkshopDailyTask(BaseTask):
     task_id = "workshop_daily"
     display_name = "创意工坊每日地图(+10试炼)"
+    hub_key = "assembly"
 
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("assembly", {}).get("workshop_daily", {}).get("enabled", False))
 
     def run(self) -> TaskResult:
         w_cfg = self.cfg.get("assembly", {}).get("workshop_daily", {})
-        if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "workshop"}):
+        if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "workshop"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
         # Calibrated on exp_audit_asm_1.png, exp_d2_workshop.png, exp_d3_workshop_map.png:
-        # Assembly page 2 left-mid card '创意工坊' (410,400) -> first featured map (490,315) -> '单人挑战' (956,682)
-        self.nav.swipe(1100, 360, 300, 360, ms=420, wait=1.0)
+        # Assembly page 2 left-mid card '创意工坊' (410,400) -> swipe left only if not already on page 2!
         img = self.nav.capture(check_drift=False)
+        if not self.nav.vision.has_text(img, ["创意工坊", "忍村试炼"], roi=(200, 100, 1050, 620)):
+            self.nav.swipe(1100, 360, 300, 360, ms=420, wait=0.95)
+            img = self.nav.capture(check_drift=False)
         if not self.nav.tap_text(["创意工坊", "合作玩法上线"], roi=(200, 100, 620, 620), wait=2.2, img=img):
             self.nav.tap(410, 400, wait=2.2)
 
         inner = self.nav.capture(check_drift=False)
         if not self.nav.vision.has_text(inner, ["地图作品", "工坊挑战", "工坊赏金", "随机匹配"]):
-            self.nav.return_home()
+            self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "error", "未能进入创意工坊页面")
 
         # Optional timed 工坊赏金-通关挑战 mode (when bounty_challenge_minutes > 0), else 1 quick daily map!
@@ -1212,7 +1223,7 @@ class WorkshopDailyTask(BaseTask):
                 self.nav.dismiss_reward_popups(2)
                 if self.nav.is_home():
                     break
-            self.nav.return_home()
+            self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "ok", f"创意工坊赏金限时({bounty_mins}分钟)完成 {runs_done} 局")
 
         # Default: Open first featured map card at (490, 315) and tap '单人挑战' at (956, 682)
@@ -1227,32 +1238,36 @@ class WorkshopDailyTask(BaseTask):
             max_seconds=max_run_sec,
             label="创意工坊",
         )
-        self.nav.return_home()
+        self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
         return TaskResult(self.display_name, "ok", "创意工坊单人地图已运行并结算")
 
 
 class SnowRealmEventTask(BaseTask):
     task_id = "snow_realm_event"
     display_name = "雪落忍界限时活动领奖"
+    hub_key = "assembly"
 
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("assembly", {}).get("snow_realm_event", {}).get("enabled", False))
 
     def run(self) -> TaskResult:
-        if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "snow_realm"}):
+        if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "snow_realm"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
         # Calibrated on exp_audit_asm_0.png & exp_d2_snow_realm.png:
-        # Brush font '雪落忍界' sits at left card (375, 400) with countdown '结束' below
+        # Brush font '雪落忍界' sits at left card (375, 400) on Page 1; swipe right first if currently on Page 2!
         img = self.nav.capture(check_drift=False)
+        if self.nav.vision.has_text(img, ["忍村试炼", "创意工坊"], roi=(300, 100, 1200, 620)):
+            self.nav.swipe(250, 360, 1100, 360, ms=420, wait=0.8)
+            img = self.nav.capture(check_drift=False)
         if not self.nav.vision.has_text(img, ["结束", "雪落"], roi=(180, 100, 560, 700)):
-            self.nav.return_home()
+            self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "ok", "当前集会所无雪落忍界活动，跳过")
 
         self.nav.tap(375, 400, wait=2.2)
         sr_img = self.nav.capture(check_drift=False)
         if not self.nav.vision.has_text(sr_img, ["活动剩余", "任务", "商店", "排行榜"]):
-            self.nav.return_home()
+            self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "error", "未能进入雪落忍界界面")
 
         # Open 任务 top-right at calibrated (1095, 88) and claim all completed free rewards
@@ -1270,7 +1285,7 @@ class SnowRealmEventTask(BaseTask):
             else:
                 break
 
-        # Close 任务 modal cleanly via top-right X (1190, 108) before returning home
+        # Close 任务 modal cleanly via top-right X (1190, 108) before returning to Assembly or Home
         self.nav.tap(1190, 108, wait=0.8)
-        self.nav.return_home()
+        self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
         return TaskResult(self.display_name, "ok", f"雪落忍界任务巡检完成，领取 {claimed} 项")

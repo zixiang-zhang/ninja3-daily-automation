@@ -43,10 +43,13 @@ from nmd3.tasks.weekend_events import WeekendEventTask
 
 logger = logging.getLogger("nmd3.runner")
 
-# Optimal execution order (same-hub features grouped together to eliminate duplicate navigation!):
-# 1. Mail / Sign-in / Friends -> 2. Shop (Shenlong + Mystery) -> 3. Summon ->
-# 4. Cabin & Patrol -> 5. Clan -> 6. Assembly (Unified Bounty Hall + Village Trial + Workshop + Snow) ->
-# 7. Duel & Arena -> 8. Limited Events / Redeem -> 9. Rank Daily Quests & Prestige -> Battle Pass -> Red Dots!
+# Optimal execution order (ALL same-entrance hubs grouped contiguously for single-entry seamless handoff!):
+# 1. Mail / Sign-in / Friends -> 2. Shop (1 visit) -> 3. Summon (1 visit) ->
+# 4. Cabin & Patrol -> 5. Clan (1 visit) ->
+# 6. Assembly Hub (1 seamless visit: Bounty -> Village Trial -> Workshop -> Snow Realm -> Weekend!) ->
+# 7. Duel Hub (1 seamless visit: Arena -> 3V3 rewards!) ->
+# 8. Limited Events / Redeem -> 9. Rank Daily Quests & Prestige -> Battle Pass (1 visit: Daily+Monthly+Rewards!) ->
+# 10. Chat Hub (1 seamless visit: Private Pouches & Clan Envelopes -> Region Hangup!) -> Tail SS+ Camp!
 TASK_CLASSES: List[Type[BaseTask]] = [
     MailClaimTask,
     DailySignInTask,
@@ -59,10 +62,10 @@ TASK_CLASSES: List[Type[BaseTask]] = [
     ClanDailyTask,
     BountyDailyTask,
     VillageTrialTask,
-    ArenaDailyTask,
     WorkshopDailyTask,
     SnowRealmEventTask,
     WeekendEventTask,
+    ArenaDailyTask,
     Mode3v3Task,
     LimitedEventTask,
     RedeemCodeTask,
@@ -179,14 +182,25 @@ class DailyRunner:
             else:
                 ordered_classes = list(TASK_CLASSES)
 
-            for idx, cls in enumerate(ordered_classes):
+            task_instances = [cls(self.nav, self.cfg) for cls in ordered_classes]
+            force_single = target_set is not None and len(ordered_classes) == 1
+
+            for idx, (cls, task) in enumerate(zip(ordered_classes, task_instances)):
                 self.nav.check_control()
-                task = cls(self.nav, self.cfg)
+                # Seamless single-entry hub handoff: if the next enabled task shares the exact same hub_key
+                # (e.g. 集会所 / 决斗场 / 聊天) and doesn't need a Home-screen squad switch, keep the hub open!
+                task.stay_in_hub = False
+                if task.hub_key and not force_single:
+                    for nxt in task_instances[idx + 1 :]:
+                        if nxt.is_enabled():
+                            if nxt.hub_key == task.hub_key and nxt.required_squad_slot() <= 0:
+                                task.stay_in_hub = True
+                            break
+
                 self._notify(cls.task_id, "running", "执行中...")
                 # If user explicitly asked for a single task via CLI, force-run it through execute() so drift recovery applies!
-                force_run = target_set is not None and len(target_set) == 1
                 try:
-                    res = task.execute(force=force_run)
+                    res = task.execute(force=force_single)
                 except (StopRequested, KickedOfflineError):
                     raise
                 except Exception as exc:

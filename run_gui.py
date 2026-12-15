@@ -673,7 +673,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g1, c1, "daily.rank_prestige_claim", "忍阶声望与宝箱", d["rank_prestige_claim"], 1, 0)
         bp_cell = tk.Frame(g1, bg=t["surface"])
         bp_cell.grid(row=1, column=1, sticky="w", padx=8, pady=4)
-        bp_chk = CircleToggle(bp_cell, "战令奖励", self._get_bool_var("daily.battlepass_claim", d["battlepass_claim"]), self.icons, t)
+        bp_chk = CircleToggle(bp_cell, "战令一站式(每日/月度/奖励)", self._get_bool_var("daily.battlepass_claim", d["battlepass_claim"]), self.icons, t)
         bp_chk.pack(side="left", padx=(0, 6))
         c1.register_toggle(bp_chk)
         bp_lbl_map = {"all": "领取所有奖励", "daily_only": "仅每日试炼"}

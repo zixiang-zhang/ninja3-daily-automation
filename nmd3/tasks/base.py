@@ -371,11 +371,19 @@ class CombatAdapter:
 class BaseTask(ABC):
     task_id: str = "base"
     display_name: str = "基础任务"
+    # Shared Home-entry hub identifier ("assembly" / "duel" / "chat" / "") for seamless consecutive handoff
+    hub_key: str = ""
 
     def __init__(self, nav: GameNavigator, cfg: Dict[str, Any]):
         self.nav = nav
         self.cfg = cfg
         self.combat = CombatAdapter(nav)
+        # Set True automatically by DailyRunner when the next enabled task shares the same hub_key!
+        self.stay_in_hub: bool = False
+
+    def required_squad_slot(self) -> int:
+        """Return >0 if this task needs a Home-screen squad preset switch before entering its hub."""
+        return 0
 
     @abstractmethod
     def is_enabled(self) -> bool:

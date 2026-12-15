@@ -469,10 +469,49 @@ class RankPrestigeTask(BaseTask):
 
 class BattlePassTask(BaseTask):
     task_id = "battlepass_claim"
-    display_name = "战令每日试炼与奖励领取"
+    display_name = "战令一站式(每日试炼/月度试炼/试炼奖励)"
+
+    # Exact 5 milestone chests along bottom of 每日试炼 (calibrated on e02c_bp_daily.png): (cx, required_points)
+    DAILY_CHESTS = ((707, 10), (824, 20), (940, 30), (1055, 40), (1172, 50))
 
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("daily", {}).get("battlepass_claim", True))
+
+    @staticmethod
+    def _is_bp_chest_claimed(img, cx: int) -> bool:
+        """Detect claimed daily milestone chest via its crisp black-outlined top-right checkmark circle
+        (calibrated on e02c_bp_daily.png: claimed dark_ring = 154..193 px vs unclaimed < 60 px;
+        immune to the yellow background panel that previously fooled yellow-pixel detectors!).
+        """
+        patch = img[574:602, cx + 12 : cx + 42]
+        if patch.size == 0:
+            return False
+        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        dark_ring = int((gray < 50).sum())
+        return dark_ring >= 95
+
+    def _claim_monthly_trial_tab(self) -> int:
+        """Inside 战令 → 月度试炼 (925, 92): claim any completed monthly trial mission rewards in the same visit!"""
+        self.nav.tap(925, 92, wait=0.9)
+        claimed = 0
+        for _ in range(4):
+            cur = self.nav.capture()
+            boxes = self.nav.vision.find_all_text(cur, ["一键领取", "点击领取", "领取"], roi=(300, 140, 1255, 690))
+            hit = False
+            for b in boxes:
+                if any(bad in b.text for bad in ("已领取", "前往", "解锁", "购买", "进阶")):
+                    continue
+                b_roi = (max(0, b.x1 - 45), max(0, b.y1 - 18), min(1280, b.x2 + 45), min(720, b.y2 + 18))
+                if not self.nav.vision.is_safe_non_jade_roi(cur, b_roi, strict_no_jade=True):
+                    continue
+                self.nav.tap(b.cx, b.cy, wait=0.9)
+                self.nav.dismiss_reward_popups(2)
+                claimed += 1
+                hit = True
+                break
+            if not hit:
+                break
+        return claimed
 
     def run(self) -> TaskResult:
         if not self.nav.goto_home_entry("battlepass", wait=1.6, expected_pages={"battlepass"}):
@@ -482,59 +521,73 @@ class BattlePassTask(BaseTask):
         for attempt in range(2):
             pre_bp = self.nav.capture()
             pre_txt = self.nav.vision.read_text_concat(pre_bp)
-            if any(k in pre_txt for k in ("黄金战令", "达成30级", "大奖预览", "45购买", "¥45")):
+            if any(k in pre_txt for k in ("进阶黄金战令", "达成30级", "大奖预览", "45购买", "¥45", "超值返利")):
                 logger.info("[战令] 检测到「进阶黄金战令」推广弹窗，安全点击外部区域关闭（绝不触碰¥45按钮）...")
-                self.nav.tap(180, 670 if attempt == 0 else 42, wait=0.8)
+                self.nav.tap(180, 42 if attempt == 0 else 670, wait=0.8)
                 continue
             break
 
         details = []
-        # Step 1: Switch to 每日试炼 tab at (1150, 92) and verify loaded
-        self.nav.tap(1150, 92, wait=1.1)
+        # Step 1: 每日试炼 (1150, 92) — claim any completed daily trial cards + ALL unlocked milestone chests (10~50)!
+        self.nav.tap(1150, 92, wait=1.0)
         img = self.nav.capture()
         progress_txt = self.nav.vision.read_text_concat(img, roi=(330, 580, 520, 695))
         if not progress_txt:
-            # One extra promo dismiss fallback just in case
-            self.nav.tap(380, 42, wait=0.7)
-            self.nav.tap(1150, 92, wait=1.2)
+            self.nav.tap(180, 670, wait=0.6)
+            self.nav.tap(1150, 92, wait=1.1)
             img = self.nav.capture()
             progress_txt = self.nav.vision.read_text_concat(img, roi=(330, 580, 520, 695))
         if not progress_txt:
             self.nav.return_home()
             return TaskResult(self.display_name, "error", "未能打开战令「每日试炼」页，拒绝假成功")
         details.append(f"今日试炼进度: {progress_txt}")
+        m_prog = re.search(r"(\d+)", progress_txt)
+        prog_val = int(m_prog.group(1)) if m_prog else 999
 
-        # Tap all 5 daily milestone chests (10, 20, 30, 40, 50) if not already checked off
-        chest_xs = [707, 824, 940, 1055, 1172]
+        # Claim any individual daily trial tasks showing '领取' (if present above progress bar)
+        for _ in range(3):
+            d_box = self.nav.vision.find_text(img, ["点击领取", "领取"], roi=(320, 150, 1250, 555))
+            if d_box and not any(bad in d_box.text for bad in ("已领取", "前往")):
+                self.nav.tap(d_box.cx, d_box.cy, wait=0.8)
+                self.nav.dismiss_reward_popups(2)
+                img = self.nav.capture()
+            else:
+                break
+
+        # Tap all unlocked & unclaimed daily milestone chests (10, 20, 30, 40, 50) using dark-outline checkmark check
         chest_claimed = 0
-        for cx in chest_xs:
-            check_roi = (cx + 5, 565, cx + 52, 610)
-            if not self.nav.vision.has_yellow_checkmark(img, check_roi, min_pixels=35):
-                self.nav.tap(cx, 615, wait=0.9)
+        for cx, req_pts in self.DAILY_CHESTS:
+            if prog_val < req_pts:
+                continue
+            if not self._is_bp_chest_claimed(img, cx):
+                self.nav.tap(cx, 615, wait=0.85)
                 self.nav.dismiss_reward_popups(2)
                 chest_claimed += 1
                 img = self.nav.capture()
         if chest_claimed:
-            details.append(f"尝试领取试炼宝箱 {chest_claimed} 个")
+            details.append(f"领取每日试炼宝箱 {chest_claimed} 次")
 
-        # Step 2: Claim main Battle Pass rewards if mode == "all"
+        # Step 2: 月度试炼 (925, 92) — check & claim any completed monthly trial points in the SAME visit!
+        monthly_claimed = self._claim_monthly_trial_tab()
+        if monthly_claimed:
+            details.append(f"月度试炼领奖 {monthly_claimed} 项")
+
+        # Step 3: 试炼奖励 (695, 92) — one-click claim all unlocked Battle Pass tier rewards in the SAME visit!
         if self.cfg.get("daily", {}).get("battlepass_mode", "all") == "all":
-            # Switch to 试炼奖励 tab at (695, 92) and verify loaded
             for _ in range(2):
-                self.nav.tap(695, 92, wait=1.0)
+                self.nav.tap(695, 92, wait=0.95)
                 img = self.nav.capture()
                 if self.nav.vision.has_text(img, ["一键领取", "进阶战令", "获取经验"], roi=(450, 150, 1180, 718)):
                     break
-            # Wide ROI (480, 600, 820, 718) so the red '1' badge never clips '一键领取' into '、领取'!
-            # Strictly x < 820 — NEVER touches yellow '进阶战令' (x=840..1030)!
+            # Strictly x < 815 — NEVER touches yellow '进阶战令' (x=840..1030)!
             claim_box = self.nav.vision.find_text(img, ["一键领取", "领取"], roi=(480, 600, 815, 718))
             has_badge = self.nav.vision.has_red_dot(img, (655, 605, 775, 680), min_pixels=25)
             if (claim_box and "已领取" not in claim_box.text and "进阶" not in claim_box.text) or has_badge:
                 tx, ty = (claim_box.cx, claim_box.cy) if claim_box else (642, 656)
                 logger.info("[战令] 检测到「试炼奖励」可一键领取 (%d, %d, red_badge=%s)，点击领取...", tx, ty, has_badge)
-                self.nav.tap(tx, ty, wait=1.3)
+                self.nav.tap(tx, ty, wait=1.2)
                 self.nav.dismiss_reward_popups(3)
-                details.append("已点击战令一键领取")
+                details.append("已一键领取试炼奖励")
 
         self.nav.return_home()
         return TaskResult(self.display_name, "ok", "；".join(details), details=details)
@@ -922,6 +975,7 @@ class RedDotSweepTask(BaseTask):
 
     task_id = "red_dot_sweep"
     display_name = "私聊祝福钱袋与家族红包"
+    hub_key = "chat"
 
     # Calibrated Home screen useful red-dot ROIs (strictly ignores useless 背包/武器/宝物/忍者/秘卷!)
     HOME_RED_DOT_ROIS = {
@@ -1418,12 +1472,19 @@ class RedDotSweepTask(BaseTask):
             clan_envelope_notes, clan_opp_runs = self._sweep_clan_chat_opportunistic()
         finally:
             self.nav.clear_expected_pages()
-            cur_end = self.nav.capture(check_drift=False)
-            if self.nav.detect_page(cur_end) == "chat":
-                # Collapse 私聊 right avatar strip by tapping 家族 tab first, then tap safe blue sky
-                self.nav.tap(275, 38, wait=0.45, jitter=6)
-                self.nav.tap(*self.CLOSE_CHAT_SKY, wait=0.85, jitter=8)
-            self.nav.return_home()
+            if self.stay_in_hub:
+                # Seamless handoff to RegionHangupTask inside the SAME open 聊天 drawer (switch off 私聊 onto 家族 tab)
+                cur_end = self.nav.capture(check_drift=False)
+                if self.nav.detect_page(cur_end) == "chat":
+                    logger.info("[私聊/家族] 后续立即执行地区频道挂机，保持聊天窗口开启无缝切往地区频道！")
+                    self.nav.tap(275, 38, wait=0.45, jitter=6)
+            else:
+                cur_end = self.nav.capture(check_drift=False)
+                if self.nav.detect_page(cur_end) == "chat":
+                    # Collapse 私聊 right avatar strip by tapping 家族 tab first, then tap safe blue sky
+                    self.nav.tap(275, 38, wait=0.45, jitter=6)
+                    self.nav.tap(*self.CLOSE_CHAT_SKY, wait=0.85, jitter=8)
+                self.nav.return_home()
 
         cap_note = "（已达今日钱袋上限）" if cap_reached else ""
         parts = [f"已巡检私聊 {friends_checked} 位好友，领取祝福钱袋 {total_claimed} 个{cap_note}"]

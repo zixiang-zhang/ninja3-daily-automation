@@ -1465,6 +1465,35 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
             assert CombatAdapter.is_skill_slot_ready(im1, 745, 622) is True
             assert CombatAdapter.is_skill_slot_ready(im3, 745, 622) is False
 
+        # (d) BattlePass dark-outline checkmark chest detector (immune to yellow panel background!)
+        bp_d = SCRATCH_DIR / "e02c_bp_daily.png"
+        if bp_d.exists():
+            from nmd3.tasks.basic_daily import BattlePassTask
+
+            bp_img = imread_unicode(bp_d)
+            for cx, _ in BattlePassTask.DAILY_CHESTS:
+                assert BattlePassTask._is_bp_chest_claimed(bp_img, cx) is True, f"Claimed chest {cx} missed!"
+
+    # (e) Contiguous single-entry hub grouping & seamless handoff verification!
+    from nmd3.core.runner import TASK_CLASSES
+
+    ids = [c.task_id for c in TASK_CLASSES]
+    # All 5 Assembly hub tasks MUST be contiguous so DailyRunner enters 集会所 ONCE!
+    asm_idxs = [ids.index(t) for t in ("bounty_daily", "village_trial", "workshop_daily", "snow_realm_event", "weekend_event")]
+    assert asm_idxs == list(range(asm_idxs[0], asm_idxs[0] + 5)), f"Assembly tasks not contiguous: {asm_idxs}"
+    # Both Duel hub tasks MUST be contiguous so DailyRunner enters 决斗场 ONCE!
+    assert ids.index("mode_3v3") == ids.index("arena_daily") + 1
+    # Both Chat hub tasks MUST be contiguous so DailyRunner opens 聊天 ONCE!
+    assert ids.index("region_hangup") == ids.index("red_dot_sweep") + 1
+
+    # Verify enter_or_reuse_hub skips goto_home_entry when already inside the shared hub!
+    reuse_nav = GameNavigator(adb=fb_adb, vision=v, cfg=DEFAULT_CONFIG)
+    reuse_nav._last_img = blank
+    reuse_nav._last_capture_ts = 9999999999.0
+    reuse_nav.detect_page = lambda _im: "assembly"
+    reuse_nav.goto_home_entry = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Must reuse open hub!"))
+    assert reuse_nav.enter_or_reuse_hub("assembly", expected_pages={"assembly", "village_trial"}) is True
+
 
 if __name__ == "__main__":
     test_config_merge()
