@@ -1005,13 +1005,12 @@ class Nmd3AssistantGUI(tk.Tk):
         page = self._new_scroll_page("daily")
         t = self.theme
         d = self.cfg["daily"]
+        asm = self.cfg["assembly"]
 
-        # ----- Card 1: 基础福利与社交 -----
+        # ----- Card 1: 基础福利与社交 (纯常驻日常) -----
         welfare_keys = [
             "daily.mail_claim",
             "daily.daily_signin",
-            "daily.cum_recharge_daily",
-            "daily.limited_event_claim",
             "daily.friend_rice_ball",
             "daily.friend_list_extra_send",
             "daily.red_dot_sweep",
@@ -1021,8 +1020,6 @@ class Nmd3AssistantGUI(tk.Tk):
                 [
                     d["mail_claim"],
                     d["daily_signin"],
-                    d.get("cum_recharge_daily", True),
-                    d["limited_event_claim"],
                     d["friend_rice_ball"],
                     d["friend_list_extra_send"],
                     d.get("red_dot_sweep", True),
@@ -1042,17 +1039,15 @@ class Nmd3AssistantGUI(tk.Tk):
             t,
             master_var=v_welfare,
             on_master_toggle=_toggle_welfare,
-            tooltip="自动清理邮箱领奖、活动每日签到、累充每日免费奖励、顶部限时活动、好友饭团回赠补送以及私聊钱袋/家族红包。",
+            tooltip="常驻日常：自动清理邮箱领奖、活动每日签到、好友饭团回赠补送以及私聊钱袋/家族红包。",
         )
         c1.pack(fill="x", pady=(0, 10))
         g1 = self._make_grid(c1.body, 3, t["surface"])
         self._add_circle(g1, c1, "daily.mail_claim", "邮件一键读取", d["mail_claim"], 0, 0)
         self._add_circle(g1, c1, "daily.daily_signin", "活动每日签到", d["daily_signin"], 0, 1)
-        self._add_circle(g1, c1, "daily.cum_recharge_daily", "累充每日免费奖励", d.get("cum_recharge_daily", True), 0, 2)
-        self._add_circle(g1, c1, "daily.limited_event_claim", "顶部限时活动领奖", d["limited_event_claim"], 1, 0)
-        self._add_circle(g1, c1, "daily.friend_rice_ball", "好友饭团回赠领取", d["friend_rice_ball"], 1, 1)
-        self._add_circle(g1, c1, "daily.friend_list_extra_send", "好友列表补送饭团", d["friend_list_extra_send"], 1, 2)
-        self._add_circle(g1, c1, "daily.red_dot_sweep", "私聊钱袋与家族红包", d.get("red_dot_sweep", True), 2, 0, columnspan=2)
+        self._add_circle(g1, c1, "daily.friend_rice_ball", "好友饭团回赠领取", d["friend_rice_ball"], 0, 2)
+        self._add_circle(g1, c1, "daily.friend_list_extra_send", "好友列表补送饭团", d["friend_list_extra_send"], 1, 0)
+        self._add_circle(g1, c1, "daily.red_dot_sweep", "私聊钱袋与家族红包", d.get("red_dot_sweep", True), 1, 1, columnspan=2)
 
         # ----- Card 2: 战令 · 忍阶与兑换码 -----
         prog_keys = [
@@ -1199,21 +1194,50 @@ class Nmd3AssistantGUI(tk.Tk):
             "※ 仅自动扫荡对应最高层BOSS的全部剩余次数（有神龙扫3次、无神龙扫2次），绝不点「出发」进图，饭团不足5自动停。",
         ).pack(fill="x", padx=6, pady=(2, 0))
 
-        # ----- Card 4: 限时活动 · 猫太酬宾礼 (独立开关，不归属商店常驻) -----
-        v_mt = self._get_bool_var("daily.maotai_daily_gift", d.get("maotai_daily_gift", False))
+        # ----- Card 4: 当前版本限时活动 (集中收纳，换皮换版本统一改这里) -----
+        lim_free_keys = [
+            "daily.limited_event_claim",
+            "daily.cum_recharge_daily",
+            "assembly.snow_realm_event.enabled",
+        ]
+        lim_all_keys = lim_free_keys + ["daily.maotai_daily_gift"]
+        v_lim = tk.BooleanVar(
+            value=any(
+                [
+                    d["limited_event_claim"],
+                    d.get("cum_recharge_daily", True),
+                    asm["snow_realm_event"]["enabled"],
+                    d.get("maotai_daily_gift", False),
+                ]
+            )
+        )
+
+        def _toggle_limited(val: bool) -> None:
+            # Master OFF disables all limited events; master ON only enables free items (never auto-enables paid 龙玉 Maotai!)
+            target_keys = lim_free_keys if val else lim_all_keys
+            for k in target_keys:
+                if k in self.vars:
+                    self.vars[k].set(val)
+
         c4 = SectionCard(
             page,
-            "限时活动 · 猫太酬宾礼 (按需开启 · 龙玉买)",
+            "当前版本限时活动 (换版本换皮集中改这里)",
             self.icons,
             t,
-            master_var=v_mt,
-            tooltip="猫太酬宾礼属于主界面左侧招财猫图标的限时活动（非常驻商店项）。活动未开启时自动秒跳过；活动期间仅在免费或显示龙玉购买时点击，显示 ¥ 直充或弹出充值框自动拦截跳过。",
+            master_var=v_lim,
+            on_master_toggle=_toggle_limited,
+            tooltip="集中收纳当前版本所有限时活动（顶部「刃间飘雪」活动中心及累充免费、主界面/活动内猫太酬宾礼、集会所「雪落忍界」）；下个版本换皮只需统一更新本组。",
         )
         c4.pack(fill="x", pady=(0, 10))
+        g4 = self._make_grid(c4.body, 2, t["surface"])
+        self._add_circle(g4, c4, "daily.limited_event_claim", "顶部版本活动领奖 (当前: 刃间飘雪)", d["limited_event_claim"], 0, 0)
+        self._add_circle(g4, c4, "daily.cum_recharge_daily", "活动累充每日免费奖励 (当前: 修罗之剑)", d.get("cum_recharge_daily", True), 0, 1)
+        self._add_circle(g4, c4, "assembly.snow_realm_event.enabled", "集会所版本活动领奖 (当前: 雪落忍界)", asm["snow_realm_event"]["enabled"], 1, 0)
+        self._add_circle(g4, c4, "daily.maotai_daily_gift", "猫太酬宾礼 (主界面/活动内 · 龙玉买)", d.get("maotai_daily_gift", False), 1, 1)
         self._make_note(
             c4.body,
-            "※ 限时活动独立入口（位于主界面左侧招财猫图标，不在「商店」内，不随「基础福利」或「商店一站式」联动）；未开启时自动跳过，开启且有龙玉时才买，严禁触发真钱充值。",
-        ).pack(fill="x", padx=6, pady=(0, 2))
+            "说明：集中收纳当前版本所有限时活动，后续版本换皮只需修改本区；总开关打开仅联动免费项，猫太酬宾礼需手动勾选（仅免费或龙玉充足时买，严禁真钱充值）。",
+        ).pack(fill="x", padx=6, pady=(4, 0))
 
     # ==================== VIEW 3: 商店召唤 (Shop All-in-One + Mystery Shop + Summon All-in-One) ====================
 
@@ -1644,7 +1668,7 @@ class Nmd3AssistantGUI(tk.Tk):
         ).pack(anchor="w", padx=8, pady=(0, 4))
         self._make_note(c6.body, "自动适配：同屏竞速 · 多人竞速 · 忍界乱斗 · 光影忍法帖 · 忍者委托 · 讨伐鬼族").pack(fill="x", padx=8)
 
-        # 7. 创意工坊 & 雪落忍界
+        # 7. 创意工坊
         ws_cfg = asm["workshop_daily"]
         v_ws = self._get_bool_var("assembly.workshop_daily.enabled", ws_cfg["enabled"])
         c7 = SectionCard(page, "创意工坊", self.icons, t, master_var=v_ws, tooltip="游玩创意工坊地图完成每日试炼 (+10试炼点)，或设置工坊赏金限时挑战。")
@@ -1654,11 +1678,6 @@ class Nmd3AssistantGUI(tk.Tk):
         tk.Label(ws_row, text="工坊赏金限时(分钟，0=仅跑1局日常):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 6))
         self._make_spin(ws_row, self._get_int_var("assembly.workshop_daily.bounty_challenge_minutes", int(ws_cfg.get("bounty_challenge_minutes", 0))), 0, 60, 5, 4).pack(side="left")
         self._make_note(c7.body, "开启后自动挑选推荐工坊图进图跑图结算；设限时 >0 时切换至工坊赏金循环挑战。").pack(fill="x", padx=6)
-
-        v_sr = self._get_bool_var("assembly.snow_realm_event.enabled", asm["snow_realm_event"]["enabled"])
-        c8 = SectionCard(page, "雪落忍界", self.icons, t, master_var=v_sr, tooltip="进入集会所 → 雪落忍界自动领取每日任务奖励并消除活动红点。")
-        c8.pack(fill="x", pady=(0, 10))
-        self._make_note(c8.body, "开启后将自动巡检雪落忍界任务领奖；关闭后严格不执行。").pack(fill="x", padx=6)
 
     # ==================== VIEW 7: 引擎设置 (Speed/Safety + Squad + Relay + Profile Templates + Emulator) ====================
 
