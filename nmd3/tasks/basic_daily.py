@@ -83,8 +83,10 @@ class MailClaimTask(BaseTask):
         # Close mail popup
         self.nav.tap(1170, 92, wait=0.85)
         if unread_cleared > 0:
+            logger.info("[邮件一键领] ✓ 已领附件并清零 %d 封未读红点邮件，直接退出！", unread_cleared)
             return TaskResult(self.display_name, "ok", f"已一键领取邮件并阅读清除 {unread_cleared} 封未读红点邮件")
-        return TaskResult(self.display_name, "ok", "已执行邮件一键领取与未读检查")
+        logger.info("[邮件一键领] ✓ 邮箱已无待领附件与未读红点，直接退出！")
+        return TaskResult(self.display_name, "ok", "已核验邮箱无待领附件与未读红点，直接退出")
 
 
 class DailySignInTask(BaseTask):
@@ -586,12 +588,18 @@ class BattlePassTask(BaseTask):
                 chest_claimed += 1
                 img = self.nav.capture()
         if chest_claimed:
+            logger.info("[战令一站式] ① 每日试炼：%s，已领取活跃宝箱 %d 个！", progress_txt, chest_claimed)
             details.append(f"领取每日试炼宝箱 {chest_claimed} 次")
+        else:
+            logger.info("[战令一站式] ① 每日试炼：%s，已解锁宝箱均已领完。", progress_txt)
 
         # Step 2: 月度试炼 (925, 92) — check & claim any completed monthly trial points in the SAME visit!
         monthly_claimed = self._claim_monthly_trial_tab()
         if monthly_claimed:
+            logger.info("[战令一站式] ② 月度试炼：已领取 %d 项奖励！", monthly_claimed)
             details.append(f"月度试炼领奖 {monthly_claimed} 项")
+        else:
+            logger.info("[战令一站式] ② 月度试炼：暂无待领项目，跳过。")
 
         # Step 3: 试炼奖励 (695, 92) — one-click claim all unlocked Battle Pass tier rewards in the SAME visit!
         if self.cfg.get("daily", {}).get("battlepass_mode", "all") == "all":

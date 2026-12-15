@@ -34,8 +34,10 @@ class VillageTrialTask(BaseTask):
         return bool(self.cfg.get("daily", {}).get("village_trial", {}).get("enabled", True))
 
     def _read_rice_balls(self, img: np.ndarray) -> Optional[int]:
-        """Read top-right rice-ball balance (handles single-digit '0'/'5'/'6' and multi-digit '30'/'120' cleanly)."""
-        # Exclude the '+' icon on the right (x >= 1220) and rice icon on the left (x <= 1142)
+        """Read top-right rice-ball balance reliably (uses framed single-digit OCR so 0..9 never returns None!)."""
+        val = self.nav.vision.read_framed_int(img, (1145, 16, 1218, 58))
+        if val is not None and 0 <= val <= 999:
+            return val
         sub = img[16:58, 1145:1218]
         if sub.size == 0:
             return None
@@ -43,15 +45,7 @@ class VillageTrialTask(BaseTask):
         padded = cv2.copyMakeBorder(big, 32, 32, 48, 48, cv2.BORDER_CONSTANT, value=(15, 15, 15))
         txt = self.nav.vision.read_text_concat(padded)
         m = re.search(r"(\d+)", txt)
-        if m:
-            return int(m.group(1))
-        # Second pass with clean white-text binarization for crisp single digits ('5', '6', '0')
-        gray = cv2.cvtColor(padded, cv2.COLOR_BGR2GRAY)
-        _, bw = cv2.threshold(gray, 165, 255, cv2.THRESH_BINARY)
-        bw_bgr = cv2.cvtColor(bw, cv2.COLOR_GRAY2BGR)
-        txt2 = self.nav.vision.read_text_concat(bw_bgr)
-        m2 = re.search(r"(\d+)", txt2)
-        return int(m2.group(1)) if m2 else None
+        return int(m.group(1)) if m else None
 
     def _find_visible_cards(self, img: np.ndarray, target_res: str) -> List[Tuple[int, int, int, float]]:
         """Dynamically locate ALL visible floor cards matching target_res across the full reward-icon strip.
@@ -181,9 +175,11 @@ class VillageTrialTask(BaseTask):
             return TaskResult(self.display_name, "error", "未能进入忍村试炼界面")
 
         rice = self._read_rice_balls(img)
+        logger.info("[忍村试炼] 已进入试炼大厅，扫描当前饭团=%s，目标资源队列=%s...", rice if rice is not None else "?", priority)
         if rice is not None and rice < 5:
+            logger.info("[忍村试炼] ✓ 当前饭团不足(%d < 5)，安全跳过直接退出！", rice)
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
-            return TaskResult(self.display_name, "ok", f"饭团不足({rice} < 5)，安全跳过忍村试炼")
+            return TaskResult(self.display_name, "ok", f"饭团不足({rice} < 5)，安全跳过直接退出")
 
         swept_log: List[str] = []
         stop_note = ""

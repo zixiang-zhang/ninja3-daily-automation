@@ -1127,12 +1127,24 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
             try:
                 assert len(app._pages) == 8, f"Expected 8 GUI pages, got {list(app._pages.keys())}"
                 assert len(app._quick_buttons) == 12, f"Expected 12 quick single-run buttons, got {len(app._quick_buttons)}"
+                assert len(app._quick_button_map) == 12
+                # Verify inline completion banner + non-blocking toast + button badge work cleanly across themes!
+                from nmd3.tasks.base import TaskResult as _TR
+                app._on_worker_finished(
+                    [_TR("竞技场一站式", "ok", "今日问答已核验全部答完；竞技场周常挑战已全完成(3/3)，无需跑图", duration_sec=8.5)],
+                    ["arena_daily"],
+                )
+                assert "已完成" in app.quick_banner_title.cget("text")
+                assert app._toast_frame is not None
+                app._dismiss_toast()
+                assert app._toast_frame is None
                 # Test switching all 3 themes without Tk/PIL errors
                 for th in ("绯樱暮雪", "幽夜水墨", "雪月青岚"):
                     app._theme_var.set(th)
                     app._on_theme_change()
                     assert app.theme_name == th
                     assert len(app._quick_buttons) == 12
+                    assert "已完成" in app.quick_banner_title.cget("text")
 
                 # Ablate critical multi-value & mapped widgets -> save -> reload YAML -> verify exact values!
                 for g in ("D", "C", "B", "A", "S", "SS+"):

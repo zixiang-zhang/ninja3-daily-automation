@@ -1166,6 +1166,15 @@ class CallBountyCampTask(BaseTask):
         self.nav.tap(1090, 400, wait=1.8)
         self.nav.wait_stable(timeout=2.5, interval=0.35)
         helper = BountyDailyTask(self.nav, self.cfg)
+        hall_img = self.nav.capture(check_drift=False)
+        _, _, rem_ss_hall = helper._read_hall_remaining_counts(hall_img)
+        logger.info("[专蹲SS+悬赏] 大厅扫描本周 SS+ 剩余次数: %s", rem_ss_hall if rem_ss_hall is not None else "待展开核验")
+        if rem_ss_hall == 0:
+            logger.info("[专蹲SS+悬赏] ✓ 本周 SS+ 悬赏次数已满(剩余0次)，直接退出无需蹲守！")
+            self.nav.return_home()
+            return TaskResult(self.display_name, "ok", "本周 SS+ 悬赏次数已满(剩余0次)，直接退出")
+
+        logger.info("[专蹲SS+悬赏] ▶ 准备展开召令卷轴专蹲 SS+ 悬赏 (限时 %d 分钟)...", camp_minutes)
         ok_ss, msg_ss = helper._try_snatch_call_bounty(
             b_cfg,
             override_grades=["SS+"],

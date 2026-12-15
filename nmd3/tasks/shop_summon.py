@@ -802,13 +802,17 @@ class SummonFreeTask(BaseTask):
         if not self.nav.goto_home_entry("summon", wait=1.6, expected_pages={"summon"}):
             return TaskResult(self.display_name, "error", "无法打开召唤界面")
 
+        logger.info("[召唤一站式] 已进入召唤大厅，依次扫描：①十日签到 → ②缘结神宫 → ③咒印炼化 → ④白银武库...")
         d = self.cfg.get("daily", {})
         details = []
 
         if d.get("summon_10day_signin", True):
             c = self._claim_10day_signin()
             if c > 0:
+                logger.info("[召唤一站式] ① 十日签到：已领取 %d 项！", c)
                 details.append(f"十日签到领取{c}次")
+            else:
+                logger.info("[召唤一站式] ① 十日签到：今日已领/暂无可领，跳过。")
 
         failed_parts = []
         if d.get("summon_free_shrine", True):
@@ -846,7 +850,9 @@ class SummonFreeTask(BaseTask):
         self.nav.return_home()
         if failed_parts:
             return TaskResult(self.display_name, "error", "；".join(failed_parts + details), details=details + failed_parts)
-        return TaskResult(self.display_name, "ok", "、".join(details) if details else "已核验今日召唤免费/忍币次数均已用完", details=details)
+        summary_s = "、".join(details) if details else "已核验今日召唤免费/忍币次数均已用完，直接退出"
+        logger.info("[召唤一站式] ✓ 全部检查完成：%s", summary_s)
+        return TaskResult(self.display_name, "ok", summary_s, details=details)
 
 
 class MaotaiGiftTask(BaseTask):
@@ -1084,6 +1090,7 @@ class ShopAllInOneTask(BaseTask):
         if not self.nav.goto_home_entry("shop", wait=1.7, expected_pages={"shop"}):
             return TaskResult(self.display_name, "error", "无法打开商店")
 
+        logger.info("[商店一站式] 已进入商店，开始逐项扫描：①神龙契约 → ②限购免费/悬赏奖册/SS图卷 → ③神秘商店...")
         d = self.cfg.get("daily", {})
         b = self.cfg.get("assembly", {}).get("bounty", {})
         details: List[str] = []
@@ -1094,6 +1101,7 @@ class ShopAllInOneTask(BaseTask):
             sh = ShenlongContractTask(self.nav, self.cfg)
             sh.stay_in_shop = True
             res_sh = sh.run()
+            logger.info("[商店一站式] ① 神龙契约：%s", res_sh.summary)
             details.append(res_sh.summary)
             if res_sh.status == "error":
                 has_partial = True
@@ -1105,17 +1113,22 @@ class ShopAllInOneTask(BaseTask):
         if want_free or want_cd_books or want_ss_scroll:
             if self._ensure_limit_shop_open():
                 if want_free:
-                    details.append(self._claim_limit_shop_free_gifts())
+                    msg_free = self._claim_limit_shop_free_gifts()
+                    logger.info("[商店一站式] ②-1 限购每周免费福利：%s", msg_free)
+                    details.append(msg_free)
                 if want_cd_books:
                     self.nav.tap(1190, 375, wait=1.1)  # 限购商店 → 悬赏商店
                     ok_bk, msg_bk, _ = BountyShopBooksTask(self.nav, self.cfg).buy_books_in_limit_shop()
+                    logger.info("[商店一站式] ②-2 限购C/D悬赏奖册：%s", msg_bk)
                     details.append(msg_bk)
                     if ok_bk:
                         setattr(self.nav, "_cd_books_verified_in_run", True)
                     else:
                         has_partial = True
                 if want_ss_scroll:
-                    details.append(self._buy_limit_ss_scroll_with_blood())
+                    msg_ss = self._buy_limit_ss_scroll_with_blood()
+                    logger.info("[商店一站式] ②-3 追梦2000龙血SS图卷：%s", msg_ss)
+                    details.append(msg_ss)
             else:
                 details.append("未能切入限购商店")
                 has_partial = True
@@ -1124,10 +1137,13 @@ class ShopAllInOneTask(BaseTask):
         ms_task = MysteryShopTask(self.nav, self.cfg)
         if ms_task.is_enabled():
             res_ms = ms_task.run_in_open_shop()
+            logger.info("[商店一站式] ③ 神秘商店：%s", res_ms.summary)
             details.append(res_ms.summary)
             if res_ms.status == "error":
                 has_partial = True
 
         self.nav.return_home()
         status = "partial" if has_partial else "ok"
+        if status == "ok":
+            logger.info("[商店一站式] ✓ 商店一站式全部扫描与核验完成！")
         return TaskResult(self.display_name, status, "；".join(details) or "商店一站式完成", details=details)

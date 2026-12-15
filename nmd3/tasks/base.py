@@ -672,8 +672,10 @@ class BaseTask(ABC):
                     notes.append(f"经{error_count}次异常自愈")
                 if notes:
                     res.summary = f"({'、'.join(notes)}后完成) {res.summary}"
+                badge = "✓ 完成" if res.status == "ok" else ("△ 部分完成" if res.status == "partial" else "✕ 结束")
                 logger.info(
-                    "========== 完成模块: %s [%s] (%ss) - %s ==========",
+                    "========== %s模块: %s [%s] (%ss) - %s ==========",
+                    badge,
                     self.display_name,
                     res.status,
                     res.duration_sec,

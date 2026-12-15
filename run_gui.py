@@ -17,7 +17,7 @@ import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, scrolledtext, simpledialog, ttk
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -93,7 +93,17 @@ class Nmd3AssistantGUI(tk.Tk):
         self.vars: Dict[str, tk.Variable] = {}
         self._task_status_labels: Dict[str, tk.Label] = {}
         self._task_status_dots: Dict[str, tk.Label] = {}
+        self._task_row_index: Dict[str, int] = {}
+        self._status_canvas: Optional[tk.Canvas] = None
         self._quick_buttons: List[RoundedButton] = []
+        self._quick_button_map: Dict[str, Tuple[RoundedButton, str]] = {}
+        self._toast_frame: Optional[tk.Frame] = None
+        self._toast_after_id: Optional[str] = None
+        self._last_banner_state: Tuple[str, str, str] = (
+            "idle",
+            "快捷一站式反馈就绪",
+            "点击上方任意一站式按钮，将实时汇报「扫描是否已满 → 直接退出/自动执行 → 完成提示」。",
+        )
         self._preview_photo: Optional[ImageTk.PhotoImage] = None
         self._header_photo: Optional[ImageTk.PhotoImage] = None
         self._history_records: List[dict] = []
@@ -501,6 +511,7 @@ class Nmd3AssistantGUI(tk.Tk):
         qgrid = tk.Frame(c2.body, bg=t["surface"])
         qgrid.pack(fill="x")
         self._quick_buttons.clear()
+        self._quick_button_map.clear()
         for i, (lbl, tid) in enumerate(quick_tasks):
             qb = RoundedButton(
                 qgrid,
@@ -514,6 +525,43 @@ class Nmd3AssistantGUI(tk.Tk):
             )
             qb.grid(row=i // 4, column=i % 4, padx=5, pady=4, sticky="w")
             self._quick_buttons.append(qb)
+            self._quick_button_map[tid] = (qb, lbl)
+
+        # Inline Live Result Banner directly below the 12 One-Stop buttons (instant visible feedback!)
+        self.quick_banner_frame = tk.Frame(
+            c2.body,
+            bg=t["surface_alt"],
+            highlightbackground=t["border"],
+            highlightthickness=1,
+            padx=10,
+            pady=7,
+        )
+        self.quick_banner_frame.pack(fill="x", pady=(8, 0))
+        self.quick_banner_bar = tk.Frame(self.quick_banner_frame, bg=t["accent"], width=4)
+        self.quick_banner_bar.pack(side="left", fill="y", padx=(0, 8))
+        qb_txt_col = tk.Frame(self.quick_banner_frame, bg=t["surface_alt"])
+        qb_txt_col.pack(side="left", fill="x", expand=True)
+        self.quick_banner_title = tk.Label(
+            qb_txt_col,
+            text=self._last_banner_state[1],
+            bg=t["surface_alt"],
+            fg=t["text"],
+            font=(FONT_FAMILY, 9, "bold"),
+            anchor="w",
+        )
+        self.quick_banner_title.pack(fill="x")
+        self.quick_banner_detail = tk.Label(
+            qb_txt_col,
+            text=self._last_banner_state[2],
+            bg=t["surface_alt"],
+            fg=t["text_sub"],
+            font=(FONT_FAMILY, 8),
+            anchor="w",
+            justify="left",
+            wraplength=560,
+        )
+        self.quick_banner_detail.pack(fill="x", pady=(2, 0))
+        self._apply_quick_banner(*self._last_banner_state)
 
         # 3. Maintenance Tools
         c3 = SectionCard(
@@ -1344,6 +1392,8 @@ class Nmd3AssistantGUI(tk.Tk):
         s_canvas.configure(yscrollcommand=s_sb.set)
         s_canvas.pack(side="left", fill="both", expand=True)
         s_sb.pack(side="right", fill="y")
+        self._status_canvas = s_canvas
+        self._task_row_index.clear()
 
         for i, cls in enumerate(TASK_CLASSES):
             row_bg = t["surface"] if i % 2 == 0 else t["surface_alt"]
@@ -1356,6 +1406,7 @@ class Nmd3AssistantGUI(tk.Tk):
             st_lbl.pack(side="left", fill="x", expand=True, padx=(4, 2))
             self._task_status_dots[cls.task_id] = dot
             self._task_status_labels[cls.task_id] = st_lbl
+            self._task_row_index[cls.task_id] = i
 
         # 3. Dark Ink Console Card
         l_card = tk.Frame(parent, bg=t["surface"], highlightbackground=t["border"], highlightthickness=1, padx=10, pady=8)
@@ -1374,6 +1425,8 @@ class Nmd3AssistantGUI(tk.Tk):
             pady=5,
         )
         self.log_text.tag_configure("INFO", foreground="#CBD5E1")
+        self.log_text.tag_configure("STEP", foreground="#38BDF8")
+        self.log_text.tag_configure("SUCCESS", foreground="#34D399")
         self.log_text.tag_configure("WARNING", foreground="#FBBF24")
         self.log_text.tag_configure("ERROR", foreground="#FB7185")
         self.log_text.pack(fill="both", expand=True)
@@ -1600,6 +1653,108 @@ class Nmd3AssistantGUI(tk.Tk):
 
         self.after(0, _apply)
 
+    def _apply_quick_banner(self, status: str, title: str, detail: str) -> None:
+        """Update the inline one-stop result banner cleanly across all 3 ink themes."""
+        self._last_banner_state = (status, title, detail)
+        if not hasattr(self, "quick_banner_frame"):
+            return
+        t = self.theme
+        bar_color = {
+            "idle": t["border"],
+            "running": t["accent"],
+            "ok": t["success"],
+            "partial": t["warn"],
+            "error": t["danger"],
+        }.get(status, t["accent"])
+        title_color = t["text"] if status == "idle" else bar_color
+        try:
+            self.quick_banner_bar.configure(bg=bar_color)
+            self.quick_banner_frame.configure(highlightbackground=bar_color if status != "idle" else t["border"])
+            self.quick_banner_title.configure(text=title, fg=title_color)
+            self.quick_banner_detail.configure(text=detail, fg=t["text_sub"])
+        except Exception:
+            pass
+
+    def _dismiss_toast(self) -> None:
+        if self._toast_after_id is not None:
+            try:
+                self.after_cancel(self._toast_after_id)
+            except Exception:
+                pass
+            self._toast_after_id = None
+        if self._toast_frame is not None:
+            try:
+                self._toast_frame.destroy()
+            except Exception:
+                pass
+            self._toast_frame = None
+
+    def _show_completion_toast(self, status: str, title: str, detail: str, duration_ms: int = 6500) -> None:
+        """Show a sleek non-blocking bottom-right water-ink completion toast (auto-closes, never blocks UI!)."""
+        self._dismiss_toast()
+        t = self.theme
+        accent_c = {
+            "ok": t["success"],
+            "partial": t["warn"],
+            "error": t["danger"],
+        }.get(status, t["accent"])
+
+        try:
+            frame = tk.Frame(
+                self,
+                bg=t["surface"],
+                highlightbackground=accent_c,
+                highlightthickness=2,
+                padx=12,
+                pady=10,
+            )
+            bar = tk.Frame(frame, bg=accent_c, width=4)
+            bar.pack(side="left", fill="y", padx=(0, 10))
+            body = tk.Frame(frame, bg=t["surface"])
+            body.pack(side="left", fill="both", expand=True)
+
+            hdr = tk.Frame(body, bg=t["surface"])
+            hdr.pack(fill="x")
+            tk.Label(
+                hdr, text=title, bg=t["surface"], fg=accent_c, font=(FONT_FAMILY, 9, "bold"), anchor="w"
+            ).pack(side="left", fill="x", expand=True)
+            close_lbl = tk.Label(
+                hdr, text="✕", bg=t["surface"], fg=t["text_muted"], font=(FONT_FAMILY, 9, "bold"), cursor="hand2", padx=4
+            )
+            close_lbl.pack(side="right")
+            close_lbl.bind("<Button-1>", lambda _e: self._dismiss_toast())
+
+            tk.Label(
+                body,
+                text=detail,
+                bg=t["surface"],
+                fg=t["text"],
+                font=(FONT_FAMILY, 8),
+                anchor="w",
+                justify="left",
+                wraplength=340,
+            ).pack(fill="x", pady=(4, 0))
+
+            frame.place(relx=1.0, rely=1.0, anchor="se", x=-18, y=-18)
+            frame.lift()
+            self._toast_frame = frame
+            self._toast_after_id = self.after(duration_ms, self._dismiss_toast)
+        except Exception:
+            pass
+
+        # Soft non-blocking completion chime on Windows
+        try:
+            import winsound
+
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION if status == "error" else winsound.MB_OK)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _strip_leading_emoji(label: str) -> str:
+        parts = label.split(" ", 1)
+        return parts[1] if len(parts) == 2 else label
+
     def _update_task_status(self, task_id: str, status: str, summary: str) -> None:
         t = self.theme
         color_map = {
@@ -1618,7 +1773,36 @@ class Nmd3AssistantGUI(tk.Tk):
             if dot:
                 dot.configure(text=dot_map.get(status, "○"), fg=c)
             if lbl:
-                lbl.configure(text=summary[:28], fg=c)
+                lbl.configure(text=summary[:34], fg=c)
+            # Auto-scroll right-side progress list so the active/finished module is always visible!
+            if self._status_canvas is not None and task_id in self._task_row_index:
+                total = max(1, len(TASK_CLASSES))
+                row_i = self._task_row_index[task_id]
+                frac = max(0.0, min(1.0, (row_i - 1.5) / total))
+                try:
+                    self._status_canvas.yview_moveto(frac)
+                except Exception:
+                    pass
+            # Update matching Quick One-Stop button badge & inline banner live!
+            if task_id in self._quick_button_map:
+                qb, orig_lbl = self._quick_button_map[task_id]
+                short_name = self._strip_leading_emoji(orig_lbl)
+                if status == "running":
+                    qb.set_text("⏳ 运行中...")
+                    self._apply_quick_banner(
+                        "running",
+                        f"⏳ 正在执行「{orig_lbl}」...",
+                        "正在自动扫描模块任务是否已满（已满将直接退出，未满则自动完成），详见右侧日志。",
+                    )
+                elif status == "ok":
+                    qb.set_text(f"✓ {short_name}")
+                    self._apply_quick_banner("ok", f"✓ 「{orig_lbl}」已完成", summary)
+                elif status == "partial":
+                    qb.set_text(f"△ {short_name}")
+                    self._apply_quick_banner("partial", f"△ 「{orig_lbl}」部分完成", summary)
+                elif status == "error":
+                    qb.set_text(f"✕ {short_name}")
+                    self._apply_quick_banner("error", f"✕ 「{orig_lbl}」执行异常", summary)
 
         self.after(0, _apply)
 
@@ -1642,6 +1826,16 @@ class Nmd3AssistantGUI(tk.Tk):
             if tid in self._task_status_dots:
                 self._task_status_dots[tid].configure(text="○", fg=self.theme["text_muted"])
 
+        # Restore original label on the quick button(s) about to run
+        for tid, (qb, orig_lbl) in self._quick_button_map.items():
+            if target_only is None or tid in target_only:
+                qb.set_text(orig_lbl)
+        if only_task_ids and len(only_task_ids) == 1 and only_task_ids[0] in self._quick_button_map:
+            _, orig_lbl = self._quick_button_map[only_task_ids[0]]
+            self._apply_quick_banner("running", f"⏳ 正在启动「{orig_lbl}」...", "正在连接模拟器并进入该一站式板块...")
+        elif not daemon:
+            self._apply_quick_banner("running", "⏳ 正在执行全量一键日常...", "按同入口一站式顺序扫描并清理全部已勾选日常模块。")
+
         self.btn_start_once.set_state("disabled")
         self.btn_start_daemon.set_state("disabled")
         for qb in self._quick_buttons:
@@ -1651,6 +1845,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self.btn_stop.set_state("normal")
 
         def _worker():
+            run_results = []
+            run_error = ""
             try:
                 runner = DailyRunner(
                     self.cfg,
@@ -1664,19 +1860,25 @@ class Nmd3AssistantGUI(tk.Tk):
                 if daemon:
                     runner.run_daemon()
                 else:
-                    runner.run_once(
+                    run_results = runner.run_once(
                         only_task_ids=only_task_ids,
                         mode_label="快捷单跑" if only_task_ids else None,
                     )
             except Exception as e:
+                run_error = str(e)
                 logging.getLogger("nmd3.gui").exception("执行异常: %s", e)
             finally:
-                self.after(0, self._on_worker_finished)
+                self.after(0, lambda res=run_results, tids=only_task_ids, err=run_error: self._on_worker_finished(res, tids, err))
 
         self.worker_thread = threading.Thread(target=_worker, daemon=True)
         self.worker_thread.start()
 
-    def _on_worker_finished(self) -> None:
+    def _on_worker_finished(
+        self,
+        run_results: Optional[list] = None,
+        only_task_ids: Optional[List[str]] = None,
+        run_error: str = "",
+    ) -> None:
         self.btn_start_once.set_state("normal")
         self.btn_start_daemon.set_state("normal")
         for qb in self._quick_buttons:
@@ -1684,6 +1886,42 @@ class Nmd3AssistantGUI(tk.Tk):
         self.btn_pause.set_state("disabled")
         self.btn_pause.set_text("⏸ 暂停")
         self.btn_stop.set_state("disabled")
+
+        if run_error:
+            self.lbl_conn_badge.configure(text="✕ 执行异常", fg=self.theme["danger"])
+            self._apply_quick_banner("error", "✕ 执行出现异常", run_error[:180])
+            self._show_completion_toast("error", "✕ 执行异常", run_error[:180])
+            return
+
+        if run_results:
+            if len(run_results) == 1:
+                r = run_results[0]
+                tid = only_task_ids[0] if (only_task_ids and len(only_task_ids) == 1) else ""
+                btn_lbl = self._quick_button_map[tid][1] if tid in self._quick_button_map else r.name
+                icon = "✓" if r.status == "ok" else ("△" if r.status == "partial" else "✕")
+                state_word = "已完成" if r.status == "ok" else ("部分完成" if r.status == "partial" else "执行异常")
+                title = f"{icon} 「{btn_lbl}」{state_word} ({r.duration_sec:.1f}s)"
+                detail = r.summary or "已完成扫描与检查。"
+                badge_fg = self.theme["success"] if r.status == "ok" else (self.theme["warn"] if r.status == "partial" else self.theme["danger"])
+                self.lbl_conn_badge.configure(text=f"{icon} {self._strip_leading_emoji(btn_lbl)} {state_word}", fg=badge_fg)
+                self._apply_quick_banner(r.status, title, detail)
+                self._show_completion_toast(r.status, title, detail)
+                return
+
+            ok_n = sum(1 for r in run_results if r.status == "ok")
+            part_n = sum(1 for r in run_results if r.status == "partial")
+            err_n = sum(1 for r in run_results if r.status == "error")
+            tot_sec = sum(r.duration_sec for r in run_results)
+            overall = "error" if err_n > 0 else ("partial" if part_n > 0 else "ok")
+            icon = "✓" if overall == "ok" else ("△" if overall == "partial" else "✕")
+            title = f"{icon} 本轮日常已完成 ({tot_sec:.0f}s)"
+            detail = f"成功 {ok_n} 项 | 部分完成 {part_n} 项 | 异常 {err_n} 项（详请查看右侧进度与「历史」页签）。"
+            badge_fg = self.theme["success"] if overall == "ok" else (self.theme["warn"] if overall == "partial" else self.theme["danger"])
+            self.lbl_conn_badge.configure(text=f"{icon} 本轮完成({ok_n}成)", fg=badge_fg)
+            self._apply_quick_banner(overall, title, detail)
+            self._show_completion_toast(overall, title, detail)
+            return
+
         self.lbl_conn_badge.configure(text="● 已就绪", fg=self.theme["text_sub"])
 
     def _toggle_pause(self) -> None:
@@ -1705,7 +1943,14 @@ class Nmd3AssistantGUI(tk.Tk):
         try:
             while True:
                 level, msg = self.log_queue.get_nowait()
-                tag = level if level in ("INFO", "WARNING", "ERROR") else "INFO"
+                if level in ("WARNING", "ERROR"):
+                    tag = level
+                elif any(k in msg for k in ("✓", "[OK]", "已全完成", "已完成")):
+                    tag = "SUCCESS"
+                elif any(k in msg for k in ("①", "②", "③", "④", "▶ ", "开始执行模块")):
+                    tag = "STEP"
+                else:
+                    tag = "INFO"
                 self.log_text.configure(state="normal")
                 self.log_text.insert("end", msg + "\n", tag)
                 self.log_text.see("end")

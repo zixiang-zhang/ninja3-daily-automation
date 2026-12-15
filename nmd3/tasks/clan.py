@@ -380,24 +380,33 @@ class ClanDailyTask(BaseTask):
                 self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("clan_prep_slot", 0)))
             if not self.nav.goto_home_entry("clan", wait=3.0, expected_pages={"clan", "clan_pray", "clan_boss", "clan_prep"}):
                 return TaskResult(self.display_name, "error", "无法进入家族大厅")
+            logger.info("[家族一站式] 已进入家族大厅，依次扫描：①家族祈福 → ②家族首领 → ③备战副本 → ④家族战...")
 
             # 1. Clan Pray (left table wheel)
             if want_pray:
-                details.append(self._do_clan_pray())
+                msg_p = self._do_clan_pray()
+                logger.info("[家族一站式] ① 家族祈福：%s", msg_p)
+                details.append(msg_p)
 
             # 2 & 3. Switch to Clan Right Room (strictly verified!) -> Clan Boss + Prep Dungeon
             if want_boss or want_prep:
                 if self._ensure_clan_right_room():
                     if want_boss:
-                        details.append(self._do_clan_boss())
+                        msg_b = self._do_clan_boss()
+                        logger.info("[家族一站式] ② 家族首领：%s", msg_b)
+                        details.append(msg_b)
                     if want_prep:
-                        details.append(self._do_prep_dungeon())
+                        msg_pr = self._do_prep_dungeon()
+                        logger.info("[家族一站式] ③ 备战副本：%s", msg_pr)
+                        details.append(msg_pr)
                 else:
                     details.append("未能切入家族右侧大厅")
 
         # 4. Clan War (from Home icon when active on war days)
         if c_cfg.get("clan_war", True):
-            details.append(self._do_clan_war())
+            msg_w = self._do_clan_war()
+            logger.info("[家族一站式] ④ 家族战：%s", msg_w)
+            details.append(msg_w)
 
         # 5. Abyss Friday 20:00-21:00 helper (auto-leave-if-leader & room timeout guard)
         if c_cfg.get("abyss_enabled", False):
@@ -409,4 +418,6 @@ class ClanDailyTask(BaseTask):
             for d in details
         )
         status = "partial" if has_unverified else "ok"
+        if status == "ok":
+            logger.info("[家族一站式] ✓ 家族一站式全部检查完成！")
         return TaskResult(self.display_name, status, "；".join(details), details=details)

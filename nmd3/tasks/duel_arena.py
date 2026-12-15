@@ -749,6 +749,7 @@ class ArenaDailyTask(BaseTask):
         self.nav.tap(430, 400, wait=2.0)
         # Clear any Monday weekly settlement / daily rank reward popup automatically
         self.nav.dismiss_reward_popups(3)
+        logger.info("[竞技场一站式] 已进入竞技场大厅，开始逐项扫描：排行榜 → 周常挑战 → 老板娘问答 → 周常跑图...")
 
         details = []
         has_unverified = False
@@ -758,8 +759,11 @@ class ArenaDailyTask(BaseTask):
         if a_cfg.get("claim_daily_rank_reward", True):
             if self.nav.tap_text(["领取", "结算"], roi=(150, 390, 880, 480), wait=1.1, img=img):
                 self.nav.dismiss_reward_popups(2)
+                logger.info("[竞技场一站式] ① 排行榜每日奖励：已领取！")
                 details.append("已领排行榜奖励")
                 img = self.nav.capture()
+            else:
+                logger.info("[竞技场一站式] ① 排行榜每日奖励：暂无待领奖励，跳过。")
 
         # 2. Claim completed Weekly Challenge rewards on right panel (900, 170, 1255, 465)
         weekly_checked = False
@@ -770,16 +774,28 @@ class ArenaDailyTask(BaseTask):
             weekly_checked = True
             if wc_claimed:
                 details.append(f"周常领奖x{wc_claimed}")
+            if weekly_done_now >= 3:
+                logger.info("[竞技场一站式] ② 每周挑战(周常)扫描：3/3 已全部完成%s！", f"（顺手领奖x{wc_claimed}）" if wc_claimed else "")
+            else:
+                logger.info(
+                    "[竞技场一站式] ② 每周挑战(周常)扫描：%d/3 未完成 [%s]%s。",
+                    weekly_done_now,
+                    "、".join(weekly_incomplete) or "进行中",
+                    f"（已先领奖x{wc_claimed}）" if wc_claimed else "",
+                )
 
         # 3. Boss Lady Quiz (must finish ALL 10/10 questions, auto-learn, and verify completion!)
         if a_cfg.get("boss_lady_quiz", True):
+            logger.info("[竞技场一站式] ③ 老板娘每日问答：进入核验今日答题进度...")
             quiz_msg, quiz_ok = self._do_boss_lady_quiz()
+            logger.info("[竞技场一站式] ③ 老板娘每日问答：%s", quiz_msg)
             details.append(quiz_msg)
             if not quiz_ok:
                 has_unverified = True
 
         # 4. Cat Lottery (DEFAULT OFF — never spend Arena coins unless explicitly enabled!)
         if a_cfg.get("cat_lottery_enabled", False):
+            logger.info("[竞技场一站式] ④ 竞技商店猫猫抽奖：开始执行...")
             details.append(
                 self._do_cat_lottery(
                     int(a_cfg.get("cat_lottery_draws", 1)),
@@ -800,7 +816,10 @@ class ArenaDailyTask(BaseTask):
 
             if run_until_weekly:
                 max_runs = max(1, min(30, int(a_cfg.get("max_weekly_runs", 20))))
-                if not (weekly_checked and weekly_done_now >= 3):
+                if weekly_checked and weekly_done_now >= 3:
+                    logger.info("[竞技场一站式] ④ 自动跑图：本周周常已满 3/3，直接退出不消耗饭团！")
+                else:
+                    logger.info("[竞技场一站式] ④ 自动跑图：周常未满 (%d/3)，准备启动自动跑图清周常...", weekly_done_now)
                     for r in range(max_runs):
                         wc_c, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
                         if wc_c:
@@ -849,6 +868,7 @@ class ArenaDailyTask(BaseTask):
                     details.append(note)
             else:
                 run_count = max(1, int(a_cfg.get("run_count", 1)))
+                logger.info("[竞技场一站式] ④ 自动跑图：按固定场次模式准备跑 %d 局 (%s)...", run_count, difficulty)
                 for r in range(run_count):
                     res_run = self._run_one_arena_match(a_cfg, difficulty, f"竞技场第{r + 1}次")
                     if res_run == "ok":
@@ -871,6 +891,8 @@ class ArenaDailyTask(BaseTask):
 
         self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
         status = "partial" if (has_unverified or rice_ball_shortage) else "ok"
+        if status == "ok":
+            logger.info("[竞技场一站式] ✓ 全部检查项已完成，退出竞技场大厅！")
         return TaskResult(
             self.display_name,
             status,
