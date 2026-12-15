@@ -1778,6 +1778,26 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     assert caught_drift, "tap() failed to catch Home drift right after capture(check_drift=False)!"
     assert tap_log_guard == [], f"Blind tap leaked onto Home screen before drift guard fired: {tap_log_guard}"
 
+    # (k) Regression: 我的召令悬赏 empty-state mentions '神秘商店/竞技场/创意工坊/训练所' -> MUST classify as 'bounty', NOT 'shop'!
+    if SCRATCH_DIR is not None:
+        nav_cls = GameNavigator(adb=None, vision=v, cfg=DEFAULT_CONFIG)
+        my_call_p = SCRATCH_DIR / "exp_gap_my_call.png"
+        if my_call_p.exists():
+            assert nav_cls.detect_page(imread_unicode(my_call_p)) == "bounty", "我的召令悬赏 must classify as bounty, not shop!"
+        lim_bounty_p = SCRATCH_DIR / "exp_hub2_lim_bounty_shop_p1.png"
+        if lim_bounty_p.exists():
+            assert nav_cls.detect_page(imread_unicode(lim_bounty_p)) == "shop", "限购商店→悬赏商店 must stay shop!"
+        lim_bounty_p2 = SCRATCH_DIR / "exp_hub2_lim_bounty_shop_p2.png"
+        if lim_bounty_p2.exists():
+            assert nav_cls.detect_page(imread_unicode(lim_bounty_p2)) == "shop", "限购商店→悬赏商店 p2 must stay shop!"
+        # Also verify text-only synthetic empty 我的召令悬赏 even without SCRATCH_DIR!
+    class _SynthVis:
+        def match_template(self, *a, **kw):
+            return None
+        def read_text_concat(self, *a, **kw):
+            return "@召令悬赏。 训练所 当前还未获得悬赏令 召令悬赏获取途径：竞技场抽奖，神秘商店，悬赏令商店，创意工坊商店 寻找队伍"
+    assert GameNavigator(adb=None, vision=_SynthVis(), cfg=DEFAULT_CONFIG).detect_page(blank) == "bounty"
+
 
 if __name__ == "__main__":
     test_config_merge()

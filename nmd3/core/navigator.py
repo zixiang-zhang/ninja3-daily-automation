@@ -251,6 +251,35 @@ class GameNavigator:
         if any(k in txt for k in ("通灵兽巡逻", "领取巡逻奖励", "开始巡逻", "更换皮肤")):
             return "patrol"
 
+        # Check Bounty screens BEFORE Shop/Workshop/Duel because 我的召令悬赏 empty-state tip says
+        # '召令悬赏获取途径：竞技场抽奖，神秘商店，悬赏令商店，创意工坊商店'!
+        if not any(
+            s in txt for s in ("超值特惠", "外观商店", "推荐商店", "距离自动刷新", "每周特惠", "限购商店", "煜购商")
+        ) and any(
+            k in txt
+            for k in (
+                "每日悬赏",
+                "召令悬赏",
+                "我的召令悬赏",
+                "我的召令",
+                "当前还未获得",
+                "还未获得悬赏",
+                "悬赏获取途径",
+                "赏获取途径",
+                "当前没有队伍",
+                "残卷兑换",
+                "悬赏令商店",
+                "悬赏令商",
+                "与好友组队",
+                "购买奖励次数",
+                "快捷加入",
+                "创建队伍",
+                "寻找队伍",
+                "寻我队伍",
+            )
+        ):
+            return "bounty"
+
         # Shop, Ninja/Weapon/Gear & Summon
         # IMPORTANT: Check Summon 10-day sign-in ('结神符'/'限定十抽'/'连续登录') BEFORE ninja_gear,
         # because Summon background has '武器回收' at top-right! Real 武器 screen has 武器等级/攻击力/主武器/副武器/武器炼化.
@@ -293,7 +322,7 @@ class GameNavigator:
             return "clan_prep"
 
         # Assembly & Sub-screens
-        if any(k in txt for k in ("每日悬赏", "召令悬赏", "我的召令悬赏", "我的召令", "当前没有队伍", "残卷兑换", "悬赏令商店", "悬赏令商", "悬赏奖册", "赏奖册", "与好友组队完成", "购买奖励次数", "快捷加入", "创建队伍")):
+        if any(k in txt for k in ("悬赏奖册", "赏奖册")):
             return "bounty"
         if any(k in txt for k in ("忍村试炼", "关卡列表", "战斗部署", "剩余挑战次数")):
             return "village_trial"
