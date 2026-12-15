@@ -506,7 +506,124 @@ def parse_boss_level(text: str) -> Optional[int]:
     return None
 
 
-def match_region_card(card_text: str, rcfg: Dict) -> Optional[Tuple[str, str]]:
+# Seasonal rotating activity keywords & Ninja Rank hierarchy for rich card filtering
+SEASONAL_ACTIVITY_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "镜界百器": ("镜界百器", "镜界", "明镜"),
+    "异鬼活动": ("异鬼活动", "特殊异鬼", "异鬼"),
+    "拟态特训": ("拟态特训", "拟态"),
+    "天权演武": ("天权演武", "天权"),
+    "幽狱永镇": ("幽狱永镇", "幽狱"),
+    "海音长鸣": ("海音长鸣", "落铃谷", "幻音塔", "海音"),
+}
+
+NINJA_RANK_ORDER: Dict[str, int] = {
+    "下忍": 1,
+    "中忍": 2,
+    "上忍": 3,
+    "狂忍": 4,
+    "超忍": 5,
+    "影忍": 6,
+    "极忍": 7,
+    "绝忍": 8,
+}
+
+
+def _rank_limit_to_min_tier(rank_limit: str) -> int:
+    s = str(rank_limit or "")
+    for name, tier in NINJA_RANK_ORDER.items():
+        if name in s:
+            return tier
+    return 0
+
+
+def _card_passes_rank_limit(txt: str, rank_limit: str) -> bool:
+    """If card advertises a ninja rank requirement or host rank, reject rooms below user's min rank tier."""
+    min_tier = _rank_limit_to_min_tier(rank_limit)
+    if min_tier <= 0:
+        return True
+    found_tiers = [tier for name, tier in NINJA_RANK_ORDER.items() if name in txt]
+    if not found_tiers:
+        return True
+    return max(found_tiers) >= min_tier
+
+
+def _match_rich_seasonal_event(txt: str, rcfg: Dict, allow_fallback: bool = False) -> Optional[Tuple[str, str]]:
+    """Match any enabled rotating seasonal activity card using its full per-activity config (difficulties,
+    skip_exhausted 枯竭, rank_limit 忍阶限制, BOSS level range, special_boss, fallback_policy).
+    """
+    s_cfgs = rcfg.get("seasonal_configs") or {}
+    s_flags = rcfg.get("seasonal_events") or {}
+
+    for ev_name, aliases in SEASONAL_ACTIVITY_ALIASES.items():
+        ecfg = s_cfgs.get(ev_name) if isinstance(s_cfgs.get(ev_name), dict) else {}
+        enabled = bool(ecfg.get("enabled", False)) or bool(s_flags.get(ev_name, False))
+        if not enabled:
+            continue
+        if not any(a in txt for a in aliases):
+            continue
+
+        # 1. 不打枯竭 filter (镜界百器 / 天权演武 / 海音长鸣)
+        if bool(ecfg.get("skip_exhausted", False)) and "枯竭" in txt:
+            return None
+
+        # 2. 异鬼活动: BOSS等级范围 + 特殊BOSS
+        if ev_name == "异鬼活动":
+            lv = parse_boss_level(txt)
+            min_lv = int(ecfg.get("min_level", 20))
+            max_lv = int(ecfg.get("max_level", 135))
+            if min_lv > max_lv:
+                min_lv, max_lv = max_lv, min_lv
+            if lv is not None and not (min_lv <= lv <= max_lv):
+                return None
+            if "特殊" in txt and not bool(ecfg.get("special_boss", True)):
+                return None
+            tag = f"异鬼活动(特殊Lv.{lv})" if ("特殊" in txt and lv) else (f"异鬼活动(Lv.{lv})" if lv else "异鬼活动")
+            return f"event:{ev_name}", tag
+
+        # 3. Single-difficulty events (拟态特训: 入门/标准/精英; 幽狱永镇: 简单/标准/困难)
+        if ev_name in ("拟态特训", "幽狱永镇"):
+            pool = ("入门", "标准", "精英") if ev_name == "拟态特训" else ("简单", "标准", "困难")
+            wanted = str(ecfg.get("difficulty", pool[-1]))
+            card_diff = next((d for d in pool if d in txt), None)
+            if card_diff is not None and card_diff != wanted:
+                return None
+            if ev_name == "幽狱永镇" and not _card_passes_rank_limit(txt, str(ecfg.get("rank_limit", ""))):
+                return None
+            return f"event:{ev_name}", f"{ev_name}({card_diff or wanted})"
+
+        # 4. Multi-difficulty events (镜界百器 / 天权演武 / 海音长鸣: 简单/普通/困难/噩梦/炼狱)
+        all_diffs = ("简单", "普通", "困难", "噩梦", "炼狱")
+        allowed = [str(d) for d in (ecfg.get("difficulties") or []) if str(d) in all_diffs]
+        if allow_fallback:
+            fb = str(ecfg.get("fallback_policy", ""))
+            if "简单普通困难" in fb:
+                for d in ("简单", "普通", "困难"):
+                    if d not in allowed:
+                        allowed.append(d)
+            elif "简单普通" in fb:
+                for d in ("简单", "普通"):
+                    if d not in allowed:
+                        allowed.append(d)
+        card_diff = next((d for d in all_diffs if d in txt), None)
+        if allowed and card_diff is not None and card_diff not in allowed:
+            return None
+        if card_diff == "炼狱" and not _card_passes_rank_limit(txt, str(ecfg.get("rank_limit", ""))):
+            return None
+        return f"event:{ev_name}", f"{ev_name}({card_diff})" if card_diff else ev_name
+
+    # Fallback for remaining lightweight events (逆袭悬赏 / 藏宝图 / 深渊军团)
+    if isinstance(s_flags, dict):
+        for ev_name, enabled in s_flags.items():
+            if not enabled or ev_name in SEASONAL_ACTIVITY_ALIASES:
+                continue
+            key = str(ev_name).strip()
+            stem = key.replace("活动", "")
+            if key in txt or (len(stem) >= 2 and stem in txt):
+                return f"event:{key}", key
+    return None
+
+
+def match_region_card(card_text: str, rcfg: Dict, allow_fallback: bool = False) -> Optional[Tuple[str, str]]:
     """Determine if a Region/Clan chat card matches enabled hangup targets.
 
     Returns `(category_key, display_label)` or `None` if rejected / unmatched.
@@ -521,7 +638,22 @@ def match_region_card(card_text: str, rcfg: Dict) -> Optional[Tuple[str, str]]:
 
     # Must look like a real recruitment card (has at least one recruitment/boss cue)
     has_card_cue = any(cue in txt for cue in CARD_ACTION_CUES) or any(
-        k in txt for k in ("家族首领", "家族BOSS", "师徒首领", "师徒BOSS", "讨伐鬼族", "地区首领")
+        k in txt
+        for k in (
+            "家族首领",
+            "家族BOSS",
+            "师徒首领",
+            "师徒BOSS",
+            "讨伐鬼族",
+            "地区首领",
+            "镜界",
+            "异鬼",
+            "拟态",
+            "天权",
+            "幽狱",
+            "海音",
+            "落铃谷",
+        )
     )
     if not has_card_cue:
         return None
@@ -541,17 +673,10 @@ def match_region_card(card_text: str, rcfg: Dict) -> Optional[Tuple[str, str]]:
         if any(k in txt for k in ("讨伐鬼族", "鬼族讨伐", "鬼族入侵", "鬼族首领")):
             return "weekend_ghost_hunt", "讨伐鬼族"
 
-    # 5. Seasonal rotating events (only enabled ones!)
-    seasonal = rcfg.get("seasonal_events") or {}
-    if isinstance(seasonal, dict):
-        for ev_name, enabled in seasonal.items():
-            if not enabled:
-                continue
-            key = str(ev_name).strip()
-            # Match full name or core 2~4 char stem (e.g. '异鬼活动' -> '异鬼')
-            stem = key.replace("活动", "")
-            if key in txt or (len(stem) >= 2 and stem in txt):
-                return f"event:{key}", key
+    # 5. Seasonal rotating events (rich per-activity filters + lightweight fallback!)
+    ev_hit = _match_rich_seasonal_event(txt, rcfg, allow_fallback=allow_fallback)
+    if ev_hit is not None:
+        return ev_hit
 
     # 6. 首领BOSS (with configurable level filter, default 90 ~ 130)
     if bool(rcfg.get("story_boss", True)):
@@ -608,6 +733,9 @@ class RegionHangupTask(BaseTask):
         )
         seasonal = rcfg.get("seasonal_events") or {}
         if isinstance(seasonal, dict) and any(bool(v) for v in seasonal.values()):
+            has_target = True
+        s_cfgs = rcfg.get("seasonal_configs") or {}
+        if isinstance(s_cfgs, dict) and any(isinstance(v, dict) and bool(v.get("enabled", False)) for v in s_cfgs.values()):
             has_target = True
         return has_target
 
@@ -796,7 +924,14 @@ class RegionHangupTask(BaseTask):
         wait_timeout = max(25, int(rcfg.get("room_wait_timeout_sec", 90)))
         combat_mode = str(rcfg.get("combat_mode", "auto"))
         relay_slot = int(rcfg.get("relay_slot", 1))
+        s_cfgs = rcfg.get("seasonal_configs") or {}
+        if "海音长鸣" in label or "落铃谷" in label or "幻音塔" in label:
+            haiyin_cfg = s_cfgs.get("海音长鸣") or {}
+            relay_slot = int(haiyin_cfg.get("relay_slot", relay_slot))
         save_settle = bool(self.cfg.get("assembly", {}).get("bounty", {}).get("save_settlement_screenshots", False))
+        for ev_k in ("异鬼活动", "海音长鸣"):
+            if ev_k[:2] in label and bool((s_cfgs.get(ev_k) or {}).get("reward_screenshot", False)):
+                save_settle = True
         combat = CombatAdapter(self.nav)
 
         # Quick check right after clicking the recruitment card (toast or room screen)
@@ -840,7 +975,7 @@ class RegionHangupTask(BaseTask):
                     allow_free_relay=(relay_slot > 0),
                     relay_slot=max(1, relay_slot),
                     label=label,
-                    save_settlement_screenshot=save_settle,
+                    save_settlement=save_settle,
                 )
                 self.nav.return_home()
                 return "completed", f"完成 {label} 战斗与结算"

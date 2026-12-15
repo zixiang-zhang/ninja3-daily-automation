@@ -242,6 +242,65 @@ region:
     逆袭悬赏: false
     藏宝图: false
     深渊军团: false
+  seasonal_configs:
+    镜界百器:
+      enabled: false
+      difficulties:
+      - 炼狱
+      skip_exhausted: true
+      fallback_policy: 无难度可打时添加难度[简单普通困难]
+      accept_invite: true
+      rank_limit: 影忍及以上
+      solo_mode_enabled: false
+      solo_mode_policy: 完成1层每日任务
+    异鬼活动:
+      enabled: false
+      min_level: 20
+      max_level: 135
+      use_cards_enabled: false
+      card_count: 5张
+      card_swipe: 卡牌列表往右滑动1次
+      special_boss: true
+      reward_screenshot: false
+      clear_own_yigui: false
+      clear_difficulty: 普通
+      clear_rank_limit: 最高忍阶
+      clear_card_policy: 不用卡牌
+    拟态特训:
+      enabled: false
+      difficulty: 精英
+      do_daily_tasks: false
+    天权演武:
+      enabled: false
+      difficulties:
+      - 炼狱
+      skip_exhausted: true
+      rank_limit: 上忍及以上
+      accept_invite: false
+      claim_free_supply: true
+    幽狱永镇:
+      enabled: false
+      difficulty: 困难
+      accept_invite: false
+      deck: 鬼
+      rank_limit: 上忍及以上
+    海音长鸣:
+      enabled: false
+      difficulties:
+      - 简单
+      - 普通
+      skip_exhausted: true
+      fallback_policy: 无难度可打时自动添加难度[简单普通]
+      rescue_mode: false
+      rank_limit: 影忍及以上
+      reward_screenshot: false
+      card_throw_timing: 开局就扔
+      accept_invite: false
+      tower_climb: false
+      tower_daily: false
+      tower_target_floor: 打第19层
+      tower_drop_on_fail: 每次失败降2层
+      relay_slot: 1
 ui:
   theme: 雪月青岚
 logging:

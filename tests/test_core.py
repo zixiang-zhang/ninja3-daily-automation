@@ -1168,9 +1168,39 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 app.vars["duel.arena.max_weekly_runs"].set(15)
                 app.vars["safety.speed_profile_label"].set("极速(高配电脑)")
                 app.vars["daily.mail_claim"].set(False)
+                # Ablate all 6 rich seasonal rotating activity panels & verify round-trip save/reload!
+                app.vars["region.seasonal_configs.镜界百器.enabled"].set(True)
+                app.vars["region.seasonal_configs.镜界百器.diff_简单"].set(True)
+                app.vars["region.seasonal_configs.镜界百器.diff_炼狱"].set(True)
+                app.vars["region.seasonal_configs.镜界百器.rank_limit"].set("极忍及以上")
+                app.vars["region.seasonal_configs.镜界百器.solo_mode_enabled"].set(True)
+                app.vars["region.seasonal_configs.异鬼活动.enabled"].set(True)
+                app.vars["region.seasonal_configs.异鬼活动.min_level"].set(90)
+                app.vars["region.seasonal_configs.异鬼活动.max_level"].set(115)
+                app.vars["region.seasonal_configs.异鬼活动.use_cards_enabled"].set(True)
+                app.vars["region.seasonal_configs.拟态特训.difficulty"].set("标准")
+                app.vars["region.seasonal_configs.天权演武.claim_free_supply"].set(False)
+                app.vars["region.seasonal_configs.幽狱永镇.deck"].set("攻")
+                app.vars["region.seasonal_configs.海音长鸣.card_throw_timing"].set("忍术开完后再扔")
+                app.vars["region.seasonal_configs.海音长鸣.tower_daily"].set(True)
+                app.vars["region.seasonal_configs.海音长鸣.tower_target_floor"].set("打第15层")
+                app.vars["region.seasonal_configs.海音长鸣.relay_slot"].set(2)
                 app._save_ui_to_config(silent=True)
 
                 reloaded = load_config(tmp_cfg_path)
+                sc_r = reloaded["region"]["seasonal_configs"]
+                assert sc_r["镜界百器"]["enabled"] is True and reloaded["region"]["seasonal_events"]["镜界百器"] is True
+                assert sc_r["镜界百器"]["difficulties"] == ["简单", "炼狱"]
+                assert sc_r["镜界百器"]["rank_limit"] == "极忍及以上"
+                assert sc_r["镜界百器"]["solo_mode_enabled"] is True
+                assert sc_r["异鬼活动"]["min_level"] == 90 and sc_r["异鬼活动"]["max_level"] == 115
+                assert sc_r["异鬼活动"]["use_cards_enabled"] is True
+                assert sc_r["拟态特训"]["difficulty"] == "标准"
+                assert sc_r["天权演武"]["claim_free_supply"] is False
+                assert sc_r["幽狱永镇"]["deck"] == "攻"
+                assert sc_r["海音长鸣"]["card_throw_timing"] == "忍术开完后再扔"
+                assert sc_r["海音长鸣"]["tower_daily"] is True and sc_r["海音长鸣"]["tower_target_floor"] == "打第15层"
+                assert sc_r["海音长鸣"]["relay_slot"] == 2
                 assert reloaded["assembly"]["bounty"]["target_grades"] == []
                 assert reloaded["assembly"]["bounty"]["ss_plus_allowed_stars"] == []
                 assert reloaded["daily"]["beast_patrol"]["duration_hours"] == 8
@@ -1646,6 +1676,42 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
             assert res_list[0].needs_rice_ball_retry is False
     finally:
         runner_mod.TASK_CLASSES[:] = orig_classes
+
+    # (h) Rich 6-activity seasonal card filtering (镜界百器/异鬼活动/拟态特训/天权演武/幽狱永镇/海音长鸣)
+    from nmd3.tasks.region_hangup import match_region_card
+
+    rc_s = copy.deepcopy(DEFAULT_CONFIG["region"])
+    rc_s["clan_boss"] = False
+    rc_s["mentor_boss"] = False
+    rc_s["story_boss"] = False
+    rc_s["weekend_ghost_hunt"] = False
+    # 1. 镜界百器: 炼狱 + 不打枯竭 + 影忍及以上 + fallback
+    rc_s["seasonal_configs"]["镜界百器"]["enabled"] = True
+    assert match_region_card("镜界百器 炼狱 枯竭 影忍 点击加入", rc_s) is None, "Must skip 枯竭!"
+    assert match_region_card("镜界百器 普通 点击加入", rc_s) is None, "Must reject non-selected difficulty!"
+    assert match_region_card("镜界百器 普通 点击加入", rc_s, allow_fallback=True) is not None, "Fallback should allow 普通!"
+    assert match_region_card("镜界百器 炼狱 上忍 点击加入", rc_s) is None, "Must reject rank below 影忍!"
+    assert match_region_card("镜界百器 炼狱 影忍 点击加入", rc_s) == ("event:镜界百器", "镜界百器(炼狱)")
+    # 2. 异鬼活动: level 20..135 & 特殊BOSS
+    rc_s["seasonal_configs"]["异鬼活动"]["enabled"] = True
+    rc_s["seasonal_configs"]["异鬼活动"]["min_level"] = 90
+    rc_s["seasonal_configs"]["异鬼活动"]["max_level"] = 135
+    assert match_region_card("异鬼BOSS Lv.50 点击加入", rc_s) is None
+    assert match_region_card("特殊异鬼 Lv.130 点击加入", rc_s) == ("event:异鬼活动", "异鬼活动(特殊Lv.130)")
+    # 3. 拟态特训 (精英) & 幽狱永镇 (困难 + 上忍及以上) & 天权演武 (炼狱 + 不打枯竭) & 海音长鸣 (简单/普通)
+    rc_s["seasonal_configs"]["拟态特训"]["enabled"] = True
+    assert match_region_card("拟态特训 入门 点击加入", rc_s) is None
+    assert match_region_card("拟态特训 精英 点击加入", rc_s) == ("event:拟态特训", "拟态特训(精英)")
+    rc_s["seasonal_configs"]["幽狱永镇"]["enabled"] = True
+    assert match_region_card("幽狱永镇 简单 点击加入", rc_s) is None
+    assert match_region_card("幽狱永镇 困难 中忍 点击加入", rc_s) is None
+    assert match_region_card("幽狱永镇 困难 影忍 点击加入", rc_s) == ("event:幽狱永镇", "幽狱永镇(困难)")
+    rc_s["seasonal_configs"]["天权演武"]["enabled"] = True
+    assert match_region_card("天权演武 炼狱 枯竭 点击加入", rc_s) is None
+    assert match_region_card("天权演武 炼狱 超忍 点击加入", rc_s) == ("event:天权演武", "天权演武(炼狱)")
+    rc_s["seasonal_configs"]["海音长鸣"]["enabled"] = True
+    assert match_region_card("海音长鸣 噩梦 点击加入", rc_s) is None
+    assert match_region_card("落铃谷 普通 点击加入", rc_s) == ("event:海音长鸣", "海音长鸣(普通)")
 
 
 if __name__ == "__main__":

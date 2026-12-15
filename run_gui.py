@@ -648,19 +648,398 @@ class Nmd3AssistantGUI(tk.Tk):
         tk.Label(srow, text="间隔(秒):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
         self._make_spin(srow, self._get_int_var("region.auto_shout_interval_sec", int(r.get("auto_shout_interval_sec", 90))), 30, 600, 15, 4).pack(side="left")
 
-        # 3. Seasonal Events
-        c3 = SectionCard(
+        # 3. Six Full Rotating Seasonal Activity Panels (faithfully replicating all sub-options & strategy notes!)
+        s_cfgs = r.get("seasonal_configs", {})
+        s_flags = r.get("seasonal_events", {})
+        rank_choices = ["不限制", "上忍及以上", "狂忍及以上", "超忍及以上", "影忍及以上", "极忍及以上"]
+        five_diffs = ["简单", "普通", "困难", "噩梦", "炼狱"]
+
+        def _add_tip(parent: tk.Widget, text: str, kind: str = "blue") -> None:
+            fg_map = {"red": t["danger"], "blue": t["accent"], "green": t["success"], "sub": t["text_sub"]}
+            tk.Label(
+                parent,
+                text=text,
+                bg=t["surface"],
+                fg=fg_map.get(kind, t["accent"]),
+                font=(FONT_FAMILY, 8),
+                justify="left",
+                anchor="w",
+                wraplength=670,
+            ).pack(anchor="w", padx=4, pady=(1, 0))
+
+        def _add_single_radio_row(parent: tk.Widget, card: SectionCard, label_prefix: str, key: str, options: List[str], current: str) -> None:
+            row = tk.Frame(parent, bg=t["surface"])
+            row.pack(fill="x", pady=(0, 5))
+            if label_prefix:
+                tk.Label(row, text=label_prefix, bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(4, 6))
+            str_var = self._get_str_var(key, current if current in options else options[0])
+            bvars: Dict[str, tk.BooleanVar] = {}
+
+            def _make_select(opt_name: str):
+                def _on_toggle(*_args):
+                    if bvars[opt_name].get():
+                        str_var.set(opt_name)
+                        for other, ov in bvars.items():
+                            if other != opt_name and ov.get():
+                                ov.set(False)
+                    elif str_var.get() == opt_name:
+                        bvars[opt_name].set(True)
+                return _on_toggle
+
+            for opt_name in options:
+                bv = tk.BooleanVar(value=(str_var.get() == opt_name))
+                bvars[opt_name] = bv
+                bv.trace_add("write", _make_select(opt_name))
+                ct = CircleToggle(row, opt_name, bv, self.icons, t)
+                ct.pack(side="left", padx=(0, 12))
+                card.register_toggle(ct)
+
+        def _add_multi_diff_row(parent: tk.Widget, card: SectionCard, ev_name: str, selected: List[str]) -> None:
+            row = tk.Frame(parent, bg=t["surface"])
+            row.pack(fill="x", pady=(0, 5))
+            sel_set = set(selected or [])
+            for d_lbl in five_diffs:
+                ct = CircleToggle(
+                    row,
+                    d_lbl,
+                    self._get_bool_var(f"region.seasonal_configs.{ev_name}.diff_{d_lbl}", d_lbl in sel_set),
+                    self.icons,
+                    t,
+                )
+                ct.pack(side="left", padx=(4, 10))
+                card.register_toggle(ct)
+
+        # ----- 3.1 镜界百器 -----
+        jj = s_cfgs.get("镜界百器", {})
+        v_jj = self._get_bool_var("region.seasonal_configs.镜界百器.enabled", bool(jj.get("enabled", s_flags.get("镜界百器", False))))
+        c_jj = SectionCard(
             page,
-            "限时轮换活动招募",
+            "镜界百器 (活动未开时请保持关闭)",
             self.icons,
             t,
-            tooltip="忍3限时活动会周期复刻，默认全部关闭；轮到对应活动开放时勾选对应项即可在地区频道自动跟车。",
+            master_var=v_jj,
+            tooltip="周期复刻限时活动，在地区频道蹲车参与；多人失败不扣能量，建议勾选「不打枯竭」与合理忍阶限制。",
         )
-        c3.pack(fill="x", pady=(0, 10))
-        sg = self._make_grid(c3.body, 3, t["surface"])
-        seasonal = r.get("seasonal_events", {})
-        for idx, (ev_name, enabled) in enumerate(seasonal.items()):
-            self._add_circle(sg, c3, f"region.seasonal_events.{ev_name}", ev_name, bool(enabled), idx // 3, idx % 3, padx=14)
+        c_jj.pack(fill="x", pady=(0, 10))
+        _add_multi_diff_row(c_jj.body, c_jj, "镜界百器", jj.get("difficulties", ["炼狱"]))
+
+        jj_r1 = tk.Frame(c_jj.body, bg=t["surface"])
+        jj_r1.pack(fill="x", pady=(0, 5))
+        c_jj.register_toggle(
+            CircleToggle(jj_r1, "不打枯竭", self._get_bool_var("region.seasonal_configs.镜界百器.skip_exhausted", bool(jj.get("skip_exhausted", True))), self.icons, t)
+        ).pack(side="left", padx=(4, 10))
+        self._make_combo(
+            jj_r1,
+            self._get_str_var("region.seasonal_configs.镜界百器.fallback_policy", str(jj.get("fallback_policy", "无难度可打时添加难度[简单普通困难]"))),
+            ["无难度可打时添加难度[简单普通困难]", "保留能量手动打", "无难度可打时直接跳过"],
+            width=30,
+        ).pack(side="left")
+
+        jj_r2 = tk.Frame(c_jj.body, bg=t["surface"])
+        jj_r2.pack(fill="x", pady=(0, 5))
+        c_jj.register_toggle(
+            CircleToggle(jj_r2, "接受邀请", self._get_bool_var("region.seasonal_configs.镜界百器.accept_invite", bool(jj.get("accept_invite", True))), self.icons, t)
+        ).pack(side="left", padx=(4, 18))
+        tk.Label(jj_r2, text="忍阶限制(炼狱难度):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 6))
+        self._make_combo(
+            jj_r2,
+            self._get_str_var("region.seasonal_configs.镜界百器.rank_limit", str(jj.get("rank_limit", "影忍及以上"))),
+            rank_choices,
+            width=12,
+        ).pack(side="left")
+
+        jj_r3 = tk.Frame(c_jj.body, bg=t["surface"])
+        jj_r3.pack(fill="x", pady=(0, 4))
+        c_jj.register_toggle(
+            CircleToggle(jj_r3, "明镜单人模式", self._get_bool_var("region.seasonal_configs.镜界百器.solo_mode_enabled", bool(jj.get("solo_mode_enabled", False))), self.icons, t)
+        ).pack(side="left", padx=(4, 8))
+        self._make_combo(
+            jj_r3,
+            self._get_str_var("region.seasonal_configs.镜界百器.solo_mode_policy", str(jj.get("solo_mode_policy", "完成1层每日任务"))),
+            ["完成1层每日任务", "打3局(成就)", "打5局(成就)", "持续爬层"],
+            width=16,
+        ).pack(side="left", padx=(0, 8))
+        tk.Label(jj_r3, text="(会强制重置关卡并切换至简单难度第一关)", bg=t["surface"], fg=t["text_muted"], font=(FONT_FAMILY, 8)).pack(side="left")
+        _add_tip(c_jj.body, "• 镜界多人模式挑战失败【不扣能量】，在地区频道打，请勿把地区筛选里的活动玩法屏蔽了。", "red")
+        _add_tip(c_jj.body, "① 中高配+接力+忍阶限制才建议选炼狱；中低配建议选简单/普通/困难。  ② 忍阶限制仅对炼狱生效，既限制别人也限制自己。", "blue")
+        _add_tip(c_jj.body, "• 明镜单人模式完成成就任务后请关闭打多局选项，避免影响其他日常执行。", "green")
+
+        # ----- 3.2 异鬼活动 -----
+        yg = s_cfgs.get("异鬼活动", {})
+        v_yg = self._get_bool_var("region.seasonal_configs.异鬼活动.enabled", bool(yg.get("enabled", s_flags.get("异鬼活动", False))))
+        c_yg = SectionCard(
+            page,
+            "异鬼活动 (活动未开时请保持关闭)",
+            self.icons,
+            t,
+            master_var=v_yg,
+            tooltip="周期复刻异鬼活动，支持自定义BOSS等级区间、地区用卡策略、特殊BOSS、奖励截图与自清异鬼。",
+        )
+        c_yg.pack(fill="x", pady=(0, 10))
+        yg_r1 = tk.Frame(c_yg.body, bg=t["surface"])
+        yg_r1.pack(fill="x", pady=(0, 5))
+        tk.Label(yg_r1, text="BOSS等级:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(4, 6))
+        self._make_spin(yg_r1, self._get_int_var("region.seasonal_configs.异鬼活动.min_level", int(yg.get("min_level", 20))), 10, 150, 5, 4).pack(side="left")
+        tk.Label(yg_r1, text=" - ", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left")
+        self._make_spin(yg_r1, self._get_int_var("region.seasonal_configs.异鬼活动.max_level", int(yg.get("max_level", 135))), 10, 150, 5, 4).pack(side="left")
+
+        yg_r2 = tk.Frame(c_yg.body, bg=t["surface"])
+        yg_r2.pack(fill="x", pady=(0, 5))
+        c_yg.register_toggle(
+            CircleToggle(yg_r2, "地区使用卡牌", self._get_bool_var("region.seasonal_configs.异鬼活动.use_cards_enabled", bool(yg.get("use_cards_enabled", False))), self.icons, t)
+        ).pack(side="left", padx=(4, 8))
+        self._make_combo(
+            yg_r2,
+            self._get_str_var("region.seasonal_configs.异鬼活动.card_count", str(yg.get("card_count", "5张"))),
+            ["1张", "2张", "3张", "5张"],
+            width=6,
+        ).pack(side="left", padx=(0, 8))
+        self._make_combo(
+            yg_r2,
+            self._get_str_var("region.seasonal_configs.异鬼活动.card_swipe", str(yg.get("card_swipe", "卡牌列表往右滑动1次"))),
+            ["卡牌列表不滑动", "卡牌列表往右滑动1次", "卡牌列表往右滑动2次"],
+            width=20,
+        ).pack(side="left")
+
+        yg_r3 = tk.Frame(c_yg.body, bg=t["surface"])
+        yg_r3.pack(fill="x", pady=(0, 5))
+        c_yg.register_toggle(
+            CircleToggle(yg_r3, "特殊BOSS", self._get_bool_var("region.seasonal_configs.异鬼活动.special_boss", bool(yg.get("special_boss", True))), self.icons, t)
+        ).pack(side="left", padx=(4, 24))
+        c_yg.register_toggle(
+            CircleToggle(yg_r3, "奖励截图", self._get_bool_var("region.seasonal_configs.异鬼活动.reward_screenshot", bool(yg.get("reward_screenshot", False))), self.icons, t)
+        ).pack(side="left")
+
+        yg_r4 = tk.Frame(c_yg.body, bg=t["surface"])
+        yg_r4.pack(fill="x", pady=(0, 4))
+        c_yg.register_toggle(
+            CircleToggle(yg_r4, "清理异鬼", self._get_bool_var("region.seasonal_configs.异鬼活动.clear_own_yigui", bool(yg.get("clear_own_yigui", False))), self.icons, t)
+        ).pack(side="left", padx=(4, 8))
+        self._make_combo(
+            yg_r4,
+            self._get_str_var("region.seasonal_configs.异鬼活动.clear_difficulty", str(yg.get("clear_difficulty", "普通"))),
+            ["普通", "困难", "危险", "噩梦"],
+            width=7,
+        ).pack(side="left", padx=(0, 6))
+        self._make_combo(
+            yg_r4,
+            self._get_str_var("region.seasonal_configs.异鬼活动.clear_rank_limit", str(yg.get("clear_rank_limit", "最高忍阶"))),
+            ["不限制", "上忍及以上", "影忍及以上", "最高忍阶"],
+            width=10,
+        ).pack(side="left", padx=(0, 6))
+        self._make_combo(
+            yg_r4,
+            self._get_str_var("region.seasonal_configs.异鬼活动.clear_card_policy", str(yg.get("clear_card_policy", "不用卡牌"))),
+            ["不用卡牌", "使用卡牌"],
+            width=10,
+        ).pack(side="left")
+        _add_tip(c_yg.body, "① 活动前期BOSS等级较低需调低等级范围；中后期不冲榜建议锁定125~135保最高档奖励，刷5次卡牌可调90~115。", "blue")
+
+        # ----- 3.3 拟态特训 -----
+        nt = s_cfgs.get("拟态特训", {})
+        v_nt = self._get_bool_var("region.seasonal_configs.拟态特训.enabled", bool(nt.get("enabled", s_flags.get("拟态特训", False))))
+        c_nt = SectionCard(
+            page,
+            "拟态特训 (活动未开时请保持关闭)",
+            self.icons,
+            t,
+            master_var=v_nt,
+            tooltip="周期复刻拟态特训，挑战失败不消耗能量；支持入门/标准/精英难度单选与可选每日商人任务。",
+        )
+        c_nt.pack(fill="x", pady=(0, 10))
+        _add_single_radio_row(c_nt.body, c_nt, "难度:", "region.seasonal_configs.拟态特训.difficulty", ["入门", "标准", "精英"], str(nt.get("difficulty", "精英")))
+        c_nt.register_toggle(
+            CircleToggle(
+                c_nt.body,
+                "做每日任务并领取奖励（含出售1个β核心、查看3个好友商人、分享1次商人）[收益低，建议手动]",
+                self._get_bool_var("region.seasonal_configs.拟态特训.do_daily_tasks", bool(nt.get("do_daily_tasks", False))),
+                self.icons,
+                t,
+            )
+        ).pack(anchor="w", padx=4, pady=(0, 4))
+        _add_tip(c_nt.body, "① 挑战失败【不会】消耗能量；选【精英】难度需带好主力配装，低配可先手动选体验忍者。", "blue")
+        _add_tip(c_nt.body, "• 出售道具任务仅消耗0~1个β核心，若当天未手动卖完剩余核心将按自己商人价格回收【会血亏】，建议手动卖。", "red")
+
+        # ----- 3.4 天权演武 -----
+        tq = s_cfgs.get("天权演武", {})
+        v_tq = self._get_bool_var("region.seasonal_configs.天权演武.enabled", bool(tq.get("enabled", s_flags.get("天权演武", False))))
+        c_tq = SectionCard(
+            page,
+            "天权演武 (活动未开时请保持关闭)",
+            self.icons,
+            t,
+            master_var=v_tq,
+            tooltip="周期复刻天权演武，需先手动进活动选好阵营并过完新手引导后，地区频道才会出现天权演武标签。",
+        )
+        c_tq.pack(fill="x", pady=(0, 10))
+        _add_multi_diff_row(c_tq.body, c_tq, "天权演武", tq.get("difficulties", ["炼狱"]))
+
+        tq_r1 = tk.Frame(c_tq.body, bg=t["surface"])
+        tq_r1.pack(fill="x", pady=(0, 5))
+        c_tq.register_toggle(
+            CircleToggle(tq_r1, "不打枯竭", self._get_bool_var("region.seasonal_configs.天权演武.skip_exhausted", bool(tq.get("skip_exhausted", True))), self.icons, t)
+        ).pack(side="left", padx=(4, 18))
+        tk.Label(tq_r1, text="忍阶限制(炼狱难度):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 6))
+        self._make_combo(
+            tq_r1,
+            self._get_str_var("region.seasonal_configs.天权演武.rank_limit", str(tq.get("rank_limit", "上忍及以上"))),
+            rank_choices,
+            width=12,
+        ).pack(side="left")
+
+        c_tq.register_toggle(
+            CircleToggle(
+                c_tq.body,
+                "同意邀请（除非有特殊需求，其他情况下建议关闭）",
+                self._get_bool_var("region.seasonal_configs.天权演武.accept_invite", bool(tq.get("accept_invite", False))),
+                self.icons,
+                t,
+            )
+        ).pack(anchor="w", padx=4, pady=(0, 4))
+        c_tq.register_toggle(
+            CircleToggle(
+                c_tq.body,
+                "免费领取补给",
+                self._get_bool_var("region.seasonal_configs.天权演武.claim_free_supply", bool(tq.get("claim_free_supply", True))),
+                self.icons,
+                t,
+            )
+        ).pack(anchor="w", padx=4, pady=(0, 4))
+        _add_tip(c_tq.body, "• 需先手动进天权演武选阵营并过完新人引导才会在地区出现标签；挑战成功才有额外击杀奖励。", "red")
+        _add_tip(c_tq.body, "① 对家族/个人排行击杀时间有要求时请勿挂机；忍阶限制仅对炼狱生效，建议勾选「不打枯竭」防翻车。", "blue")
+
+        # ----- 3.5 幽狱永镇 -----
+        yy = s_cfgs.get("幽狱永镇", {})
+        v_yy = self._get_bool_var("region.seasonal_configs.幽狱永镇.enabled", bool(yy.get("enabled", s_flags.get("幽狱永镇", False))))
+        c_yy = SectionCard(
+            page,
+            "幽狱永镇 (活动未开时请保持关闭)",
+            self.icons,
+            t,
+            master_var=v_yy,
+            tooltip="周期复刻幽狱永镇，挑战失败不消耗能量；支持简单/标准/困难单选、卡组选择与忍阶限制。",
+        )
+        c_yy.pack(fill="x", pady=(0, 10))
+        _add_single_radio_row(c_yy.body, c_yy, "难度:", "region.seasonal_configs.幽狱永镇.difficulty", ["简单", "标准", "困难"], str(yy.get("difficulty", "困难")))
+        yy_r1 = tk.Frame(c_yy.body, bg=t["surface"])
+        yy_r1.pack(fill="x", pady=(0, 4))
+        c_yy.register_toggle(
+            CircleToggle(yy_r1, "接受邀请", self._get_bool_var("region.seasonal_configs.幽狱永镇.accept_invite", bool(yy.get("accept_invite", False))), self.icons, t)
+        ).pack(side="left", padx=(4, 16))
+        tk.Label(yy_r1, text="卡组:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        self._make_combo(
+            yy_r1,
+            self._get_str_var("region.seasonal_configs.幽狱永镇.deck", str(yy.get("deck", "鬼"))),
+            ["鬼", "攻", "防", "默认"],
+            width=6,
+        ).pack(side="left", padx=(0, 14))
+        tk.Label(yy_r1, text="忍阶限制:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        self._make_combo(
+            yy_r1,
+            self._get_str_var("region.seasonal_configs.幽狱永镇.rank_limit", str(yy.get("rank_limit", "上忍及以上"))),
+            rank_choices,
+            width=12,
+        ).pack(side="left")
+        _add_tip(c_yy.body, "① 挑战失败【不会】消耗能量；中高配选困难；带了保命卷轴可选攻、没带卷轴推荐选鬼；忍阶别设超过自身。", "blue")
+
+        # ----- 3.6 海音长鸣 (落铃谷 + 幻音塔) -----
+        hy = s_cfgs.get("海音长鸣", {})
+        v_hy = self._get_bool_var("region.seasonal_configs.海音长鸣.enabled", bool(hy.get("enabled", s_flags.get("海音长鸣", False))))
+        c_hy = SectionCard(
+            page,
+            "海音长鸣 (活动未开时请保持关闭)",
+            self.icons,
+            t,
+            master_var=v_hy,
+            tooltip="周期复刻海音长鸣（落铃谷多人 + 幻音塔单人爬塔/每日任务），接力位可在「设置→忍者接力位置」配置。",
+        )
+        c_hy.pack(fill="x", pady=(0, 10))
+        _add_multi_diff_row(c_hy.body, c_hy, "海音长鸣", hy.get("difficulties", ["简单", "普通"]))
+
+        hy_r1 = tk.Frame(c_hy.body, bg=t["surface"])
+        hy_r1.pack(fill="x", pady=(0, 5))
+        c_hy.register_toggle(
+            CircleToggle(hy_r1, "不打枯竭", self._get_bool_var("region.seasonal_configs.海音长鸣.skip_exhausted", bool(hy.get("skip_exhausted", True))), self.icons, t)
+        ).pack(side="left", padx=(4, 10))
+        self._make_combo(
+            hy_r1,
+            self._get_str_var("region.seasonal_configs.海音长鸣.fallback_policy", str(hy.get("fallback_policy", "无难度可打时自动添加难度[简单普通]"))),
+            ["无难度可打时自动添加难度[简单普通]", "保留能量手动打", "无难度可打时直接跳过"],
+            width=30,
+        ).pack(side="left")
+
+        hy_r2 = tk.Frame(c_hy.body, bg=t["surface"])
+        hy_r2.pack(fill="x", pady=(0, 5))
+        c_hy.register_toggle(
+            CircleToggle(hy_r2, "救援模式", self._get_bool_var("region.seasonal_configs.海音长鸣.rescue_mode", bool(hy.get("rescue_mode", False))), self.icons, t)
+        ).pack(side="left", padx=(4, 18))
+        tk.Label(hy_r2, text="忍阶限制(炼狱难度):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 6))
+        self._make_combo(
+            hy_r2,
+            self._get_str_var("region.seasonal_configs.海音长鸣.rank_limit", str(hy.get("rank_limit", "影忍及以上"))),
+            rank_choices,
+            width=12,
+        ).pack(side="left")
+
+        hy_r3 = tk.Frame(c_hy.body, bg=t["surface"])
+        hy_r3.pack(fill="x", pady=(0, 5))
+        c_hy.register_toggle(
+            CircleToggle(hy_r3, "奖励截图", self._get_bool_var("region.seasonal_configs.海音长鸣.reward_screenshot", bool(hy.get("reward_screenshot", False))), self.icons, t)
+        ).pack(side="left", padx=(4, 18))
+        tk.Label(hy_r3, text="扔卡牌时机:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 6))
+        self._make_combo(
+            hy_r3,
+            self._get_str_var("region.seasonal_configs.海音长鸣.card_throw_timing", str(hy.get("card_throw_timing", "开局就扔"))),
+            ["开局就扔", "忍术开完后再扔", "Boss半血后扔"],
+            width=16,
+        ).pack(side="left")
+
+        c_hy.register_toggle(
+            CircleToggle(c_hy.body, "接受邀请", self._get_bool_var("region.seasonal_configs.海音长鸣.accept_invite", bool(hy.get("accept_invite", False))), self.icons, t)
+        ).pack(anchor="w", padx=4, pady=(0, 4))
+
+        DashedDivider(c_hy.body, t)
+        c_hy.register_toggle(
+            CircleToggle(
+                c_hy.body,
+                "幻音塔爬塔（逐层打BOSS直到失败或音符耗尽）",
+                self._get_bool_var("region.seasonal_configs.海音长鸣.tower_climb", bool(hy.get("tower_climb", False))),
+                self.icons,
+                t,
+            )
+        ).pack(anchor="w", padx=4, pady=(0, 4))
+        hy_r4 = tk.Frame(c_hy.body, bg=t["surface"])
+        hy_r4.pack(fill="x", pady=(0, 4))
+        c_hy.register_toggle(
+            CircleToggle(hy_r4, "幻音塔每日任务", self._get_bool_var("region.seasonal_configs.海音长鸣.tower_daily", bool(hy.get("tower_daily", False))), self.icons, t)
+        ).pack(side="left", padx=(4, 8))
+        self._make_combo(
+            hy_r4,
+            self._get_str_var("region.seasonal_configs.海音长鸣.tower_target_floor", str(hy.get("tower_target_floor", "打第19层"))),
+            [f"打第{n}层" for n in range(1, 26)],
+            width=10,
+        ).pack(side="left", padx=(0, 6))
+        self._make_combo(
+            hy_r4,
+            self._get_str_var("region.seasonal_configs.海音长鸣.tower_drop_on_fail", str(hy.get("tower_drop_on_fail", "每次失败降2层"))),
+            ["每次失败降1层", "每次失败降2层", "每次失败降3层", "不降层"],
+            width=14,
+        ).pack(side="left")
+        _add_tip(c_hy.body, "• 落铃谷多人模式挑战失败【扣能量】只有基础奖励，请按自身练度慎选难度；噩梦难度通常不建议选。", "red")
+        _add_tip(c_hy.body, "① 建议勾选「不打枯竭」防翻车；忍阶限制仅对炼狱生效。  • 幻音塔爬塔前建议换好高级卡牌并把扔卡时机设为「忍术开完后再扔」。", "green")
+
+        # ----- 3.7 其他轻量轮换活动 -----
+        c_ext = SectionCard(
+            page,
+            "其他轮换活动招募 (默认关闭)",
+            self.icons,
+            t,
+            tooltip="逆袭悬赏 / 藏宝图 / 深渊军团等轮换回归时勾选即可在地区频道自动识别。",
+        )
+        c_ext.pack(fill="x", pady=(0, 10))
+        ext_g = self._make_grid(c_ext.body, 3, t["surface"])
+        for idx, ev_name in enumerate(("逆袭悬赏", "藏宝图", "深渊军团")):
+            self._add_circle(ext_g, c_ext, f"region.seasonal_events.{ev_name}", ev_name, bool(s_flags.get(ev_name, False)), 0, idx, padx=14)
 
     # ==================== TAB 3: 日常 (Timed + One-Shot + Inline Mystery Shop) ====================
 
@@ -1283,15 +1662,26 @@ class Nmd3AssistantGUI(tk.Tk):
         # 3. Relay Slots
         c3 = SectionCard(page, "忍者接力位置", self.icons, t, tooltip="设置各玩法阵亡后自动点击的接力槽位（0=不接力，1=位置1，2=位置2）。")
         c3.pack(fill="x", pady=(0, 10))
-        rl_row = tk.Frame(c3.body, bg=t["surface"])
-        rl_row.pack(fill="x")
-        for lbl, key, lo, hi, cur in (
-            ("新版悬赏接力", "assembly.bounty.relay_slot", 0, 2, int(self.cfg["assembly"]["bounty"].get("relay_slot", 1))),
-            ("地区挂机接力", "region.relay_slot", 0, 2, int(self.cfg.get("region", {}).get("relay_slot", 1))),
-            ("竞技场接力", "duel.arena.relay_slot", 1, 2, int(self.cfg["duel"]["arena"].get("relay_slot", 1))),
+        rl_grid = tk.Frame(c3.body, bg=t["surface"])
+        rl_grid.pack(fill="x")
+        for idx, (lbl, key, lo, hi, cur) in enumerate(
+            (
+                ("新版悬赏接力", "assembly.bounty.relay_slot", 0, 2, int(self.cfg["assembly"]["bounty"].get("relay_slot", 1))),
+                ("地区挂机接力", "region.relay_slot", 0, 2, int(self.cfg.get("region", {}).get("relay_slot", 1))),
+                ("竞技场接力", "duel.arena.relay_slot", 1, 2, int(self.cfg["duel"]["arena"].get("relay_slot", 1))),
+                (
+                    "海音长鸣接力",
+                    "region.seasonal_configs.海音长鸣.relay_slot",
+                    0,
+                    2,
+                    int(self.cfg.get("region", {}).get("seasonal_configs", {}).get("海音长鸣", {}).get("relay_slot", 1)),
+                ),
+            )
         ):
-            tk.Label(rl_row, text=f"{lbl}:", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 4))
-            self._make_spin(rl_row, self._get_int_var(key, cur), lo, hi, 1, 3).pack(side="left", padx=(0, 14))
+            cell = tk.Frame(rl_grid, bg=t["surface"])
+            cell.grid(row=idx // 2, column=idx % 2, sticky="w", padx=14, pady=4)
+            tk.Label(cell, text=f"{lbl}:", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9), width=13, anchor="w").pack(side="left")
+            self._make_spin(cell, self._get_int_var(key, cur), lo, hi, 1, 4).pack(side="left", padx=4)
 
         # 4. Emulator
         c4 = SectionCard(page, "模拟器连接", self.icons, t, tooltip="留空将自动发现本机雷电/MuMu/夜神/BlueStacks及任意渠道安装包，无需手动配置端口。")
@@ -1463,11 +1853,23 @@ class Nmd3AssistantGUI(tk.Tk):
                 self.cfg["assembly"]["bounty"]["ss_plus_min_star"] = min(ss_stars)
                 self.cfg["assembly"]["bounty"]["ss_plus_max_star"] = max(ss_stars)
 
+        # Collect multi-select difficulties for 镜界百器 / 天权演武 / 海音长鸣 & sync seasonal_events flags!
+        for ev_multi in ("镜界百器", "天权演武", "海音长鸣"):
+            prefix = f"region.seasonal_configs.{ev_multi}.diff_"
+            if any(k.startswith(prefix) for k in self.vars):
+                picked = [
+                    d_lbl
+                    for d_lbl in ("简单", "普通", "困难", "噩梦", "炼狱")
+                    if f"{prefix}{d_lbl}" in self.vars and bool(self.vars[f"{prefix}{d_lbl}"].get())
+                ]
+                self.cfg.setdefault("region", {}).setdefault("seasonal_configs", {}).setdefault(ev_multi, {})["difficulties"] = picked
+
         for k, var in self.vars.items():
             if (
                 k.startswith("daily.village_trial.prio_")
                 or k.startswith("assembly.bounty.grade_")
                 or k.startswith("assembly.bounty.ss_star_")
+                or ".diff_" in k
             ):
                 continue
             if k == "daily.battlepass_mode_label":
@@ -1497,6 +1899,13 @@ class Nmd3AssistantGUI(tk.Tk):
                 self.cfg["daily"]["redeem_codes"] = [c.strip() for c in raw.replace("，", ",").split(",") if c.strip()]
                 continue
             self._set_nested(self.cfg, k, var.get())
+
+        # Keep legacy region.seasonal_events booleans strictly in sync with the 6 rich seasonal_configs master switches!
+        s_cfgs_now = self.cfg.get("region", {}).get("seasonal_configs", {})
+        s_ev_now = self.cfg.setdefault("region", {}).setdefault("seasonal_events", {})
+        for ev_k in ("镜界百器", "异鬼活动", "拟态特训", "天权演武", "幽狱永镇", "海音长鸣"):
+            if isinstance(s_cfgs_now.get(ev_k), dict) and "enabled" in s_cfgs_now[ev_k]:
+                s_ev_now[ev_k] = bool(s_cfgs_now[ev_k]["enabled"])
 
         self.cfg.setdefault("ui", {})["theme"] = self.theme_name
         save_config(self.cfg, CONFIG_PATH)
