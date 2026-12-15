@@ -1188,7 +1188,6 @@ class Nmd3AssistantGUI(tk.Tk):
             "daily.shenlong_contract",
             "daily.limit_shop_free_claim",
             "daily.mail_claim",
-            "daily.summon_free_shrine",
             "daily.summon_free_silver",
             "daily.summon_free_seal_refine",
             "clan.boss_claim_and_run",
@@ -1213,7 +1212,7 @@ class Nmd3AssistantGUI(tk.Tk):
             t,
             master_var=v_once_master,
             on_master_toggle=_toggle_once_group,
-            tooltip="每日只需执行一次的领奖与免费项。注：游戏内金钥宝库并无免费单抽，已准确改为「咒印免费炼化(金钥)」与「每日银钥匙(白银武库)」。",
+            tooltip="每日只需执行一次的领奖与免费项。召唤仅执行勾选的「十日签到(返场活动才有)」「咒印免费炼化」「白银武库银钥匙」，不进入缘结神宫。",
         )
         c2.pack(fill="x", pady=(0, 10))
 
@@ -1222,7 +1221,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g2, c2, "daily.shenlong_contract", "神龙契约", d["shenlong_contract"], 0, 1)
         self._add_circle(g2, c2, "daily.mail_claim", "邮件一键读取", d["mail_claim"], 0, 2)
 
-        self._add_circle(g2, c2, "daily.summon_free_shrine", "每日御灵符 (缘结神宫)", d.get("summon_free_shrine", True), 1, 0)
+        self._add_circle(g2, c2, "daily.summon_10day_signin", "十日签到 (返场活动勾选)", d["summon_10day_signin"], 1, 0)
         sk_cell = tk.Frame(g2, bg=t["surface"])
         sk_cell.grid(row=1, column=1, sticky="w", padx=6, pady=4)
         sk_chk = CircleToggle(sk_cell, "银钥匙", self._get_bool_var("daily.summon_free_silver", d["summon_free_silver"]), self.icons, t)
@@ -1242,11 +1241,10 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g2, c2, "daily.cum_recharge_daily", "累充每日免费奖励", d.get("cum_recharge_daily", True), 2, 2)
 
         self._add_circle(g2, c2, "daily.maotai_daily_gift", "猫太酬宾礼 (勾选即用龙玉买)", d.get("maotai_daily_gift", False), 3, 0)
-        self._add_circle(g2, c2, "daily.summon_10day_signin", "十日 / 极刃血影签到", d["summon_10day_signin"], 3, 1)
-        self._add_circle(g2, c2, "daily.limited_event_claim", "顶部限时活动领奖", d["limited_event_claim"], 3, 2)
+        self._add_circle(g2, c2, "daily.limited_event_claim", "顶部限时活动领奖", d["limited_event_claim"], 3, 1)
+        self._add_circle(g2, c2, "daily.limit_shop_free_claim", "限购商店 · 每周免费(1万忍币)", d.get("limit_shop_free_claim", True), 3, 2)
 
-        self._add_circle(g2, c2, "daily.limit_shop_free_claim", "限购商店 · 每周免费福利(1万忍币)", d.get("limit_shop_free_claim", True), 4, 0)
-        self._add_circle(g2, c2, "daily.limit_shop_ss_scroll_blood", "追梦: 2000龙血换SS图卷(神龙2次)", d.get("limit_shop_ss_scroll_blood", False), 4, 1, columnspan=2)
+        self._add_circle(g2, c2, "daily.limit_shop_ss_scroll_blood", "追梦: 2000龙血换SS图卷(神龙2次)", d.get("limit_shop_ss_scroll_blood", False), 4, 0, columnspan=2)
 
         # ----- Section 3: 神秘商店 (Master switch ON blue divider + 3-tier inline layout!) -----
         ms = d["mystery_shop"]

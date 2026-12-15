@@ -629,15 +629,14 @@ class BountyShopBooksTask(BaseTask):
 
 class SummonFreeTask(BaseTask):
     task_id = "summon_free"
-    display_name = "召唤一站式(十日签到/御灵符/咒印炼化/银钥匙)"
+    display_name = "召唤一站式(十日签到/咒印炼化/银钥匙)"
 
     def is_enabled(self) -> bool:
         d = self.cfg.get("daily", {})
         return bool(
             d.get("summon_free_silver", True)
-            or d.get("summon_free_shrine", True)
             or d.get("summon_free_seal_refine", True)
-            or d.get("summon_10day_signin", True)
+            or d.get("summon_10day_signin", False)
         )
 
     def _claim_10day_signin(self) -> int:
@@ -802,36 +801,30 @@ class SummonFreeTask(BaseTask):
         if not self.nav.goto_home_entry("summon", wait=1.6, expected_pages={"summon"}):
             return TaskResult(self.display_name, "error", "无法打开召唤界面")
 
-        logger.info("[召唤一站式] 已进入召唤大厅，依次扫描：①十日签到 → ②缘结神宫 → ③咒印炼化 → ④白银武库...")
+        logger.info("[召唤一站式] 已进入召唤大厅，按勾选依次扫描：①十日签到(返场) → ②咒印炼化(金钥宝库) → ③白银武库(银钥匙)...")
         d = self.cfg.get("daily", {})
         details = []
 
-        if d.get("summon_10day_signin", True):
+        if d.get("summon_10day_signin", False):
             c = self._claim_10day_signin()
             if c > 0:
-                logger.info("[召唤一站式] ① 十日签到：已领取 %d 项！", c)
+                logger.info("[召唤一站式] ① 十日签到(返场)：已领取 %d 项！", c)
                 details.append(f"十日签到领取{c}次")
             else:
-                logger.info("[召唤一站式] ① 十日签到：今日已领/暂无可领，跳过。")
+                logger.info("[召唤一站式] ① 十日签到(返场)：当前无返场签到入口或今日已领，直接跳过。")
+        else:
+            logger.info("[召唤一站式] ① 十日签到(返场)：未勾选，跳过。")
 
         failed_parts = []
-        if d.get("summon_free_shrine", True):
-            img_sh = self._select_banner((130, 355), ["缘结神宫", "重置自选", "每周首次8折"], (500, 50, 1275, 620))
-            if img_sh is not None:
-                sh_roi = (605, 610, 945, 702)
-                sh_txt = self.nav.vision.read_text_concat(img_sh, roi=sh_roi)
-                if "免费" in sh_txt and "/" not in sh_txt and not self.nav.vision.has_paid_currency(img_sh, sh_roi):
-                    logger.info("[召唤] 缘结神宫检测到免费单抽 (%s)，执行免费召唤...", sh_txt)
-                    self.nav.tap(775, 655, wait=3.0)
-                    self._dismiss_summon_result()
-                    details.append("缘结神宫免费抽×1")
-
-        # 金钥宝库无免费单抽，仅进入执行每日免费的「咒印炼化」1次
+        # 缘结神宫无需进入；金钥宝库仅进入执行每日免费的「咒印炼化」1次
         if d.get("summon_free_seal_refine", True):
             img_gold = self._select_banner((130, 460), ["金钥宝库", "咒印炼化", "送水锤"], (750, 100, 1275, 620))
             if img_gold is not None:
                 if self._try_free_seal_refine(initial_img=img_gold):
+                    logger.info("[召唤一站式] ② 金钥宝库咒印炼化：免费炼化已完成×1！")
                     details.append("咒印免费炼化×1")
+                else:
+                    logger.info("[召唤一站式] ② 金钥宝库咒印炼化：今日免费次数已用完，跳过。")
             else:
                 failed_parts.append("未能切入金钥宝库执行咒印炼化")
 
@@ -843,6 +836,10 @@ class SummonFreeTask(BaseTask):
             )
             if img_silv is not None:
                 silver_done = self._try_silver_daily_draws(initial_img=img_silv)
+                if silver_done:
+                    logger.info("[召唤一站式] ③ 白银武库：%s", "、".join(silver_done))
+                else:
+                    logger.info("[召唤一站式] ③ 白银武库：今日免费/忍币次数已用完，跳过。")
                 details.extend(silver_done)
             else:
                 failed_parts.append("未能切入白银武库")

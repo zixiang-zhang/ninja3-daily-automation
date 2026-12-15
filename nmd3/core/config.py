@@ -71,9 +71,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "cum_recharge_daily": True,  # 累充每日奖励(免费领取)
         # Summon & Shop
         "summon_free_silver": True,  # 白银武库每日免费+忍币抽 (免费|4000|8000)
-        "summon_free_shrine": True,  # 每日御灵符 / 缘结神宫免费单抽(仅识别「免费」时抽，绝不花结神符/勾玉)
+        "summon_free_shrine": False,  # (已停用) 缘结神宫无需进入，仅保留兼容旧配置
         "summon_free_seal_refine": True,  # 金钥宝库 → 咒印炼化每日免费1次 (严格跳过60勾玉)
-        "summon_10day_signin": True,  # 召唤内十日签到 / 极刃血影签到
+        "summon_10day_signin": False,  # 返场活动十日签到 (仅返场活动开启时按需勾选，未勾不执行)
         "daily_silver_key_policy": "free_4000_8000",  # "free_only", "free_4000", "free_4000_8000"
         "mystery_shop": {
             "enabled": True,

@@ -53,9 +53,9 @@ daily:
   maotai_daily_gift: false
   cum_recharge_daily: true
   summon_free_silver: true
-  summon_free_shrine: true
+  summon_free_shrine: false
   summon_free_seal_refine: true
-  summon_10day_signin: true
+  summon_10day_signin: false
   daily_silver_key_policy: free_4000_8000
   mystery_shop:
     enabled: true

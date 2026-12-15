@@ -596,13 +596,14 @@ def test_all_toggles_on_off_isolation():
     m3_cfg["duel"]["mode_3v3"]["claim_rewards_only"] = True
     assert Mode3v3Task(nav, m3_cfg).is_enabled() is True
 
-    # 6. Verify SummonFreeTask ignores legacy daily_silver_key when all 4 summon switches are OFF
+    # 6. Verify SummonFreeTask ignores legacy daily_silver_key & disabled 缘结神宫 when all 3 summon switches are OFF
     su_empty = copy.deepcopy(DEFAULT_CONFIG)
-    for k in ("summon_free_silver", "summon_free_shrine", "summon_free_seal_refine", "summon_10day_signin"):
+    for k in ("summon_free_silver", "summon_free_seal_refine", "summon_10day_signin"):
         su_empty["daily"][k] = False
     su_empty["daily"]["daily_silver_key"] = True  # legacy key must NOT leak!
+    su_empty["daily"]["summon_free_shrine"] = True  # retired 缘结神宫 must NOT activate Summon!
     assert SummonFreeTask(nav, su_empty).is_enabled() is False
-    for k in ("summon_free_silver", "summon_free_shrine", "summon_free_seal_refine", "summon_10day_signin"):
+    for k in ("summon_free_silver", "summon_free_seal_refine", "summon_10day_signin"):
         c_one = copy.deepcopy(su_empty)
         c_one["daily"][k] = True
         assert SummonFreeTask(nav, c_one).is_enabled() is True, f"Summon failed to enable for {k}"
