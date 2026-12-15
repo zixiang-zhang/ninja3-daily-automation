@@ -9,8 +9,10 @@ Themes:
 from __future__ import annotations
 
 import math
+import os
 import random
 import tkinter as tk
+from pathlib import Path
 from tkinter import ttk
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -364,9 +366,17 @@ def build_ink_header_banner(width: int, height: int, theme: Dict[str, str]) -> I
         outline=(255, 220, 220, 180),
         width=1,
     )
-    try:
-        seal_font = ImageFont.truetype(r"C:\Windows\Fonts\msyhbd.ttc", 20)
-    except Exception:
+    seal_font = None
+    fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    for fname in ("msyhbd.ttc", "msyh.ttc", "simhei.ttf", "simsun.ttc"):
+        fpath = fonts_dir / fname
+        if fpath.exists():
+            try:
+                seal_font = ImageFont.truetype(str(fpath), 20)
+                break
+            except Exception:
+                continue
+    if seal_font is None:
         seal_font = ImageFont.load_default()
     draw.text((sx + 8, sy + 5), "忍", fill=(255, 250, 245, 255), font=seal_font)
 

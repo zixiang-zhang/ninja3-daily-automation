@@ -87,7 +87,7 @@ def _discover_ldplayer_dir(configured_dir: str = "") -> Optional[Path]:
     except Exception:
         pass
 
-    # 3. Scan common install paths across C:..F:
+    # 3. Scan common install paths across ALL existing Windows drive letters (C:..Z:)
     common_rel = [
         r"leidian\LDPlayer9",
         r"LDPlayer\LDPlayer9",
@@ -95,7 +95,8 @@ def _discover_ldplayer_dir(configured_dir: str = "") -> Optional[Path]:
         r"leidian\LDPlayer4.0",
         r"LDPlayer\LDPlayer4.0",
     ]
-    for drive in ("C:", "D:", "E:", "F:"):
+    existing_drives = [f"{chr(c)}:" for c in range(ord("C"), ord("Z") + 1) if Path(f"{chr(c)}:\\").exists()]
+    for drive in existing_drives:
         for rel in common_rel:
             p = Path(f"{drive}\\{rel}")
             if (p / "adb.exe").exists():
@@ -104,11 +105,48 @@ def _discover_ldplayer_dir(configured_dir: str = "") -> Optional[Path]:
 
 
 def _discover_adb_binary(ld_dir: Optional[Path]) -> str:
-    """Find best available adb.exe: LDPlayer -> MuMu/Nox/BlueStacks -> system PATH."""
+    """Find best available adb.exe on ANY Windows PC: LDPlayer -> running MuMu/Nox/MEmu/BlueStacks -> local/drive scan -> PATH."""
     if ld_dir and (ld_dir / "adb.exe").exists():
         return str(ld_dir / "adb.exe")
 
-    # Check other popular emulators on Windows (MuMu 12, Nox, MEmu, BlueStacks)
+    # 1. Check project-local bundled adb (if user placed platform-tools next to script)
+    proj_root = Path(__file__).resolve().parents[2]
+    for local_rel in ("adb/adb.exe", "tools/adb.exe", "platform-tools/adb.exe"):
+        lp = proj_root / local_rel
+        if lp.exists():
+            return str(lp)
+
+    # 2. Check running non-LDPlayer emulator processes (MuMu 12 / Nox / MEmu / BlueStacks) regardless of install folder!
+    try:
+        out = subprocess.check_output(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-Process -Name MuMuPlayer,MuMuNxMain,Nox,MEmu,HD-Player -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            creationflags=CREATE_NO_WINDOW,
+        ).decode("utf-8", errors="replace")
+        for line in out.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parent = Path(line).parent
+            for cand in (
+                parent / "adb.exe",
+                parent / "nox_adb.exe",
+                parent / "HD-Adb.exe",
+                parent.parent / "shell" / "adb.exe",
+                parent.parent / "bin" / "nox_adb.exe",
+            ):
+                if cand.exists():
+                    return str(cand)
+    except Exception:
+        pass
+
+    # 3. Check common install paths across ALL existing drives (C:..Z:)
     other_candidates = [
         r"Program Files\Netease\MuMuPlayer-12.0\shell\adb.exe",
         r"Program Files\Netease\MuMu Player 12\shell\adb.exe",
@@ -116,7 +154,8 @@ def _discover_adb_binary(ld_dir: Optional[Path]) -> str:
         r"Program Files\Microvirt\MEmu\adb.exe",
         r"Program Files\BlueStacks_nxt\HD-Adb.exe",
     ]
-    for drive in ("C:", "D:", "E:"):
+    existing_drives = [f"{chr(c)}:" for c in range(ord("C"), ord("Z") + 1) if Path(f"{chr(c)}:\\").exists()]
+    for drive in existing_drives:
         for rel in other_candidates:
             p = Path(f"{drive}\\{rel}")
             if p.exists():
@@ -125,7 +164,7 @@ def _discover_adb_binary(ld_dir: Optional[Path]) -> str:
     sys_adb = shutil.which("adb")
     if sys_adb:
         return sys_adb
-    raise RuntimeError("未在系统中找到 adb.exe（未检测到雷电/MuMu/夜神模拟器或全局 ADB），请在配置中指定模拟器目录。")
+    raise RuntimeError("未在系统中找到 adb.exe（未检测到雷电/MuMu/夜神/蓝叠模拟器或全局 ADB），请在「设置 → 模拟器目录」中手动指定。")
 
 
 class AdbClient:

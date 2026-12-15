@@ -1,4 +1,4 @@
-# Persistent Windows Native WinRT OCR worker (zh-Hans-CN)
+﻿# Persistent Windows Native WinRT OCR worker (zh-Hans-CN)
 # Reads image path per line from stdin, writes JSON array of text boxes per line to stdout.
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -27,10 +27,30 @@ function Await-WinRT($WinRtTask, $ResultType) {
 [Windows.Media.Ocr.OcrResult,Windows.Foundation,ContentType=WindowsRuntime] | Out-Null
 [Windows.Globalization.Language,Windows.Globalization,ContentType=WindowsRuntime] | Out-Null
 
-$lang = [Windows.Globalization.Language]::new('zh-Hans-CN')
-$ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+$ocr = $null
+foreach ($tag in @('zh-Hans-CN', 'zh-CN', 'zh-Hans', 'zh-Hant-TW', 'zh-Hant')) {
+    try {
+        $lang = [Windows.Globalization.Language]::new($tag)
+        $ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+        if ($null -ne $ocr) { break }
+    } catch {}
+}
+if ($null -eq $ocr) {
+    try {
+        foreach ($al in [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages) {
+            if ($al.LanguageTag -like 'zh*') {
+                $ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($al)
+                if ($null -ne $ocr) { break }
+            }
+        }
+    } catch {}
+}
 if ($null -eq $ocr) {
     $ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+}
+if ($null -eq $ocr) {
+    [Console]::Error.WriteLine("未检测到 Windows 中文 OCR 语言包，请在 Windows 设置 -> 时间和语言 -> 语言 中添加「中文(简体)」后重试。")
+    exit 2
 }
 
 Write-Output "READY"
