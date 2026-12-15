@@ -1134,6 +1134,10 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert len(app._quick_buttons) == 12, f"Expected 12 quick single-run buttons, got {len(app._quick_buttons)}"
                 assert len(app._quick_button_map) == 12
                 assert app._activity_bar is not None and len(app._seasonal_frames) == 6
+                # Verify closed Combobox & unfocused Spinbox class mousewheel bindings are unbound
+                # so scrolling the page NEVER accidentally mutates dropdown/number settings!
+                assert not app.bind_class("TCombobox", "<MouseWheel>")
+                assert not app.bind_class("TSpinbox", "<MouseWheel>")
                 # Verify left SidebarNav switching & interactive 6-activity ActivityPillBar switching
                 app.sidebar.select("region")
                 assert app._active_tab_key == "region"

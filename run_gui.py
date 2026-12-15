@@ -120,6 +120,14 @@ class Nmd3AssistantGUI(tk.Tk):
 
         self._setup_logging()
         self._apply_ttk_theme()
+        # Prevent closed Combobox / unfocused Spinbox from mutating values when scrolling the page!
+        for cls_name in ("TCombobox", "TSpinbox"):
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                try:
+                    self.unbind_class(cls_name, seq)
+                except Exception:
+                    pass
+        self.bind_all("<MouseWheel>", self._dispatch_mousewheel)
         self._build_ui()
         self._poll_logs()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -238,7 +246,7 @@ class Nmd3AssistantGUI(tk.Tk):
         )
 
     def _make_spin(self, parent: tk.Widget, var: tk.IntVar, lo: int, hi: int, inc: int = 1, width: int = 4) -> ttk.Spinbox:
-        return ttk.Spinbox(
+        sb = ttk.Spinbox(
             parent,
             from_=lo,
             to=hi,
@@ -248,6 +256,22 @@ class Nmd3AssistantGUI(tk.Tk):
             style="Nmd.TSpinbox",
             font=(FONT_FAMILY, 9),
         )
+
+        def _on_spin_wheel(event):
+            # Only adjust Spinbox value when explicitly clicked/focused; when focused, consume wheel so page stays still!
+            try:
+                if self.focus_get() is sb:
+                    if getattr(event, "delta", 0) > 0:
+                        sb.invoke("buttonup")
+                    elif getattr(event, "delta", 0) < 0:
+                        sb.invoke("buttondown")
+                    return "break"
+            except Exception:
+                pass
+            return None
+
+        sb.bind("<MouseWheel>", _on_spin_wheel)
+        return sb
 
     def _add_circle(
         self,
@@ -458,6 +482,32 @@ class Nmd3AssistantGUI(tk.Tk):
                 frame.pack(fill="x", expand=True)
             else:
                 frame.pack_forget()
+
+    def _dispatch_mousewheel(self, event) -> None:
+        """Single global mousewheel router: scrolls ONLY the active ScrollablePage (or right-side module progress),
+        never behind an open Combobox dropdown (popdown/Listbox), Text console, Treeview, or focused Spinbox."""
+        w = getattr(event, "widget", None)
+        if w is not None:
+            try:
+                w_str = str(w).lower()
+                w_cls = w.winfo_class()
+                if "popdown" in w_str or w_cls in ("Listbox", "Text", "Treeview"):
+                    return
+                # Allow smooth scrolling over the right-side Module Progress list too
+                if self._status_canvas is not None and self._status_canvas.winfo_exists():
+                    cur = w
+                    while cur is not None:
+                        if cur is self._status_canvas:
+                            bbox = self._status_canvas.bbox("all")
+                            if bbox and (bbox[3] - bbox[1]) > self._status_canvas.winfo_height():
+                                self._status_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+                            return
+                        cur = getattr(cur, "master", None)
+            except Exception:
+                pass
+        page = self._pages.get(self._active_tab_key)
+        if isinstance(page, ScrollablePage):
+            page._on_mousewheel(event)
 
     def _switch_tab(self, key: str) -> None:
         self._active_tab_key = key

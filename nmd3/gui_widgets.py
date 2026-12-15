@@ -1010,27 +1010,37 @@ class ScrollablePage(tk.Frame):
         self.inner.bind("<Configure>", self._on_inner_cfg)
         self.canvas.bind("<Configure>", self._on_canvas_cfg)
 
-        # Bind mousewheel cleanly when pointer enters this scrollable page
-        self.canvas.bind("<Enter>", self._bind_wheel)
-        self.canvas.bind("<Leave>", self._unbind_wheel)
-        self.inner.bind("<Enter>", self._bind_wheel)
-        self.inner.bind("<Leave>", self._unbind_wheel)
-
     def _on_inner_cfg(self, _e=None) -> None:
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
 
     def _on_canvas_cfg(self, event) -> None:
         self.canvas.itemconfigure(self._win_id, width=event.width)
 
-    def _bind_wheel(self, _e=None) -> None:
-        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
-
-    def _unbind_wheel(self, _e=None) -> None:
-        self.canvas.unbind_all("<MouseWheel>")
-
     def _on_mousewheel(self, event) -> None:
-        if self.canvas.winfo_exists():
-            # Only scroll if content exceeds visible height
-            bbox = self.canvas.bbox("all")
-            if bbox and (bbox[3] - bbox[1]) > self.canvas.winfo_height():
-                self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        if not self.canvas.winfo_exists() or not self.winfo_ismapped():
+            return
+        w = getattr(event, "widget", None)
+        if w is not None:
+            try:
+                w_str = str(w).lower()
+                w_cls = w.winfo_class()
+                # Never scroll the background page when an open Combobox dropdown (popdown/Listbox),
+                # right-side console/history Text, or Treeview is handling the wheel!
+                if "popdown" in w_str or w_cls in ("Listbox", "Text", "Treeview"):
+                    return
+                # Only scroll when the hovered widget actually belongs to this ScrollablePage
+                cur = w
+                inside = False
+                while cur is not None:
+                    if cur is self:
+                        inside = True
+                        break
+                    cur = getattr(cur, "master", None)
+                if not inside:
+                    return
+            except Exception:
+                pass
+        # Only scroll if content exceeds visible height
+        bbox = self.canvas.bbox("all")
+        if bbox and (bbox[3] - bbox[1]) > self.canvas.winfo_height():
+            self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
