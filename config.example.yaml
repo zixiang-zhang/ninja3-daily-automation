@@ -143,10 +143,10 @@ assembly:
     claim_daily_200_blood: true
     auto_join_daily: true
     join_call_bounty: true
-    call_bounty_timeout_sec: 90
+    call_bounty_timeout_sec: 0
     camp_ss_plus_after_daily: true
-    camp_ss_plus_minutes: 10
-    max_daily_runs: 5
+    camp_ss_plus_minutes: 0
+    max_daily_runs: 0
     target_grades:
     - A
     - S
@@ -161,8 +161,9 @@ assembly:
     ss_plus_min_star: 1
     ss_plus_max_star: 6
     team_mode: quick_join
-    helper_mode: 'off'
-    helper_max_runs: 5
+    helper_enabled: false
+    helper_mode: A
+    helper_max_runs: 0
     clear_own_s_bounty: false
     save_settlement_screenshots: true
     relay_slot: 1

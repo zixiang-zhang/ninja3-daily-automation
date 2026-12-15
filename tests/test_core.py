@@ -533,7 +533,8 @@ def test_all_toggles_on_off_isolation():
         "clear_own_s_bounty",
     ):
         b_empty["assembly"]["bounty"][k] = False
-    b_empty["assembly"]["bounty"]["helper_mode"] = "off"
+    b_empty["assembly"]["bounty"]["helper_enabled"] = False
+    b_empty["assembly"]["bounty"]["helper_mode"] = "A"
     assert BountyDailyTask(nav, b_empty).is_enabled() is False
     for k, val in (
         ("buy_cd_books_ninbi", True),
@@ -542,11 +543,18 @@ def test_all_toggles_on_off_isolation():
         ("auto_join_daily", True),
         ("join_call_bounty", True),
         ("clear_own_s_bounty", True),
-        ("helper_mode", "A"),
     ):
         c_one = copy.deepcopy(b_empty)
         c_one["assembly"]["bounty"][k] = val
         assert BountyDailyTask(nav, c_one).is_enabled() is True, f"Bounty failed to enable for {k}={val}"
+    # Helper toolman (无限帮打 A/ABCD/ABCDS) runs at tail-stage CallBountyCampTask, NOT early BountyDailyTask!
+    c_help_only = copy.deepcopy(b_empty)
+    c_help_only["assembly"]["bounty"]["camp_ss_plus_after_daily"] = False
+    assert CallBountyCampTask(nav, c_help_only).is_enabled() is False
+    c_help_only["assembly"]["bounty"]["helper_enabled"] = True
+    c_help_only["assembly"]["bounty"]["helper_mode"] = "ABCDS"
+    assert BountyDailyTask(nav, c_help_only).is_enabled() is False
+    assert CallBountyCampTask(nav, c_help_only).is_enabled() is True
 
     # 3. Verify Clan master ON + all sub OFF -> False; each sub ON -> True
     cl_empty = copy.deepcopy(DEFAULT_CONFIG)
@@ -1170,7 +1178,10 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                     app.vars[f"assembly.bounty.ss_star_{s}"].set(False)
                 app.vars["daily.beast_patrol.duration_label"].set("8小时(夜间)")
                 app.vars["daily.beast_patrol.extra_food"].set(True)
-                app.vars["assembly.bounty.team_mode_label"].set("仅打召令(不打普通每日)")
+                app.vars["assembly.bounty.team_mode_label"].set("自己创建队伍邀请族员好友")
+                app.vars["assembly.bounty.helper_enabled"].set(True)
+                app.vars["assembly.bounty.helper_mode_label"].set("无限帮打ABCDS")
+                app.vars["assembly.bounty.camp_ss_plus_minutes"].set(0)
                 app.vars["assembly.workshop_daily.bounty_challenge_minutes"].set(20)
                 app.vars["daily.battlepass_mode_label"].set("仅每日试炼")
                 app.vars["daily.daily_silver_key_policy_label"].set("仅免费")
@@ -1222,7 +1233,12 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert reloaded["assembly"]["bounty"]["ss_plus_allowed_stars"] == []
                 assert reloaded["daily"]["beast_patrol"]["duration_hours"] == 8
                 assert reloaded["daily"]["beast_patrol"]["extra_food"] is True
-                assert reloaded["assembly"]["bounty"]["team_mode"] == "call_only"
+                assert reloaded["assembly"]["bounty"]["team_mode"] == "create_room"
+                assert reloaded["assembly"]["bounty"]["helper_enabled"] is True
+                assert reloaded["assembly"]["bounty"]["helper_mode"] == "ABCDS"
+                assert reloaded["assembly"]["bounty"]["camp_ss_plus_minutes"] == 0
+                assert reloaded["assembly"]["bounty"]["call_bounty_timeout_sec"] == 0
+                assert reloaded["assembly"]["bounty"]["max_daily_runs"] == 0
                 assert reloaded["assembly"]["workshop_daily"]["bounty_challenge_minutes"] == 20
                 assert reloaded["daily"]["battlepass_mode"] == "daily_only"
                 assert reloaded["daily"]["daily_silver_key_policy"] == "free_only"
@@ -1817,6 +1833,75 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 return self._t
         got_s = GameNavigator(adb=None, vision=_SynthVis(sample_txt), cfg=DEFAULT_CONFIG).detect_page(blank)
         assert got_s == expected_pg, f"Synthetic detect_page failed: expected {expected_pg!r}, got {got_s!r} for {sample_txt[:40]}"
+
+    # (l) Unlimited SS+ camping, Helper toolman grade parser, & periodic timed-task interleaving!
+    assert BountyDailyTask.parse_helper_grades({"helper_enabled": False, "helper_mode": "ABCDS"}) == []
+    assert BountyDailyTask.parse_helper_grades({"helper_enabled": True, "helper_mode": "A"}) == ["A"]
+    assert BountyDailyTask.parse_helper_grades({"helper_enabled": True, "helper_mode": "ABCD"}) == ["A", "B", "C", "D"]
+    assert BountyDailyTask.parse_helper_grades({"helper_enabled": True, "helper_mode": "ABCDS"}) == ["A", "B", "C", "D", "S"]
+    assert BountyDailyTask.parse_helper_grades({"helper_mode": "off"}) == []
+    assert BountyDailyTask.parse_helper_grades({"helper_mode": "ABCD"}) == ["A", "B", "C", "D"]
+    assert DEFAULT_CONFIG["assembly"]["bounty"]["call_bounty_timeout_sec"] == 0
+    assert DEFAULT_CONFIG["assembly"]["bounty"]["camp_ss_plus_minutes"] == 0
+    assert DEFAULT_CONFIG["assembly"]["bounty"]["max_daily_runs"] == 0
+
+    from nmd3.core import runner as runner_mod
+    from nmd3.core.runner import DailyRunner
+    from nmd3.tasks.base import TaskResult as _MaintTR
+
+    class _MockMaintNav:
+        def __init__(self):
+            self.home_calls = 0
+
+        def clear_expected_pages(self):
+            pass
+
+        def check_control(self):
+            pass
+
+        def return_home(self, max_steps=8):
+            self.home_calls += 1
+            return True
+
+    ran_ids: list[str] = []
+
+    def _make_fake_cls(tid: str, enabled: bool):
+        class _FakeMaintTask:
+            task_id = tid
+            display_name = tid
+
+            def __init__(self, nav, cfg):
+                self.nav = nav
+                self.cfg = cfg
+
+            def is_enabled(self):
+                return enabled
+
+            def execute(self, force=False):
+                ran_ids.append(self.task_id)
+                return _MaintTR(self.display_name, "ok", "ok")
+
+        return _FakeMaintTask
+
+    fake_reg = {
+        "beast_patrol": _make_fake_cls("beast_patrol", True),
+        "ninja_cabin_training": _make_fake_cls("ninja_cabin_training", False),
+        "mail_claim": _make_fake_cls("mail_claim", True),
+        "bounty_daily": _make_fake_cls("bounty_daily", True),        # NOT in TIMED_MAINTENANCE_IDS!
+        "call_bounty_camp": _make_fake_cls("call_bounty_camp", True), # NOT in TIMED_MAINTENANCE_IDS!
+    }
+    runner_m = DailyRunner.__new__(DailyRunner)
+    runner_m.nav = _MockMaintNav()
+    runner_m.cfg = copy.deepcopy(DEFAULT_CONFIG)
+    runner_m._on_task_update = None
+    orig_get_reg = runner_mod.get_task_registry
+    try:
+        runner_mod.get_task_registry = lambda: fake_reg
+        ran_cnt = runner_m.run_timed_maintenance_pass("单元测试定时穿插")
+    finally:
+        runner_mod.get_task_registry = orig_get_reg
+    assert ran_ids == ["beast_patrol", "mail_claim"], f"Unexpected maintenance tasks ran: {ran_ids}"
+    assert ran_cnt == 2 and runner_m.nav.home_calls == 2
 
 
 if __name__ == "__main__":

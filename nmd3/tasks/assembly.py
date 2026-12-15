@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from datetime import datetime, timedelta
 from typing import List, Optional, Tuple
 
 import cv2
@@ -23,6 +24,80 @@ class BountyDailyTask(BaseTask):
     def required_squad_slot(self) -> int:
         sq = self.cfg.get("squad", {})
         return int(sq.get("bounty_slot", 0)) if bool(sq.get("enabled", False)) else 0
+
+    def _current_game_day(self) -> str:
+        """Effective game day rolled over at daily reset (default 05:05) so unlimited camping yields for new day."""
+        sched = self.cfg.get("schedule", {})
+        rh = int(sched.get("daily_reset_hour", 5))
+        rm = int(sched.get("daily_reset_minute", 5))
+        return (datetime.now() - timedelta(hours=rh, minutes=rm)).strftime("%Y-%m-%d")
+
+    def _maintenance_interval_sec(self) -> float:
+        sched = self.cfg.get("schedule", {})
+        return float(max(5, int(sched.get("daemon_poll_minutes", 15))) * 60)
+
+    def _run_periodic_maintenance_and_reenter_bounty(self, reason: str, reopen_scroll: str = "") -> bool:
+        """Step out of Bounty Hall, run one periodic timed-task pass (patrol/cabin/friends/mail/pouches/pass/rank/trial),
+        then immediately re-enter 集会所 -> 悬赏令 (and optionally re-unroll daily or call scroll) to keep camping!
+        """
+        maint_fn = getattr(self.nav, "_timed_maintenance_fn", None)
+        if not callable(maint_fn):
+            return False
+        maint_fn(reason)
+        if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "bounty"}):
+            return False
+        asm_cur = self.nav.capture()
+        if self.nav.vision.has_text(asm_cur, ["忍村试炼", "创意工坊"], roi=(300, 100, 1200, 620)):
+            self.nav.swipe(250, 360, 1100, 360, ms=420, wait=0.8)
+        self.nav.tap(1090, 400, wait=1.6)
+        self.nav.wait_stable(timeout=2.2, interval=0.30)
+        if reopen_scroll == "daily":
+            self.nav.tap(360, 400, wait=2.6)
+        elif reopen_scroll == "call":
+            self.nav.tap(920, 400, wait=0.4)
+            self._wait_call_scroll_unrolled(timeout=6.0)
+        return True
+
+    @staticmethod
+    def parse_helper_grades(b_cfg: dict) -> List[str]:
+        """Parse 悬赏帮打工具人 target grades (supports new helper_enabled + A/ABCD/ABCDS and legacy helper_mode)."""
+        raw_mode = str(b_cfg.get("helper_mode", "off")).strip().upper()
+        # Normalize Chinese labels if present
+        if "ABCDS" in raw_mode:
+            raw_mode = "ABCDS"
+        elif "ABCD" in raw_mode:
+            raw_mode = "ABCD"
+        elif "无限帮打A" in raw_mode:
+            raw_mode = "A"
+        if "helper_enabled" in b_cfg:
+            if not bool(b_cfg.get("helper_enabled", False)):
+                return []
+        elif raw_mode in ("", "OFF", "NONE", "FALSE"):
+            return []
+        if raw_mode == "ABCDS":
+            return ["A", "B", "C", "D", "S"]
+        if raw_mode == "ABCD":
+            return ["A", "B", "C", "D"]
+        if raw_mode in ("A", "B", "C", "D"):
+            return [raw_mode]
+        return ["A"] if bool(b_cfg.get("helper_enabled", False)) else []
+
+    def _invite_clan_and_friends_in_room(self, room_img: np.ndarray) -> None:
+        """Inside a self-created bounty team room, invite clanmates & friends (for 200 Dragon Blood task) + world call."""
+        # Try clicking in-room 邀请 / 好友 / 家族 invite button first
+        if self.nav.tap_text(["邀请", "邀请好友", "邀请族员"], roi=(80, 480, 960, 718), wait=1.0, img=room_img, check_drift=False):
+            inv_img = self.nav.capture(check_drift=False)
+            for tab_kw in ("家族", "好友"):
+                self.nav.tap_text(tab_kw, roi=(200, 90, 980, 220), wait=0.6, img=inv_img, check_drift=False)
+                inv_img = self.nav.capture(check_drift=False)
+                inv_btns = self.nav.vision.find_all_text(inv_img, ["邀请", "一键邀请"], roi=(680, 180, 1120, 620))
+                for ib in inv_btns[:3]:
+                    if "已邀请" not in ib.text:
+                        self.nav.tap(ib.cx, ib.cy, wait=0.35, check_drift=False)
+            # Close invite popup safely
+            self.nav.tap(1120, 120, wait=0.6, check_drift=False)
+            room_img = self.nav.capture(check_drift=False)
+        self.nav.tap_text(["世界招募", "招募"], roi=(100, 520, 900, 715), wait=0.8, img=room_img, check_drift=False)
 
     @staticmethod
     def read_hall_remaining_counts(img: np.ndarray, vision) -> Tuple[Optional[int], Optional[int], Optional[int]]:
@@ -48,14 +123,15 @@ class BountyDailyTask(BaseTask):
         b = self.cfg.get("assembly", {}).get("bounty", {})
         if not bool(b.get("enabled", True)):
             return False
-        helper = str(b.get("helper_mode", "off")).upper()
+        grades = {str(g).upper() for g in b.get("target_grades", ["A", "S", "SS+"])}
+        has_daily_grade = bool(grades & {"D", "C", "B", "A"})
+        has_s_grade = "S" in grades
         return bool(
             b.get("buy_cd_books_ninbi", True)
             or b.get("claim_free_reward_count", True)
             or b.get("claim_daily_200_blood", True)
-            or b.get("auto_join_daily", True)
-            or b.get("join_call_bounty", True)
-            or helper in ("A", "B", "C", "D")
+            or (b.get("auto_join_daily", True) and has_daily_grade)
+            or (b.get("join_call_bounty", True) and has_s_grade)
             or b.get("clear_own_s_bounty", False)
         )
 
@@ -449,12 +525,25 @@ class BountyDailyTask(BaseTask):
             logger.info("[悬赏令] 当前配置跳过普通每日悬赏(team_mode=%s, daily_grades=%s)。", team_mode, daily_grades)
             return 0, None
         combat_mode = str(b_cfg.get("combat_mode", "auto"))
-        max_runs = max(int(b_cfg.get("max_daily_runs", 5)), 8)
+        raw_max_runs = int(b_cfg.get("max_daily_runs", 0))
+        max_runs = raw_max_runs if raw_max_runs > 0 else 0  # 0 = unlimited until daily remaining hits 0!
+        start_day = self._current_game_day()
+        maint_interval = self._maintenance_interval_sec()
+        last_maint_ts = time.time()
 
         completed = 0
         consecutive_no_room = 0
 
-        for _attempt in range(max_runs + 6):
+        while self._current_game_day() == start_day:
+            self.nav.check_control()
+            if max_runs > 0 and completed >= max_runs:
+                break
+            if time.time() - last_maint_ts >= maint_interval:
+                logger.info("[悬赏令] 每日悬赏持续蹲守满 %d 分钟，先穿插一轮定时任务再继续打满...", int(maint_interval // 60))
+                if self._run_periodic_maintenance_and_reenter_bounty("每日悬赏蹲守定时穿插", reopen_scroll="daily"):
+                    last_maint_ts = time.time()
+                    consecutive_no_room = 0
+
             img = self.nav.capture()
             # Make sure we are on the 每日悬赏 scroll board
             if not self.nav.vision.has_text(img, ["快捷加入", "创建队伍", "今日奖励剩余次数"]):
@@ -466,21 +555,22 @@ class BountyDailyTask(BaseTask):
 
             rem_before = self._read_daily_remaining(img)
             if rem_before is not None and rem_before <= 0:
-                logger.info("[悬赏令] 今日每日悬赏奖励次数已全部打完 (剩余=0)。")
+                logger.info("[悬赏令] ✓ 今日每日悬赏奖励次数已全部打完 (剩余=0)。")
                 return completed, 0
 
             logger.info("[悬赏令] 每日悬赏剩余 %s 次，尝试「%s」组队(目标=%s)...", rem_before, team_mode, "/".join(daily_grades))
             joined = False
             first_room_img: Optional[np.ndarray] = None
             for _ref in range(6):
+                self.nav.check_control()
                 self._reset_room_ready_state()
                 if team_mode == "create_room":
-                    # Create own team room & call world recruitment
+                    # Create own team room & invite clanmates + friends (for 200 Dragon Blood task) + world call
                     cur_board = self._fast_cap()
                     if self.nav.tap_text("创建队伍", roi=(740, 600, 1020, 718), wait=0.4, img=cur_board, check_drift=False):
                         first_room_img = self._wait_leave_daily_board(3.5)
                         if first_room_img is not None:
-                            self.nav.tap_text(["世界招募", "招募", "邀请"], roi=(100, 520, 900, 715), wait=0.8, img=first_room_img, check_drift=False)
+                            self._invite_clan_and_friends_in_room(first_room_img)
                             joined = True
                             break
                 # 1. Primary: tap '快捷加入' (1115, 668), then WAIT (tap nothing) until we leave the board
@@ -502,10 +592,8 @@ class BountyDailyTask(BaseTask):
 
             if not joined:
                 consecutive_no_room += 1
-                logger.info("[悬赏令] 连续刷新未抢到匹配队伍 (%d/5)，等待刷新重试...", consecutive_no_room)
-                if consecutive_no_room >= 5:
-                    return completed, rem_before
-                self.nav.sleep(2.0)
+                logger.info("[悬赏令] 暂未抢到匹配队伍 (第 %d 轮)，稍候继续蹲守直至打满...", consecutive_no_room)
+                self.nav.sleep(4.0 if consecutive_no_room >= 5 else 2.0)
                 continue
 
             consecutive_no_room = 0
@@ -531,10 +619,10 @@ class BountyDailyTask(BaseTask):
                 rem_after = self._read_daily_remaining(after_img)
                 if rem_before is not None and rem_after is not None and rem_after < rem_before:
                     completed += 1
-                    logger.info("[悬赏令] 每日悬赏核验完成！剩余次数 %d -> %d。", rem_before, rem_after)
+                    logger.info("[悬赏令] ✓ 每日悬赏核验完成！剩余次数 %d -> %d。", rem_before, rem_after)
                 else:
                     logger.info("[悬赏令] 本次悬赏结束 (剩余=%s)。", rem_after)
-                if completed >= max_runs or (rem_after is not None and rem_after <= 0):
+                if (max_runs > 0 and completed >= max_runs) or (rem_after is not None and rem_after <= 0):
                     return completed, rem_after
 
         final_rem = self._read_daily_remaining(self.nav.capture())
@@ -776,22 +864,28 @@ class BountyDailyTask(BaseTask):
                 return True, f"每日S召令今日已清(剩余0，SS+剩余:{rem_ss if rem_ss is not None else '?'})"
             return True, f"召令悬赏今日已清(S:{rem_s or 0}/SS+:{rem_ss or 0})"
 
-        hunt_budget_sec = int(
-            timeout_sec_override if timeout_sec_override is not None else b_cfg.get("call_bounty_timeout_sec", 90)
+        hunt_budget_sec = max(
+            0,
+            int(timeout_sec_override if timeout_sec_override is not None else b_cfg.get("call_bounty_timeout_sec", 0)),
         )
+        maint_interval = self._maintenance_interval_sec()
+        start_day = self._current_game_day()
+        budget_desc = f"限时 {hunt_budget_sec}s" if hunt_budget_sec > 0 else f"不限时直至打满(每{int(maint_interval // 60)}分穿插定时任务)"
         logger.info(
-            "[召令悬赏] 检测到剩余额度 (S=%s, SS+=%s)，进入召令悬赏 5秒卡点刷新 + 秒点「+」抢队 (目标=%s, SS+星级=%s, 限时=%ds)...",
+            "[召令悬赏] 检测到剩余额度 (S=%s, SS+=%s)，进入召令悬赏 5秒卡点刷新 + 秒点「+」抢队 (目标=%s, SS+星级=%s, 策略=%s)...",
             rem_s,
             rem_ss,
             "/".join(g for g, ok in (("S", want_s_cfg), ("SS+", want_ss_cfg)) if ok),
             star_desc,
-            hunt_budget_sec,
+            budget_desc,
         )
         self.nav.tap(920, 400, wait=0.4)
         self._wait_call_scroll_unrolled(timeout=6.0)
 
         combat_mode = str(b_cfg.get("combat_mode", "auto"))
         hunt_start = time.time()
+        last_maint_ts = time.time()
+        maint_passes = 0
         snatched = 0
         refreshes = 0
         refreshes_since_sync = 0
@@ -804,7 +898,25 @@ class BountyDailyTask(BaseTask):
         # Track failed (full / already-started / rejected) card slots until next 刷新 clears the scroll!
         dead_slots: set = set()
 
-        while time.time() - hunt_start < hunt_budget_sec:
+        while (hunt_budget_sec <= 0 or (time.time() - hunt_start < hunt_budget_sec)) and self._current_game_day() == start_day:
+            self.nav.check_control()
+            # Periodically step out during long-running / unlimited camping to run enabled timed tasks, then resume!
+            if time.time() - last_maint_ts >= maint_interval:
+                logger.info(
+                    "[%s] 已持续蹲守 %d 分钟 (累计刷新 %d 次)，暂离穿插一轮定时任务后再回来继续蹲！",
+                    label,
+                    int((time.time() - last_maint_ts) // 60),
+                    refreshes,
+                )
+                if self._run_periodic_maintenance_and_reenter_bounty(f"{label}定时穿插巡检", reopen_scroll="call"):
+                    maint_passes += 1
+                    last_maint_ts = time.time()
+                    need_sync = True
+                    dead_slots.clear()
+                    misses = 0
+                    continue
+                last_maint_ts = time.time()
+
             img = self._fast_cap()
 
             if self._is_call_scroll_fast(img):
@@ -930,35 +1042,88 @@ class BountyDailyTask(BaseTask):
         return False, f"召令悬赏未抢满(已打{snatched}次, 仍剩S:{final_s}/SS+:{final_ss})"
 
     def _run_helper_bounties(self, b_cfg: dict) -> int:
-        """Optional 悬赏帮打工具人: keep joining & fighting A/B/C/D bounties even when daily reward count is 0."""
-        helper_grade = str(b_cfg.get("helper_mode", "off")).upper()
-        if helper_grade not in ("A", "B", "C", "D"):
+        """Tail-stage 悬赏帮打工具人: infinitely (or up to helper_max_runs if >0) helps clear A / ABCD / ABCDS bounties,
+        periodically stepping out every daemon_poll_minutes to run enabled timed tasks, until Stop or 05:05 daily reset!
+        """
+        helper_grades = self.parse_helper_grades(b_cfg)
+        if not helper_grades:
             return 0
-        max_help = max(1, min(30, int(b_cfg.get("helper_max_runs", 5))))
+        daily_help = [g for g in helper_grades if g in ("A", "B", "C", "D")]
+        want_help_s = "S" in helper_grades
+        raw_max = int(b_cfg.get("helper_max_runs", 0))
+        max_help = raw_max if raw_max > 0 else 0  # 0 = infinite until Stop or daily reset!
         combat_mode = str(b_cfg.get("combat_mode", "auto"))
         relay_slot = int(b_cfg.get("relay_slot", 1))
+        maint_interval = self._maintenance_interval_sec()
+        start_day = self._current_game_day()
+        last_maint_ts = time.time()
         helped = 0
-        logger.info("[悬赏帮打工具人] 开始自动帮打 %s 级悬赏 (最多 %d 场)...", helper_grade, max_help)
-        for idx in range(max_help):
+        mode_tag = "".join(helper_grades)
+        logger.info(
+            "[悬赏帮打工具人] 启动无限帮打「%s」(%s，每 %d 分钟穿插定时任务)...",
+            mode_tag,
+            f"上限{max_help}场" if max_help > 0 else "无上限直至停止或次日重置",
+            int(maint_interval // 60),
+        )
+
+        # Open 每日悬赏 board first
+        self.nav.tap(360, 400, wait=2.6)
+        while self._current_game_day() == start_day:
+            self.nav.check_control()
+            if max_help > 0 and helped >= max_help:
+                break
+            if time.time() - last_maint_ts >= maint_interval:
+                if self._run_periodic_maintenance_and_reenter_bounty("悬赏帮打定时穿插巡检", reopen_scroll="daily"):
+                    last_maint_ts = time.time()
+
+            # When ABCDS mode is selected, periodically peek S call board for 1 quick pass every 3 daily attempts
+            if want_help_s and helped % 3 == 2:
+                if self._is_daily_board(self._fast_cap()):
+                    self.nav.tap(60, 52, wait=1.3)
+                self.nav.tap(920, 400, wait=0.4)
+                self._wait_call_scroll_unrolled(timeout=5.0)
+                self._set_call_filter(True, False)
+                for _sref in range(3):
+                    self.nav.check_control()
+                    s_img = self._fast_cap()
+                    pts = self._find_bounty_join_plus_buttons(s_img)
+                    if pts:
+                        entered, fought = self._join_call_room(pts[0][0], pts[0][1], "帮打S召令", combat_mode)
+                        if fought:
+                            helped += 1
+                            self._clear_call_settlement()
+                        if entered:
+                            break
+                    self.nav.sleep(1.5)
+                    if self._is_call_refresh_ready(self._fast_cap()):
+                        self.nav.adb.tap(1148, 174, jitter=2, delay_after=0.0)
+                if self._is_call_scroll_fast(self._fast_cap()):
+                    self.nav.tap(60, 52, wait=1.3)
+                self.nav.tap(360, 400, wait=2.4)
+                continue
+
+            if not daily_help:
+                break
             joined_img = None
             for _ref in range(6):
+                self.nav.check_control()
                 self._reset_room_ready_state()
                 self.nav.adb.tap(1115, 668, jitter=2, delay_after=0.0)
                 joined_img = self._wait_leave_daily_board(3.0)
                 if joined_img is not None:
                     break
                 cur = self._fast_cap()
-                if self._try_join_visible_card(cur, [helper_grade]):
+                if self._try_join_visible_card(cur, daily_help):
                     joined_img = self._wait_leave_daily_board(4.0)
                     if joined_img is not None:
                         break
                 if self._is_daily_board(self._fast_cap()):
                     self.nav.tap(1148, 174, wait=1.1)
             if joined_img is None:
-                logger.info("[悬赏帮打工具人] 连续刷新未匹配到 %s 级队伍，提前结束帮打。", helper_grade)
-                break
+                self.nav.sleep(3.0)
+                continue
             fought = self._wait_and_fight_in_team_room(
-                combat_mode, f"悬赏帮打({helper_grade})第{idx + 1}场", wait_team_sec=60, first_img=joined_img, relay_slot=relay_slot
+                combat_mode, f"悬赏帮打({mode_tag})第{helped + 1}场", wait_team_sec=60, first_img=joined_img, relay_slot=relay_slot
             )
             if fought:
                 helped += 1
@@ -1048,13 +1213,13 @@ class BountyDailyTask(BaseTask):
                     has_unverified = True
 
         # Step 2: 每日悬赏 — enter to claim daily free +1 & fight ALL remaining until 0!
-        #         Fast-skip unrolling 每日悬赏 ONLY when hall already shows 0 AND free count / helper aren't needed.
+        #         Fast-skip unrolling 每日悬赏 ONLY when hall already shows 0 AND free count isn't needed.
         want_free = bool(b_cfg.get("claim_free_reward_count", True))
-        want_fight = bool(b_cfg.get("auto_join_daily", True))
-        want_helper = str(b_cfg.get("helper_mode", "off")).upper() in ("A", "B", "C", "D")
+        raw_grades_all = [str(g).upper() for g in b_cfg.get("target_grades", ["A", "S", "SS+"])]
+        daily_grades_selected = [g for g in raw_grades_all if g in ("D", "C", "B", "A")]
+        want_fight = bool(b_cfg.get("auto_join_daily", True)) and bool(daily_grades_selected)
         need_enter_daily = (
             want_free
-            or want_helper
             or (want_fight and (rem_daily_hall is None or rem_daily_hall > 0))
         )
         daily_final_rem = rem_daily_hall
@@ -1066,8 +1231,7 @@ class BountyDailyTask(BaseTask):
 
             if want_fight:
                 t_mode = str(b_cfg.get("team_mode", "quick_join"))
-                daily_grades_cfg = [str(g).upper() for g in b_cfg.get("target_grades", ["A", "S", "SS+"]) if str(g).upper() in ("D", "C", "B", "A")]
-                if t_mode == "call_only" or not daily_grades_cfg:
+                if t_mode == "call_only":
                     details.append("普通每日悬赏已按设置跳过")
                 else:
                     won_cnt, final_rem = self._run_daily_bounties(b_cfg)
@@ -1082,13 +1246,7 @@ class BountyDailyTask(BaseTask):
             else:
                 rem_now = self._read_daily_remaining(self.nav.capture())
                 daily_final_rem = rem_now
-                details.append(f"每日悬赏剩余{rem_now}次(打悬赏已关)")
-
-            # Optional 悬赏帮打工具人 (after daily rewards done)
-            if b_cfg.get("helper_mode", "off") in ("A", "B", "C", "D", "a", "b", "c", "d"):
-                helped = self._run_helper_bounties(b_cfg)
-                if helped:
-                    details.append(f"悬赏帮打({str(b_cfg.get('helper_mode')).upper()})×{helped}")
+                details.append(f"每日悬赏剩余{rem_now}次(未选D/C/B/A)")
 
             # Step 3 (inside 每日悬赏): Claim bottom-left 每日任务 200 Dragon Blood right here!
             if b_cfg.get("claim_daily_200_blood", True):
@@ -1108,14 +1266,13 @@ class BountyDailyTask(BaseTask):
                 if not ok_200:
                     has_unverified = True
 
-        # Step 4: Non-SS+ 召令悬赏 (S 召令): ALWAYS finish all S until 0; if S is ALREADY 0 -> fast-exit immediately!
-        #         (Rare weekly SS+ is handled exclusively by dedicated 专蹲SS+ module so this task never stalls!)
+        # Step 4: Daily S 召令悬赏 (driven directly by 'S' in target_grades; camps until S==0, 0s fast-exit if already 0!)
+        #         Rare weekly SS+ & infinite Helper are handled at tail end (CallBountyCampTask) so easy dailies run first!
         if b_cfg.get("join_call_bounty", True):
-            raw_g = [str(g).upper() for g in b_cfg.get("target_grades", ["A", "S", "SS+"])]
-            want_s = "S" in raw_g
+            want_s = "S" in raw_grades_all
             if want_s:
                 if rem_s_hall == 0:
-                    ss_note = f"，SS+剩余:{rem_ss_hall}(留待专蹲SS+)" if rem_ss_hall is not None else ""
+                    ss_note = f"，SS+剩余:{rem_ss_hall}(留待尾置无限专蹲SS+)" if rem_ss_hall is not None else ""
                     if daily_final_rem == 0:
                         details.append(f"除SS+外悬赏已全为0(直接结束{ss_note})")
                     else:
@@ -1126,8 +1283,8 @@ class BountyDailyTask(BaseTask):
                         details.append(call_msg)
                     if not ok_call:
                         has_unverified = True
-            elif "SS+" in raw_g:
-                details.append(f"SS+悬赏(剩余:{rem_ss_hall if rem_ss_hall is not None else '?'})留待「专蹲SS+」处理")
+            elif "SS+" in raw_grades_all:
+                details.append(f"SS+悬赏(剩余:{rem_ss_hall if rem_ss_hall is not None else '?'})留待「尾置无限专蹲SS+」处理")
 
         # Step 4.5: Optional clear own S bounty scrolls in 我的召令悬赏
         if b_cfg.get("clear_own_s_bounty", False):
@@ -1139,15 +1296,17 @@ class BountyDailyTask(BaseTask):
 
 
 class CallBountyCampTask(BaseTask):
-    """Dedicated final-stage task: after ALL daily tasks finish, camp 召令悬赏 exclusively for rare weekly SS+
-    with 1~6 star selection, 5s frame-locked refresh, instant '+' join, anti-cancel Ready, and Auto-Combat.
+    """Dedicated tail-stage task: after ALL easy/fast daily tasks finish, circles back to 悬赏令 to:
+      1. Camp weekly SS+ infinitely (camp_ss_plus_minutes=0 -> NO cap until SS+ remaining == 0!),
+         automatically stepping out every daemon_poll_minutes (default 15m) to run timed tasks and returning!
+      2. Optionally run infinite 悬赏帮打工具人 (无限帮打A / ABCD / ABCDS) with the same periodic timed-task pass!
     """
 
     task_id = "call_bounty_camp"
-    display_name = "日常结束专蹲SS+悬赏(1~6星筛选)"
+    display_name = "尾置无限专蹲SS+与帮打工具人(含定时穿插)"
 
-    def is_enabled(self) -> bool:
-        b = self.cfg.get("assembly", {}).get("bounty", {})
+    @staticmethod
+    def _wants_ss_camp(b: dict) -> bool:
         grades = {str(g).upper() for g in b.get("target_grades", ["A", "S", "SS+"])}
         return bool(
             b.get("enabled", True)
@@ -1157,31 +1316,58 @@ class CallBountyCampTask(BaseTask):
             and BountyDailyTask._get_allowed_ss_stars(b)
         )
 
+    @staticmethod
+    def _wants_helper(b: dict) -> bool:
+        return bool(b.get("enabled", True) and BountyDailyTask.parse_helper_grades(b))
+
+    def is_enabled(self) -> bool:
+        b = self.cfg.get("assembly", {}).get("bounty", {})
+        return self._wants_ss_camp(b) or self._wants_helper(b)
+
     def run(self) -> TaskResult:
         b_cfg = self.cfg.get("assembly", {}).get("bounty", {})
-        camp_minutes = max(1, int(b_cfg.get("camp_ss_plus_minutes", 10)))
+        camp_minutes = max(0, int(b_cfg.get("camp_ss_plus_minutes", 0)))  # 0 = UNLIMITED until SS+ == 0!
+        want_ss = self._wants_ss_camp(b_cfg)
+        want_helper = self._wants_helper(b_cfg)
+
         if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "bounty"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
         self.nav.tap(1090, 400, wait=1.8)
         self.nav.wait_stable(timeout=2.5, interval=0.35)
         helper = BountyDailyTask(self.nav, self.cfg)
-        hall_img = self.nav.capture()
-        _, _, rem_ss_hall = helper._read_hall_remaining_counts(hall_img)
-        logger.info("[专蹲SS+悬赏] 大厅扫描本周 SS+ 剩余次数: %s", rem_ss_hall if rem_ss_hall is not None else "待展开核验")
-        if rem_ss_hall == 0:
-            logger.info("[专蹲SS+悬赏] ✓ 本周 SS+ 悬赏次数已满(剩余0次)，直接退出无需蹲守！")
-            self.nav.return_home()
-            return TaskResult(self.display_name, "ok", "本周 SS+ 悬赏次数已满(剩余0次)，直接退出")
+        details: List[str] = []
+        ok_all = True
 
-        logger.info("[专蹲SS+悬赏] ▶ 准备展开召令卷轴专蹲 SS+ 悬赏 (限时 %d 分钟)...", camp_minutes)
-        ok_ss, msg_ss = helper._try_snatch_call_bounty(
-            b_cfg,
-            override_grades=["SS+"],
-            timeout_sec_override=camp_minutes * 60,
-        )
+        # Phase 1: Unlimited (or timed) weekly SS+ camping until remaining == 0!
+        if want_ss:
+            hall_img = self.nav.capture()
+            _, _, rem_ss_hall = helper.read_hall_remaining_counts(hall_img, self.nav.vision)
+            logger.info("[专蹲SS+悬赏] 大厅扫描本周 SS+ 剩余次数: %s", rem_ss_hall if rem_ss_hall is not None else "待展开核验")
+            if rem_ss_hall == 0:
+                logger.info("[专蹲SS+悬赏] ✓ 本周 SS+ 悬赏次数已满(剩余0次)，无需蹲守！")
+                details.append("本周 SS+ 悬赏次数已满(剩余0次)")
+            else:
+                mode_s = f"限时 {camp_minutes} 分钟" if camp_minutes > 0 else "无上限直至打满(定时穿插日常)"
+                logger.info("[专蹲SS+悬赏] ▶ 展开召令卷轴专蹲 SS+ 悬赏 (%s)...", mode_s)
+                ok_ss, msg_ss = helper._try_snatch_call_bounty(
+                    b_cfg,
+                    override_grades=["SS+"],
+                    timeout_sec_override=camp_minutes * 60,
+                )
+                if msg_ss:
+                    details.append(msg_ss)
+                if not ok_ss:
+                    ok_all = False
+
+        # Phase 2: Optional infinite 悬赏帮打工具人 (无限帮打A / ABCD / ABCDS) with periodic timed maintenance!
+        if want_helper:
+            helped = helper._run_helper_bounties(b_cfg)
+            mode_tag = "".join(BountyDailyTask.parse_helper_grades(b_cfg))
+            details.append(f"悬赏帮打工具人({mode_tag})完成 {helped} 场")
+
         self.nav.return_home()
-        return TaskResult(self.display_name, "ok" if ok_ss else "partial", msg_ss or "SS+专蹲结束")
+        return TaskResult(self.display_name, "ok" if ok_all else "partial", "；".join(details) or "SS+专蹲与帮打结束", details=details)
 
 
 class WorkshopDailyTask(BaseTask):

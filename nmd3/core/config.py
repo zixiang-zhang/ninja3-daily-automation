@@ -166,19 +166,20 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "buy_cd_books_ninbi": True,  # 悬赏商店忍币购买 C/D 级悬赏奖册
             "claim_free_reward_count": True,  # 领取每日悬赏首次免费奖励次数 (0勾玉)
             "claim_daily_200_blood": True,  # 悬赏令左下角每日任务 200 龙血
-            "auto_join_daily": True,  # 自动抢/打每日悬赏 (快捷加入陌生人队伍 + 进图挂机)
-            "join_call_bounty": True,  # 顺带持续刷新抢召令悬赏 (每日S=1 / 每周SS+=1)
-            "call_bounty_timeout_sec": 90,
-            "camp_ss_plus_after_daily": True,  # 所有日常结束后专门蹲守每周 SS+ 悬赏 (不阻塞主日常进度)
-            "camp_ss_plus_minutes": 10,  # 尾置专蹲 SS+ 悬赏限时(分钟，1~120)
-            "max_daily_runs": 5,
+            "auto_join_daily": True,  # 勾选 D/C/B/A 时持续打完每日悬赏次数至 0
+            "join_call_bounty": True,  # 勾选 S 时持续抢完每日 S 召令次数至 0
+            "call_bounty_timeout_sec": 0,  # 0=不限时一直蹲到 S 次数归 0；>0 可手动限时
+            "camp_ss_plus_after_daily": True,  # 所有快捷日常结束后回头无限专蹲每周 SS+ 悬赏 (期间定时穿插维护任务)
+            "camp_ss_plus_minutes": 0,  # 0=不限时一直蹲到本周 SS+ 归 0；>0 可手动限时(分钟)
+            "max_daily_runs": 0,  # 0=不设人工上限，打到当日剩余次数归 0 为止
             "target_grades": ["A", "S", "SS+"],
             "ss_plus_allowed_stars": [1, 2, 3, 4, 5, 6],  # SS+ 允许加入的星级 (1~6星自由勾选)
             "ss_plus_min_star": 1,
             "ss_plus_max_star": 6,
-            "team_mode": "quick_join",  # quick_join / create_room / call_only
-            "helper_mode": "off",  # 悬赏帮打工具人: "off", "A", "B", "C", "D" (每日次数打完后继续帮打)
-            "helper_max_runs": 5,  # 单轮帮打上限场次
+            "team_mode": "quick_join",  # quick_join (快捷加入陌生人队伍) / create_room (自己创建队伍邀请族员好友)
+            "helper_enabled": False,  # 悬赏帮打工具人开关 (尾置无限帮打，期间定时穿插日常巡检)
+            "helper_mode": "A",  # "A"(无限帮打A) / "ABCD"(无限帮打ABCD) / "ABCDS"(无限帮打ABCDS)
+            "helper_max_runs": 0,  # 0=无限帮打直至手动停止或次日重置
             "clear_own_s_bounty": False,  # 清理自己背包里的普通S召令悬赏
             "save_settlement_screenshots": True,  # 保存悬赏结算截图至 logs/rewards
             "relay_slot": 1,  # 悬赏接力槽位 (0=不接力, 1=位置1, 2=位置2)

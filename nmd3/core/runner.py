@@ -116,8 +116,53 @@ class DailyRunner:
         )
         # Keep screenshot/error logs inside project log_dir regardless of working directory
         self.nav.log_dir = self.log_dir
+        # Allow long-running camping tasks (e.g. unlimited SS+ camp / infinite Bounty helper) to
+        # periodically step out every daemon_poll_minutes, run lightweight timed maintenance, and resume!
+        setattr(self.nav, "_timed_maintenance_fn", self.run_timed_maintenance_pass)
         self._on_task_update = on_task_update
         self._on_history_saved = on_history_saved
+
+    # Lightweight timed tasks interleaved periodically during long-running SS+ / helper / region camping
+    TIMED_MAINTENANCE_IDS: tuple = (
+        "beast_patrol",
+        "ninja_cabin_training",
+        "friend_rice_ball",
+        "mail_claim",
+        "red_dot_sweep",
+        "battlepass_claim",
+        "rank_prestige_claim",
+        "village_trial",
+    )
+
+    def run_timed_maintenance_pass(self, reason: str = "蹲守期间定时巡检") -> int:
+        """Run one lightweight pass of currently-enabled timed tasks (patrol/cabin/friends/mail/pouches/pass/rank/trial)
+        without resetting the outer camping loop, then return cleanly to Home."""
+        reg = get_task_registry()
+        ran = 0
+        logger.info("---------- [定时穿插] %s：暂停蹲守，快速巡检已勾选定时任务 ----------", reason)
+        self.nav.clear_expected_pages()
+        self.nav.return_home(max_steps=8)
+        for tid in self.TIMED_MAINTENANCE_IDS:
+            self.nav.check_control()
+            cls = reg.get(tid)
+            if cls is None:
+                continue
+            task = cls(self.nav, self.cfg)
+            if not task.is_enabled():
+                continue
+            self._notify(cls.task_id, "running", "定时穿插巡检...")
+            try:
+                res = task.execute(force=False)
+                ran += 1
+                self._notify(cls.task_id, res.status, res.summary)
+            except (StopRequested, KickedOfflineError):
+                raise
+            except Exception as exc:
+                logger.warning("[定时穿插] 模块 %s 异常已跳过，不影响继续蹲守: %s", tid, exc)
+                self.nav.return_home(max_steps=8)
+        self.nav.return_home(max_steps=6)
+        logger.info("---------- [定时穿插] 定时巡检完成(执行 %d 项)，立即回到原界面继续蹲守！ ----------", ran)
+        return ran
 
     def _notify(self, task_id: str, status: str, summary: str) -> None:
         if self._on_task_update:

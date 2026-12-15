@@ -1385,15 +1385,15 @@ class Nmd3AssistantGUI(tk.Tk):
         m3 = self.cfg["duel"]["mode_3v3"]
         c = self.cfg["clan"]
 
-        # 1. 悬赏令与专蹲 SS+
+        # 1. 悬赏令与尾置无限专蹲 SS+
         v_b = self._get_bool_var("assembly.bounty.enabled", b["enabled"])
         c1 = SectionCard(
             page,
-            "悬赏令一站式与专蹲 SS+",
+            "悬赏令一站式与无限专蹲 SS+",
             self.icons,
             t,
             master_var=v_b,
-            tooltip="自动核验本周悬赏剩余次数（全0秒退），除SS+外自动抢满每日/召令悬赏并开大速通，以及日常尾置专蹲每周 SS+ 悬赏。",
+            tooltip="勾选 D/C/B/A/S 即在悬赏大厅持续蹲至每日/S次数归 0 并领 200 龙血；勾选 SS+ 或帮打工具人则在其他快捷日常全清后再回头无限蹲守，期间定时穿插巡检定时任务。",
         )
         c1.pack(fill="x", pady=(0, 10))
 
@@ -1417,49 +1417,65 @@ class Nmd3AssistantGUI(tk.Tk):
             ).pack(side="left", padx=5)
 
         DashedDivider(c1.body, t)
-        bg = self._make_grid(c1.body, 2, t["surface"])
-        self._add_circle(bg, c1, "assembly.bounty.claim_free_reward_count", "领取每日免费奖励次数", b.get("claim_free_reward_count", True), 0, 0)
-        self._add_circle(bg, c1, "assembly.bounty.claim_daily_200_blood", "领取每日悬赏任务200龙血", b["claim_daily_200_blood"], 0, 1)
-        self._add_circle(bg, c1, "assembly.bounty.buy_cd_books_ninbi", "忍币购买商店C/D级悬赏奖册", b["buy_cd_books_ninbi"], 1, 0)
-        self._add_circle(bg, c1, "assembly.bounty.auto_join_daily", "自动抢/打每日悬赏 (秒准备+开大)", b.get("auto_join_daily", True), 1, 1)
 
-        cb_cell = tk.Frame(bg, bg=t["surface"])
-        cb_cell.grid(row=2, column=0, sticky="w", padx=8, pady=4)
-        c1.register_toggle(
-            CircleToggle(cb_cell, "顺带抢召令悬赏(S/SS+)", self._get_bool_var("assembly.bounty.join_call_bounty", b.get("join_call_bounty", True)), self.icons, t)
-        ).pack(side="left", padx=(0, 6))
-        self._make_spin(cb_cell, self._get_int_var("assembly.bounty.call_bounty_timeout_sec", int(b.get("call_bounty_timeout_sec", 90))), 30, 600, 30, 4).pack(side="left")
-        tk.Label(cb_cell, text="秒", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(2, 0))
-
-        hm_cell = tk.Frame(bg, bg=t["surface"])
-        hm_cell.grid(row=2, column=1, sticky="w", padx=8, pady=4)
-        tk.Label(hm_cell, text="悬赏帮打工具人:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 6))
-        self._make_combo(hm_cell, self._get_str_var("assembly.bounty.helper_mode", str(b.get("helper_mode", "off"))), ["off", "A", "B", "C", "D"], width=6).pack(side="left")
-
-        self._add_circle(bg, c1, "assembly.bounty.clear_own_s_bounty", "清理自己获得的普通S悬赏", b.get("clear_own_s_bounty", False), 3, 0)
-        self._add_circle(bg, c1, "assembly.bounty.save_settlement_screenshots", "保存悬赏结算截图", b.get("save_settlement_screenshots", True), 3, 1)
-
-        tm_cell = tk.Frame(bg, bg=t["surface"])
-        tm_cell.grid(row=4, column=0, columnspan=2, sticky="w", padx=8, pady=4)
-        tk.Label(tm_cell, text="每日悬赏组队方式:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 6))
-        tm_rev = {"quick_join": "快捷加入陌生人队伍", "create_room": "自己开房世界招募", "call_only": "仅打召令(不打普通每日)"}
+        tm_row = tk.Frame(c1.body, bg=t["surface"])
+        tm_row.pack(fill="x", pady=(0, 4))
+        tk.Label(tm_row, text="每日悬赏队伍方式:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 6))
+        tm_rev = {
+            "quick_join": "快捷加入陌生人队伍",
+            "create_room": "自己创建队伍邀请族员好友",
+        }
         self._make_combo(
-            tm_cell,
+            tm_row,
             self._get_str_var("assembly.bounty.team_mode_label", tm_rev.get(str(b.get("team_mode", "quick_join")), "快捷加入陌生人队伍")),
-            ["快捷加入陌生人队伍", "自己开房世界招募", "仅打召令(不打普通每日)"],
-            width=22,
+            ["快捷加入陌生人队伍", "自己创建队伍邀请族员好友"],
+            width=23,
         ).pack(side="left")
 
-        DashedDivider(c1.body, t, "尾置专蹲每周 SS+ 悬赏（不阻塞其他日常）")
+        bg = self._make_grid(c1.body, 2, t["surface"])
+        self._add_circle(bg, c1, "assembly.bounty.claim_free_reward_count", "领取每日免费奖励次数", b.get("claim_free_reward_count", True), 0, 0)
+        self._add_circle(bg, c1, "assembly.bounty.claim_daily_200_blood", "领取每日悬赏任务200龙血奖励", b["claim_daily_200_blood"], 0, 1)
+        self._add_circle(bg, c1, "assembly.bounty.buy_cd_books_ninbi", "忍币购买商店里的C级和D级悬赏奖册", b["buy_cd_books_ninbi"], 1, 0)
+        self._add_circle(bg, c1, "assembly.bounty.clear_own_s_bounty", "清理自己获得的普通S悬赏", b.get("clear_own_s_bounty", False), 1, 1)
+
+        hm_cell = tk.Frame(bg, bg=t["surface"])
+        hm_cell.grid(row=2, column=0, sticky="w", padx=8, pady=4)
+        raw_hm = str(b.get("helper_mode", "A")).strip().upper()
+        if "helper_enabled" in b:
+            helper_en_init = bool(b.get("helper_enabled", False))
+        else:
+            helper_en_init = raw_hm not in ("", "OFF", "NONE", "FALSE", "0")
+        hm_rev = {"A": "无限帮打A", "ABCD": "无限帮打ABCD", "ABCDS": "无限帮打ABCDS"}
+        c1.register_toggle(
+            CircleToggle(hm_cell, "悬赏帮打工具人", self._get_bool_var("assembly.bounty.helper_enabled", helper_en_init), self.icons, t)
+        ).pack(side="left", padx=(0, 6))
+        self._make_combo(
+            hm_cell,
+            self._get_str_var("assembly.bounty.helper_mode_label", hm_rev.get(raw_hm, "无限帮打A")),
+            ["无限帮打A", "无限帮打ABCD", "无限帮打ABCDS"],
+            width=13,
+        ).pack(side="left")
+
+        self._add_circle(bg, c1, "assembly.bounty.save_settlement_screenshots", "悬赏结算截图", b.get("save_settlement_screenshots", True), 2, 1)
+
+        DashedDivider(c1.body, t, "尾置无限专蹲 SS+ 与定时任务穿插")
         camp_row = tk.Frame(c1.body, bg=t["surface"])
-        camp_row.pack(fill="x")
+        camp_row.pack(fill="x", pady=(0, 4))
         c1.register_toggle(
             CircleToggle(
-                camp_row, "所有日常结束后专门蹲守每周 SS+ 悬赏", self._get_bool_var("assembly.bounty.camp_ss_plus_after_daily", b.get("camp_ss_plus_after_daily", True)), self.icons, t
+                camp_row,
+                "其他日常完成后回头专蹲本周 SS+",
+                self._get_bool_var("assembly.bounty.camp_ss_plus_after_daily", b.get("camp_ss_plus_after_daily", True)),
+                self.icons,
+                t,
             )
-        ).pack(side="left", padx=(6, 14))
-        tk.Label(camp_row, text="专蹲限时(分钟):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-        self._make_spin(camp_row, self._get_int_var("assembly.bounty.camp_ss_plus_minutes", int(b.get("camp_ss_plus_minutes", 10))), 1, 120, 5, 4).pack(side="left")
+        ).pack(side="left", padx=(6, 12))
+        tk.Label(camp_row, text="专蹲上限(分, 0=不限):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        self._make_spin(camp_row, self._get_int_var("assembly.bounty.camp_ss_plus_minutes", int(b.get("camp_ss_plus_minutes", 0))), 0, 180, 5, 4).pack(side="left")
+        self._make_note(
+            c1.body,
+            "说明：勾选 D/C/B/A/S 会在「悬赏一站式」持续蹲至次数归 0 并领 200 龙血；勾选 SS+ 或「帮打工具人」会等其他快捷日常全清后再回头无限蹲守，期间按「引擎设置」间隔自动穿插定时任务后继续蹲。",
+        ).pack(fill="x", padx=6, pady=(2, 0))
 
         # 2. 竞技场一站式
         v_a = self._get_bool_var("duel.arena.enabled", a["enabled"])
@@ -1942,8 +1958,12 @@ class Nmd3AssistantGUI(tk.Tk):
                 self.cfg["daily"]["beast_patrol"]["duration_hours"] = 8 if "8" in str(var.get()) else 2
                 continue
             if k == "assembly.bounty.team_mode_label":
-                tm_map = {"快捷加入陌生人队伍": "quick_join", "自己开房世界招募": "create_room", "仅打召令(不打普通每日)": "call_only"}
-                self.cfg["assembly"]["bounty"]["team_mode"] = tm_map.get(str(var.get()), "quick_join")
+                val = str(var.get())
+                self.cfg["assembly"]["bounty"]["team_mode"] = "create_room" if ("创建" in val or "开房" in val) else "quick_join"
+                continue
+            if k == "assembly.bounty.helper_mode_label":
+                hm_map = {"无限帮打A": "A", "无限帮打ABCD": "ABCD", "无限帮打ABCDS": "ABCDS"}
+                self.cfg["assembly"]["bounty"]["helper_mode"] = hm_map.get(str(var.get()), "A")
                 continue
             if k == "daily.daily_silver_key_policy_label":
                 sp_map = {"仅免费": "free_only", "免费|4000": "free_4000", "免费|4000|8000": "free_4000_8000"}
@@ -1971,6 +1991,13 @@ class Nmd3AssistantGUI(tk.Tk):
                 s_ev_now[ev_k] = bool(s_cfgs_now[ev_k]["enabled"])
         # Region uses per-category auto-cap stop; clear any legacy global max_runs cap when saving from GUI
         self.cfg.setdefault("region", {})["max_runs"] = 0
+        # Bounty daily/S/SS+/helper now drive directly off target_grades & helper_enabled without artificial caps!
+        b_save = self.cfg.setdefault("assembly", {}).setdefault("bounty", {})
+        b_save["auto_join_daily"] = True
+        b_save["join_call_bounty"] = True
+        b_save["call_bounty_timeout_sec"] = 0
+        b_save["max_daily_runs"] = 0
+        b_save["helper_max_runs"] = 0
 
         self.cfg.setdefault("ui", {})["theme"] = self.theme_name
         save_config(self.cfg, CONFIG_PATH)
