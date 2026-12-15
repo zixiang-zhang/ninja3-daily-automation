@@ -112,6 +112,8 @@ def normalize_game_text(text: str) -> str:
         ("雷睡", "雷锤"),
         ("元素睡", "元素锤"),
         ("咸时", "戌时"),
+        ("颌取", "领取"),
+        ("已颌", "已领"),
     ]
     out = text
     for old, new in replacements:

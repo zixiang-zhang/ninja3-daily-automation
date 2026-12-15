@@ -64,10 +64,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "redeem_auto_claim_mail": True,  # 只要有兑换码兑换成功，自动叉掉设置去邮箱一键领取
         "redeem_custom_url": "",  # 可选：自定义兑换码在线接口/文本 URL
         "redeem_codes": [],  # 可选：手动填写的兑换码列表
-        "shenlong_contract": True,  # 神龙契约每日领取 (在商店一站式内自动完成，未购买自动跳过)
-        "limit_shop_free_claim": True,  # 限购商店→每周特惠「每周免费福利」(1万忍币袋：未领时亮在最左，领完移到最右变暗)
-        "limit_shop_ss_scroll_blood": False,  # 追梦：限购商店→宝物养成 2000神龙之血换随机SS未鉴定图卷 (普通1次/神龙2次，默认关)
-        "maotai_daily_gift": False,  # 猫太酬宾礼 (默认关；勾选即直接用龙玉买，仍严防¥真钱直充)
+        "shenlong_contract": True,  # 商店→超值特惠「神龙契约」每日领取 (未购买自动跳过)
+        "limit_shop_free_claim": True,  # 商店→限购商店→每周特惠「每周免费福利」(1万忍币袋：未领时亮在最左，领完移到最右变暗)
+        "limit_shop_ss_scroll_blood": False,  # 商店→限购商店→宝物养成 2000神龙之血换随机SS未鉴定图卷 (普通1次/神龙2次，默认关)
+        "maotai_daily_gift": False,  # 限时活动·猫太酬宾礼(主界面左侧招财猫独立入口，非商店常驻；默认关，勾选即用龙玉买，仍严防¥真钱直充)
         "cum_recharge_daily": True,  # 累充每日奖励(免费领取)
         # Summon & Shop
         "summon_free_silver": True,  # 白银武库每日免费+忍币抽 (免费|4000|8000)

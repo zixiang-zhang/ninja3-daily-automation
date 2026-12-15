@@ -96,7 +96,7 @@ def test_quiz_db_matching():
 
 def test_templates_exist():
     tpl_dir = BASE_DIR / "assets" / "templates"
-    required = ["home_shop.png", "home_summon.png", "home_mail.png", "vt_ninbi.png", "vt_stone.png", "vt_hammer.png", "btn_reject.png", "btn_confirm_yellow.png"]
+    required = ["home_shop.png", "home_summon.png", "home_mail.png", "home_maotai.png", "vt_ninbi.png", "vt_stone.png", "vt_hammer.png", "btn_reject.png", "btn_confirm_yellow.png"]
     for name in required:
         img = imread_unicode(tpl_dir / name)
         assert img is not None, f"Missing template: {name}"
@@ -1914,6 +1914,171 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     assert ran_cnt == 2 and runner_m.nav.home_calls == 2
 
 
+def test_shop_limit_dragon_blood_and_maotai():
+    """Verify live-calibrated fixes for 商店一站式 (神龙/每周特惠/宝物养成2000龙血SS图卷) & 猫太酬宾礼."""
+    import copy
+    import numpy as np
+    from nmd3.core.vision import TextBox, normalize_game_text
+    from nmd3.tasks.shop_summon import MaotaiGiftTask, ShenlongContractTask, ShopAllInOneTask
+
+    # 1. OCR normalization handles 已颌取 -> 已领取 (seen on live 神龙契约 modal)
+    assert normalize_game_text("已颌取17次 今日已颌取") == "已领取17次 今日已领取"
+
+    # 2. Dragon blood balance parser must NOT return 0 when icon artifact precedes real digits ('0 2541')
+    assert ShopAllInOneTask._parse_balance_text("0 2541") == 2541
+    assert ShopAllInOneTask._parse_balance_text("2541") == 2541
+    assert ShopAllInOneTask._parse_balance_text("1.2万") == 12000
+    assert ShopAllInOneTask._parse_balance_text("0") == 0
+    assert ShopAllInOneTask._parse_balance_text("") is None
+
+    # 3. Dynamic 4-slot SS scroll detector finds unbought SS scroll in Slot 1/2/3 AND ignores gold dragon-blood pixels!
+    class _FakeTreasureVision:
+        def __init__(self, slot_titles, slot_bottoms, bright=210.0, jade=False, longyu_tpl=False, rmb=False):
+            self.slot_titles = slot_titles
+            self.slot_bottoms = slot_bottoms
+            self.bright = bright
+            self.jade = jade
+            self.longyu_tpl = longyu_tpl
+            self.rmb = rmb
+            self.longyu_gold_flags = []
+
+        def read_text_concat(self, img, roi=None):
+            x1, y1, x2, y2 = roi
+            cx = (x1 + x2) // 2
+            idx = min(3, max(0, (cx - 28) // 256))
+            return self.slot_titles[idx] if y1 < 300 else self.slot_bottoms[idx]
+
+        def mean_brightness(self, img, roi=None):
+            return self.bright
+
+        def has_jade_icon(self, img, roi=None, min_pixels=55):
+            return self.jade
+
+        def has_rmb_symbol(self, img, roi=None):
+            return self.rmb
+
+        def has_longyu_icon(self, img, roi=None, check_gold_pixels=False):
+            self.longyu_gold_flags.append(check_gold_pixels)
+            # Simulate real dragon blood bamboo icon having >=120 gold pixels when check_gold_pixels=True!
+            return self.longyu_tpl or check_gold_pixels
+
+    blank = np.full((720, 1280, 3), 220, dtype=np.uint8)
+    # Unbought SS scroll sitting in Slot 0 (far left), NOT Slot 3!
+    fv_slot0 = _FakeTreasureVision(
+        ["SS级未鉴定图卷", "A级~S级随机宝物", "S级未鉴定图卷", "龙血礼包"],
+        ["剩余次数:2 2000", "300", "200", "500"],
+        bright=210.0,
+    )
+    st, info, xy = ShopAllInOneTask.find_limit_ss_scroll_card(blank, fv_slot0)
+    assert st == "buyable" and xy == (151, 390), f"Expected buyable at slot 0, got {(st, info, xy)}"
+    assert fv_slot0.longyu_gold_flags == [False], "check_gold_pixels MUST be False to avoid dragon-blood icon false block!"
+
+    # Sold-out SS scroll shifted to Slot 3 (and explicit '剩余次数:0 2000' must still be sold_out!)
+    fv_sold = _FakeTreasureVision(
+        ["A级~S级随机宝物", "S级未鉴定图卷", "龙血礼包", "SS级未鉴定图卷"],
+        ["300", "200", "500", "已购买"],
+        bright=88.0,
+    )
+    st_s, _, xy_s = ShopAllInOneTask.find_limit_ss_scroll_card(blank, fv_sold)
+    assert st_s == "sold_out" and xy_s == (919, 390)
+    fv_rem0 = _FakeTreasureVision(["SS级未鉴定图卷", "", "", ""], ["剩余次数:0 2000", "", "", ""], bright=210.0)
+    assert ShopAllInOneTask.find_limit_ss_scroll_card(blank, fv_rem0)[0] == "sold_out"
+
+    # Jade or real Longyu template still strictly blocked
+    fv_jade = _FakeTreasureVision(["SS级未鉴定图卷", "", "", ""], ["2000", "", "", ""], jade=True)
+    assert ShopAllInOneTask.find_limit_ss_scroll_card(blank, fv_jade)[0] == "paid_blocked"
+    fv_ly = _FakeTreasureVision(["SS级未鉴定图卷", "", "", ""], ["2000", "", "", ""], longyu_tpl=True)
+    assert ShopAllInOneTask.find_limit_ss_scroll_card(blank, fv_ly)[0] == "paid_blocked"
+
+    # 4. Weekly Free card: yellow '免费' text allowed (no gold-pixel false block), while numeric price '30' without '免费' blocked!
+    class _FakeWeeklyVision:
+        def __init__(self, bot_txt: str, bright: float = 210.0):
+            self.bot_txt = bot_txt
+            self.bright = bright
+
+        def find_text(self, img, kws, roi=None):
+            return TextBox("每周免费福利", 0.95, 34, 135, 178, 160)
+
+        def mean_brightness(self, img, roi=None):
+            return self.bright
+
+        def read_text_concat(self, img, roi=None):
+            return self.bot_txt
+
+        def has_jade_icon(self, img, roi=None, min_pixels=55):
+            return False
+
+        def has_longyu_icon(self, img, roi=None, check_gold_pixels=False):
+            return check_gold_pixels
+
+        def _has_rmb_price_text(self, txt: str):
+            return "¥" in txt or "￥" in txt
+
+    assert ShopAllInOneTask.inspect_weekly_free_card(blank, _FakeWeeklyVision("免费"))[0] == "claimable"
+    assert ShopAllInOneTask.inspect_weekly_free_card(blank, _FakeWeeklyVision("已购买", bright=76.0))[0] == "sold_out"
+    assert ShopAllInOneTask.inspect_weekly_free_card(blank, _FakeWeeklyVision("30"))[0] == "not_found"
+
+    # 5. MaotaiGiftTask: detects icon via home_maotai template AND skips '¥ 6 购买' even when OCR drops '¥' -> '6购买'!
+    class _FakeMaotaiRmbVision:
+        def match_template(self, img, name, roi=None, threshold=0.78):
+            assert name == "home_maotai"
+            return (138, 362, 0.96)
+
+        def read_text_concat(self, img, roi=None):
+            return "6购买"
+
+        def has_rmb_symbol(self, img, roi=None):
+            return False
+
+        def has_longyu_icon(self, img, roi=None, check_gold_pixels=False):
+            return False
+
+    class _FakeMaotaiRmbNav:
+        strict_no_rmb = True
+        strict_no_jade = True
+
+        def __init__(self):
+            self.vision = _FakeMaotaiRmbVision()
+            self.taps = []
+
+        def return_home(self):
+            return True
+
+        def capture(self, check_drift=True):
+            return blank
+
+        def is_home(self, img):
+            return False
+
+        def tap(self, x, y, wait=0.0):
+            self.taps.append((x, y))
+
+        def set_expected_pages(self, pages):
+            pass
+
+    cfg_mt = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_mt["daily"]["maotai_daily_gift"] = True
+    nav_rmb = _FakeMaotaiRmbNav()
+    res_rmb = MaotaiGiftTask(nav_rmb, cfg_mt).run()
+    assert res_rmb.status == "ok" and "显示¥直充" in res_rmb.summary, f"Unexpected Maotai RMB result: {res_rmb}"
+    assert nav_rmb.taps == [(138, 362)], f"Must ONLY tap Home icon and NEVER tap ¥6 buy button! taps={nav_rmb.taps}"
+
+    # 6. ShenlongContractTask modal detection works without brush-font title AND never false-matches underlying 超值特惠 card!
+    class _FakeShenlongVision:
+        def __init__(self, txt):
+            self._t = txt
+
+        def read_text_concat(self, img, roi=None):
+            return self._t
+
+    class _FakeShenlongNav:
+        def __init__(self, txt):
+            self.vision = _FakeShenlongVision(txt)
+
+    assert ShenlongContractTask(_FakeShenlongNav("每日领取30 总计可领取1200 专属头框 今日已领取"), DEFAULT_CONFIG)._is_contract_modal_open(blank) is True
+    assert ShenlongContractTask(_FakeShenlongNav("7日金钥匙礼包 68 神龙契约 查看详情 已售罄"), DEFAULT_CONFIG)._is_contract_modal_open(blank) is False
+
+
 if __name__ == "__main__":
     test_config_merge()
     test_mystery_shop_matcher()
@@ -1928,4 +2093,5 @@ if __name__ == "__main__":
     test_region_hangup_classifier_and_filter()
     test_all_toggles_on_off_isolation()
     test_subcontrols_daemon_and_gui_roundtrip_ablation()
+    test_shop_limit_dragon_blood_and_maotai()
     print("ALL OFFLINE UNIT & ABLATION TESTS PASSED!")

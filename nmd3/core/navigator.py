@@ -58,7 +58,7 @@ class GameNavigator:
         "friends": (55, 365),
         "clan_war": (140, 365),
         "chat": (55, 450),
-        "maotai": (140, 450),
+        "maotai": (140, 365),  # Dynamically located on Home left panel (row 3 or row 4) via home_maotai template
         "top_limited": (505, 52),
         "mail": (1148, 42),
         "notice": (1200, 42),
@@ -869,7 +869,10 @@ class GameNavigator:
                     last_tapped_top_left = True
                 continue
             if page == "shop":
-                if "月卡" in full_txt and "神龙契约" in full_txt and "每日领取" in full_txt:
+                if (
+                    ("月卡" in full_txt and "神龙契约" in full_txt and "每日领取" in full_txt)
+                    or any(k in full_txt for k in ("总计可领取", "专属头框", "专属头像框", "每30次额外领取"))
+                ):
                     self.tap(640, 40, wait=0.8)
                 else:
                     self.tap(60, 52, wait=1.3)

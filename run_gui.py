@@ -1199,6 +1199,22 @@ class Nmd3AssistantGUI(tk.Tk):
             "※ 仅自动扫荡对应最高层BOSS的全部剩余次数（有神龙扫3次、无神龙扫2次），绝不点「出发」进图，饭团不足5自动停。",
         ).pack(fill="x", padx=6, pady=(2, 0))
 
+        # ----- Card 4: 限时活动 · 猫太酬宾礼 (独立开关，不归属商店常驻) -----
+        v_mt = self._get_bool_var("daily.maotai_daily_gift", d.get("maotai_daily_gift", False))
+        c4 = SectionCard(
+            page,
+            "限时活动 · 猫太酬宾礼 (按需开启 · 龙玉买)",
+            self.icons,
+            t,
+            master_var=v_mt,
+            tooltip="猫太酬宾礼属于主界面左侧招财猫图标的限时活动（非常驻商店项）。活动未开启时自动秒跳过；活动期间仅在免费或显示龙玉购买时点击，显示 ¥ 直充或弹出充值框自动拦截跳过。",
+        )
+        c4.pack(fill="x", pady=(0, 10))
+        self._make_note(
+            c4.body,
+            "※ 限时活动独立入口（位于主界面左侧招财猫图标，不在「商店」内，不随「基础福利」或「商店一站式」联动）；未开启时自动跳过，开启且有龙玉时才买，严禁触发真钱充值。",
+        ).pack(fill="x", padx=6, pady=(0, 2))
+
     # ==================== VIEW 3: 商店召唤 (Shop All-in-One + Mystery Shop + Summon All-in-One) ====================
 
     def _build_page_shop_summon(self) -> None:
@@ -1206,12 +1222,11 @@ class Nmd3AssistantGUI(tk.Tk):
         t = self.theme
         d = self.cfg["daily"]
 
-        # ----- Card 1: 商店一站式 -----
+        # ----- Card 1: 商店一站式 (仅含主界面「商店」入口内的项目) -----
         shop_keys = [
             "daily.shenlong_contract",
             "daily.limit_shop_free_claim",
             "daily.limit_shop_ss_scroll_blood",
-            "daily.maotai_daily_gift",
         ]
         v_shop = tk.BooleanVar(
             value=any(
@@ -1219,7 +1234,6 @@ class Nmd3AssistantGUI(tk.Tk):
                     d["shenlong_contract"],
                     d.get("limit_shop_free_claim", True),
                     d.get("limit_shop_ss_scroll_blood", False),
-                    d.get("maotai_daily_gift", False),
                 ]
             )
         )
@@ -1236,14 +1250,22 @@ class Nmd3AssistantGUI(tk.Tk):
             t,
             master_var=v_shop,
             on_master_toggle=_toggle_shop,
-            tooltip="单次进入主界面「商店」后依次完成神龙契约、限购商店每周免费(1万忍币)、追梦2000龙血换SS图卷、悬赏奖册以及下方神秘商店扫货。",
+            tooltip="单次进入主界面「商店」后依次完成：超值特惠·神龙契约、限购商店·每周特惠免费(1万忍币)、限购商店·悬赏C/D奖册、限购商店·宝物养成2000龙血换SS图卷，以及下方神秘商店扫货。",
         )
         c1.pack(fill="x", pady=(0, 10))
         g1 = self._make_grid(c1.body, 2, t["surface"])
-        self._add_circle(g1, c1, "daily.shenlong_contract", "神龙契约领取", d["shenlong_contract"], 0, 0)
-        self._add_circle(g1, c1, "daily.limit_shop_free_claim", "限购商店 · 每周免费(1万忍币)", d.get("limit_shop_free_claim", True), 0, 1)
-        self._add_circle(g1, c1, "daily.limit_shop_ss_scroll_blood", "追梦: 2000龙血换SS图卷(神龙2次)", d.get("limit_shop_ss_scroll_blood", False), 1, 0)
-        self._add_circle(g1, c1, "daily.maotai_daily_gift", "猫太酬宾礼 (勾选即用龙玉买)", d.get("maotai_daily_gift", False), 1, 1)
+        self._add_circle(g1, c1, "daily.shenlong_contract", "超值特惠 · 神龙契约领取", d["shenlong_contract"], 0, 0)
+        self._add_circle(g1, c1, "daily.limit_shop_free_claim", "限购商店 · 每周特惠免费(1万忍币)", d.get("limit_shop_free_claim", True), 0, 1)
+        self._add_circle(
+            g1,
+            c1,
+            "daily.limit_shop_ss_scroll_blood",
+            "限购商店 · 宝物养成 2000龙血换SS图卷(神龙2次)",
+            d.get("limit_shop_ss_scroll_blood", False),
+            1,
+            0,
+            columnspan=2,
+        )
 
         # ----- Card 2: 神秘商店精细清单 -----
         ms = d["mystery_shop"]
