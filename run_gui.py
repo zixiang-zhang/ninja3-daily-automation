@@ -1,10 +1,11 @@
-"""忍卷 · 忍者必须死3 每日清日常助手 (Ink-Wash Celadon-Moonlight Aesthetic GUI).
+"""忍卷 · 忍者必须死3 每日清日常助手 (Original Ink-Wash Desktop Studio GUI).
 
 Features:
   - 3 curated aesthetic themes: 雪月青岚 (Snow-Moonlight Ink-Wash) / 绯樱暮雪 (Sakura Twilight) / 幽夜水墨 (Dark Ink)
   - 4x supersampled PIL anti-aliased circular checkboxes, pill switches, rounded buttons & ink-wash header banner
-  - Parrot-inspired blue-line section headers with master switches right beside section titles + hover (i) tooltips
-  - Live emulator preview, module flow tracker, dark ink log console, one-click single-task runners & audit history
+  - Original left-sidebar Desktop Studio navigation (作战台 / 常规日常 / 商店召唤 / 悬赏竞技 / 地区活动 / 战果历史 / 引擎设置)
+  - Interactive 6-activity pill center for rotating seasonal events + modern left-accent card headers + hover (i) tooltips
+  - Live emulator preview, auto-scrolling module flow tracker, colored dark ink log console & execution audit history
 """
 
 from __future__ import annotations
@@ -40,13 +41,15 @@ from nmd3.core.runner import TASK_CLASSES, DailyRunner
 from nmd3.gui_widgets import (
     FONT_FAMILY,
     THEMES,
+    ActivityPillBar,
     CircleToggle,
     DashedDivider,
     IconCache,
+    PillToggle,
     RoundedButton,
     ScrollablePage,
     SectionCard,
-    SegmentedTabBar,
+    SidebarNav,
     build_ink_header_banner,
 )
 
@@ -81,8 +84,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self.icons = IconCache(self.theme)
 
         self.title("忍卷 · 忍者必须死3 每日清日常助手")
-        self.geometry("1220x785")
-        self.minsize(1060, 690)
+        self.geometry("1280x795")
+        self.minsize(1120, 690)
         self.configure(bg=self.theme["bg"])
 
         self.stop_event = threading.Event()
@@ -108,7 +111,10 @@ class Nmd3AssistantGUI(tk.Tk):
         self._preview_photo: Optional[ImageTk.PhotoImage] = None
         self._header_photo: Optional[ImageTk.PhotoImage] = None
         self._history_records: List[dict] = []
-        self._active_tab_key: str = "daily"
+        self._active_tab_key: str = "dashboard"
+        self._active_seasonal_ev: str = "镜界百器"
+        self._seasonal_frames: Dict[str, tk.Frame] = {}
+        self._activity_bar: Optional[ActivityPillBar] = None
         self._pages: Dict[str, tk.Widget] = {}
         self._root_container: Optional[tk.Frame] = None
 
@@ -273,7 +279,7 @@ class Nmd3AssistantGUI(tk.Tk):
             font=(FONT_FAMILY, 8),
             justify="left",
             anchor="w",
-            wraplength=680,
+            wraplength=590,
         )
 
     @staticmethod
@@ -353,51 +359,58 @@ class Nmd3AssistantGUI(tk.Tk):
         )
         self.btn_save.pack(side="left", padx=(3, 0))
 
-        # ===== 2. Main Split Content =====
+        # ===== 2. Original 3-Column Desktop Studio Workspace =====
         main = tk.Frame(root_box, bg=t["bg"])
-        main.pack(fill="both", expand=True, padx=12, pady=10)
+        main.pack(fill="both", expand=True, padx=10, pady=9)
 
-        left_col = tk.Frame(main, bg=t["bg"])
-        left_col.pack(side="left", fill="both", expand=True, padx=(0, 10))
+        # ----- Left: Vertical Grouped Navigation Rail -----
+        nav_groups = [
+            ("工作台", [
+                ("dashboard", "🏠", "作战台"),
+            ]),
+            ("日常编排", [
+                ("daily", "🌅", "常规日常"),
+                ("shop_summon", "🛒", "商店召唤"),
+                ("combat_hubs", "⚔", "悬赏竞技"),
+                ("region", "🌐", "地区活动"),
+            ]),
+            ("记录与引擎", [
+                ("history", "📜", "战果历史"),
+                ("settings", "⚙", "引擎设置"),
+            ]),
+        ]
+        self.sidebar = SidebarNav(main, nav_groups, t, on_select=self._switch_tab, width=146)
+        self.sidebar.pack(side="left", fill="y", padx=(0, 10))
 
-        right_col = tk.Frame(main, bg=t["bg"], width=418)
+        # ----- Center: Active Domain Workspace -----
+        self.page_host = tk.Frame(main, bg=t["bg"])
+        self.page_host.pack(side="left", fill="both", expand=True, padx=(0, 10))
+
+        # ----- Right: Live Monitor Panel -----
+        right_col = tk.Frame(main, bg=t["bg"], width=398)
         right_col.pack(side="right", fill="y")
         right_col.pack_propagate(False)
 
-        # ----- Left: Clean Underline Segmented Tab Bar + Scrollable Pages -----
-        tab_defs = [
-            ("overview", "概览"),
-            ("region", "地区"),
-            ("daily", "日常"),
-            ("assembly", "集会"),
-            ("duel", "决斗"),
-            ("clan", "家族"),
-            ("settings", "设置"),
-            ("history", "历史"),
-        ]
-        self.tab_bar = SegmentedTabBar(left_col, tab_defs, t, on_select=self._switch_tab)
-        self.tab_bar.pack(fill="x", pady=(0, 8))
-
-        self.page_host = tk.Frame(left_col, bg=t["bg"])
-        self.page_host.pack(fill="both", expand=True)
-
         self._pages = {}
-        self._build_page_overview()
-        self._build_page_region()
+        self._seasonal_frames = {}
+        self._activity_bar = None
+        self._build_page_dashboard()
         self._build_page_daily()
-        self._build_page_assembly()
-        self._build_page_duel()
-        self._build_page_clan()
-        self._build_page_settings()
+        self._build_page_shop_summon()
+        self._build_page_combat_hubs()
+        self._build_page_region()
         self._build_page_history()
+        self._build_page_settings()
 
-        self.tab_bar.select(self._active_tab_key)
+        if self._active_tab_key not in self._pages:
+            self._active_tab_key = "dashboard"
+        self.sidebar.select(self._active_tab_key)
 
         # ----- Right: Elevated Preview + Module Flow + Dark Ink Console -----
         self._build_right_panel(right_col)
 
     def _redraw_header_banner(self, event=None) -> None:
-        w = event.width if event else 1220
+        w = event.width if event else 1280
         h = event.height if event else 74
         if w < 100 or h < 30:
             return
@@ -433,8 +446,18 @@ class Nmd3AssistantGUI(tk.Tk):
         self._task_status_labels.clear()
         self._task_status_dots.clear()
         self._quick_buttons.clear()
+        self._quick_button_map.clear()
+        self._seasonal_frames.clear()
         self._apply_ttk_theme()
         self._build_ui()
+
+    def _select_seasonal_activity(self, ev_name: str) -> None:
+        self._active_seasonal_ev = ev_name
+        for name, frame in self._seasonal_frames.items():
+            if name == ev_name:
+                frame.pack(fill="x", expand=True)
+            else:
+                frame.pack_forget()
 
     def _switch_tab(self, key: str) -> None:
         self._active_tab_key = key
@@ -451,59 +474,21 @@ class Nmd3AssistantGUI(tk.Tk):
         self._pages[key] = sp
         return sp.inner
 
-    # ==================== TAB 1: 概览 (Presets, Quick Single-Run, Tools) ====================
+    # ==================== VIEW 1: 作战台 (One-Stop Command Deck + Maintenance) ====================
 
-    def _build_page_overview(self) -> None:
-        page = self._new_scroll_page("overview")
+    def _build_page_dashboard(self) -> None:
+        page = self._new_scroll_page("dashboard")
         t = self.theme
 
-        # 1. Presets Manager (mirrors 鹦鹉's 配置模板管理 with all 5 buttons!)
+        # 1. One-Stop Command Deck (12 unified single-entry launchers + live result banner)
         c1 = SectionCard(
             page,
-            "配置模板管理",
+            "一站式快捷作战台",
             self.icons,
             t,
-            tooltip="可为不同账号、不同活动或专蹲SS+分别保存多套配置方案，一键切换无需重复勾选。",
+            tooltip="按游戏大厅入口一站式收拢，无需修改全局勾选，点一下即可完整跑通该板块闭环（任务已满秒退，未满自动打满并给出完成汇报）。",
         )
         c1.pack(fill="x", pady=(0, 10))
-        row_p = tk.Frame(c1.body, bg=t["surface"])
-        row_p.pack(fill="x", pady=(0, 8))
-        tk.Label(row_p, text="配置模板列表:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(
-            side="left", padx=(2, 8)
-        )
-        existing_presets = list_presets(PRESETS_DIR)
-        init_preset = self._selected_preset_name if self._selected_preset_name in existing_presets else (existing_presets[0] if existing_presets else "")
-        self.preset_var = tk.StringVar(value=init_preset)
-        self.preset_combo = self._make_combo(row_p, self.preset_var, existing_presets, width=24)
-        self.preset_combo.pack(side="left", padx=(0, 8))
-        tk.Label(
-            row_p,
-            text="※右上角「保存」已直接生效无需加载；多方案请点「新增配置」",
-            bg=t["surface"],
-            fg=t["text_muted"],
-            font=(FONT_FAMILY, 8),
-        ).pack(side="left")
-
-        btn_row = tk.Frame(c1.body, bg=t["surface"])
-        btn_row.pack(fill="x")
-        for lbl, cmd, sty in (
-            ("加载配置", self._load_selected_preset, "primary"),
-            ("新增配置", self._save_as_new_preset, "chip"),
-            ("保存覆盖", self._overwrite_selected_preset, "chip"),
-            ("修改名称", self._rename_selected_preset, "ghost"),
-            ("删除配置", self._delete_selected_preset, "ghost"),
-        ):
-            RoundedButton(btn_row, lbl, cmd, self.icons, t, style=sty, width=88, height=30).pack(side="left", padx=(0, 7))
-
-        # 2. Quick Single-Module Launchers (Hub-Unified All-in-One!)
-        c2 = SectionCard(
-            page,
-            "一键快捷单跑指定板块",
-            self.icons,
-            t,
-            tooltip="按游戏大厅板块一站式收拢，无需改配置勾选项，点一下直接完整跑通该板块闭环：商店一站式(神龙+限购免费+追梦SS图卷+悬赏册+神秘商店)、召唤一站式、竞技场一站式(含清周常)、悬赏一站式(除SS+外全打满/全0秒退)等。",
-        )
-        c2.pack(fill="x", pady=(0, 10))
         quick_tasks = [
             ("🎁 兑换码+领邮", "redeem_codes"),
             ("🛍 商店一站式", "shop_all"),
@@ -513,13 +498,15 @@ class Nmd3AssistantGUI(tk.Tk):
             ("⚔ 竞技场一站式", "arena_daily"),
             ("🏯 家族一站式", "clan_daily"),
             ("⚡ 忍村试炼扫荡", "village_trial"),
-            ("🌏 地区频道挂机", "region_hangup"),
+            ("🌏 地区频道蹭车", "region_hangup"),
             ("🎉 周末轮换活动", "weekend_event"),
             ("📮 邮件一键领", "mail_claim"),
-            ("💰 私聊钱袋/家族红包", "red_dot_sweep"),
+            ("💰 私聊钱袋/红包", "red_dot_sweep"),
         ]
-        qgrid = tk.Frame(c2.body, bg=t["surface"])
+        qgrid = tk.Frame(c1.body, bg=t["surface"])
         qgrid.pack(fill="x")
+        for col_i in range(4):
+            qgrid.columnconfigure(col_i, weight=1)
         self._quick_buttons.clear()
         self._quick_button_map.clear()
         for i, (lbl, tid) in enumerate(quick_tasks):
@@ -531,20 +518,20 @@ class Nmd3AssistantGUI(tk.Tk):
                 t,
                 style="chip",
                 width=142,
-                height=31,
+                height=34,
             )
-            qb.grid(row=i // 4, column=i % 4, padx=5, pady=4, sticky="w")
+            qb.grid(row=i // 4, column=i % 4, padx=4, pady=4, sticky="ew")
             self._quick_buttons.append(qb)
             self._quick_button_map[tid] = (qb, lbl)
 
-        # Inline Live Result Banner directly below the 12 One-Stop buttons (instant visible feedback!)
+        # Inline Live Result Banner directly below the 12 One-Stop buttons
         self.quick_banner_frame = tk.Frame(
-            c2.body,
+            c1.body,
             bg=t["surface_alt"],
             highlightbackground=t["border"],
             highlightthickness=1,
             padx=10,
-            pady=7,
+            pady=8,
         )
         self.quick_banner_frame.pack(fill="x", pady=(8, 0))
         self.quick_banner_bar = tk.Frame(self.quick_banner_frame, bg=t["accent"], width=4)
@@ -568,47 +555,52 @@ class Nmd3AssistantGUI(tk.Tk):
             font=(FONT_FAMILY, 8),
             anchor="w",
             justify="left",
-            wraplength=560,
+            wraplength=540,
         )
         self.quick_banner_detail.pack(fill="x", pady=(2, 0))
         self._apply_quick_banner(*self._last_banner_state)
 
-        # 3. Maintenance Tools
-        c3 = SectionCard(
+        # 2. Maintenance & Diagnostics
+        c2 = SectionCard(
             page,
-            "扩展功能与快捷维护",
+            "工具箱与连接诊断",
             self.icons,
             t,
-            tooltip="包含截图清理、兑换码本地去重台账重置以及模拟器/游戏渠道实时连接诊断。",
+            tooltip="一键诊断模拟器 ADB 连接/分辨率/游戏渠道，或清理历史截图与本地已兑换码台账。",
         )
-        c3.pack(fill="x", pady=(0, 10))
-        trow = tk.Frame(c3.body, bg=t["surface"])
+        c2.pack(fill="x", pady=(0, 10))
+        trow = tk.Frame(c2.body, bg=t["surface"])
         trow.pack(fill="x")
+        RoundedButton(trow, "🔌 检测模拟器连接", self._probe_emulator_connection, self.icons, t, style="primary", width=148, height=32).pack(
+            side="left", padx=(0, 8)
+        )
         RoundedButton(trow, "🧹 清理所有功能截图", self._clean_screenshots, self.icons, t, style="success", width=155, height=32).pack(
             side="left", padx=(0, 8)
         )
-        RoundedButton(trow, "♻ 清空已兑换码台账", self._clear_redeem_ledger, self.icons, t, style="primary", width=150, height=32).pack(
-            side="left", padx=(0, 8)
-        )
-        RoundedButton(trow, "🔌 检测模拟器连接", self._probe_emulator_connection, self.icons, t, style="ghost", width=140, height=32).pack(
+        RoundedButton(trow, "♻ 清空已兑换码台账", self._clear_redeem_ledger, self.icons, t, style="ghost", width=150, height=32).pack(
             side="left"
         )
+        self._make_note(
+            c2.body,
+            "提示：日常细项请在左侧「常规日常 / 商店召唤 / 悬赏竞技 / 地区活动」按需勾选；点右上角「💾 保存」即生效，多账号多方案切换在左侧「⚙ 引擎设置」。",
+        ).pack(fill="x", padx=2, pady=(8, 0))
 
-    # ==================== TAB 2: 地区 (Region Hangup + Auto Shout + Seasonal) ====================
+    # ==================== VIEW 5: 地区活动 (Smart Auto-Cap Hangup + 6-Activity Switcher Center) ====================
 
     def _build_page_region(self) -> None:
         page = self._new_scroll_page("region")
         t = self.theme
         r = self.cfg.get("region", {})
 
+        # 1. Core Region Hangup with Per-Category Auto-Cap Stop
         v_en = self._get_bool_var("region.enabled", r.get("enabled", True))
         c1 = SectionCard(
             page,
-            "地区频道挂机 (其他挂机)",
+            "地区频道智能蹭车",
             self.icons,
             t,
             master_var=v_en,
-            tooltip="打开主界面「聊天」并自动切到顶部第4个地区频道（自动适配任意省市），自动关闭3V3筛选、保留活动玩法，蹲守首领与活动招募卡片。",
+            tooltip="自动切至地区频道（适配任意省市），自动关闭3V3筛选、保留活动玩法；各类目标独立监测游戏每日上限，哪类打满仅跳过哪类，全部打满自动收工。",
         )
         c1.pack(fill="x", pady=(0, 10))
 
@@ -628,21 +620,23 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g, c1, "region.weekend_ghost_hunt", "讨伐鬼族 (周末活动)", r.get("weekend_ghost_hunt", True), 1, 1)
         self._add_circle(g, c1, "region.watch_clan_chat", "顺带巡检家族聊天里的家族BOSS", r.get("watch_clan_chat", True), 2, 0, columnspan=2)
 
-        DashedDivider(c1.body, t)
+        DashedDivider(c1.body, t, "防空等与防卡房保护（各目标已按游戏上限自动停止）")
         opt = tk.Frame(c1.body, bg=t["surface"])
-        opt.pack(fill="x")
-        tk.Label(opt, text="单轮蹲守时长(分钟):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(4, 4))
-        self._make_spin(opt, self._get_int_var("region.duration_minutes", int(r.get("duration_minutes", 3))), 1, 120, 5, 4).pack(side="left", padx=(0, 14))
-        tk.Label(opt, text="最多参战场次:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-        self._make_spin(opt, self._get_int_var("region.max_runs", int(r.get("max_runs", 5))), 1, 30, 1, 4).pack(side="left", padx=(0, 14))
-        tk.Label(opt, text="房主挂机退房(秒):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-        self._make_spin(opt, self._get_int_var("region.room_wait_timeout_sec", int(r.get("room_wait_timeout_sec", 90))), 30, 240, 15, 4).pack(side="left")
+        opt.pack(fill="x", pady=(0, 4))
+        tk.Label(opt, text="无车兜底超时(分钟, 0=不限时):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(4, 5))
+        self._make_spin(opt, self._get_int_var("region.duration_minutes", int(r.get("duration_minutes", 10))), 0, 180, 5, 4).pack(side="left", padx=(0, 18))
+        tk.Label(opt, text="房主挂机退房(秒):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
+        self._make_spin(opt, self._get_int_var("region.room_wait_timeout_sec", int(r.get("room_wait_timeout_sec", 45))), 25, 240, 5, 4).pack(side="left")
+        self._make_note(
+            c1.body,
+            "※ 无需设定全局总场次：家族BOSS / 首领 / 师徒 / 各类周期活动各自独立监测游戏每日上限，哪项打满只跳过哪项、继续蹭其余未满目标，全部达上限即收工；上方超时仅在「连续无匹配车」时触发且每次打完自动重置。",
+        ).pack(fill="x", padx=4, pady=(2, 0))
 
         # 2. Auto Shout
         v_sh = self._get_bool_var("region.auto_shout_enabled", r.get("auto_shout_enabled", False))
         c2 = SectionCard(
             page,
-            "自动喊话",
+            "地区自动喊话",
             self.icons,
             t,
             master_var=v_sh,
@@ -652,17 +646,71 @@ class Nmd3AssistantGUI(tk.Tk):
         srow = tk.Frame(c2.body, bg=t["surface"])
         srow.pack(fill="x")
         tk.Label(srow, text="喊话内容(≤50字):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(4, 6))
-        self._make_entry(srow, self._get_str_var("region.auto_shout_text", str(r.get("auto_shout_text", ""))), width=36).pack(
+        self._make_entry(srow, self._get_str_var("region.auto_shout_text", str(r.get("auto_shout_text", ""))), width=32).pack(
             side="left", fill="x", expand=True, padx=(0, 12)
         )
         tk.Label(srow, text="间隔(秒):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
         self._make_spin(srow, self._get_int_var("region.auto_shout_interval_sec", int(r.get("auto_shout_interval_sec", 90))), 30, 600, 15, 4).pack(side="left")
 
-        # 3. Six Full Rotating Seasonal Activity Panels (faithfully replicating all sub-options & strategy notes!)
+        # 3. Original Interactive 6-Activity Switcher Center (replaces tall vertical wall of text!)
         s_cfgs = r.get("seasonal_configs", {})
         s_flags = r.get("seasonal_events", {})
         rank_choices = ["不限制", "上忍及以上", "狂忍及以上", "超忍及以上", "影忍及以上", "极忍及以上"]
         five_diffs = ["简单", "普通", "困难", "噩梦", "炼狱"]
+        six_events = ["镜界百器", "异鬼活动", "拟态特训", "天权演武", "幽狱永镇", "海音长鸣"]
+
+        c_sea = SectionCard(
+            page,
+            "周期复刻活动中心",
+            self.icons,
+            t,
+            tooltip="点击下方活动胶囊即可独立配置该期复刻活动，绿点表示已开启（仅在对应活动开放期间开启，未开放请保持关闭）。",
+        )
+        c_sea.pack(fill="x", pady=(0, 10))
+
+        ev_vars: Dict[str, tk.BooleanVar] = {}
+        pill_items: List[Tuple[str, tk.BooleanVar]] = []
+        for ev_n in six_events:
+            ev_d = s_cfgs.get(ev_n, {})
+            bv = self._get_bool_var(f"region.seasonal_configs.{ev_n}.enabled", bool(ev_d.get("enabled", s_flags.get(ev_n, False))))
+            ev_vars[ev_n] = bv
+            pill_items.append((ev_n, bv))
+
+        self._activity_bar = ActivityPillBar(c_sea.body, pill_items, t, on_select=self._select_seasonal_activity)
+        self._activity_bar.pack(fill="x", pady=(0, 8))
+
+        ev_host = tk.Frame(c_sea.body, bg=t["surface"], highlightbackground=t["border"], highlightthickness=1, padx=10, pady=9)
+        ev_host.pack(fill="x")
+
+        def _make_ev_pane(ev_name: str, subtitle: str) -> Tuple[tk.Frame, List[CircleToggle]]:
+            pane = tk.Frame(ev_host, bg=t["surface"])
+            self._seasonal_frames[ev_name] = pane
+            toggles: List[CircleToggle] = []
+            en_var = ev_vars[ev_name]
+
+            sub_hdr = tk.Frame(pane, bg=t["surface"])
+            sub_hdr.pack(fill="x", pady=(0, 7))
+            tk.Label(sub_hdr, text=ev_name, bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 10, "bold")).pack(side="left")
+            tk.Label(sub_hdr, text=f"  {subtitle}", bg=t["surface"], fg=t["text_muted"], font=(FONT_FAMILY, 8)).pack(side="left")
+
+            sw_box = tk.Frame(sub_hdr, bg=t["surface"])
+            sw_box.pack(side="right")
+            tk.Label(sw_box, text="启用", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 5))
+
+            def _sync_ev_dim(*_a):
+                active = bool(en_var.get())
+                for tg in toggles:
+                    tg.set_dimmed(not active)
+
+            PillToggle(sw_box, en_var, self.icons, t["surface"], command=_sync_ev_dim).pack(side="left")
+            en_var.trace_add("write", _sync_ev_dim)
+            tk.Frame(pane, bg=t["border"], height=1).pack(fill="x", pady=(0, 7))
+            return pane, toggles
+
+        def _reg(toggles: List[CircleToggle], en_var: tk.BooleanVar, tg: CircleToggle) -> CircleToggle:
+            toggles.append(tg)
+            tg.set_dimmed(not bool(en_var.get()))
+            return tg
 
         def _add_tip(parent: tk.Widget, text: str, kind: str = "blue") -> None:
             fg_map = {"red": t["danger"], "blue": t["accent"], "green": t["success"], "sub": t["text_sub"]}
@@ -674,14 +722,16 @@ class Nmd3AssistantGUI(tk.Tk):
                 font=(FONT_FAMILY, 8),
                 justify="left",
                 anchor="w",
-                wraplength=670,
-            ).pack(anchor="w", padx=4, pady=(1, 0))
+                wraplength=565,
+            ).pack(anchor="w", padx=2, pady=(2, 0))
 
-        def _add_single_radio_row(parent: tk.Widget, card: SectionCard, label_prefix: str, key: str, options: List[str], current: str) -> None:
+        def _add_single_radio_row(
+            parent: tk.Widget, toggles: List[CircleToggle], en_var: tk.BooleanVar, label_prefix: str, key: str, options: List[str], current: str
+        ) -> None:
             row = tk.Frame(parent, bg=t["surface"])
             row.pack(fill="x", pady=(0, 5))
             if label_prefix:
-                tk.Label(row, text=label_prefix, bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(4, 6))
+                tk.Label(row, text=label_prefix, bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(2, 6))
             str_var = self._get_str_var(key, current if current in options else options[0])
             bvars: Dict[str, tk.BooleanVar] = {}
 
@@ -700,345 +750,192 @@ class Nmd3AssistantGUI(tk.Tk):
                 bv = tk.BooleanVar(value=(str_var.get() == opt_name))
                 bvars[opt_name] = bv
                 bv.trace_add("write", _make_select(opt_name))
-                ct = CircleToggle(row, opt_name, bv, self.icons, t)
+                ct = _reg(toggles, en_var, CircleToggle(row, opt_name, bv, self.icons, t))
                 ct.pack(side="left", padx=(0, 12))
-                card.register_toggle(ct)
 
-        def _add_multi_diff_row(parent: tk.Widget, card: SectionCard, ev_name: str, selected: List[str]) -> None:
+        def _add_multi_diff_row(parent: tk.Widget, toggles: List[CircleToggle], en_var: tk.BooleanVar, ev_name: str, selected: List[str]) -> None:
             row = tk.Frame(parent, bg=t["surface"])
             row.pack(fill="x", pady=(0, 5))
             sel_set = set(selected or [])
             for d_lbl in five_diffs:
-                ct = CircleToggle(
-                    row,
-                    d_lbl,
-                    self._get_bool_var(f"region.seasonal_configs.{ev_name}.diff_{d_lbl}", d_lbl in sel_set),
-                    self.icons,
-                    t,
+                ct = _reg(
+                    toggles,
+                    en_var,
+                    CircleToggle(
+                        row,
+                        d_lbl,
+                        self._get_bool_var(f"region.seasonal_configs.{ev_name}.diff_{d_lbl}", d_lbl in sel_set),
+                        self.icons,
+                        t,
+                    ),
                 )
-                ct.pack(side="left", padx=(4, 10))
-                card.register_toggle(ct)
+                ct.pack(side="left", padx=(2, 10))
 
         # ----- 3.1 镜界百器 -----
         jj = s_cfgs.get("镜界百器", {})
-        v_jj = self._get_bool_var("region.seasonal_configs.镜界百器.enabled", bool(jj.get("enabled", s_flags.get("镜界百器", False))))
-        c_jj = SectionCard(
-            page,
-            "镜界百器 (活动未开时请保持关闭)",
-            self.icons,
-            t,
-            master_var=v_jj,
-            tooltip="周期复刻限时活动，在地区频道蹲车参与；多人失败不扣能量，建议勾选「不打枯竭」与合理忍阶限制。",
-        )
-        c_jj.pack(fill="x", pady=(0, 10))
-        _add_multi_diff_row(c_jj.body, c_jj, "镜界百器", jj.get("difficulties", ["炼狱"]))
-
-        jj_r1 = tk.Frame(c_jj.body, bg=t["surface"])
+        p_jj, t_jj = _make_ev_pane("镜界百器", "多人失败不扣能量 · 地区频道蹲车")
+        _add_multi_diff_row(p_jj, t_jj, ev_vars["镜界百器"], "镜界百器", jj.get("difficulties", ["炼狱"]))
+        jj_r1 = tk.Frame(p_jj, bg=t["surface"])
         jj_r1.pack(fill="x", pady=(0, 5))
-        c_jj.register_toggle(
-            CircleToggle(jj_r1, "不打枯竭", self._get_bool_var("region.seasonal_configs.镜界百器.skip_exhausted", bool(jj.get("skip_exhausted", True))), self.icons, t)
-        ).pack(side="left", padx=(4, 10))
+        _reg(t_jj, ev_vars["镜界百器"], CircleToggle(jj_r1, "不打枯竭", self._get_bool_var("region.seasonal_configs.镜界百器.skip_exhausted", bool(jj.get("skip_exhausted", True))), self.icons, t)).pack(side="left", padx=(2, 10))
         self._make_combo(
             jj_r1,
             self._get_str_var("region.seasonal_configs.镜界百器.fallback_policy", str(jj.get("fallback_policy", "无难度可打时添加难度[简单普通困难]"))),
             ["无难度可打时添加难度[简单普通困难]", "保留能量手动打", "无难度可打时直接跳过"],
-            width=30,
+            width=28,
         ).pack(side="left")
 
-        jj_r2 = tk.Frame(c_jj.body, bg=t["surface"])
+        jj_r2 = tk.Frame(p_jj, bg=t["surface"])
         jj_r2.pack(fill="x", pady=(0, 5))
-        c_jj.register_toggle(
-            CircleToggle(jj_r2, "接受邀请", self._get_bool_var("region.seasonal_configs.镜界百器.accept_invite", bool(jj.get("accept_invite", True))), self.icons, t)
-        ).pack(side="left", padx=(4, 18))
-        tk.Label(jj_r2, text="忍阶限制(炼狱难度):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 6))
-        self._make_combo(
-            jj_r2,
-            self._get_str_var("region.seasonal_configs.镜界百器.rank_limit", str(jj.get("rank_limit", "影忍及以上"))),
-            rank_choices,
-            width=12,
-        ).pack(side="left")
+        _reg(t_jj, ev_vars["镜界百器"], CircleToggle(jj_r2, "接受邀请", self._get_bool_var("region.seasonal_configs.镜界百器.accept_invite", bool(jj.get("accept_invite", True))), self.icons, t)).pack(side="left", padx=(2, 16))
+        tk.Label(jj_r2, text="忍阶限制(炼狱):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
+        self._make_combo(jj_r2, self._get_str_var("region.seasonal_configs.镜界百器.rank_limit", str(jj.get("rank_limit", "影忍及以上"))), rank_choices, width=12).pack(side="left")
 
-        jj_r3 = tk.Frame(c_jj.body, bg=t["surface"])
+        jj_r3 = tk.Frame(p_jj, bg=t["surface"])
         jj_r3.pack(fill="x", pady=(0, 4))
-        c_jj.register_toggle(
-            CircleToggle(jj_r3, "明镜单人模式", self._get_bool_var("region.seasonal_configs.镜界百器.solo_mode_enabled", bool(jj.get("solo_mode_enabled", False))), self.icons, t)
-        ).pack(side="left", padx=(4, 8))
+        _reg(t_jj, ev_vars["镜界百器"], CircleToggle(jj_r3, "明镜单人模式", self._get_bool_var("region.seasonal_configs.镜界百器.solo_mode_enabled", bool(jj.get("solo_mode_enabled", False))), self.icons, t)).pack(side="left", padx=(2, 8))
         self._make_combo(
             jj_r3,
             self._get_str_var("region.seasonal_configs.镜界百器.solo_mode_policy", str(jj.get("solo_mode_policy", "完成1层每日任务"))),
             ["完成1层每日任务", "打3局(成就)", "打5局(成就)", "持续爬层"],
-            width=16,
-        ).pack(side="left", padx=(0, 8))
-        tk.Label(jj_r3, text="(会强制重置关卡并切换至简单难度第一关)", bg=t["surface"], fg=t["text_muted"], font=(FONT_FAMILY, 8)).pack(side="left")
-        _add_tip(c_jj.body, "• 镜界多人模式挑战失败【不扣能量】，在地区频道打，请勿把地区筛选里的活动玩法屏蔽了。", "red")
-        _add_tip(c_jj.body, "① 中高配+接力+忍阶限制才建议选炼狱；中低配建议选简单/普通/困难。  ② 忍阶限制仅对炼狱生效，既限制别人也限制自己。", "blue")
-        _add_tip(c_jj.body, "• 明镜单人模式完成成就任务后请关闭打多局选项，避免影响其他日常执行。", "green")
+            width=15,
+        ).pack(side="left", padx=(0, 6))
+        tk.Label(jj_r3, text="(强制重置至简单第1关)", bg=t["surface"], fg=t["text_muted"], font=(FONT_FAMILY, 8)).pack(side="left")
+        _add_tip(p_jj, "• 镜界多人失败【不扣能量】，请勿屏蔽地区筛选里的活动玩法；中高配+接力+忍阶限制再选炼狱，中低配选简单/普通/困难。", "blue")
+        _add_tip(p_jj, "• 忍阶限制仅对炼狱生效（既限别人也限自己）；明镜单人成就做完请关掉多局模式。", "green")
 
         # ----- 3.2 异鬼活动 -----
         yg = s_cfgs.get("异鬼活动", {})
-        v_yg = self._get_bool_var("region.seasonal_configs.异鬼活动.enabled", bool(yg.get("enabled", s_flags.get("异鬼活动", False))))
-        c_yg = SectionCard(
-            page,
-            "异鬼活动 (活动未开时请保持关闭)",
-            self.icons,
-            t,
-            master_var=v_yg,
-            tooltip="周期复刻异鬼活动，支持自定义BOSS等级区间、地区用卡策略、特殊BOSS、奖励截图与自清异鬼。",
-        )
-        c_yg.pack(fill="x", pady=(0, 10))
-        yg_r1 = tk.Frame(c_yg.body, bg=t["surface"])
+        p_yg, t_yg = _make_ev_pane("异鬼活动", "自定义等级区间 · 地区用卡与自清异鬼")
+        yg_r1 = tk.Frame(p_yg, bg=t["surface"])
         yg_r1.pack(fill="x", pady=(0, 5))
-        tk.Label(yg_r1, text="BOSS等级:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(4, 6))
+        tk.Label(yg_r1, text="BOSS等级:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(2, 6))
         self._make_spin(yg_r1, self._get_int_var("region.seasonal_configs.异鬼活动.min_level", int(yg.get("min_level", 20))), 10, 150, 5, 4).pack(side="left")
         tk.Label(yg_r1, text=" - ", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left")
         self._make_spin(yg_r1, self._get_int_var("region.seasonal_configs.异鬼活动.max_level", int(yg.get("max_level", 135))), 10, 150, 5, 4).pack(side="left")
 
-        yg_r2 = tk.Frame(c_yg.body, bg=t["surface"])
+        yg_r2 = tk.Frame(p_yg, bg=t["surface"])
         yg_r2.pack(fill="x", pady=(0, 5))
-        c_yg.register_toggle(
-            CircleToggle(yg_r2, "地区使用卡牌", self._get_bool_var("region.seasonal_configs.异鬼活动.use_cards_enabled", bool(yg.get("use_cards_enabled", False))), self.icons, t)
-        ).pack(side="left", padx=(4, 8))
-        self._make_combo(
-            yg_r2,
-            self._get_str_var("region.seasonal_configs.异鬼活动.card_count", str(yg.get("card_count", "5张"))),
-            ["1张", "2张", "3张", "5张"],
-            width=6,
-        ).pack(side="left", padx=(0, 8))
+        _reg(t_yg, ev_vars["异鬼活动"], CircleToggle(yg_r2, "地区使用卡牌", self._get_bool_var("region.seasonal_configs.异鬼活动.use_cards_enabled", bool(yg.get("use_cards_enabled", False))), self.icons, t)).pack(side="left", padx=(2, 8))
+        self._make_combo(yg_r2, self._get_str_var("region.seasonal_configs.异鬼活动.card_count", str(yg.get("card_count", "5张"))), ["1张", "2张", "3张", "5张"], width=6).pack(side="left", padx=(0, 8))
         self._make_combo(
             yg_r2,
             self._get_str_var("region.seasonal_configs.异鬼活动.card_swipe", str(yg.get("card_swipe", "卡牌列表往右滑动1次"))),
             ["卡牌列表不滑动", "卡牌列表往右滑动1次", "卡牌列表往右滑动2次"],
-            width=20,
+            width=19,
         ).pack(side="left")
 
-        yg_r3 = tk.Frame(c_yg.body, bg=t["surface"])
+        yg_r3 = tk.Frame(p_yg, bg=t["surface"])
         yg_r3.pack(fill="x", pady=(0, 5))
-        c_yg.register_toggle(
-            CircleToggle(yg_r3, "特殊BOSS", self._get_bool_var("region.seasonal_configs.异鬼活动.special_boss", bool(yg.get("special_boss", True))), self.icons, t)
-        ).pack(side="left", padx=(4, 24))
-        c_yg.register_toggle(
-            CircleToggle(yg_r3, "奖励截图", self._get_bool_var("region.seasonal_configs.异鬼活动.reward_screenshot", bool(yg.get("reward_screenshot", False))), self.icons, t)
-        ).pack(side="left")
+        _reg(t_yg, ev_vars["异鬼活动"], CircleToggle(yg_r3, "特殊BOSS", self._get_bool_var("region.seasonal_configs.异鬼活动.special_boss", bool(yg.get("special_boss", True))), self.icons, t)).pack(side="left", padx=(2, 22))
+        _reg(t_yg, ev_vars["异鬼活动"], CircleToggle(yg_r3, "奖励截图", self._get_bool_var("region.seasonal_configs.异鬼活动.reward_screenshot", bool(yg.get("reward_screenshot", False))), self.icons, t)).pack(side="left")
 
-        yg_r4 = tk.Frame(c_yg.body, bg=t["surface"])
+        yg_r4 = tk.Frame(p_yg, bg=t["surface"])
         yg_r4.pack(fill="x", pady=(0, 4))
-        c_yg.register_toggle(
-            CircleToggle(yg_r4, "清理异鬼", self._get_bool_var("region.seasonal_configs.异鬼活动.clear_own_yigui", bool(yg.get("clear_own_yigui", False))), self.icons, t)
-        ).pack(side="left", padx=(4, 8))
-        self._make_combo(
-            yg_r4,
-            self._get_str_var("region.seasonal_configs.异鬼活动.clear_difficulty", str(yg.get("clear_difficulty", "普通"))),
-            ["普通", "困难", "危险", "噩梦"],
-            width=7,
-        ).pack(side="left", padx=(0, 6))
-        self._make_combo(
-            yg_r4,
-            self._get_str_var("region.seasonal_configs.异鬼活动.clear_rank_limit", str(yg.get("clear_rank_limit", "最高忍阶"))),
-            ["不限制", "上忍及以上", "影忍及以上", "最高忍阶"],
-            width=10,
-        ).pack(side="left", padx=(0, 6))
-        self._make_combo(
-            yg_r4,
-            self._get_str_var("region.seasonal_configs.异鬼活动.clear_card_policy", str(yg.get("clear_card_policy", "不用卡牌"))),
-            ["不用卡牌", "使用卡牌"],
-            width=10,
-        ).pack(side="left")
-        _add_tip(c_yg.body, "① 活动前期BOSS等级较低需调低等级范围；中后期不冲榜建议锁定125~135保最高档奖励，刷5次卡牌可调90~115。", "blue")
+        _reg(t_yg, ev_vars["异鬼活动"], CircleToggle(yg_r4, "清理异鬼", self._get_bool_var("region.seasonal_configs.异鬼活动.clear_own_yigui", bool(yg.get("clear_own_yigui", False))), self.icons, t)).pack(side="left", padx=(2, 8))
+        self._make_combo(yg_r4, self._get_str_var("region.seasonal_configs.异鬼活动.clear_difficulty", str(yg.get("clear_difficulty", "普通"))), ["普通", "困难", "危险", "噩梦"], width=6).pack(side="left", padx=(0, 6))
+        self._make_combo(yg_r4, self._get_str_var("region.seasonal_configs.异鬼活动.clear_rank_limit", str(yg.get("clear_rank_limit", "最高忍阶"))), ["不限制", "上忍及以上", "影忍及以上", "最高忍阶"], width=10).pack(side="left", padx=(0, 6))
+        self._make_combo(yg_r4, self._get_str_var("region.seasonal_configs.异鬼活动.clear_card_policy", str(yg.get("clear_card_policy", "不用卡牌"))), ["不用卡牌", "使用卡牌"], width=9).pack(side="left")
+        _add_tip(p_yg, "① 活动前期BOSS等级低请调低范围；中后期不冲榜建议锁125~135拿最高档奖励，刷5次卡牌可调90~115。", "blue")
 
         # ----- 3.3 拟态特训 -----
         nt = s_cfgs.get("拟态特训", {})
-        v_nt = self._get_bool_var("region.seasonal_configs.拟态特训.enabled", bool(nt.get("enabled", s_flags.get("拟态特训", False))))
-        c_nt = SectionCard(
-            page,
-            "拟态特训 (活动未开时请保持关闭)",
-            self.icons,
-            t,
-            master_var=v_nt,
-            tooltip="周期复刻拟态特训，挑战失败不消耗能量；支持入门/标准/精英难度单选与可选每日商人任务。",
-        )
-        c_nt.pack(fill="x", pady=(0, 10))
-        _add_single_radio_row(c_nt.body, c_nt, "难度:", "region.seasonal_configs.拟态特训.difficulty", ["入门", "标准", "精英"], str(nt.get("difficulty", "精英")))
-        c_nt.register_toggle(
+        p_nt, t_nt = _make_ev_pane("拟态特训", "挑战失败不扣能量 · 难度单选")
+        _add_single_radio_row(p_nt, t_nt, ev_vars["拟态特训"], "难度:", "region.seasonal_configs.拟态特训.difficulty", ["入门", "标准", "精英"], str(nt.get("difficulty", "精英")))
+        _reg(
+            t_nt,
+            ev_vars["拟态特训"],
             CircleToggle(
-                c_nt.body,
-                "做每日任务并领取奖励（含出售1个β核心、查看3个好友商人、分享1次商人）[收益低，建议手动]",
+                p_nt,
+                "做每日任务并领奖（出售1个β核心 / 看3位好友商人 / 分享1次）[收益低，建议手动]",
                 self._get_bool_var("region.seasonal_configs.拟态特训.do_daily_tasks", bool(nt.get("do_daily_tasks", False))),
                 self.icons,
                 t,
-            )
-        ).pack(anchor="w", padx=4, pady=(0, 4))
-        _add_tip(c_nt.body, "① 挑战失败【不会】消耗能量；选【精英】难度需带好主力配装，低配可先手动选体验忍者。", "blue")
-        _add_tip(c_nt.body, "• 出售道具任务仅消耗0~1个β核心，若当天未手动卖完剩余核心将按自己商人价格回收【会血亏】，建议手动卖。", "red")
+            ),
+        ).pack(anchor="w", padx=2, pady=(0, 4))
+        _add_tip(p_nt, "① 挑战失败【不会】消耗能量；精英难度请配好主力，低配可先手动选体验忍者。", "blue")
+        _add_tip(p_nt, "• 出售道具仅耗0~1个β核心，若未手动卖完剩余核心将按自己商人价格回收【血亏】，建议手动卖。", "red")
 
         # ----- 3.4 天权演武 -----
         tq = s_cfgs.get("天权演武", {})
-        v_tq = self._get_bool_var("region.seasonal_configs.天权演武.enabled", bool(tq.get("enabled", s_flags.get("天权演武", False))))
-        c_tq = SectionCard(
-            page,
-            "天权演武 (活动未开时请保持关闭)",
-            self.icons,
-            t,
-            master_var=v_tq,
-            tooltip="周期复刻天权演武，需先手动进活动选好阵营并过完新手引导后，地区频道才会出现天权演武标签。",
-        )
-        c_tq.pack(fill="x", pady=(0, 10))
-        _add_multi_diff_row(c_tq.body, c_tq, "天权演武", tq.get("difficulties", ["炼狱"]))
-
-        tq_r1 = tk.Frame(c_tq.body, bg=t["surface"])
+        p_tq, t_tq = _make_ev_pane("天权演武", "需先手动选阵营过引导 · 免费领补给")
+        _add_multi_diff_row(p_tq, t_tq, ev_vars["天权演武"], "天权演武", tq.get("difficulties", ["炼狱"]))
+        tq_r1 = tk.Frame(p_tq, bg=t["surface"])
         tq_r1.pack(fill="x", pady=(0, 5))
-        c_tq.register_toggle(
-            CircleToggle(tq_r1, "不打枯竭", self._get_bool_var("region.seasonal_configs.天权演武.skip_exhausted", bool(tq.get("skip_exhausted", True))), self.icons, t)
-        ).pack(side="left", padx=(4, 18))
-        tk.Label(tq_r1, text="忍阶限制(炼狱难度):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 6))
-        self._make_combo(
-            tq_r1,
-            self._get_str_var("region.seasonal_configs.天权演武.rank_limit", str(tq.get("rank_limit", "上忍及以上"))),
-            rank_choices,
-            width=12,
-        ).pack(side="left")
+        _reg(t_tq, ev_vars["天权演武"], CircleToggle(tq_r1, "不打枯竭", self._get_bool_var("region.seasonal_configs.天权演武.skip_exhausted", bool(tq.get("skip_exhausted", True))), self.icons, t)).pack(side="left", padx=(2, 16))
+        tk.Label(tq_r1, text="忍阶限制(炼狱):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
+        self._make_combo(tq_r1, self._get_str_var("region.seasonal_configs.天权演武.rank_limit", str(tq.get("rank_limit", "上忍及以上"))), rank_choices, width=12).pack(side="left")
 
-        c_tq.register_toggle(
-            CircleToggle(
-                c_tq.body,
-                "同意邀请（除非有特殊需求，其他情况下建议关闭）",
-                self._get_bool_var("region.seasonal_configs.天权演武.accept_invite", bool(tq.get("accept_invite", False))),
-                self.icons,
-                t,
-            )
-        ).pack(anchor="w", padx=4, pady=(0, 4))
-        c_tq.register_toggle(
-            CircleToggle(
-                c_tq.body,
-                "免费领取补给",
-                self._get_bool_var("region.seasonal_configs.天权演武.claim_free_supply", bool(tq.get("claim_free_supply", True))),
-                self.icons,
-                t,
-            )
-        ).pack(anchor="w", padx=4, pady=(0, 4))
-        _add_tip(c_tq.body, "• 需先手动进天权演武选阵营并过完新人引导才会在地区出现标签；挑战成功才有额外击杀奖励。", "red")
-        _add_tip(c_tq.body, "① 对家族/个人排行击杀时间有要求时请勿挂机；忍阶限制仅对炼狱生效，建议勾选「不打枯竭」防翻车。", "blue")
+        tq_r2 = tk.Frame(p_tq, bg=t["surface"])
+        tq_r2.pack(fill="x", pady=(0, 4))
+        _reg(t_tq, ev_vars["天权演武"], CircleToggle(tq_r2, "免费领取补给", self._get_bool_var("region.seasonal_configs.天权演武.claim_free_supply", bool(tq.get("claim_free_supply", True))), self.icons, t)).pack(side="left", padx=(2, 18))
+        _reg(t_tq, ev_vars["天权演武"], CircleToggle(tq_r2, "同意邀请（一般建议关闭）", self._get_bool_var("region.seasonal_configs.天权演武.accept_invite", bool(tq.get("accept_invite", False))), self.icons, t)).pack(side="left")
+        _add_tip(p_tq, "• 需先手动进天权演武选阵营过完引导才会在地区出标签；挑战成功才有额外击杀奖励，建议勾选「不打枯竭」。", "red")
 
         # ----- 3.5 幽狱永镇 -----
         yy = s_cfgs.get("幽狱永镇", {})
-        v_yy = self._get_bool_var("region.seasonal_configs.幽狱永镇.enabled", bool(yy.get("enabled", s_flags.get("幽狱永镇", False))))
-        c_yy = SectionCard(
-            page,
-            "幽狱永镇 (活动未开时请保持关闭)",
-            self.icons,
-            t,
-            master_var=v_yy,
-            tooltip="周期复刻幽狱永镇，挑战失败不消耗能量；支持简单/标准/困难单选、卡组选择与忍阶限制。",
-        )
-        c_yy.pack(fill="x", pady=(0, 10))
-        _add_single_radio_row(c_yy.body, c_yy, "难度:", "region.seasonal_configs.幽狱永镇.difficulty", ["简单", "标准", "困难"], str(yy.get("difficulty", "困难")))
-        yy_r1 = tk.Frame(c_yy.body, bg=t["surface"])
+        p_yy, t_yy = _make_ev_pane("幽狱永镇", "挑战失败不扣能量 · 卡组与忍阶筛选")
+        _add_single_radio_row(p_yy, t_yy, ev_vars["幽狱永镇"], "难度:", "region.seasonal_configs.幽狱永镇.difficulty", ["简单", "标准", "困难"], str(yy.get("difficulty", "困难")))
+        yy_r1 = tk.Frame(p_yy, bg=t["surface"])
         yy_r1.pack(fill="x", pady=(0, 4))
-        c_yy.register_toggle(
-            CircleToggle(yy_r1, "接受邀请", self._get_bool_var("region.seasonal_configs.幽狱永镇.accept_invite", bool(yy.get("accept_invite", False))), self.icons, t)
-        ).pack(side="left", padx=(4, 16))
+        _reg(t_yy, ev_vars["幽狱永镇"], CircleToggle(yy_r1, "接受邀请", self._get_bool_var("region.seasonal_configs.幽狱永镇.accept_invite", bool(yy.get("accept_invite", False))), self.icons, t)).pack(side="left", padx=(2, 14))
         tk.Label(yy_r1, text="卡组:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-        self._make_combo(
-            yy_r1,
-            self._get_str_var("region.seasonal_configs.幽狱永镇.deck", str(yy.get("deck", "鬼"))),
-            ["鬼", "攻", "防", "默认"],
-            width=6,
-        ).pack(side="left", padx=(0, 14))
+        self._make_combo(yy_r1, self._get_str_var("region.seasonal_configs.幽狱永镇.deck", str(yy.get("deck", "鬼"))), ["鬼", "攻", "防", "默认"], width=6).pack(side="left", padx=(0, 12))
         tk.Label(yy_r1, text="忍阶限制:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-        self._make_combo(
-            yy_r1,
-            self._get_str_var("region.seasonal_configs.幽狱永镇.rank_limit", str(yy.get("rank_limit", "上忍及以上"))),
-            rank_choices,
-            width=12,
-        ).pack(side="left")
-        _add_tip(c_yy.body, "① 挑战失败【不会】消耗能量；中高配选困难；带了保命卷轴可选攻、没带卷轴推荐选鬼；忍阶别设超过自身。", "blue")
+        self._make_combo(yy_r1, self._get_str_var("region.seasonal_configs.幽狱永镇.rank_limit", str(yy.get("rank_limit", "上忍及以上"))), rank_choices, width=12).pack(side="left")
+        _add_tip(p_yy, "① 失败【不会】扣能量；中高配选困难；带保命卷轴可选攻、没带推荐选鬼；忍阶别设超过自身。", "blue")
 
         # ----- 3.6 海音长鸣 (落铃谷 + 幻音塔) -----
         hy = s_cfgs.get("海音长鸣", {})
-        v_hy = self._get_bool_var("region.seasonal_configs.海音长鸣.enabled", bool(hy.get("enabled", s_flags.get("海音长鸣", False))))
-        c_hy = SectionCard(
-            page,
-            "海音长鸣 (活动未开时请保持关闭)",
-            self.icons,
-            t,
-            master_var=v_hy,
-            tooltip="周期复刻海音长鸣（落铃谷多人 + 幻音塔单人爬塔/每日任务），接力位可在「设置→忍者接力位置」配置。",
-        )
-        c_hy.pack(fill="x", pady=(0, 10))
-        _add_multi_diff_row(c_hy.body, c_hy, "海音长鸣", hy.get("difficulties", ["简单", "普通"]))
-
-        hy_r1 = tk.Frame(c_hy.body, bg=t["surface"])
+        p_hy, t_hy = _make_ev_pane("海音长鸣", "落铃谷多人 + 幻音塔单人爬塔（接力位在「引擎设置」）")
+        _add_multi_diff_row(p_hy, t_hy, ev_vars["海音长鸣"], "海音长鸣", hy.get("difficulties", ["简单", "普通"]))
+        hy_r1 = tk.Frame(p_hy, bg=t["surface"])
         hy_r1.pack(fill="x", pady=(0, 5))
-        c_hy.register_toggle(
-            CircleToggle(hy_r1, "不打枯竭", self._get_bool_var("region.seasonal_configs.海音长鸣.skip_exhausted", bool(hy.get("skip_exhausted", True))), self.icons, t)
-        ).pack(side="left", padx=(4, 10))
+        _reg(t_hy, ev_vars["海音长鸣"], CircleToggle(hy_r1, "不打枯竭", self._get_bool_var("region.seasonal_configs.海音长鸣.skip_exhausted", bool(hy.get("skip_exhausted", True))), self.icons, t)).pack(side="left", padx=(2, 10))
         self._make_combo(
             hy_r1,
             self._get_str_var("region.seasonal_configs.海音长鸣.fallback_policy", str(hy.get("fallback_policy", "无难度可打时自动添加难度[简单普通]"))),
             ["无难度可打时自动添加难度[简单普通]", "保留能量手动打", "无难度可打时直接跳过"],
-            width=30,
+            width=28,
         ).pack(side="left")
 
-        hy_r2 = tk.Frame(c_hy.body, bg=t["surface"])
+        hy_r2 = tk.Frame(p_hy, bg=t["surface"])
         hy_r2.pack(fill="x", pady=(0, 5))
-        c_hy.register_toggle(
-            CircleToggle(hy_r2, "救援模式", self._get_bool_var("region.seasonal_configs.海音长鸣.rescue_mode", bool(hy.get("rescue_mode", False))), self.icons, t)
-        ).pack(side="left", padx=(4, 18))
-        tk.Label(hy_r2, text="忍阶限制(炼狱难度):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 6))
-        self._make_combo(
-            hy_r2,
-            self._get_str_var("region.seasonal_configs.海音长鸣.rank_limit", str(hy.get("rank_limit", "影忍及以上"))),
-            rank_choices,
-            width=12,
-        ).pack(side="left")
+        _reg(t_hy, ev_vars["海音长鸣"], CircleToggle(hy_r2, "救援模式", self._get_bool_var("region.seasonal_configs.海音长鸣.rescue_mode", bool(hy.get("rescue_mode", False))), self.icons, t)).pack(side="left", padx=(2, 14))
+        _reg(t_hy, ev_vars["海音长鸣"], CircleToggle(hy_r2, "接受邀请", self._get_bool_var("region.seasonal_configs.海音长鸣.accept_invite", bool(hy.get("accept_invite", False))), self.icons, t)).pack(side="left", padx=(0, 14))
+        tk.Label(hy_r2, text="忍阶(炼狱):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        self._make_combo(hy_r2, self._get_str_var("region.seasonal_configs.海音长鸣.rank_limit", str(hy.get("rank_limit", "影忍及以上"))), rank_choices, width=11).pack(side="left")
 
-        hy_r3 = tk.Frame(c_hy.body, bg=t["surface"])
+        hy_r3 = tk.Frame(p_hy, bg=t["surface"])
         hy_r3.pack(fill="x", pady=(0, 5))
-        c_hy.register_toggle(
-            CircleToggle(hy_r3, "奖励截图", self._get_bool_var("region.seasonal_configs.海音长鸣.reward_screenshot", bool(hy.get("reward_screenshot", False))), self.icons, t)
-        ).pack(side="left", padx=(4, 18))
-        tk.Label(hy_r3, text="扔卡牌时机:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 6))
+        _reg(t_hy, ev_vars["海音长鸣"], CircleToggle(hy_r3, "奖励截图", self._get_bool_var("region.seasonal_configs.海音长鸣.reward_screenshot", bool(hy.get("reward_screenshot", False))), self.icons, t)).pack(side="left", padx=(2, 16))
+        tk.Label(hy_r3, text="扔卡牌时机:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
         self._make_combo(
             hy_r3,
             self._get_str_var("region.seasonal_configs.海音长鸣.card_throw_timing", str(hy.get("card_throw_timing", "开局就扔"))),
             ["开局就扔", "忍术开完后再扔", "Boss半血后扔"],
-            width=16,
+            width=15,
         ).pack(side="left")
 
-        c_hy.register_toggle(
-            CircleToggle(c_hy.body, "接受邀请", self._get_bool_var("region.seasonal_configs.海音长鸣.accept_invite", bool(hy.get("accept_invite", False))), self.icons, t)
-        ).pack(anchor="w", padx=4, pady=(0, 4))
-
-        DashedDivider(c_hy.body, t)
-        c_hy.register_toggle(
-            CircleToggle(
-                c_hy.body,
-                "幻音塔爬塔（逐层打BOSS直到失败或音符耗尽）",
-                self._get_bool_var("region.seasonal_configs.海音长鸣.tower_climb", bool(hy.get("tower_climb", False))),
-                self.icons,
-                t,
-            )
-        ).pack(anchor="w", padx=4, pady=(0, 4))
-        hy_r4 = tk.Frame(c_hy.body, bg=t["surface"])
+        DashedDivider(p_hy, t, "幻音塔单人玩法")
+        _reg(
+            t_hy,
+            ev_vars["海音长鸣"],
+            CircleToggle(p_hy, "幻音塔爬塔（逐层打BOSS直到失败或音符耗尽）", self._get_bool_var("region.seasonal_configs.海音长鸣.tower_climb", bool(hy.get("tower_climb", False))), self.icons, t),
+        ).pack(anchor="w", padx=2, pady=(0, 4))
+        hy_r4 = tk.Frame(p_hy, bg=t["surface"])
         hy_r4.pack(fill="x", pady=(0, 4))
-        c_hy.register_toggle(
-            CircleToggle(hy_r4, "幻音塔每日任务", self._get_bool_var("region.seasonal_configs.海音长鸣.tower_daily", bool(hy.get("tower_daily", False))), self.icons, t)
-        ).pack(side="left", padx=(4, 8))
-        self._make_combo(
-            hy_r4,
-            self._get_str_var("region.seasonal_configs.海音长鸣.tower_target_floor", str(hy.get("tower_target_floor", "打第19层"))),
-            [f"打第{n}层" for n in range(1, 26)],
-            width=10,
-        ).pack(side="left", padx=(0, 6))
-        self._make_combo(
-            hy_r4,
-            self._get_str_var("region.seasonal_configs.海音长鸣.tower_drop_on_fail", str(hy.get("tower_drop_on_fail", "每次失败降2层"))),
-            ["每次失败降1层", "每次失败降2层", "每次失败降3层", "不降层"],
-            width=14,
-        ).pack(side="left")
-        _add_tip(c_hy.body, "• 落铃谷多人模式挑战失败【扣能量】只有基础奖励，请按自身练度慎选难度；噩梦难度通常不建议选。", "red")
-        _add_tip(c_hy.body, "① 建议勾选「不打枯竭」防翻车；忍阶限制仅对炼狱生效。  • 幻音塔爬塔前建议换好高级卡牌并把扔卡时机设为「忍术开完后再扔」。", "green")
+        _reg(t_hy, ev_vars["海音长鸣"], CircleToggle(hy_r4, "幻音塔每日任务", self._get_bool_var("region.seasonal_configs.海音长鸣.tower_daily", bool(hy.get("tower_daily", False))), self.icons, t)).pack(side="left", padx=(2, 8))
+        self._make_combo(hy_r4, self._get_str_var("region.seasonal_configs.海音长鸣.tower_target_floor", str(hy.get("tower_target_floor", "打第19层"))), [f"打第{n}层" for n in range(1, 26)], width=9).pack(side="left", padx=(0, 6))
+        self._make_combo(hy_r4, self._get_str_var("region.seasonal_configs.海音长鸣.tower_drop_on_fail", str(hy.get("tower_drop_on_fail", "每次失败降2层"))), ["每次失败降1层", "每次失败降2层", "每次失败降3层", "不降层"], width=13).pack(side="left")
+        _add_tip(p_hy, "• 落铃谷多人失败【扣能量】只有基础奖励，噩梦通常不建议选；幻音塔爬塔前建议换高级卡并选「忍术开完后再扔」。", "red")
 
-        # ----- 3.7 其他轻量轮换活动 -----
+        # Activate selected seasonal activity pill
+        if self._active_seasonal_ev not in self._seasonal_frames:
+            self._active_seasonal_ev = six_events[0]
+        self._activity_bar.select(self._active_seasonal_ev)
+
+        # 4. Other Lightweight Rotating Events
         c_ext = SectionCard(
             page,
             "其他轮换活动招募 (默认关闭)",
@@ -1051,110 +948,195 @@ class Nmd3AssistantGUI(tk.Tk):
         for idx, ev_name in enumerate(("逆袭悬赏", "藏宝图", "深渊军团")):
             self._add_circle(ext_g, c_ext, f"region.seasonal_events.{ev_name}", ev_name, bool(s_flags.get(ev_name, False)), 0, idx, padx=14)
 
-    # ==================== TAB 3: 日常 (Timed + One-Shot + Inline Mystery Shop) ====================
+    # ==================== VIEW 2: 常规日常 (Welfare/Social + Pass/Rank/Redeem + Cabin/Patrol/Trial) ====================
 
     def _build_page_daily(self) -> None:
         page = self._new_scroll_page("daily")
         t = self.theme
         d = self.cfg["daily"]
-        c_cfg = self.cfg["clan"]
-        a_cfg = self.cfg["duel"]["arena"]
 
-        # ----- Section 1: 定时操作 -----
-        timed_keys = [
+        # ----- Card 1: 基础福利与社交 -----
+        welfare_keys = [
+            "daily.mail_claim",
+            "daily.daily_signin",
+            "daily.cum_recharge_daily",
+            "daily.limited_event_claim",
             "daily.friend_rice_ball",
-            "daily.ninja_cabin_training",
-            "duel.arena.claim_daily_rank_reward",
-            "daily.rank_prestige_claim",
-            "daily.battlepass_claim",
-            "daily.redeem_auto_fetch",
-            "daily.beast_patrol.enabled",
-            "daily.village_trial.enabled",
+            "daily.friend_list_extra_send",
+            "daily.red_dot_sweep",
         ]
-        v_timed_master = tk.BooleanVar(
+        v_welfare = tk.BooleanVar(
             value=any(
                 [
+                    d["mail_claim"],
+                    d["daily_signin"],
+                    d.get("cum_recharge_daily", True),
+                    d["limited_event_claim"],
                     d["friend_rice_ball"],
-                    d["ninja_cabin_training"],
-                    a_cfg["claim_daily_rank_reward"],
-                    d["rank_prestige_claim"],
-                    d["battlepass_claim"],
-                    d.get("redeem_auto_fetch", True),
-                    d["beast_patrol"]["enabled"],
-                    d["village_trial"]["enabled"],
+                    d["friend_list_extra_send"],
+                    d.get("red_dot_sweep", True),
                 ]
             )
         )
 
-        def _toggle_timed_group(val: bool) -> None:
-            for k in timed_keys:
+        def _toggle_welfare(val: bool) -> None:
+            for k in welfare_keys:
                 if k in self.vars:
                     self.vars[k].set(val)
 
         c1 = SectionCard(
             page,
-            "定时操作",
+            "基础福利与社交",
             self.icons,
             t,
-            master_var=v_timed_master,
-            on_master_toggle=_toggle_timed_group,
-            tooltip="适合 24h 托管周期复查的日常项目（饭团、小屋碎片修炼、通灵兽2h巡逻、忍村试炼扫荡、战令、忍阶声望与最新兑换码）。",
+            master_var=v_welfare,
+            on_master_toggle=_toggle_welfare,
+            tooltip="自动清理邮箱领奖、活动每日签到、累充每日免费奖励、顶部限时活动、好友饭团回赠补送以及私聊钱袋/家族红包。",
         )
         c1.pack(fill="x", pady=(0, 10))
-
         g1 = self._make_grid(c1.body, 3, t["surface"])
-        self._add_circle(g1, c1, "daily.friend_rice_ball", "饭团回赠领取", d["friend_rice_ball"], 0, 0)
-        self._add_circle(g1, c1, "daily.ninja_cabin_training", "忍者修炼 (沿用原角色)", d["ninja_cabin_training"], 0, 1)
-        self._add_circle(g1, c1, "duel.arena.claim_daily_rank_reward", "竞技场结算奖励", a_cfg["claim_daily_rank_reward"], 0, 2)
+        self._add_circle(g1, c1, "daily.mail_claim", "邮件一键读取", d["mail_claim"], 0, 0)
+        self._add_circle(g1, c1, "daily.daily_signin", "活动每日签到", d["daily_signin"], 0, 1)
+        self._add_circle(g1, c1, "daily.cum_recharge_daily", "累充每日免费奖励", d.get("cum_recharge_daily", True), 0, 2)
+        self._add_circle(g1, c1, "daily.limited_event_claim", "顶部限时活动领奖", d["limited_event_claim"], 1, 0)
+        self._add_circle(g1, c1, "daily.friend_rice_ball", "好友饭团回赠领取", d["friend_rice_ball"], 1, 1)
+        self._add_circle(g1, c1, "daily.friend_list_extra_send", "好友列表补送饭团", d["friend_list_extra_send"], 1, 2)
+        self._add_circle(g1, c1, "daily.red_dot_sweep", "私聊钱袋与家族红包", d.get("red_dot_sweep", True), 2, 0, columnspan=2)
 
-        self._add_circle(g1, c1, "daily.rank_prestige_claim", "忍阶声望与宝箱", d["rank_prestige_claim"], 1, 0)
-        bp_cell = tk.Frame(g1, bg=t["surface"])
-        bp_cell.grid(row=1, column=1, sticky="w", padx=8, pady=4)
-        bp_chk = CircleToggle(bp_cell, "战令一站式(每日/月度/奖励)", self._get_bool_var("daily.battlepass_claim", d["battlepass_claim"]), self.icons, t)
-        bp_chk.pack(side="left", padx=(0, 6))
-        c1.register_toggle(bp_chk)
+        # ----- Card 2: 战令 · 忍阶与兑换码 -----
+        prog_keys = [
+            "daily.battlepass_claim",
+            "daily.rank_prestige_claim",
+            "daily.rank_auto_do_daily_quests",
+            "daily.redeem_auto_fetch",
+        ]
+        v_prog = tk.BooleanVar(
+            value=any(
+                [
+                    d["battlepass_claim"],
+                    d["rank_prestige_claim"],
+                    d.get("rank_auto_do_daily_quests", True),
+                    d.get("redeem_auto_fetch", True),
+                ]
+            )
+        )
+
+        def _toggle_prog(val: bool) -> None:
+            for k in prog_keys:
+                if k in self.vars:
+                    self.vars[k].set(val)
+
+        c2 = SectionCard(
+            page,
+            "战令 · 忍阶与兑换码",
+            self.icons,
+            t,
+            master_var=v_prog,
+            on_master_toggle=_toggle_prog,
+            tooltip="单次进入战令一站式领完每日/月度试炼与奖励；自动领忍阶声望/宝箱并按需完成忍阶每日任务；自动从 BWIKI 获取最新有效兑换码并去邮箱领取。",
+        )
+        c2.pack(fill="x", pady=(0, 10))
+
+        bp_row = tk.Frame(c2.body, bg=t["surface"])
+        bp_row.pack(fill="x", pady=(0, 5))
+        c2.register_toggle(
+            CircleToggle(bp_row, "战令一站式 (每日/月度/奖励)", self._get_bool_var("daily.battlepass_claim", d["battlepass_claim"]), self.icons, t)
+        ).pack(side="left", padx=(6, 8))
         bp_lbl_map = {"all": "领取所有奖励", "daily_only": "仅每日试炼"}
         self._make_combo(
-            bp_cell,
+            bp_row,
             self._get_str_var("daily.battlepass_mode_label", bp_lbl_map.get(d.get("battlepass_mode", "all"), "领取所有奖励")),
             ["领取所有奖励", "仅每日试炼"],
             width=12,
         ).pack(side="left")
 
-        pat_cell = tk.Frame(g1, bg=t["surface"])
-        pat_cell.grid(row=1, column=2, sticky="w", padx=8, pady=4)
-        pat_chk = CircleToggle(
-            pat_cell, "喂龙(巡逻)", self._get_bool_var("daily.beast_patrol.enabled", d["beast_patrol"]["enabled"]), self.icons, t
-        )
-        pat_chk.pack(side="left", padx=(0, 6))
-        c1.register_toggle(pat_chk)
-        self._make_combo(
-            pat_cell,
-            self._get_str_var("daily.beast_patrol.location", d["beast_patrol"].get("location", "忍村")),
-            ["忍村", "忍之谷", "竹叶寨", "雾之湖"],
-            width=7,
-        ).pack(side="left", padx=(0, 4))
-        dur_rev = {2: "2小时", 8: "8小时(夜间)"}
-        self._make_combo(
-            pat_cell,
-            self._get_str_var("daily.beast_patrol.duration_label", dur_rev.get(int(d["beast_patrol"].get("duration_hours", 2)), "2小时")),
-            ["2小时", "8小时(夜间)"],
-            width=9,
+        g2 = self._make_grid(c2.body, 2, t["surface"])
+        self._add_circle(g2, c2, "daily.rank_prestige_claim", "忍阶声望与宝箱领取", d["rank_prestige_claim"], 0, 0)
+        self._add_circle(g2, c2, "daily.rank_auto_do_daily_quests", "自动完成忍阶每日任务", d.get("rank_auto_do_daily_quests", True), 0, 1)
+
+        DashedDivider(c2.body, t, "兑换码自动获取与邮箱收取")
+        rd_top = tk.Frame(c2.body, bg=t["surface"])
+        rd_top.pack(fill="x", pady=(0, 5))
+        c2.register_toggle(
+            CircleToggle(
+                rd_top, "自动联网拉取最新有效码 (BWIKI)", self._get_bool_var("daily.redeem_auto_fetch", d.get("redeem_auto_fetch", True)), self.icons, t
+            )
+        ).pack(side="left", padx=(6, 14))
+        c2.register_toggle(
+            CircleToggle(
+                rd_top, "兑换成功后自动去邮箱领", self._get_bool_var("daily.redeem_auto_claim_mail", d.get("redeem_auto_claim_mail", True)), self.icons, t
+            )
         ).pack(side="left")
 
-        self._add_circle(g1, c1, "daily.friend_list_extra_send", "好友列表补送饭团", d["friend_list_extra_send"], 2, 0)
-        self._add_circle(g1, c1, "daily.rank_auto_do_daily_quests", "自动完成忍阶每日任务", d.get("rank_auto_do_daily_quests", True), 2, 1)
-        self._add_circle(g1, c1, "daily.red_dot_sweep", "私聊钱袋与家族红包", d.get("red_dot_sweep", True), 2, 2)
-        self._add_circle(g1, c1, "daily.beast_patrol.extra_food", "巡逻使用额外口粮 (绝不花勾玉)", d["beast_patrol"].get("extra_food", False), 3, 0)
+        rd_in = tk.Frame(c2.body, bg=t["surface"])
+        rd_in.pack(fill="x", padx=6, pady=(0, 2))
+        tk.Label(rd_in, text="手动补充码(逗号隔开):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 5))
+        self._make_entry(rd_in, self._get_str_var("daily.redeem_codes", ",".join(d.get("redeem_codes") or [])), width=26).pack(
+            side="left", fill="x", expand=True, padx=(0, 8)
+        )
+        tk.Label(rd_in, text="自定义源URL:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 4))
+        self._make_entry(rd_in, self._get_str_var("daily.redeem_custom_url", str(d.get("redeem_custom_url", ""))), width=18).pack(
+            side="left", fill="x", expand=True
+        )
 
-        # 忍村试炼 6-slot selector
-        DashedDivider(c1.body, t, "忍村试炼 · 6格资源优先级扫荡")
+        # ----- Card 3: 养成巡逻与忍村试炼 -----
+        grow_keys = [
+            "daily.ninja_cabin_training",
+            "daily.beast_patrol.enabled",
+            "daily.village_trial.enabled",
+        ]
+        v_grow = tk.BooleanVar(
+            value=any([d["ninja_cabin_training"], d["beast_patrol"]["enabled"], d["village_trial"]["enabled"]])
+        )
+
+        def _toggle_grow(val: bool) -> None:
+            for k in grow_keys:
+                if k in self.vars:
+                    self.vars[k].set(val)
+
+        c3 = SectionCard(
+            page,
+            "养成巡逻与忍村试炼",
+            self.icons,
+            t,
+            master_var=v_grow,
+            on_master_toggle=_toggle_grow,
+            tooltip="忍者小屋碎片修炼（自动记录并续练原角色）、通灵兽巡逻与忍村试炼6格资源优先级扫荡。",
+        )
+        c3.pack(fill="x", pady=(0, 10))
+
+        g3 = self._make_grid(c3.body, 2, t["surface"])
+        self._add_circle(g3, c3, "daily.ninja_cabin_training", "忍者修炼 (自动沿用原角色碎片)", d["ninja_cabin_training"], 0, 0)
+        self._add_circle(g3, c3, "daily.beast_patrol.extra_food", "巡逻使用额外口粮 (绝不花勾玉)", d["beast_patrol"].get("extra_food", False), 0, 1)
+
+        pat_row = tk.Frame(c3.body, bg=t["surface"])
+        pat_row.pack(fill="x", pady=(2, 2))
+        c3.register_toggle(
+            CircleToggle(pat_row, "通灵兽喂龙巡逻", self._get_bool_var("daily.beast_patrol.enabled", d["beast_patrol"]["enabled"]), self.icons, t)
+        ).pack(side="left", padx=(6, 10))
+        tk.Label(pat_row, text="地点:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        self._make_combo(
+            pat_row,
+            self._get_str_var("daily.beast_patrol.location", d["beast_patrol"].get("location", "忍村")),
+            ["忍村", "忍之谷", "竹叶寨", "雾之湖"],
+            width=8,
+        ).pack(side="left", padx=(0, 10))
+        tk.Label(pat_row, text="时长:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        dur_rev = {2: "2小时", 8: "8小时(夜间)"}
+        self._make_combo(
+            pat_row,
+            self._get_str_var("daily.beast_patrol.duration_label", dur_rev.get(int(d["beast_patrol"].get("duration_hours", 2)), "2小时")),
+            ["2小时", "8小时(夜间)"],
+            width=10,
+        ).pack(side="left")
+
+        DashedDivider(c3.body, t, "忍村试炼 · 6格资源优先级扫荡")
         vt = d["village_trial"]
-        vt_row = tk.Frame(c1.body, bg=t["surface"])
+        vt_row = tk.Frame(c3.body, bg=t["surface"])
         vt_row.pack(fill="x", pady=(0, 4))
-        vt_chk = CircleToggle(vt_row, "忍村试炼", self._get_bool_var("daily.village_trial.enabled", vt["enabled"]), self.icons, t)
-        vt_chk.pack(side="left", padx=(6, 10))
-        c1.register_toggle(vt_chk)
+        c3.register_toggle(
+            CircleToggle(vt_row, "忍村试炼", self._get_bool_var("daily.village_trial.enabled", vt["enabled"]), self.icons, t)
+        ).pack(side="left", padx=(6, 8))
         prio_list = list(vt.get("resource_priority", ["忍币", "随机纹石", "忍币", "随机纹石", "锤子", "锤子"]))
         while len(prio_list) < 6:
             prio_list.append("忍币")
@@ -1162,114 +1144,70 @@ class Nmd3AssistantGUI(tk.Tk):
             pv = self._get_str_var(f"daily.village_trial.prio_{idx}", prio_list[idx])
             self._make_combo(vt_row, pv, ["忍币", "随机纹石", "锤子"], width=7).pack(side="left", padx=2)
         self._make_note(
-            c1.body,
-            "※仅自动扫荡对应最高层BOSS的全部剩余次数（有神龙扫3次、无神龙扫2次），绝不点「出发」进图，饭团不足5自动停。",
+            c3.body,
+            "※ 仅自动扫荡对应最高层BOSS的全部剩余次数（有神龙扫3次、无神龙扫2次），绝不点「出发」进图，饭团不足5自动停。",
         ).pack(fill="x", padx=6, pady=(2, 0))
 
-        # 兑换码 inline
-        DashedDivider(c1.body, t, "兑换码自动获取与邮箱收取")
-        rd_top = tk.Frame(c1.body, bg=t["surface"])
-        rd_top.pack(fill="x", pady=(0, 4))
-        c1.register_toggle(
-            CircleToggle(
-                rd_top, "自动联网拉取最新有效码 (BWIKI)", self._get_bool_var("daily.redeem_auto_fetch", d.get("redeem_auto_fetch", True)), self.icons, t
-            )
-        ).pack(side="left", padx=(6, 14))
-        c1.register_toggle(
-            CircleToggle(
-                rd_top, "兑换成功后自动关设置去邮箱领", self._get_bool_var("daily.redeem_auto_claim_mail", d.get("redeem_auto_claim_mail", True)), self.icons, t
-            )
-        ).pack(side="left")
+    # ==================== VIEW 3: 商店召唤 (Shop All-in-One + Mystery Shop + Summon All-in-One) ====================
 
-        rd_in = tk.Frame(c1.body, bg=t["surface"])
-        rd_in.pack(fill="x", padx=6, pady=(0, 3))
-        tk.Label(rd_in, text="手动补充码(逗号隔开):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 6))
-        self._make_entry(rd_in, self._get_str_var("daily.redeem_codes", ",".join(d.get("redeem_codes") or [])), width=32).pack(
-            side="left", fill="x", expand=True, padx=(0, 10)
-        )
-        tk.Label(rd_in, text="自定义源URL:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 4))
-        self._make_entry(rd_in, self._get_str_var("daily.redeem_custom_url", str(d.get("redeem_custom_url", ""))), width=22).pack(
-            side="left", fill="x", expand=True
-        )
+    def _build_page_shop_summon(self) -> None:
+        page = self._new_scroll_page("shop_summon")
+        t = self.theme
+        d = self.cfg["daily"]
 
-        # ----- Section 2: 单次操作 -----
-        once_keys = [
-            "clan.pray_free",
+        # ----- Card 1: 商店一站式 -----
+        shop_keys = [
             "daily.shenlong_contract",
             "daily.limit_shop_free_claim",
-            "daily.mail_claim",
-            "daily.summon_free_silver",
-            "daily.summon_free_seal_refine",
-            "clan.boss_claim_and_run",
-            "daily.daily_signin",
-            "daily.cum_recharge_daily",
-            "daily.summon_10day_signin",
-            "daily.limited_event_claim",
+            "daily.limit_shop_ss_scroll_blood",
+            "daily.maotai_daily_gift",
         ]
-        v_once_master = tk.BooleanVar(
-            value=any([c_cfg["pray_free"], d["shenlong_contract"], d["mail_claim"], d["daily_signin"], d["summon_free_silver"]])
+        v_shop = tk.BooleanVar(
+            value=any(
+                [
+                    d["shenlong_contract"],
+                    d.get("limit_shop_free_claim", True),
+                    d.get("limit_shop_ss_scroll_blood", False),
+                    d.get("maotai_daily_gift", False),
+                ]
+            )
         )
 
-        def _toggle_once_group(val: bool) -> None:
-            for k in once_keys:
+        def _toggle_shop(val: bool) -> None:
+            for k in shop_keys:
                 if k in self.vars:
                     self.vars[k].set(val)
 
-        c2 = SectionCard(
+        c1 = SectionCard(
             page,
-            "单次操作",
+            "商店一站式 (同入口无重复退出)",
             self.icons,
             t,
-            master_var=v_once_master,
-            on_master_toggle=_toggle_once_group,
-            tooltip="每日只需执行一次的领奖与免费项。召唤仅执行勾选的「十日签到(返场活动才有)」「咒印免费炼化」「白银武库银钥匙」，不进入缘结神宫。",
+            master_var=v_shop,
+            on_master_toggle=_toggle_shop,
+            tooltip="单次进入主界面「商店」后依次完成神龙契约、限购商店每周免费(1万忍币)、追梦2000龙血换SS图卷、悬赏奖册以及下方神秘商店扫货。",
         )
-        c2.pack(fill="x", pady=(0, 10))
+        c1.pack(fill="x", pady=(0, 10))
+        g1 = self._make_grid(c1.body, 2, t["surface"])
+        self._add_circle(g1, c1, "daily.shenlong_contract", "神龙契约领取", d["shenlong_contract"], 0, 0)
+        self._add_circle(g1, c1, "daily.limit_shop_free_claim", "限购商店 · 每周免费(1万忍币)", d.get("limit_shop_free_claim", True), 0, 1)
+        self._add_circle(g1, c1, "daily.limit_shop_ss_scroll_blood", "追梦: 2000龙血换SS图卷(神龙2次)", d.get("limit_shop_ss_scroll_blood", False), 1, 0)
+        self._add_circle(g1, c1, "daily.maotai_daily_gift", "猫太酬宾礼 (勾选即用龙玉买)", d.get("maotai_daily_gift", False), 1, 1)
 
-        g2 = self._make_grid(c2.body, 3, t["surface"])
-        self._add_circle(g2, c2, "clan.pray_free", "家族祈福 (免费)", c_cfg["pray_free"], 0, 0)
-        self._add_circle(g2, c2, "daily.shenlong_contract", "神龙契约", d["shenlong_contract"], 0, 1)
-        self._add_circle(g2, c2, "daily.mail_claim", "邮件一键读取", d["mail_claim"], 0, 2)
-
-        self._add_circle(g2, c2, "daily.summon_10day_signin", "十日签到 (返场活动勾选)", d["summon_10day_signin"], 1, 0)
-        sk_cell = tk.Frame(g2, bg=t["surface"])
-        sk_cell.grid(row=1, column=1, sticky="w", padx=6, pady=4)
-        sk_chk = CircleToggle(sk_cell, "银钥匙", self._get_bool_var("daily.summon_free_silver", d["summon_free_silver"]), self.icons, t)
-        sk_chk.pack(side="left", padx=(0, 4))
-        c2.register_toggle(sk_chk)
-        sp_map_rev = {"free_only": "仅免费", "free_4000": "免费|4000", "free_4000_8000": "免费|4000|8000"}
-        self._make_combo(
-            sk_cell,
-            self._get_str_var("daily.daily_silver_key_policy_label", sp_map_rev.get(d.get("daily_silver_key_policy", "free_4000_8000"), "免费|4000|8000")),
-            ["仅免费", "免费|4000", "免费|4000|8000"],
-            width=14,
-        ).pack(side="left")
-
-        self._add_circle(g2, c2, "daily.summon_free_seal_refine", "咒印免费炼化 (金钥宝库)", d.get("summon_free_seal_refine", True), 1, 2)
-        self._add_circle(g2, c2, "clan.boss_claim_and_run", "家族首领奖励", c_cfg["boss_claim_and_run"], 2, 0)
-        self._add_circle(g2, c2, "daily.daily_signin", "活动每日签到", d["daily_signin"], 2, 1)
-        self._add_circle(g2, c2, "daily.cum_recharge_daily", "累充每日免费奖励", d.get("cum_recharge_daily", True), 2, 2)
-
-        self._add_circle(g2, c2, "daily.maotai_daily_gift", "猫太酬宾礼 (勾选即用龙玉买)", d.get("maotai_daily_gift", False), 3, 0)
-        self._add_circle(g2, c2, "daily.limited_event_claim", "顶部限时活动领奖", d["limited_event_claim"], 3, 1)
-        self._add_circle(g2, c2, "daily.limit_shop_free_claim", "限购商店 · 每周免费(1万忍币)", d.get("limit_shop_free_claim", True), 3, 2)
-
-        self._add_circle(g2, c2, "daily.limit_shop_ss_scroll_blood", "追梦: 2000龙血换SS图卷(神龙2次)", d.get("limit_shop_ss_scroll_blood", False), 4, 0, columnspan=2)
-
-        # ----- Section 3: 神秘商店 (Master switch ON blue divider + 3-tier inline layout!) -----
+        # ----- Card 2: 神秘商店精细清单 -----
         ms = d["mystery_shop"]
         v_ms = self._get_bool_var("daily.mystery_shop.enabled", ms["enabled"])
-        c3 = SectionCard(
+        c2 = SectionCard(
             page,
-            "神秘商店",
+            "神秘商店精细清单",
             self.icons,
             t,
             master_var=v_ms,
-            tooltip="勾哪项花哪项、不勾绝不花！第一区11种道具支持逐件独立勾选「忍币」与「勾玉」（例如金钥匙忍币+勾玉都买、属性石只买忍币）；第二区饭团购买；第三区26位忍者碎片勾选即直接用勾玉买。",
+            tooltip="勾哪项花哪项、不勾绝不花！第一区11种道具支持逐件独立勾选「忍币」与「勾玉」；第二区饭团购买；第三区26位忍者碎片勾选即直接用勾玉买。",
         )
-        c3.pack(fill="x", pady=(0, 10))
+        c2.pack(fill="x", pady=(0, 10))
 
-        top_ms = tk.Frame(c3.body, bg=t["surface"])
+        top_ms = tk.Frame(c2.body, bg=t["surface"])
         top_ms.pack(fill="x", pady=(0, 4))
         tk.Label(top_ms, text="勾玉刷新次数:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(6, 4))
         self._make_spin(top_ms, self._get_int_var("daily.mystery_shop.jade_refresh_count", int(ms.get("jade_refresh_count", 0))), 0, 5, 1, 4).pack(side="left", padx=(0, 12))
@@ -1282,7 +1220,7 @@ class Nmd3AssistantGUI(tk.Tk):
             ["默认全买", "最多1个", "最多2个", "最多3个"],
             width=9,
         ).pack(side="left", padx=(0, 14))
-        c3.register_toggle(
+        c2.register_toggle(
             CircleToggle(top_ms, "免费刷新", self._get_bool_var("daily.mystery_shop.free_refresh", ms["free_refresh"]), self.icons, t)
         ).pack(side="left")
 
@@ -1291,8 +1229,8 @@ class Nmd3AssistantGUI(tk.Tk):
         ninbi_order = ["属性石", "悬赏令", "悬赏奖册", "宝物", "锤子", "外观券", "银钥匙", "金钥匙", "复活人偶", "神龙之血", "图卷"]
         rice_order = ["经验点", "鱼子酱", "肥美羊腿", "炭烧牛排", "牛奶"]
 
-        DashedDivider(c3.body, t, "常规道具（逐件独立选择：忍币 / 勾玉）")
-        nb_grid = self._make_grid(c3.body, 2, t["surface"])
+        DashedDivider(c2.body, t, "常规道具（逐件独立选择：忍币 / 勾玉）")
+        nb_grid = self._make_grid(c2.body, 2, t["surface"])
         for idx, name in enumerate(ninbi_order):
             disp = "S/SS图卷" if name == "图卷" else name
             row_cell = tk.Frame(nb_grid, bg=t["surface"])
@@ -1306,7 +1244,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 width=9,
                 anchor="w",
             ).pack(side="left", padx=(0, 6))
-            c3.register_toggle(
+            c2.register_toggle(
                 CircleToggle(
                     row_cell,
                     "忍币",
@@ -1315,7 +1253,7 @@ class Nmd3AssistantGUI(tk.Tk):
                     t,
                 )
             ).pack(side="left", padx=(0, 12))
-            c3.register_toggle(
+            c2.register_toggle(
                 CircleToggle(
                     row_cell,
                     "勾玉",
@@ -1325,41 +1263,87 @@ class Nmd3AssistantGUI(tk.Tk):
                 )
             ).pack(side="left")
 
-        DashedDivider(c3.body, t, "饭团购买（不推荐）")
-        rb_grid = self._make_grid(c3.body, 3, t["surface"])
+        DashedDivider(c2.body, t, "饭团购买（不推荐）")
+        rb_grid = self._make_grid(c2.body, 3, t["surface"])
         for idx, name in enumerate(rice_order):
-            self._add_circle(rb_grid, c3, f"daily.mystery_shop.buy_items.{name}", name, bool(buy_items.get(name, False)), idx // 3, idx % 3, padx=10, pady=4)
+            self._add_circle(rb_grid, c2, f"daily.mystery_shop.buy_items.{name}", name, bool(buy_items.get(name, False)), idx // 3, idx % 3, padx=10, pady=4)
 
-        DashedDivider(c3.body, t, "按需勾玉购买指定忍者碎片（26位主力）")
+        DashedDivider(c2.body, t, "按需勾玉购买指定忍者碎片（26位主力）")
         frags = ms.get("jade_ninja_fragments", {})
-        fg_grid = self._make_grid(c3.body, 3, t["surface"])
+        fg_grid = self._make_grid(c2.body, 3, t["surface"])
         for idx, (ninja, enabled) in enumerate(frags.items()):
             self._add_circle(
-                fg_grid, c3, f"daily.mystery_shop.jade_ninja_fragments.{ninja}", ninja, bool(enabled), idx // 3, idx % 3, padx=10, pady=3
+                fg_grid, c2, f"daily.mystery_shop.jade_ninja_fragments.{ninja}", ninja, bool(enabled), idx // 3, idx % 3, padx=10, pady=3
             )
 
         self._make_note(
-            c3.body,
-            "说明：第一区支持逐件独立勾选「忍币」与「勾玉」（例如金钥匙两项全勾、属性石只勾忍币，不勾则不买）；第二区消耗饭团；第三区26位忍者碎片勾选后直接用勾玉买，互不干扰。",
+            c2.body,
+            "说明：第一区支持逐件独立勾选「忍币」与「勾玉」（例如金钥匙两项全勾、属性石只勾忍币，不勾则不买）；第三区忍者碎片勾选即直接用勾玉买，互不干扰。",
         ).pack(fill="x", padx=6, pady=(6, 0))
 
-    # ==================== TAB 4: 集会 (Bounty + Snow Realm + Weekend + Workshop) ====================
+        # ----- Card 3: 召唤一站式 (不含缘结神宫) -----
+        sum_keys = [
+            "daily.summon_free_seal_refine",
+            "daily.summon_free_silver",
+            "daily.summon_10day_signin",
+        ]
+        v_sum = tk.BooleanVar(
+            value=any([d.get("summon_free_seal_refine", True), d["summon_free_silver"], d["summon_10day_signin"]])
+        )
 
-    def _build_page_assembly(self) -> None:
-        page = self._new_scroll_page("assembly")
+        def _toggle_sum(val: bool) -> None:
+            for k in sum_keys:
+                if k in self.vars:
+                    self.vars[k].set(val)
+
+        c3 = SectionCard(
+            page,
+            "召唤一站式 (金钥咒印 / 白银武库 / 返场签到)",
+            self.icons,
+            t,
+            master_var=v_sum,
+            on_master_toggle=_toggle_sum,
+            tooltip="单次进入主界面「召唤」后仅执行勾选的「咒印免费炼化」「白银武库银钥匙」「返场十日签到」，不进入缘结神宫。",
+        )
+        c3.pack(fill="x", pady=(0, 10))
+
+        sk_row = tk.Frame(c3.body, bg=t["surface"])
+        sk_row.pack(fill="x", pady=(0, 5))
+        c3.register_toggle(
+            CircleToggle(sk_row, "白银武库 · 银钥匙", self._get_bool_var("daily.summon_free_silver", d["summon_free_silver"]), self.icons, t)
+        ).pack(side="left", padx=(6, 8))
+        sp_map_rev = {"free_only": "仅免费", "free_4000": "免费|4000", "free_4000_8000": "免费|4000|8000"}
+        self._make_combo(
+            sk_row,
+            self._get_str_var("daily.daily_silver_key_policy_label", sp_map_rev.get(d.get("daily_silver_key_policy", "free_4000_8000"), "免费|4000|8000")),
+            ["仅免费", "免费|4000", "免费|4000|8000"],
+            width=14,
+        ).pack(side="left")
+
+        g3 = self._make_grid(c3.body, 2, t["surface"])
+        self._add_circle(g3, c3, "daily.summon_free_seal_refine", "咒印免费炼化 (金钥宝库)", d.get("summon_free_seal_refine", True), 0, 0)
+        self._add_circle(g3, c3, "daily.summon_10day_signin", "十日签到 (仅返场活动时勾选)", d["summon_10day_signin"], 0, 1)
+
+    # ==================== VIEW 4: 悬赏竞技 (Bounty + Arena/3V3 + Clan/Abyss + Weekend/Workshop) ====================
+
+    def _build_page_combat_hubs(self) -> None:
+        page = self._new_scroll_page("combat_hubs")
         t = self.theme
         asm = self.cfg["assembly"]
         b = asm["bounty"]
+        a = self.cfg["duel"]["arena"]
+        m3 = self.cfg["duel"]["mode_3v3"]
+        c = self.cfg["clan"]
 
-        # 1. 新版悬赏
+        # 1. 悬赏令与专蹲 SS+
         v_b = self._get_bool_var("assembly.bounty.enabled", b["enabled"])
         c1 = SectionCard(
             page,
-            "新版悬赏 (一站式板块)",
+            "悬赏令一站式与专蹲 SS+",
             self.icons,
             t,
             master_var=v_b,
-            tooltip="集成悬赏商店买C/D奖册、领免费奖励次数、领200龙血、5秒卡帧抢每日/召令悬赏、自动开大战斗以及日常尾置专蹲SS+悬赏。",
+            tooltip="自动核验本周悬赏剩余次数（全0秒退），除SS+外自动抢满每日/召令悬赏并开大速通，以及日常尾置专蹲每周 SS+ 悬赏。",
         )
         c1.pack(fill="x", pady=(0, 10))
 
@@ -1427,152 +1411,102 @@ class Nmd3AssistantGUI(tk.Tk):
         tk.Label(camp_row, text="专蹲限时(分钟):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
         self._make_spin(camp_row, self._get_int_var("assembly.bounty.camp_ss_plus_minutes", int(b.get("camp_ss_plus_minutes", 10))), 1, 120, 5, 4).pack(side="left")
 
-        # 2. 雪落忍界
-        v_sr = self._get_bool_var("assembly.snow_realm_event.enabled", asm["snow_realm_event"]["enabled"])
-        c2 = SectionCard(page, "雪落忍界", self.icons, t, master_var=v_sr, tooltip="进入集会所 → 雪落忍界自动领取每日任务奖励并消除活动红点。")
-        c2.pack(fill="x", pady=(0, 10))
-        self._make_note(c2.body, "开启后将自动巡检雪落忍界任务领奖；关闭后严格不执行。").pack(fill="x", padx=6)
-
-        # 3. 周末活动
-        we = asm.get("weekend_events", {})
-        v_we = self._get_bool_var("assembly.weekend_events.enabled", we.get("enabled", True))
-        c3 = SectionCard(
-            page,
-            "周末活动",
-            self.icons,
-            t,
-            master_var=v_we,
-            tooltip="自动识别集会所第2页当前轮换的周末活动（同屏竞速 / 多人竞速 / 忍界乱斗 / 光影忍法帖 / 忍者委托 / 讨伐鬼族），结算领奖或按需打局。",
-        )
-        c3.pack(fill="x", pady=(0, 10))
-        c3.register_toggle(
-            CircleToggle(
-                c3.body, "活动开放时自动打局完成任务（默认仅自动领奖与结算）", self._get_bool_var("assembly.weekend_events.auto_play_matches", we.get("auto_play_matches", False)), self.icons, t
-            )
-        ).pack(anchor="w", padx=8, pady=(0, 4))
-        self._make_note(c3.body, "自动适配：同屏竞速 · 多人竞速 · 忍界乱斗 · 光影忍法帖 · 忍者委托 · 讨伐鬼族").pack(fill="x", padx=8)
-
-        # 4. 创意工坊
-        ws_cfg = asm["workshop_daily"]
-        v_ws = self._get_bool_var("assembly.workshop_daily.enabled", ws_cfg["enabled"])
-        c4 = SectionCard(page, "创意工坊", self.icons, t, master_var=v_ws, tooltip="游玩创意工坊地图完成每日试炼 (+10试炼点)，或设置工坊赏金限时挑战。")
-        c4.pack(fill="x", pady=(0, 10))
-        ws_row = tk.Frame(c4.body, bg=t["surface"])
-        ws_row.pack(fill="x", padx=6, pady=(0, 4))
-        tk.Label(ws_row, text="工坊赏金限时(分钟，0=仅跑1局日常):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 6))
-        self._make_spin(ws_row, self._get_int_var("assembly.workshop_daily.bounty_challenge_minutes", int(ws_cfg.get("bounty_challenge_minutes", 0))), 0, 60, 5, 4).pack(side="left")
-        self._make_note(c4.body, "开启后自动挑选推荐工坊图进图自动跑图并结算；设限时 >0 时切换至工坊赏金循环挑战。").pack(fill="x", padx=6)
-
-    # ==================== TAB 5: 决斗 (Arena + 3V3) ====================
-
-    def _build_page_duel(self) -> None:
-        page = self._new_scroll_page("duel")
-        t = self.theme
-        a = self.cfg["duel"]["arena"]
-        m3 = self.cfg["duel"]["mode_3v3"]
-
+        # 2. 竞技场一站式
         v_a = self._get_bool_var("duel.arena.enabled", a["enabled"])
-        c1 = SectionCard(
+        c2 = SectionCard(
             page,
-            "竞技场",
+            "竞技场一站式",
             self.icons,
             t,
             master_var=v_a,
-            tooltip="包含每日排行榜领奖、老板娘10题全自动答题（内置题库+自学习+领箱）、周常挑战与自动跑图开大/武器/接力。",
+            tooltip="包含每日排行榜领奖、老板娘10题全自动答题（内置题库+自学习+领箱）、周常挑战扫描与单技能接力保命自动跑图（任务已满直接跳过）。",
         )
-        c1.pack(fill="x", pady=(0, 10))
+        c2.pack(fill="x", pady=(0, 10))
 
-        g1 = self._make_grid(c1.body, 2, t["surface"])
-        self._add_circle(g1, c1, "duel.arena.claim_daily_rank_reward", "每日排行榜奖励/结算", a["claim_daily_rank_reward"], 0, 0)
-        self._add_circle(g1, c1, "duel.arena.boss_lady_quiz", "老板娘问答 (题库+自学习10题)", a["boss_lady_quiz"], 0, 1)
-        self._add_circle(g1, c1, "duel.arena.claim_weekly_challenge", "周常挑战奖励", a["claim_weekly_challenge"], 1, 0)
-        self._add_circle(g1, c1, "duel.arena.run_arena_enabled", "进图跑竞技场 (+5试炼/清周常)", a["run_arena_enabled"], 1, 1)
+        g_a1 = self._make_grid(c2.body, 2, t["surface"])
+        self._add_circle(g_a1, c2, "duel.arena.claim_daily_rank_reward", "每日排行榜奖励/结算", a["claim_daily_rank_reward"], 0, 0)
+        self._add_circle(g_a1, c2, "duel.arena.boss_lady_quiz", "老板娘问答 (题库+自学习10题)", a["boss_lady_quiz"], 0, 1)
+        self._add_circle(g_a1, c2, "duel.arena.claim_weekly_challenge", "周常挑战奖励", a["claim_weekly_challenge"], 1, 0)
+        self._add_circle(g_a1, c2, "duel.arena.run_arena_enabled", "进图跑竞技场 (+5试炼/清周常)", a["run_arena_enabled"], 1, 1)
 
-        wk_row = tk.Frame(c1.body, bg=t["surface"])
+        wk_row = tk.Frame(c2.body, bg=t["surface"])
         wk_row.pack(fill="x", pady=(2, 2))
-        c1.register_toggle(
+        c2.register_toggle(
             CircleToggle(
                 wk_row,
-                "循环跑图直至完成全部周常挑战(3/3，已全完成自动跳过)",
+                "循环跑图直至完成全部周常(3/3，已全完成自动跳过)",
                 self._get_bool_var("duel.arena.run_until_weekly_done", a.get("run_until_weekly_done", True)),
                 self.icons,
                 t,
             )
-        ).pack(side="left", padx=(8, 12))
+        ).pack(side="left", padx=(8, 10))
         tk.Label(wk_row, text="单轮上限(局):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
         self._make_spin(wk_row, self._get_int_var("duel.arena.max_weekly_runs", int(a.get("max_weekly_runs", 10))), 1, 30, 1, 4).pack(side="left")
 
-        m_row = tk.Frame(c1.body, bg=t["surface"])
+        m_row = tk.Frame(c2.body, bg=t["surface"])
         m_row.pack(fill="x", pady=(4, 2))
         tk.Label(m_row, text="难度模式:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 4))
-        self._make_combo(m_row, self._get_str_var("duel.arena.difficulty", a.get("difficulty", "经典模式")), ["经典模式", "疾风模式"], width=10).pack(side="left", padx=(0, 16))
-        c1.register_toggle(
-            CircleToggle(m_row, "猫猫抽奖(默认关，不花竞技币)", self._get_bool_var("duel.arena.cat_lottery_enabled", a["cat_lottery_enabled"]), self.icons, t)
+        self._make_combo(m_row, self._get_str_var("duel.arena.difficulty", a.get("difficulty", "经典模式")), ["经典模式", "疾风模式"], width=9).pack(side="left", padx=(0, 12))
+        c2.register_toggle(
+            CircleToggle(m_row, "猫猫抽奖(默认关)", self._get_bool_var("duel.arena.cat_lottery_enabled", a["cat_lottery_enabled"]), self.icons, t)
         ).pack(side="left", padx=(0, 10))
-        c1.register_toggle(
-            CircleToggle(m_row, "猫猫抽奖领累计箱", self._get_bool_var("duel.arena.cat_lottery_claim_chests", a["cat_lottery_claim_chests"]), self.icons, t)
+        c2.register_toggle(
+            CircleToggle(m_row, "猫猫领累计箱", self._get_bool_var("duel.arena.cat_lottery_claim_chests", a["cat_lottery_claim_chests"]), self.icons, t)
         ).pack(side="left")
 
-        DashedDivider(c1.body, t, "备战道具与接力")
-        g2 = self._make_grid(c1.body, 3, t["surface"])
-        self._add_circle(g2, c1, "duel.arena.free_blessing", "自动领免费祝福", a["free_blessing"], 0, 0)
-        self._add_circle(g2, c1, "duel.arena.use_opening_sprint", "开场冲刺", a.get("use_opening_sprint", False), 0, 1)
-        self._add_circle(g2, c1, "duel.arena.use_substitute_scroll", "替身卷轴", a.get("use_substitute_scroll", False), 0, 2)
-        self._add_circle(g2, c1, "duel.arena.use_resurrection_doll", "复活人偶", a.get("use_resurrection_doll", False), 1, 0)
-        self._add_circle(g2, c1, "duel.arena.free_relay", "每日免费接力", a.get("free_relay", True), 1, 1)
-        self._add_circle(g2, c1, "duel.arena.allow_paid_relay", "允许勾玉接力 (勾选即生效)", a.get("allow_paid_relay", False), 1, 2)
+        DashedDivider(c2.body, t, "备战道具与接力")
+        g_a2 = self._make_grid(c2.body, 3, t["surface"])
+        self._add_circle(g_a2, c2, "duel.arena.free_blessing", "自动领免费祝福", a["free_blessing"], 0, 0)
+        self._add_circle(g_a2, c2, "duel.arena.use_opening_sprint", "开场冲刺", a.get("use_opening_sprint", False), 0, 1)
+        self._add_circle(g_a2, c2, "duel.arena.use_substitute_scroll", "替身卷轴", a.get("use_substitute_scroll", False), 0, 2)
+        self._add_circle(g_a2, c2, "duel.arena.use_resurrection_doll", "复活人偶", a.get("use_resurrection_doll", False), 1, 0)
+        self._add_circle(g_a2, c2, "duel.arena.free_relay", "每日免费接力", a.get("free_relay", True), 1, 1)
+        self._add_circle(g_a2, c2, "duel.arena.allow_paid_relay", "允许勾玉接力(勾选生效)", a.get("allow_paid_relay", False), 1, 2)
 
-        # 3V3
+        # 3. 3V3 奖励巡检
         v_3v3 = self._get_bool_var("duel.mode_3v3.enabled", m3["enabled"])
-        c2 = SectionCard(
+        c3 = SectionCard(
             page,
             "3V3 奖励巡检 (暂不自动匹配)",
             self.icons,
             t,
             master_var=v_3v3,
-            tooltip="为防止挂机跑图触发3V3消极比赛警告/扣信誉分，目前仅支持安全领取限定活动与赛季充电站奖励。",
+            tooltip="为防止挂机跑图触发3V3消极比赛扣信誉分，目前仅安全领取限定活动与赛季充电站奖励。",
         )
-        c2.pack(fill="x", pady=(0, 10))
-        c2.register_toggle(
-            CircleToggle(c2.body, "仅领取 3V3 限定活动 / 赛季充电站奖励", self._get_bool_var("duel.mode_3v3.claim_rewards_only", m3.get("claim_rewards_only", True)), self.icons, t)
-        ).pack(anchor="w", padx=8, pady=(0, 5))
+        c3.pack(fill="x", pady=(0, 10))
+        c3.register_toggle(
+            CircleToggle(c3.body, "仅领取 3V3 限定活动 / 赛季充电站奖励", self._get_bool_var("duel.mode_3v3.claim_rewards_only", m3.get("claim_rewards_only", True)), self.icons, t)
+        ).pack(anchor="w", padx=8, pady=(0, 4))
         self._make_note(
-            c2.body,
-            "⚠ 风险提示：忍3对3V3排位检测较严，自动打排位有扣信誉分/禁赛风险，故保持留空不自动进图匹配，后续再专项打磨。",
+            c3.body,
+            "⚠ 风险提示：忍3对3V3排位检测较严，自动打排位有扣信誉分/禁赛风险，故仅安全领奖不自动进图匹配。",
             danger=True,
         ).pack(fill="x", padx=8)
 
-    # ==================== TAB 6: 家族 (Clan Daily + Abyss) ====================
-
-    def _build_page_clan(self) -> None:
-        page = self._new_scroll_page("clan")
-        t = self.theme
-        c = self.cfg["clan"]
-
+        # 4. 家族一站式
         v_c = self._get_bool_var("clan.enabled", c["enabled"])
-        c1 = SectionCard(
+        c4 = SectionCard(
             page,
-            "家族日常",
+            "家族一站式",
             self.icons,
             t,
             master_var=v_c,
-            tooltip="自动完成家族祈福（免费及按需勾玉次数）、家族首领、备战副本领奖及家族对战宝箱领取。",
+            tooltip="单次进入家族后依次完成免费/勾玉祈福、家族首领、备战副本与家族对战宝箱领取。",
         )
-        c1.pack(fill="x", pady=(0, 10))
-
-        g1 = self._make_grid(c1.body, 2, t["surface"])
-        self._add_circle(g1, c1, "clan.pray_free", "家族祈福 (0/5 免费)", c["pray_free"], 0, 0)
-        pj = tk.Frame(g1, bg=t["surface"])
+        c4.pack(fill="x", pady=(0, 10))
+        g_cl = self._make_grid(c4.body, 2, t["surface"])
+        self._add_circle(g_cl, c4, "clan.pray_free", "家族祈福 (0/5 免费)", c["pray_free"], 0, 0)
+        pj = tk.Frame(g_cl, bg=t["surface"])
         pj.grid(row=0, column=1, sticky="w", padx=8, pady=4)
-        tk.Label(pj, text="额外勾玉祈福(0~4次, >0生效):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
+        tk.Label(pj, text="额外勾玉祈福(0~4次):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
         self._make_spin(pj, self._get_int_var("clan.pray_jade_count", int(c.get("pray_jade_count", 0))), 0, 4, 1, 4).pack(side="left")
+        self._add_circle(g_cl, c4, "clan.boss_claim_and_run", "家族首领领奖 / 自动参战", c["boss_claim_and_run"], 1, 0)
+        self._add_circle(g_cl, c4, "clan.prep_dungeon", "备战副本领奖 / 参战", c["prep_dungeon"], 1, 1)
+        self._add_circle(g_cl, c4, "clan.clan_war", "家族战开放日自动领宝箱", c["clan_war"], 2, 0, columnspan=2)
 
-        self._add_circle(g1, c1, "clan.boss_claim_and_run", "家族首领领奖 / 自动参战", c["boss_claim_and_run"], 1, 0)
-        self._add_circle(g1, c1, "clan.prep_dungeon", "备战副本领奖 / 参战", c["prep_dungeon"], 1, 1)
-        self._add_circle(g1, c1, "clan.clan_war", "家族战开放日自动领宝箱", c["clan_war"], 2, 0, columnspan=2)
-
+        # 5. 深渊挑战
         v_ab = self._get_bool_var("clan.abyss_enabled", c.get("abyss_enabled", False))
-        c2 = SectionCard(
+        c5 = SectionCard(
             page,
             "深渊挑战 (周五 20:00)",
             self.icons,
@@ -1580,16 +1514,51 @@ class Nmd3AssistantGUI(tk.Tk):
             master_var=v_ab,
             tooltip="每周五晚深渊开放时段自动进入并防卡房（作为队长或长时间不开战自动退房重排）。",
         )
-        c2.pack(fill="x", pady=(0, 10))
-        ab_row = tk.Frame(c2.body, bg=t["surface"])
+        c5.pack(fill="x", pady=(0, 10))
+        ab_row = tk.Frame(c5.body, bg=t["surface"])
         ab_row.pack(fill="x")
-        c2.register_toggle(
+        c5.register_toggle(
             CircleToggle(ab_row, "作为队长时自动退房防卡死", self._get_bool_var("clan.abyss_auto_leave_if_leader", c.get("abyss_auto_leave_if_leader", True)), self.icons, t)
         ).pack(side="left", padx=(8, 16))
         tk.Label(ab_row, text="超时退房(秒):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
         self._make_spin(ab_row, self._get_int_var("clan.abyss_auto_leave_timeout_sec", int(c.get("abyss_auto_leave_timeout_sec", 90))), 30, 240, 15, 4).pack(side="left")
 
-    # ==================== TAB 7: 设置 (Safety + Squad + Relay + Emulator) ====================
+        # 6. 周末轮换活动
+        we = asm.get("weekend_events", {})
+        v_we = self._get_bool_var("assembly.weekend_events.enabled", we.get("enabled", True))
+        c6 = SectionCard(
+            page,
+            "周末轮换活动",
+            self.icons,
+            t,
+            master_var=v_we,
+            tooltip="自动识别集会所第2页当前轮换的周末活动（同屏竞速 / 多人竞速 / 忍界乱斗 / 光影忍法帖 / 忍者委托 / 讨伐鬼族），结算领奖或按需打局。",
+        )
+        c6.pack(fill="x", pady=(0, 10))
+        c6.register_toggle(
+            CircleToggle(
+                c6.body, "活动开放时自动打局完成任务（默认仅自动领奖与结算）", self._get_bool_var("assembly.weekend_events.auto_play_matches", we.get("auto_play_matches", False)), self.icons, t
+            )
+        ).pack(anchor="w", padx=8, pady=(0, 4))
+        self._make_note(c6.body, "自动适配：同屏竞速 · 多人竞速 · 忍界乱斗 · 光影忍法帖 · 忍者委托 · 讨伐鬼族").pack(fill="x", padx=8)
+
+        # 7. 创意工坊 & 雪落忍界
+        ws_cfg = asm["workshop_daily"]
+        v_ws = self._get_bool_var("assembly.workshop_daily.enabled", ws_cfg["enabled"])
+        c7 = SectionCard(page, "创意工坊", self.icons, t, master_var=v_ws, tooltip="游玩创意工坊地图完成每日试炼 (+10试炼点)，或设置工坊赏金限时挑战。")
+        c7.pack(fill="x", pady=(0, 10))
+        ws_row = tk.Frame(c7.body, bg=t["surface"])
+        ws_row.pack(fill="x", padx=6, pady=(0, 4))
+        tk.Label(ws_row, text="工坊赏金限时(分钟，0=仅跑1局日常):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 6))
+        self._make_spin(ws_row, self._get_int_var("assembly.workshop_daily.bounty_challenge_minutes", int(ws_cfg.get("bounty_challenge_minutes", 0))), 0, 60, 5, 4).pack(side="left")
+        self._make_note(c7.body, "开启后自动挑选推荐工坊图进图跑图结算；设限时 >0 时切换至工坊赏金循环挑战。").pack(fill="x", padx=6)
+
+        v_sr = self._get_bool_var("assembly.snow_realm_event.enabled", asm["snow_realm_event"]["enabled"])
+        c8 = SectionCard(page, "雪落忍界", self.icons, t, master_var=v_sr, tooltip="进入集会所 → 雪落忍界自动领取每日任务奖励并消除活动红点。")
+        c8.pack(fill="x", pady=(0, 10))
+        self._make_note(c8.body, "开启后将自动巡检雪落忍界任务领奖；关闭后严格不执行。").pack(fill="x", padx=6)
+
+    # ==================== VIEW 7: 引擎设置 (Speed/Safety + Squad + Relay + Profile Templates + Emulator) ====================
 
     def _build_page_settings(self) -> None:
         page = self._new_scroll_page("settings")
@@ -1599,10 +1568,10 @@ class Nmd3AssistantGUI(tk.Tk):
         sq = self.cfg.get("squad", {})
         emu = self.cfg["emulator"]
 
-        # 1. Safety & Assist
+        # 1. Execution Speed & Safety Guards
         c1 = SectionCard(
             page,
-            "安全护栏与辅助设置",
+            "执行速度与安全护栏",
             self.icons,
             t,
             tooltip="勾玉/龙玉采用「按需直勾即生效」：勾选哪项就只花那一项，未勾选的勾玉/龙玉项全程视觉+OCR双重拦截；真钱充值/¥弹窗独立保护。",
@@ -1615,7 +1584,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g1, c1, "safety.freeze_auto_restart", "🛡 画面卡屏自动重启 (无人挂机)", saf.get("freeze_auto_restart", False), 1, 1)
         self._make_note(
             c1.body,
-            "※ 勾玉 / 龙玉采用「勾哪项花哪项、不勾绝不花」直觉模式：在对应页签勾选忍者碎片、勾玉刷新、猫太酬宾礼、额外祈福或勾玉接力即直接生效；所有未勾选的勾玉/龙玉项始终双重拦截。",
+            "※ 勾玉 / 龙玉采用「勾哪项花哪项、不勾绝不花」直觉模式：在对应页面勾选即直接生效；所有未勾选的勾玉/龙玉项始终双重拦截。",
         ).pack(fill="x", padx=6, pady=(4, 0))
 
         DashedDivider(c1.body, t)
@@ -1644,7 +1613,7 @@ class Nmd3AssistantGUI(tk.Tk):
         v_sq = self._get_bool_var("squad.enabled", sq.get("enabled", False))
         c2 = SectionCard(
             page,
-            "小队更换 (0=不切换, 1~9=对应小队位置)",
+            "小队预设切换 (0=不切换, 1~9=对应小队位置)",
             self.icons,
             t,
             master_var=v_sq,
@@ -1668,7 +1637,7 @@ class Nmd3AssistantGUI(tk.Tk):
             self._make_spin(cell, self._get_int_var(f"squad.{k}", int(sq.get(k, 0))), 0, 9, 1, 4).pack(side="left", padx=4)
 
         # 3. Relay Slots
-        c3 = SectionCard(page, "忍者接力位置", self.icons, t, tooltip="设置各玩法阵亡后自动点击的接力槽位（0=不接力，1=位置1，2=位置2）。")
+        c3 = SectionCard(page, "忍者接力槽位", self.icons, t, tooltip="设置各玩法阵亡后自动点击的接力槽位（0=不接力，1=位置1，2=位置2）。")
         c3.pack(fill="x", pady=(0, 10))
         rl_grid = tk.Frame(c3.body, bg=t["surface"])
         rl_grid.pack(fill="x")
@@ -1691,7 +1660,43 @@ class Nmd3AssistantGUI(tk.Tk):
             tk.Label(cell, text=f"{lbl}:", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9), width=13, anchor="w").pack(side="left")
             self._make_spin(cell, self._get_int_var(key, cur), lo, hi, 1, 4).pack(side="left", padx=4)
 
-        # 4. Emulator
+        # 4. Multi-Profile Template Manager (cleanly placed in Engine Settings instead of cluttering Dashboard!)
+        c_prof = SectionCard(
+            page,
+            "多方案模板管理 (单号用户可忽略)",
+            self.icons,
+            t,
+            tooltip="单号用户直接点右上角「💾 保存」即生效；如需在「大号全日常 / 小号极速 / 专蹲SS+」等多套习惯间快速切换，可在此保存命名模板。",
+        )
+        c_prof.pack(fill="x", pady=(0, 10))
+        row_p = tk.Frame(c_prof.body, bg=t["surface"])
+        row_p.pack(fill="x", pady=(0, 8))
+        tk.Label(row_p, text="已存方案:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(2, 8))
+        existing_presets = list_presets(PRESETS_DIR)
+        init_preset = self._selected_preset_name if self._selected_preset_name in existing_presets else (existing_presets[0] if existing_presets else "")
+        self.preset_var = tk.StringVar(value=init_preset)
+        self.preset_combo = self._make_combo(row_p, self.preset_var, existing_presets, width=22)
+        self.preset_combo.pack(side="left", padx=(0, 8))
+        tk.Label(
+            row_p,
+            text="※右上角「保存」已直接生效；多方案切换先点「新增配置」",
+            bg=t["surface"],
+            fg=t["text_muted"],
+            font=(FONT_FAMILY, 8),
+        ).pack(side="left")
+
+        btn_row = tk.Frame(c_prof.body, bg=t["surface"])
+        btn_row.pack(fill="x")
+        for lbl, cmd, sty in (
+            ("加载配置", self._load_selected_preset, "primary"),
+            ("新增配置", self._save_as_new_preset, "chip"),
+            ("保存覆盖", self._overwrite_selected_preset, "chip"),
+            ("修改名称", self._rename_selected_preset, "ghost"),
+            ("删除配置", self._delete_selected_preset, "ghost"),
+        ):
+            RoundedButton(btn_row, lbl, cmd, self.icons, t, style=sty, width=88, height=30).pack(side="left", padx=(0, 7))
+
+        # 5. Emulator Connection
         c4 = SectionCard(page, "模拟器连接", self.icons, t, tooltip="留空将自动发现本机雷电/MuMu/夜神/BlueStacks及任意渠道安装包，无需手动配置端口。")
         c4.pack(fill="x", pady=(0, 10))
         erow = tk.Frame(c4.body, bg=t["surface"])
@@ -1914,6 +1919,8 @@ class Nmd3AssistantGUI(tk.Tk):
         for ev_k in ("镜界百器", "异鬼活动", "拟态特训", "天权演武", "幽狱永镇", "海音长鸣"):
             if isinstance(s_cfgs_now.get(ev_k), dict) and "enabled" in s_cfgs_now[ev_k]:
                 s_ev_now[ev_k] = bool(s_cfgs_now[ev_k]["enabled"])
+        # Region uses per-category auto-cap stop; clear any legacy global max_runs cap when saving from GUI
+        self.cfg.setdefault("region", {})["max_runs"] = 0
 
         self.cfg.setdefault("ui", {})["theme"] = self.theme_name
         save_config(self.cfg, CONFIG_PATH)
@@ -1965,6 +1972,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._task_row_index.clear()
         self._quick_buttons.clear()
         self._quick_button_map.clear()
+        self._seasonal_frames.clear()
         self._build_ui()
         messagebox.showinfo("加载模板", f"已加载模板「{name}」并刷新界面！")
 
@@ -2350,7 +2358,7 @@ class Nmd3AssistantGUI(tk.Tk):
             overall = "error" if err_n > 0 else ("partial" if part_n > 0 else "ok")
             icon = "✓" if overall == "ok" else ("△" if overall == "partial" else "✕")
             title = f"{icon} 本轮日常已完成 ({tot_sec:.0f}s)"
-            detail = f"成功 {ok_n} 项 | 部分完成 {part_n} 项 | 异常 {err_n} 项（详请查看右侧进度与「历史」页签）。"
+            detail = f"成功 {ok_n} 项 | 部分完成 {part_n} 项 | 异常 {err_n} 项（详请查看右侧进度与左侧「战果历史」）。"
             badge_fg = self.theme["success"] if overall == "ok" else (self.theme["warn"] if overall == "partial" else self.theme["danger"])
             self.lbl_conn_badge.configure(text=f"{icon} 本轮完成({ok_n}成)", fg=badge_fg)
             self._apply_quick_banner(overall, title, detail)

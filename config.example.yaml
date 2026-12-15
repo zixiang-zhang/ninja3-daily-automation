@@ -217,8 +217,8 @@ clan:
   abyss_auto_leave_timeout_sec: 90
 region:
   enabled: true
-  duration_minutes: 3
-  max_runs: 5
+  duration_minutes: 10
+  max_runs: 0
   clan_boss: true
   mentor_boss: true
   story_boss: true
@@ -226,7 +226,7 @@ region:
   story_boss_max_level: 130
   weekend_ghost_hunt: true
   watch_clan_chat: true
-  room_wait_timeout_sec: 90
+  room_wait_timeout_sec: 45
   combat_mode: auto
   relay_slot: 1
   auto_shout_enabled: false

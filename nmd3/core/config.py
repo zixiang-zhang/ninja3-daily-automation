@@ -243,8 +243,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "region": {
         # 聊天 -> 地区频道(自动适配任意省市，位于顶部第4标签) + 筛选(自动关闭3V3/保留活动玩法)
         "enabled": True,
-        "duration_minutes": 3,  # 单轮日常中在地区频道蹲守时长(分钟, 1~120)
-        "max_runs": 5,  # 单轮最多蹭车/参与场次
+        "duration_minutes": 10,  # 无车兜底超时(分钟, 0=不限时一直蹲到全部打满, 1~120)
+        "max_runs": 0,  # 0=不限全局总场次(每类BOSS/活动各自打满游戏上限自动停!); >0兼容手动总场上限
         "clan_boss": True,  # 蹲守 家族BOSS / 家族首领 招募卡片
         "mentor_boss": True,  # 蹲守 师徒BOSS / 师徒首领 招募卡片
         "story_boss": True,  # 蹲守 首领BOSS (按等级区间过滤)
@@ -252,7 +252,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "story_boss_max_level": 130,  # 首领BOSS最高等级 (默认 130)
         "weekend_ghost_hunt": True,  # 蹲守 讨伐鬼族(周末活动) 招募卡片
         "watch_clan_chat": True,  # 顺带轮询「家族」聊天频道里的家族BOSS招募
-        "room_wait_timeout_sec": 90,  # 进房准备后房主长时间不开战则自动退房
+        "room_wait_timeout_sec": 45,  # 进房准备后房主长时间不开战则自动退房(最低25秒)
         "combat_mode": "auto",  # "auto" (自动开大/武器/连携/通灵兽/跳翻), "idle"
         "relay_slot": 1,  # 接力位置 (0=不接力, 1=位置1, 2=位置2)
         "auto_shout_enabled": False,  # 地区频道定时自动喊话 (默认关)

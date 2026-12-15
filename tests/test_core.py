@@ -1126,9 +1126,18 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
             app = run_gui.Nmd3AssistantGUI()
             app.withdraw()
             try:
-                assert len(app._pages) == 8, f"Expected 8 GUI pages, got {list(app._pages.keys())}"
+                assert len(app._pages) == 7, f"Expected 7 Desktop Studio GUI pages, got {list(app._pages.keys())}"
+                assert set(app._pages.keys()) == {"dashboard", "daily", "shop_summon", "combat_hubs", "region", "history", "settings"}
                 assert len(app._quick_buttons) == 12, f"Expected 12 quick single-run buttons, got {len(app._quick_buttons)}"
                 assert len(app._quick_button_map) == 12
+                assert app._activity_bar is not None and len(app._seasonal_frames) == 6
+                # Verify left SidebarNav switching & interactive 6-activity ActivityPillBar switching
+                app.sidebar.select("region")
+                assert app._active_tab_key == "region"
+                app._activity_bar.select("海音长鸣")
+                assert app._active_seasonal_ev == "海音长鸣"
+                app.sidebar.select("dashboard")
+                assert app._active_tab_key == "dashboard"
                 # Verify inline completion banner + non-blocking toast + button badge work cleanly across themes!
                 from nmd3.tasks.base import TaskResult as _TR
                 app._on_worker_finished(
@@ -1221,6 +1230,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert reloaded["duel"]["arena"]["max_weekly_runs"] == 15
                 assert reloaded["safety"]["speed_profile"] == "fast"
                 assert reloaded["daily"]["mail_claim"] is False
+                assert reloaded["region"]["max_runs"] == 0
                 assert reloaded["ui"]["theme"] == "雪月青岚"
             finally:
                 app.destroy()
@@ -1713,6 +1723,16 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     rc_s["seasonal_configs"]["海音长鸣"]["enabled"] = True
     assert match_region_card("海音长鸣 噩梦 点击加入", rc_s) is None
     assert match_region_card("落铃谷 普通 点击加入", rc_s) == ("event:海音长鸣", "海音长鸣(普通)")
+
+    # (i) Per-category Region exhaustion collector: every enabled BOSS/event tracked independently!
+    from nmd3.tasks.region_hangup import RegionHangupTask
+
+    rc_cats = copy.deepcopy(DEFAULT_CONFIG["region"])
+    rc_cats["seasonal_configs"]["镜界百器"]["enabled"] = True
+    rc_cats["seasonal_configs"]["海音长鸣"]["enabled"] = True
+    cats = RegionHangupTask._collect_enabled_categories(rc_cats)
+    assert cats == {"clan_boss", "mentor_boss", "story_boss", "weekend_ghost_hunt", "event:镜界百器", "event:海音长鸣"}, f"Bad cats: {cats}"
+    assert DEFAULT_CONFIG["region"]["max_runs"] == 0 and DEFAULT_CONFIG["region"]["duration_minutes"] == 10
 
 
 if __name__ == "__main__":

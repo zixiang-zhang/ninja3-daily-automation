@@ -17,7 +17,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
@@ -939,8 +939,22 @@ class RegionHangupTask(BaseTask):
         img = self.nav.adb.screencap_fast()
         full_txt = self.nav.vision.read_text_concat(img)
 
-        if any(k in full_txt for k in ("协助次数已达上限", "助战次数已满", "奖励次数已用完", "今日次数已达上限")):
-            return "cap_reached", f"{label} 今日协助/奖励次数已达上限"
+        if any(
+            k in full_txt
+            for k in (
+                "协助次数已达上限",
+                "助战次数已满",
+                "奖励次数已用完",
+                "今日次数已达上限",
+                "今日奖励次数",
+                "次数已用完",
+                "挑战次数不足",
+                "能量不足",
+                "音符不足",
+                "体力不足",
+            )
+        ):
+            return "cap_reached", f"{label} 今日/本期次数已满"
         if any(k in full_txt for k in ("队伍已满", "房间已满", "房间不存在", "队伍已解散", "已开始", "已过期", "超时失效", "忍阶不足")):
             return "full_or_closed", "房间已满或已失效"
         if self.nav.detect_page(img) == "chat":
@@ -1015,27 +1029,52 @@ class RegionHangupTask(BaseTask):
             return True
         return False
 
+    @staticmethod
+    def _collect_enabled_categories(rcfg: Dict) -> Set[str]:
+        """Collect all enabled target category keys so each BOSS/event tracks its own cap independently!"""
+        cats: Set[str] = set()
+        for k in ("clan_boss", "mentor_boss", "story_boss", "weekend_ghost_hunt"):
+            if bool(rcfg.get(k, False)):
+                cats.add(k)
+        s_flags = rcfg.get("seasonal_events") or {}
+        s_cfgs = rcfg.get("seasonal_configs") or {}
+        for ev_name in set(list(s_flags.keys()) + list(s_cfgs.keys())):
+            ecfg = s_cfgs.get(ev_name) if isinstance(s_cfgs.get(ev_name), dict) else {}
+            if bool(ecfg.get("enabled", False)) or bool(s_flags.get(ev_name, False)):
+                cats.add(f"event:{ev_name}")
+        return cats
+
     def run(self) -> TaskResult:
         rcfg = self.cfg.get("region", {})
-        duration_min = max(1, min(120, int(rcfg.get("duration_minutes", 3))))
-        max_runs = max(1, int(rcfg.get("max_runs", 5)))
+        # duration_minutes acts as idle timeout (resets after each real match!); 0 = unlimited until ALL categories cap!
+        idle_timeout_min = max(0, min(180, int(rcfg.get("duration_minutes", 10))))
+        # max_runs=0 (default): no artificial global cap — each BOSS/event runs until its OWN game limit!
+        max_runs = max(0, int(rcfg.get("max_runs", 0)))
         watch_clan = bool(rcfg.get("watch_clan_chat", True)) and bool(rcfg.get("clan_boss", True))
         shout_enabled = bool(rcfg.get("auto_shout_enabled", False))
         shout_text = str(rcfg.get("auto_shout_text", "")).strip()
         shout_interval = max(30, int(rcfg.get("auto_shout_interval_sec", 90)))
 
+        enabled_cats = self._collect_enabled_categories(rcfg)
+        if not enabled_cats and not (shout_enabled and shout_text):
+            return TaskResult(self.display_name, "skipped", "未勾选任何地区BOSS或周期复刻活动目标，无需蹲守")
+
         ok_open, region_name = self._open_region_chat()
         if not ok_open:
             return TaskResult(self.display_name, "error", "无法打开主界面聊天窗口")
 
+        exhausted_cats: Set[str] = set()
+        timeout_desc = f"无车兜底 {idle_timeout_min} 分钟" if idle_timeout_min > 0 else "不限时直至全部打满"
+        runs_desc = f"上限 {max_runs} 场" if max_runs > 0 else "按各类别自身上限自动停"
         logger.info(
-            "[地区挂机] 已进入「%s」(自动关闭3V3/保留活动玩法)，计划蹲守 %d 分钟 / 最多 %d 场...",
+            "[地区挂机] 已进入「%s」(已关3V3/留活动玩法)，启用目标 %d 类，策略：%s / %s...",
             region_name,
-            duration_min,
-            max_runs,
+            len(enabled_cats),
+            timeout_desc,
+            runs_desc,
         )
 
-        deadline = time.time() + duration_min * 60.0
+        last_activity_ts = time.time()
         last_shout_ts = 0.0
         last_clan_peek_ts = time.time()
         tried_cards: Dict[str, float] = {}  # signature -> expiry timestamp
@@ -1044,8 +1083,17 @@ class RegionHangupTask(BaseTask):
         cap_notes: List[str] = []
         scans = 0
 
+        def _should_continue() -> bool:
+            if enabled_cats and enabled_cats.issubset(exhausted_cats):
+                return False
+            if max_runs > 0 and len(completed_runs) >= max_runs:
+                return False
+            if idle_timeout_min > 0 and (time.time() - last_activity_ts) >= idle_timeout_min * 60.0:
+                return False
+            return True
+
         try:
-            while time.time() < deadline and len(completed_runs) < max_runs:
+            while _should_continue():
                 self.nav.check_control()
                 scans += 1
                 now = time.time()
@@ -1064,16 +1112,21 @@ class RegionHangupTask(BaseTask):
                     last_shout_ts = time.time()
                     cur = self.nav.capture(check_drift=False)
 
+                # Allow fallback difficulties (e.g. 简单/普通) if half the idle timeout passed with no primary hits
+                allow_fb = idle_timeout_min > 0 and (now - last_activity_ts) >= idle_timeout_min * 30.0
+
                 # Scan current Region Chat cards (newest at bottom first)
                 cards = self._extract_chat_cards(cur)
                 joined_any = False
                 for card in cards:
                     if tried_cards.get(card.signature, 0.0) > now:
                         continue
-                    match = match_region_card(card.text, rcfg)
+                    match = match_region_card(card.text, rcfg, allow_fallback=allow_fb)
                     if not match:
                         continue
                     cat_key, label = match
+                    if cat_key in exhausted_cats:
+                        continue
                     logger.info("[地区挂机] 发现可加入招募卡片 [%s]: %s", label, card.text[:50])
                     tried_cards[card.signature] = now + 75.0
                     self.nav.tap(card.tap_x, card.tap_y, wait=0.4, jitter=6)
@@ -1082,11 +1135,17 @@ class RegionHangupTask(BaseTask):
                     joined_any = True
                     if outcome == "completed":
                         completed_runs.append(label)
-                        logger.info("[地区挂机] 成功完成 %s (%d/%d)!", label, len(completed_runs), max_runs)
+                        last_activity_ts = time.time()  # Reset idle timer after real participation!
+                        logger.info("[地区挂机] ✓ 成功完成 %s (累计已打 %d 场)!", label, len(completed_runs))
                     elif outcome == "cap_reached":
+                        exhausted_cats.add(cat_key)
                         cap_notes.append(note)
-                        logger.info("[地区挂机] %s，停止继续蹲守。", note)
-                        deadline = 0.0  # Stop immediately once daily cap reached
+                        last_activity_ts = time.time()
+                        rem_cnt = len(enabled_cats - exhausted_cats)
+                        if rem_cnt == 0:
+                            logger.info("[地区挂机] ✓ %s，全部已选目标均已打满上限，自动收工！", note)
+                        else:
+                            logger.info("[地区挂机] %s，已跳过该类，继续蹲守其余 %d 类未满目标...", note, rem_cnt)
                     else:
                         logger.info("[地区挂机] 加入尝试未成行: %s", note)
                     break
@@ -1096,7 +1155,7 @@ class RegionHangupTask(BaseTask):
 
                 # Brief opportunistic peek into 家族 tab every ~25s (ZERO camping!):
                 # grab any unclaimed 忍币/勾玉红包, and if an active not-full 家族悬赏/家族BOSS is visible, join it!
-                if watch_clan and (now - last_clan_peek_ts >= 25.0) and time.time() < deadline:
+                if watch_clan and ("clan_boss" not in exhausted_cats) and (now - last_clan_peek_ts >= 25.0) and _should_continue():
                     last_clan_peek_ts = now
                     self.nav.tap(*self.TAB_CLAN, wait=1.0, jitter=8)
                     clan_img = self.nav.capture(check_drift=False)
@@ -1121,12 +1180,13 @@ class RegionHangupTask(BaseTask):
                             outcome, note = self._ready_and_fight_room(match[1], rcfg)
                             if outcome == "completed":
                                 completed_runs.append(match[1])
+                                last_activity_ts = time.time()
                             elif outcome == "cap_reached":
                                 cap_notes.append(note)
                                 if not match[0].startswith("clan_bounty"):
-                                    deadline = 0.0
+                                    exhausted_cats.add("clan_boss")
                             break
-                    if time.time() < deadline and self.nav.detect_page(self.nav.capture(check_drift=False)) == "chat":
+                    if _should_continue() and self.nav.detect_page(self.nav.capture(check_drift=False)) == "chat":
                         self.nav.tap(*self.TAB_REGION, wait=0.9, jitter=8)
 
                 # Natural polling cadence (~2.5s ~ 3.8s between scans)

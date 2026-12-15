@@ -158,6 +158,7 @@ class WinOcrBackend:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            errors="replace",
             creationflags=flags,
         )
         ready = self._proc.stdout.readline().strip()

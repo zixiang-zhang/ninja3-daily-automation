@@ -1,4 +1,4 @@
-﻿# Persistent Windows Native WinRT OCR worker (zh-Hans-CN)
+# Persistent Windows Native WinRT OCR worker (zh-Hans-CN)
 # Reads image path per line from stdin, writes JSON array of text boxes per line to stdout.
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -49,7 +49,7 @@ if ($null -eq $ocr) {
     $ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
 }
 if ($null -eq $ocr) {
-    [Console]::Error.WriteLine("未检测到 Windows 中文 OCR 语言包，请在 Windows 设置 -> 时间和语言 -> 语言 中添加「中文(简体)」后重试。")
+    [Console]::Error.WriteLine("ERROR: Windows Chinese OCR language pack (zh-Hans) not found. Install Chinese (Simplified) in Windows Settings -> Time & Language -> Language.")
     exit 2
 }
 

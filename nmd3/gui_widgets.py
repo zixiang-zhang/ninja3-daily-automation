@@ -652,8 +652,8 @@ class RoundedButton(tk.Canvas):
 
 
 class SectionCard(tk.Frame):
-    """Elevated porcelain card with the signature blue-line centered header, master toggle RIGHT BESIDE
-    the section title (matching the user's requested layout!), optional (i) hover tooltip, and body pane."""
+    """Elevated porcelain card with an original left-aligned vertical accent bar, bold title,
+    optional hover (i) tooltip, right-aligned master pill switch, and subtle bottom hairline."""
 
     def __init__(
         self,
@@ -677,24 +677,37 @@ class SectionCard(tk.Frame):
         self.master_var = master_var
         self._child_toggles: List[CircleToggle] = []
 
-        # Header row: ━━━━━ [Title] [Master PillSwitch] (i) ━━━━━
+        # Modern Desktop-Studio Header: [▎ Accent Bar] [Title] [(i)] .... [Right Master PillSwitch] + subtle hairline!
         hdr = tk.Frame(self, bg=theme["surface"])
-        hdr.pack(fill="x", pady=(0, 10))
+        hdr.pack(fill="x", pady=(0, 8))
 
-        left_line = tk.Frame(hdr, bg=theme["divider"], height=1)
-        left_line.pack(side="left", fill="x", expand=True, padx=(0, 12), pady=1)
+        left_grp = tk.Frame(hdr, bg=theme["surface"])
+        left_grp.pack(side="left", fill="x", expand=True)
 
-        center = tk.Frame(hdr, bg=theme["surface"])
-        center.pack(side="left")
+        self._accent_bar = tk.Frame(left_grp, bg=theme["accent"], width=4, height=16)
+        self._accent_bar.pack(side="left", padx=(0, 8), pady=2)
+        self._accent_bar.pack_propagate(False)
 
         self.title_lbl = tk.Label(
-            center,
+            left_grp,
             text=title,
             bg=theme["surface"],
             fg=theme["text"],
             font=(FONT_FAMILY, 10, "bold"),
+            anchor="w",
         )
         self.title_lbl.pack(side="left", padx=(0, 6))
+
+        if tooltip:
+            info_lbl = tk.Label(left_grp, bg=theme["surface"], bd=0, cursor="hand2")
+            p_norm = icons.info_badge(False, theme["surface"])
+            p_hov = icons.info_badge(True, theme["surface"])
+            info_lbl.configure(image=p_norm)
+            info_lbl._refs = (p_norm, p_hov)
+            info_lbl.bind("<Enter>", lambda _e: info_lbl.configure(image=p_hov), add="+")
+            info_lbl.bind("<Leave>", lambda _e: info_lbl.configure(image=p_norm), add="+")
+            info_lbl.pack(side="left", padx=(0, 4))
+            HoverTooltip(info_lbl, tooltip, theme)
 
         if master_var is not None:
             def _handle_master():
@@ -703,31 +716,20 @@ class SectionCard(tk.Frame):
                 if on_master_toggle:
                     on_master_toggle(val)
 
-            self.master_switch = PillToggle(center, master_var, icons, theme["surface"], command=_handle_master)
-            self.master_switch.pack(side="left", padx=(2, 6))
-            # Clicking title also toggles master switch conveniently!
+            self.master_switch = PillToggle(hdr, master_var, icons, theme["surface"], command=_handle_master)
+            self.master_switch.pack(side="right", padx=(6, 0))
             self.title_lbl.configure(cursor="hand2")
             self.title_lbl.bind("<Button-1>", lambda _e: self.master_switch._on_click())
 
-        if tooltip:
-            info_lbl = tk.Label(center, bg=theme["surface"], bd=0, cursor="hand2")
-            p_norm = icons.info_badge(False, theme["surface"])
-            p_hov = icons.info_badge(True, theme["surface"])
-            info_lbl.configure(image=p_norm)
-            info_lbl._refs = (p_norm, p_hov)
-            info_lbl.bind("<Enter>", lambda _e: info_lbl.configure(image=p_hov), add="+")
-            info_lbl.bind("<Leave>", lambda _e: info_lbl.configure(image=p_norm), add="+")
-            info_lbl.pack(side="left", padx=(2, 0))
-            HoverTooltip(info_lbl, tooltip, theme)
-
-        right_line = tk.Frame(hdr, bg=theme["divider"], height=1)
-        right_line.pack(side="left", fill="x", expand=True, padx=(12, 0), pady=1)
+        # Crisp 1px bottom hairline separating card header from content
+        tk.Frame(self, bg=theme["border"], height=1).pack(fill="x", pady=(0, 9))
 
         self.body = tk.Frame(self, bg=theme["surface"])
         self.body.pack(fill="x", expand=True)
 
         if master_var is not None:
             master_var.trace_add("write", lambda *_: self._sync_dim(bool(master_var.get())))
+            self._sync_dim(bool(master_var.get()))
 
     def register_toggle(self, toggle: CircleToggle) -> CircleToggle:
         self._child_toggles.append(toggle)
@@ -737,6 +739,8 @@ class SectionCard(tk.Frame):
 
     def _sync_dim(self, active: bool) -> None:
         self.title_lbl.configure(fg=self.theme["text"] if active else self.theme["text_muted"])
+        if hasattr(self, "_accent_bar"):
+            self._accent_bar.configure(bg=self.theme["accent"] if active else self.theme["border"])
         for t in self._child_toggles:
             t.set_dimmed(not active)
 
@@ -842,6 +846,150 @@ class SegmentedTabBar(tk.Frame):
             else:
                 lbl.configure(fg=self.theme["text_sub"], font=(FONT_FAMILY, 10))
                 bar.configure(bg=self.theme["surface"])
+
+
+class SidebarNav(tk.Frame):
+    """Original desktop-studio left vertical navigation rail with grouped sections & vermilion active pill."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        groups: List[Tuple[str, List[Tuple[str, str, str]]]],  # [(group_title, [(key, icon, label), ...])]
+        theme: Dict[str, str],
+        on_select: Callable[[str], None],
+        width: int = 148,
+    ):
+        super().__init__(
+            parent,
+            bg=theme["surface"],
+            highlightbackground=theme["border"],
+            highlightthickness=1,
+            width=width,
+        )
+        self.pack_propagate(False)
+        self.theme = theme
+        self.on_select = on_select
+        self._items: Dict[str, Tuple[tk.Frame, tk.Frame, tk.Label, tk.Label]] = {}
+        self._active: str = ""
+
+        inner = tk.Frame(self, bg=theme["surface"])
+        inner.pack(fill="both", expand=True, padx=6, pady=10)
+
+        for g_idx, (g_title, entries) in enumerate(groups):
+            if g_idx > 0:
+                tk.Frame(inner, bg=theme["border"], height=1).pack(fill="x", padx=6, pady=(8, 6))
+            tk.Label(
+                inner,
+                text=g_title,
+                bg=theme["surface"],
+                fg=theme["text_muted"],
+                font=(FONT_FAMILY, 8, "bold"),
+                anchor="w",
+            ).pack(fill="x", padx=8, pady=(0, 4))
+
+            for key, ico, label in entries:
+                if not self._active:
+                    self._active = key
+                row = tk.Frame(inner, bg=theme["surface"], cursor="hand2")
+                row.pack(fill="x", pady=2)
+                bar = tk.Frame(row, bg=theme["surface"], width=3)
+                bar.pack(side="left", fill="y", padx=(0, 6), pady=4)
+                i_lbl = tk.Label(row, text=ico, bg=theme["surface"], fg=theme["text_sub"], font=(FONT_FAMILY, 10), width=2, cursor="hand2")
+                i_lbl.pack(side="left", pady=6)
+                t_lbl = tk.Label(row, text=label, bg=theme["surface"], fg=theme["text_sub"], font=(FONT_FAMILY, 9), anchor="w", cursor="hand2")
+                t_lbl.pack(side="left", fill="x", expand=True, pady=6)
+                for w in (row, i_lbl, t_lbl):
+                    w.bind("<Button-1>", lambda _e, k=key: self.select(k))
+                    w.bind("<Enter>", lambda _e, k=key: self._on_hover(k, True))
+                    w.bind("<Leave>", lambda _e, k=key: self._on_hover(k, False))
+                self._items[key] = (row, bar, i_lbl, t_lbl)
+
+        self._apply_styles()
+
+    def _on_hover(self, key: str, entering: bool) -> None:
+        if key == self._active or key not in self._items:
+            return
+        row, _, i_lbl, t_lbl = self._items[key]
+        bg = self.theme["surface_hover"] if entering else self.theme["surface"]
+        fg = self.theme["accent"] if entering else self.theme["text_sub"]
+        row.configure(bg=bg)
+        i_lbl.configure(bg=bg, fg=fg)
+        t_lbl.configure(bg=bg, fg=fg)
+
+    def select(self, key: str) -> None:
+        if key not in self._items:
+            return
+        self._active = key
+        self._apply_styles()
+        self.on_select(key)
+
+    def _apply_styles(self) -> None:
+        t = self.theme
+        for k, (row, bar, i_lbl, t_lbl) in self._items.items():
+            if k == self._active:
+                row.configure(bg=t["accent_soft"])
+                bar.configure(bg=t["seal"])
+                i_lbl.configure(bg=t["accent_soft"], fg=t["seal"])
+                t_lbl.configure(bg=t["accent_soft"], fg=t["text"], font=(FONT_FAMILY, 9, "bold"))
+            else:
+                row.configure(bg=t["surface"])
+                bar.configure(bg=t["surface"])
+                i_lbl.configure(bg=t["surface"], fg=t["text_sub"])
+                t_lbl.configure(bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9))
+
+
+class ActivityPillBar(tk.Frame):
+    """Interactive pill switcher for the 6 rotating seasonal activities with live green ON/OFF indicator dots."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        items: List[Tuple[str, tk.BooleanVar]],
+        theme: Dict[str, str],
+        on_select: Callable[[str], None],
+    ):
+        super().__init__(parent, bg=theme["surface"])
+        self.theme = theme
+        self.on_select = on_select
+        self._active = items[0][0] if items else ""
+        self._pills: Dict[str, Tuple[tk.Frame, tk.Label, tk.Label, tk.BooleanVar]] = {}
+
+        for name, en_var in items:
+            f = tk.Frame(self, bg=theme["surface_alt"], highlightbackground=theme["border"], highlightthickness=1, padx=7, pady=4, cursor="hand2")
+            f.pack(side="left", padx=(0, 5), pady=2)
+            dot = tk.Label(f, text="●", bg=theme["surface_alt"], fg=theme["success"] if en_var.get() else theme["text_muted"], font=(FONT_FAMILY, 8), cursor="hand2")
+            dot.pack(side="left", padx=(0, 3))
+            lbl = tk.Label(f, text=name, bg=theme["surface_alt"], fg=theme["text"], font=(FONT_FAMILY, 9), cursor="hand2")
+            lbl.pack(side="left")
+            for w in (f, dot, lbl):
+                w.bind("<Button-1>", lambda _e, n=name: self.select(n))
+            en_var.trace_add("write", lambda *_a, n=name: self._refresh_one(n))
+            self._pills[name] = (f, dot, lbl, en_var)
+
+        self._apply_all()
+
+    def select(self, name: str) -> None:
+        if name not in self._pills:
+            return
+        self._active = name
+        self._apply_all()
+        self.on_select(name)
+
+    def _refresh_one(self, name: str) -> None:
+        if name not in self._pills:
+            return
+        t = self.theme
+        f, dot, lbl, en_var = self._pills[name]
+        is_sel = (name == self._active)
+        bg = t["accent_soft"] if is_sel else t["surface_alt"]
+        bd = t["accent"] if is_sel else t["border"]
+        f.configure(bg=bg, highlightbackground=bd)
+        dot.configure(bg=bg, fg=t["success"] if en_var.get() else t["text_muted"])
+        lbl.configure(bg=bg, fg=t["accent"] if is_sel else t["text"], font=(FONT_FAMILY, 9, "bold" if is_sel else "normal"))
+
+    def _apply_all(self) -> None:
+        for name in self._pills:
+            self._refresh_one(name)
 
 
 class ScrollablePage(tk.Frame):
