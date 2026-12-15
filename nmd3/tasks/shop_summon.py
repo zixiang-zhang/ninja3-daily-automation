@@ -734,8 +734,20 @@ class SummonFreeTask(BaseTask):
         else:
             logger.info("[咒印炼化] 今日免费炼化已用完或需勾玉 (按钮文字=%s)，安全跳过。", btn_txt)
 
-        # Return to 金钥宝库 via top-left circular back arrow (60, 52)
-        self.nav.tap(60, 52, wait=1.3)
+        # Return to 金钥宝库 via top-left circular back arrow (60, 52) and STRICTLY VERIFY we exited 咒印炼化!
+        for _ in range(4):
+            self.nav.tap(60, 52, wait=1.2, check_drift=False)
+            chk = self.nav.capture(check_drift=False)
+            chk_txt = self.nav.vision.read_text_concat(chk)
+            if any(k in chk_txt for k in ("再炼化", "再抽一", "再抽十")):
+                if not self.nav.tap_text(["确定", "确认"], roi=(100, 500, 620, 718), wait=1.0, img=chk, check_drift=False):
+                    self.nav.tap(330, 650, wait=1.0, check_drift=False)
+                continue
+            # Confirmed back on main Summon screen when banner/shop icons appear and 炼化10次 is gone
+            if not any(k in chk_txt for k in ("炼化10次", "本周勾玉炼化", "炼化1次")) and any(
+                k in chk_txt for k in ("金钥宝库", "白银武库", "武器回收", "兑换商店", "召唤一次", "召唤十次", "每日首次免费")
+            ):
+                break
         return refined
 
     def _try_silver_daily_draws(self, initial_img=None) -> List[str]:
@@ -772,11 +784,15 @@ class SummonFreeTask(BaseTask):
 
     def _select_banner(self, tap_xy: Tuple[int, int], verify_keywords: List[str], verify_roi: Tuple[int, int, int, int]):
         """Select a left-side summon banner, verify right panel switched, and return the captured frame (or None)."""
-        for _ in range(3):
-            self.nav.tap(tap_xy[0], tap_xy[1], wait=1.1)
+        for _ in range(4):
+            self.nav.tap(tap_xy[0], tap_xy[1], wait=1.15)
             img = self.nav.capture()
             if self.nav.vision.has_text(img, verify_keywords, roi=verify_roi):
                 return img
+            # If still trapped inside 咒印炼化 sub-screen, tap top-left back arrow to return to banner list!
+            if self.nav.vision.has_text(img, ["炼化10次", "本周勾玉炼化", "咒印炼化"], roi=(250, 40, 1275, 700)):
+                self.nav.tap(60, 52, wait=1.2, check_drift=False)
+                continue
             # If 10-day sign-in popup was still blocking, close it via outer-left edge
             if self.nav.vision.has_text(img, ["限定十抽", "连续登录"], roi=(120, 20, 900, 250)):
                 self.nav.tap(35, 360, wait=0.7)
@@ -816,7 +832,11 @@ class SummonFreeTask(BaseTask):
                 failed_parts.append("未能切入金钥宝库执行咒印炼化")
 
         if d.get("summon_free_silver", True):
-            img_silv = self._select_banner((130, 565), ["白银武库", "送铁锤", "下次免费"], (580, 100, 1275, 640))
+            img_silv = self._select_banner(
+                (130, 565),
+                ["白银武库", "送铁锤", "下次免费", "每日首次免费", "每次召唤必得"],
+                (560, 100, 1275, 712),
+            )
             if img_silv is not None:
                 silver_done = self._try_silver_daily_draws(initial_img=img_silv)
                 details.extend(silver_done)

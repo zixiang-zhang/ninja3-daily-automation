@@ -135,6 +135,7 @@ def test_ocr_normalization_and_page_classifier():
     from nmd3.core.navigator import GameNavigator
 
     assert normalize_game_text("第13夭 今夭 由阝件 契绚 剌余") == "第13天 今天 邮件 契约 剩余"
+    assert normalize_game_text("铁睡 乘霄·咸时碎片") == "铁锤 乘霄·戌时碎片"
     assert normalize_game_text("机A级宝物") == "随机A级宝物"
     assert normalize_game_text("9折水纹石") == "水纹石"
     assert normalize_game_text("9折机D级宝物") == "随机D级宝物"
@@ -1382,6 +1383,87 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     v_lru.ocr(img_btn, roi=None)
     v_lru.ocr(img_btn, roi=(0, 0, 50, 30))
     assert len(v_lru._ocr_cache) == 2, f"Expected 2 cached OCR entries in LRU, got {len(v_lru._ocr_cache)}"
+
+    # 11. Fresh-day regression tests:
+    # (a) Team-room ready classifier MUST ignore OTHER teammates' '已准备' badges and only trust OUR bottom-right '取消准备'!
+    class _MockReadyVision:
+        def __init__(self, right_txt: str, right_box=None):
+            self.right_txt = right_txt
+            self.right_box = right_box
+
+        def read_text_concat(self, img, roi=None):
+            # Full screen has other teammates' '已准备'; bottom-right ROI has OUR button text!
+            if roi is not None and roi[0] >= 800:
+                return self.right_txt
+            return "队长 已准备 队员2 已准备 离开队伍 准备"
+
+        def find_text(self, img, kws, roi=None):
+            return self.right_box
+
+    class _Box:
+        def __init__(self, text, cx, cy):
+            self.text, self.cx, self.cy = text, cx, cy
+
+    class _MockReadyNav:
+        def __init__(self, vis):
+            self.vision = vis
+
+    bt_need = BountyDailyTask(_MockReadyNav(_MockReadyVision("准备", _Box("准备", 1120, 645))), DEFAULT_CONFIG)
+    assert bt_need._ready_button_state(blank) == ("ready_needed", (1120, 645))
+    bt_done = BountyDailyTask(_MockReadyNav(_MockReadyVision("取消准备", _Box("取消准备", 1120, 645))), DEFAULT_CONFIG)
+    assert bt_done._ready_button_state(blank)[0] == "already_ready"
+
+    # (b) return_home anti-rank-bounce: 'unknown' fade frame right after top-left back tap must WAIT, NOT double-tap (60,52)!
+    class _FadeBounceAdb:
+        def __init__(self):
+            self.taps = []
+            self.action_delay_ms = 0
+
+        def is_game_foreground(self):
+            return True
+
+        def screencap(self):
+            return blank
+
+        def screencap_fast(self):
+            return blank
+
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            self.taps.append((x, y))
+
+    fb_adb = _FadeBounceAdb()
+    fb_nav = GameNavigator(adb=fb_adb, vision=v, cfg=DEFAULT_CONFIG)
+    seq_pages = iter(["rank", "unknown", "home"])
+    fb_nav.detect_page = lambda _img: next(seq_pages, "home")
+    fb_nav.handle_global_popups = lambda im: im
+    fb_nav.sleep = lambda _s: None
+    assert fb_nav.return_home(max_steps=6) is True
+    # MUST tap (60, 52) ONLY ONCE (for 'rank'), then wait on 'unknown' fade frame instead of bouncing back into 'rank'!
+    assert fb_adb.taps == [(60, 52)], f"Anti-rank-bounce failed! Expected 1 tap, got {fb_adb.taps}"
+
+    # (c) CombatAdapter boss HP bar & outer-annulus weapon/skill readiness calibration on real live battle frames!
+    from nmd3.tasks.base import CombatAdapter
+
+    if SCRATCH_DIR:
+        h1 = SCRATCH_DIR / "exp_hud_live1.png"
+        h2 = SCRATCH_DIR / "exp_hud_live2.png"
+        h3 = SCRATCH_DIR / "exp_hud_live3.png"
+        if h1.exists() and h2.exists() and h3.exists():
+            im1, im2, im3 = imread_unicode(h1), imread_unicode(h2), imread_unicode(h3)
+            assert CombatAdapter.has_boss_hp_bar(im1) is True
+            assert CombatAdapter.has_boss_hp_bar(im2) is True
+            assert CombatAdapter.has_boss_hp_bar(im3) is False
+            # Main weapon ready in all 3; Secondary weapon (900, 622) on cooldown 68/63/55 -> False in all 3!
+            assert CombatAdapter.is_skill_slot_ready(im1, 380, 622) is True
+            assert CombatAdapter.is_skill_slot_ready(im1, 900, 622) is False
+            assert CombatAdapter.is_skill_slot_ready(im2, 900, 622) is False
+            assert CombatAdapter.is_skill_slot_ready(im3, 900, 622) is False
+            # Active skill (636, 622): CD 4 in live1 -> False; ready in live2 & live3 -> True!
+            assert CombatAdapter.is_skill_slot_ready(im1, 636, 622) is False
+            assert CombatAdapter.is_skill_slot_ready(im2, 636, 622) is True
+            # Beast orb (745, 622): ready in live1/2 -> True; gone in live3 -> False!
+            assert CombatAdapter.is_skill_slot_ready(im1, 745, 622) is True
+            assert CombatAdapter.is_skill_slot_ready(im3, 745, 622) is False
 
 
 if __name__ == "__main__":

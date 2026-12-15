@@ -310,17 +310,17 @@ class RankPrestigeTask(BaseTask):
             slot_y2 = slot_y1 + 80
             if slot_y1 + 25 >= main_y:
                 break
-            q_txt = self.nav.vision.read_text_concat(img, roi=(612, slot_y1, 1055, min(slot_y2, main_y))).strip()
-            btn_txt = self.nav.vision.read_text_concat(img, roi=(1055, slot_y1, 1235, min(slot_y2, main_y))).strip()
+            q_txt = self.nav.vision.read_text_concat(img, roi=(612, slot_y1, 1075, min(slot_y2, main_y))).strip()
+            btn_txt = self.nav.vision.read_text_concat(img, roi=(1075, slot_y1, 1275, min(slot_y2, main_y))).strip()
             if q_txt and len(q_txt) >= 3:
-                quests.append((q_txt, btn_txt, (1140, (slot_y1 + min(slot_y2, main_y)) // 2)))
+                quests.append((q_txt, btn_txt, (1175, (slot_y1 + min(slot_y2, main_y)) // 2)))
         return quests
 
     def _claim_all_ready_on_rank_page(self) -> int:
         claimed = 0
         for _ in range(6):
             cur = self.nav.capture()
-            box = self.nav.vision.find_text(cur, ["领取", "点击领取"], roi=(1040, 240, 1245, 690))
+            box = self.nav.vision.find_text(cur, ["领取", "点击领取"], roi=(1050, 240, 1275, 690))
             if box and "已领取" not in box.text and "已完成" not in box.text:
                 self.nav.tap(box.cx, box.cy, wait=1.0)
                 self.nav.dismiss_reward_popups(2)
@@ -478,12 +478,24 @@ class BattlePassTask(BaseTask):
         if not self.nav.goto_home_entry("battlepass", wait=1.6, expected_pages={"battlepass"}):
             return TaskResult(self.display_name, "error", "无法打开战令界面")
 
+        # Step 0: Dismiss first-of-day '进阶黄金战令 / ¥45 购买' promo overlay safely (NEVER touch ¥45 at 640,625!)
+        for attempt in range(2):
+            pre_bp = self.nav.capture()
+            pre_txt = self.nav.vision.read_text_concat(pre_bp)
+            if any(k in pre_txt for k in ("黄金战令", "达成30级", "大奖预览", "45购买", "¥45")):
+                logger.info("[战令] 检测到「进阶黄金战令」推广弹窗，安全点击外部区域关闭（绝不触碰¥45按钮）...")
+                self.nav.tap(180, 670 if attempt == 0 else 42, wait=0.8)
+                continue
+            break
+
         details = []
         # Step 1: Switch to 每日试炼 tab at (1150, 92) and verify loaded
         self.nav.tap(1150, 92, wait=1.1)
         img = self.nav.capture()
         progress_txt = self.nav.vision.read_text_concat(img, roi=(330, 580, 520, 695))
         if not progress_txt:
+            # One extra promo dismiss fallback just in case
+            self.nav.tap(380, 42, wait=0.7)
             self.nav.tap(1150, 92, wait=1.2)
             img = self.nav.capture()
             progress_txt = self.nav.vision.read_text_concat(img, roi=(330, 580, 520, 695))

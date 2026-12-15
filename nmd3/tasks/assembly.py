@@ -173,8 +173,10 @@ class BountyDailyTask(BaseTask):
 
     @staticmethod
     def _find_green_ready_button(img: np.ndarray) -> Optional[Tuple[int, int]]:
-        """Locate the bright GREEN '准备' button in the lower half of a bounty team room via HSV mask."""
-        x1, y1, x2, y2 = 380, 490, 1265, 715
+        """Locate OUR OWN bright GREEN '准备' button in the bottom-right of a bounty team room via HSV mask.
+        Strictly scoped to bottom-right (x=780..1265, y=535..715) so green teammate badges/avatars NEVER false-trigger!
+        """
+        x1, y1, x2, y2 = 780, 535, 1265, 715
         patch = img[y1:y2, x1:x2]
         if patch.size == 0:
             return None
@@ -251,22 +253,19 @@ class BountyDailyTask(BaseTask):
         self._last_ready_tap_ts = 0.0
 
     def _ready_button_state(self, img: np.ndarray) -> Tuple[str, Optional[Tuple[int, int]]]:
-        """Classify the team-room bottom button.
-        Returns ('already_ready', xy) when '取消准备'/'已准备'/bottom-right '取消' is visible (NEVER tap -> would cancel!),
-        ('ready_needed', xy) when a standalone '准备' is positively read, ('unknown_green', xy) when only a green
-        button is seen without readable text, or ('none', None).
+        """Classify OUR OWN bottom-right team-room button (`roi=(820, 555, 1265, 718)`).
+        CRITICAL: NEVER inspect full-screen/upper teammate cards for '已准备' — OTHER teammates' ready badges
+        say '已准备' even when WE have not pressed Ready yet!
+        Returns ('already_ready', xy) ONLY when OUR bottom-right button shows '取消准备'/'取消' (NEVER tap!),
+        ('ready_needed', xy) when OUR bottom-right button reads standalone '准备',
+        ('unknown_green', xy) when OUR green button is visible without readable text, or ('none', None).
         """
-        bot_txt = self.nav.vision.read_text_concat(img, roi=(100, 440, 1270, 718))
-        right_btn_txt = self.nav.vision.read_text_concat(img, roi=(850, 560, 1265, 718))
+        own_btn_roi = (820, 555, 1265, 718)
+        right_btn_txt = self.nav.vision.read_text_concat(img, roi=own_btn_roi)
         g_xy = self._find_green_ready_button(img)
-        if (
-            "取消准备" in bot_txt
-            or "已准备" in bot_txt
-            or ("取消" in bot_txt and "准备" in bot_txt)
-            or "取消" in right_btn_txt
-        ):
+        if "取消准备" in right_btn_txt or "取消" in right_btn_txt:
             return "already_ready", g_xy
-        box = self.nav.vision.find_text(img, ["准备"], roi=(100, 440, 1270, 718))
+        box = self.nav.vision.find_text(img, ["准备"], roi=own_btn_roi)
         if box and "取消" not in box.text and "已" not in box.text:
             return "ready_needed", (box.cx, box.cy)
         if g_xy:
@@ -364,10 +363,12 @@ class BountyDailyTask(BaseTask):
                 continue
 
             if in_room:
-                if "取消准备" in txt or "已准备" in txt:
+                # CRITICAL: Check OUR OWN bottom-right button state ONLY (never full-screen '已准备' from teammates!)
+                btn_state, _ = self._ready_button_state(img)
+                if btn_state == "already_ready":
                     if not ready_confirmed:
                         ready_confirmed = True
-                        logger.info("[%s] 已核验处于「已准备」状态，等待队长开战...", label)
+                        logger.info("[%s] 已核验右下角按钮为「取消准备」(已准备就绪)，等待队长开战...", label)
                 else:
                     # Anti-cancel rules live inside _tap_ready_immediately (tap once; re-tap only on positive '准备' read)
                     self._tap_ready_immediately(img, label)
@@ -795,23 +796,29 @@ class BountyDailyTask(BaseTask):
         label = "召令悬赏"
         cur_only_ss = False
         skipped_star_cards = 0
+        # Track failed (full / already-started / rejected) card slots until next 刷新 clears the scroll!
+        dead_slots: set = set()
 
         while time.time() - hunt_start < hunt_budget_sec:
             img = self._fast_cap()
 
             if self._is_call_scroll_fast(img):
                 misses = 0
-                # 1. A room is visible -> check SS+ star filter (if narrowed) & tap '+' THIS frame!
+                # 1. A room is visible -> skip dead slots already tried since last refresh, check SS+ star filter & tap '+'!
                 if not need_sync:
                     pts = self._find_bounty_join_plus_buttons(img)
                     if pts:
                         chosen_pt: Optional[Tuple[int, int]] = None
                         for px, py in pts:
+                            slot_key = (px // 80, py // 80)
+                            if slot_key in dead_slots:
+                                continue
                             if cur_only_ss and need_star_filter:
                                 self.nav.save_shot(img, "call_ss_plus_card")
                                 stars = self._detect_card_star_count(img, px, py)
                                 if stars is not None and stars not in allowed_stars:
                                     skipped_star_cards += 1
+                                    dead_slots.add(slot_key)
                                     logger.info(
                                         "[%s] 检测到 %d星 SS+悬赏 (%d, %d)，不在勾选星级 [%s] 内，跳过！",
                                         label,
@@ -833,6 +840,10 @@ class BountyDailyTask(BaseTask):
                                 hunt_start = time.time()
                             if entered:
                                 need_sync = True  # re-read remaining count & re-sync checkboxes
+                                dead_slots.clear()
+                            else:
+                                # Card is full or already started -> mark slot dead so loop proceeds to 5s 刷新!
+                                dead_slots.add((chosen_pt[0] // 80, chosen_pt[1] // 80))
                             continue
 
                 # 2. Sync pass: read remaining quota + set checkboxes (entry / after a fight / every ~50s)
@@ -869,6 +880,7 @@ class BountyDailyTask(BaseTask):
                     last_refresh_ts = now
                     refreshes += 1
                     refreshes_since_sync += 1
+                    dead_slots.clear()  # Fresh scroll loaded -> allow snatching any newly spawned cards!
                 continue  # no sleep: each RAW capture already takes ~0.27s
 
             # ---- Not on the 召令 board ----

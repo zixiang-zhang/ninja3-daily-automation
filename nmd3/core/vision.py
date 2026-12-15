@@ -105,6 +105,13 @@ def normalize_game_text(text: str) -> str:
         ("明夭", "明天"),
         ("夭后", "天后"),
         ("夭", "天"),
+        ("铁睡", "铁锤"),
+        ("水睡", "水锤"),
+        ("火睡", "火锤"),
+        ("风睡", "风锤"),
+        ("雷睡", "雷锤"),
+        ("元素睡", "元素锤"),
+        ("咸时", "戌时"),
     ]
     out = text
     for old, new in replacements:
@@ -335,8 +342,8 @@ class VisionEngine:
                         value=(255, 255, 255),
                     )
                 else:
-                    big = cv2.resize(sub, (0, 0), fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-                    padded = cv2.copyMakeBorder(big, 20, 20, 30, 30, cv2.BORDER_CONSTANT, value=(20, 20, 20))
+                    big = cv2.resize(sub, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+                    padded = cv2.copyMakeBorder(big, 24, 24, 36, 36, cv2.BORDER_CONSTANT, value=(20, 20, 20))
                 txt = " ".join(b.text for b in self._get_win_ocr().recognize(padded))
                 m = re.search(r"(\d+(?:\.\d+)?万?)", txt)
                 if m:
