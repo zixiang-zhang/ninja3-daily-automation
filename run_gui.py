@@ -97,6 +97,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._status_canvas: Optional[tk.Canvas] = None
         self._quick_buttons: List[RoundedButton] = []
         self._quick_button_map: Dict[str, Tuple[RoundedButton, str]] = {}
+        self._selected_preset_name: str = ""
         self._toast_frame: Optional[tk.Frame] = None
         self._toast_after_id: Optional[str] = None
         self._last_banner_state: Tuple[str, str, str] = (
@@ -470,9 +471,18 @@ class Nmd3AssistantGUI(tk.Tk):
         tk.Label(row_p, text="配置模板列表:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(
             side="left", padx=(2, 8)
         )
-        self.preset_var = tk.StringVar(value="")
-        self.preset_combo = self._make_combo(row_p, self.preset_var, list_presets(PRESETS_DIR), width=26)
+        existing_presets = list_presets(PRESETS_DIR)
+        init_preset = self._selected_preset_name if self._selected_preset_name in existing_presets else (existing_presets[0] if existing_presets else "")
+        self.preset_var = tk.StringVar(value=init_preset)
+        self.preset_combo = self._make_combo(row_p, self.preset_var, existing_presets, width=24)
         self.preset_combo.pack(side="left", padx=(0, 8))
+        tk.Label(
+            row_p,
+            text="※右上角「保存」已直接生效无需加载；多方案请点「新增配置」",
+            bg=t["surface"],
+            fg=t["text_muted"],
+            font=(FONT_FAMILY, 8),
+        ).pack(side="left")
 
         btn_row = tk.Frame(c1.body, bg=t["surface"])
         btn_row.pack(fill="x")
@@ -1914,11 +1924,13 @@ class Nmd3AssistantGUI(tk.Tk):
         name = simpledialog.askstring("新增配置模板", "请输入新模板名称（如：大号全日常 / 专蹲SS+ / 省勾玉）：", parent=self)
         if not name or not name.strip():
             return
+        clean_name = name.strip()
         self._save_ui_to_config(silent=True)
-        save_preset(self.cfg, PRESETS_DIR, name.strip())
+        save_preset(self.cfg, PRESETS_DIR, clean_name)
+        self._selected_preset_name = clean_name
         self.preset_combo.configure(values=list_presets(PRESETS_DIR))
-        self.preset_var.set(name.strip())
-        messagebox.showinfo("新增模板", f"已将当前配置保存为模板「{name.strip()}」！")
+        self.preset_var.set(clean_name)
+        messagebox.showinfo("新增模板", f"已将当前配置保存为模板「{clean_name}」！以后可在下拉框选择它并点「加载配置」一键切换。")
 
     def _overwrite_selected_preset(self) -> None:
         name = self.preset_var.get().strip()
@@ -1927,20 +1939,32 @@ class Nmd3AssistantGUI(tk.Tk):
             return
         self._save_ui_to_config(silent=True)
         save_preset(self.cfg, PRESETS_DIR, name)
+        self._selected_preset_name = name
         self.preset_combo.configure(values=list_presets(PRESETS_DIR))
         messagebox.showinfo("保存配置", f"已覆盖保存模板「{name}」！")
 
     def _load_selected_preset(self) -> None:
+        avail = list_presets(PRESETS_DIR)
         name = self.preset_var.get().strip()
-        if not name or name not in list_presets(PRESETS_DIR):
-            messagebox.showwarning("加载模板", "请先选择一个已保存的配置模板。")
+        if not avail:
+            messagebox.showinfo(
+                "当前暂无命名模板",
+                "你点右上角「💾 保存」的配置已直接写入 config.yaml 并自动生效，直接运行即可，无需手动点「加载配置」！\n\n"
+                "如需保存多套可切换方案（如：大号 / 小号），请先点「新增配置」起个模板名字。",
+            )
+            return
+        if not name or name not in avail:
+            messagebox.showwarning("加载模板", "请先在「配置模板列表」下拉框中选择一个已保存的模板。")
             return
         self.cfg = load_preset(PRESETS_DIR, name)
         save_config(self.cfg, CONFIG_PATH)
+        self._selected_preset_name = name
         self.vars.clear()
         self._task_status_labels.clear()
         self._task_status_dots.clear()
+        self._task_row_index.clear()
         self._quick_buttons.clear()
+        self._quick_button_map.clear()
         self._build_ui()
         messagebox.showinfo("加载模板", f"已加载模板「{name}」并刷新界面！")
 
@@ -1954,6 +1978,7 @@ class Nmd3AssistantGUI(tk.Tk):
             return
         renamed = rename_preset(PRESETS_DIR, old_name, new_name.strip())
         if renamed:
+            self._selected_preset_name = renamed
             self.preset_combo.configure(values=list_presets(PRESETS_DIR))
             self.preset_var.set(renamed)
             messagebox.showinfo("修改名称", f"已重命名为「{renamed}」！")
@@ -1961,8 +1986,11 @@ class Nmd3AssistantGUI(tk.Tk):
     def _delete_selected_preset(self) -> None:
         name = self.preset_var.get().strip()
         if name and delete_preset(PRESETS_DIR, name):
-            self.preset_combo.configure(values=list_presets(PRESETS_DIR))
-            self.preset_var.set("")
+            if self._selected_preset_name == name:
+                self._selected_preset_name = ""
+            avail = list_presets(PRESETS_DIR)
+            self.preset_combo.configure(values=avail)
+            self.preset_var.set(avail[0] if avail else "")
             messagebox.showinfo("删除模板", f"已删除模板「{name}」。")
 
     def _clean_screenshots(self) -> None:
