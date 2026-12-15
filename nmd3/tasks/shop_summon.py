@@ -735,12 +735,12 @@ class SummonFreeTask(BaseTask):
 
         # Return to 金钥宝库 via top-left circular back arrow (60, 52) and STRICTLY VERIFY we exited 咒印炼化!
         for _ in range(4):
-            self.nav.tap(60, 52, wait=1.2, check_drift=False)
-            chk = self.nav.capture(check_drift=False)
+            self.nav.tap(60, 52, wait=1.2)
+            chk = self.nav.capture()
             chk_txt = self.nav.vision.read_text_concat(chk)
             if any(k in chk_txt for k in ("再炼化", "再抽一", "再抽十")):
-                if not self.nav.tap_text(["确定", "确认"], roi=(100, 500, 620, 718), wait=1.0, img=chk, check_drift=False):
-                    self.nav.tap(330, 650, wait=1.0, check_drift=False)
+                if not self.nav.tap_text(["确定", "确认"], roi=(100, 500, 620, 718), wait=1.0, img=chk):
+                    self.nav.tap(330, 650, wait=1.0)
                 continue
             # Confirmed back on main Summon screen when banner/shop icons appear and 炼化10次 is gone
             if not any(k in chk_txt for k in ("炼化10次", "本周勾玉炼化", "炼化1次")) and any(
@@ -790,7 +790,7 @@ class SummonFreeTask(BaseTask):
                 return img
             # If still trapped inside 咒印炼化 sub-screen, tap top-left back arrow to return to banner list!
             if self.nav.vision.has_text(img, ["炼化10次", "本周勾玉炼化", "咒印炼化"], roi=(250, 40, 1275, 700)):
-                self.nav.tap(60, 52, wait=1.2, check_drift=False)
+                self.nav.tap(60, 52, wait=1.2)
                 continue
             # If 10-day sign-in popup was still blocking, close it via outer-left edge
             if self.nav.vision.has_text(img, ["限定十抽", "连续登录"], roi=(120, 20, 900, 250)):
@@ -871,7 +871,8 @@ class MaotaiGiftTask(BaseTask):
             return TaskResult(self.display_name, "ok", "主界面当前未显示猫太酬宾礼，跳过")
 
         self.nav.tap(mb.cx, max(280, mb.cy - 18), wait=1.6)
-        pop = self.nav.capture(check_drift=False)
+        self.nav.set_expected_pages({"maotai", "recharge_popup"})
+        pop = self.nav.capture()
         btn_roi = (860, 475, 1135, 575)
         btn_txt = self.nav.vision.read_text_concat(pop, roi=btn_roi)
 
@@ -893,7 +894,7 @@ class MaotaiGiftTask(BaseTask):
         if is_longyu:
             logger.info("[猫太酬宾礼] 按勾选使用龙玉购买每日礼包 (%s)...", btn_txt)
             self.nav.tap(995, 525, wait=1.3)
-            confirm = self.nav.capture(check_drift=False)
+            confirm = self.nav.capture()
             c_txt = self.nav.vision.read_text_concat(confirm)
             if any(k in c_txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉", "一大串龙玉", "余额不足", "龙玉不足")) or (
                 self.nav.strict_no_rmb and ("¥" in c_txt or "￥" in c_txt)
@@ -1072,15 +1073,15 @@ class ShopAllInOneTask(BaseTask):
     def _ensure_limit_shop_open(self) -> bool:
         """Switch to 限购商店 (784, 693) inside 商店 and strictly verify right-side sub-tabs loaded."""
         for attempt in range(4):
-            cur = self.nav._last_img if (attempt == 0 and getattr(self.nav, "_last_img", None) is not None) else self.nav.capture(check_drift=False)
+            cur = self.nav.capture()
             side_txt = self.nav.vision.read_text_concat(cur, roi=(1060, 100, 1278, 630))
             if any(k in side_txt for k in ("每日特惠", "每周特惠", "忍者养成", "悬赏商店", "宝物养成")):
                 return True
             # If still inside 神龙契约 overlay, tap back arrow first
             if self.nav.vision.has_text(cur, ["今日已领取", "神龙契约", "30天"], roi=(880, 200, 1275, 620)):
-                self.nav.tap(60, 52, wait=0.8, check_drift=False)
+                self.nav.tap(60, 52, wait=0.8)
                 continue
-            self.nav.tap(784, 693, wait=1.1, check_drift=False)
+            self.nav.tap(784, 693, wait=1.1)
         return False
 
     def run(self) -> TaskResult:

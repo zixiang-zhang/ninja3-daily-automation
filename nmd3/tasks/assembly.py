@@ -981,7 +981,7 @@ class BountyDailyTask(BaseTask):
         self.nav.tap(920, 400, wait=0.4)
         self._wait_call_scroll_unrolled(timeout=6.0)
         self.nav.tap(1116, 668, wait=1.5)  # 我的召令悬赏
-        img = self.nav.capture(check_drift=False)
+        img = self.nav.capture()
         txt = self.nav.vision.read_text_concat(img)
         if "还未获得" in txt or "没有" in txt:
             self.nav.tap(60, 52, wait=1.3)
@@ -991,7 +991,7 @@ class BountyDailyTask(BaseTask):
         relay_slot = int(b_cfg.get("relay_slot", 1))
         cleared = 0
         for _ in range(3):
-            cur = self.nav.capture(check_drift=False)
+            cur = self.nav.capture()
             if "还未获得" in self.nav.vision.read_text_concat(cur):
                 break
             # Look for '创建队伍' / '发起悬赏' / '使用' on an S scroll card
@@ -999,7 +999,7 @@ class BountyDailyTask(BaseTask):
             if not btn:
                 break
             self.nav.tap(btn.cx, btn.cy, wait=1.6)
-            room = self.nav.capture(check_drift=False)
+            room = self.nav.capture()
             if self._is_in_bounty_team_room(room):
                 # Click 世界招募 if present to fill teammates quickly!
                 self.nav.tap_text(["世界招募", "招募", "邀请"], roi=(100, 520, 900, 715), wait=1.0, img=room)
@@ -1018,11 +1018,11 @@ class BountyDailyTask(BaseTask):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
         # Open 悬赏令 ONCE (right card at 1090, 400; swipe right first if Assembly stayed on Page 2)
-        asm_cur = self.nav.capture(check_drift=False)
+        asm_cur = self.nav.capture()
         if self.nav.vision.has_text(asm_cur, ["忍村试炼", "创意工坊"], roi=(300, 100, 1200, 620)):
             self.nav.swipe(250, 360, 1100, 360, ms=420, wait=0.8)
         self.nav.tap(1090, 400, wait=1.5)
-        hall_img = self.nav.capture(check_drift=False)
+        hall_img = self.nav.capture()
         if not self.nav.vision.has_text(hall_img, ["每日悬赏", "召令悬赏"], roi=(150, 350, 1150, 650)):
             hall_img = self.nav.wait_stable(timeout=2.2, interval=0.30)
         rem_daily_hall, rem_s_hall, rem_ss_hall = self.read_hall_remaining_counts(hall_img, self.nav.vision)
@@ -1080,7 +1080,7 @@ class BountyDailyTask(BaseTask):
                     else:
                         details.append("每日悬赏已为0")
             else:
-                rem_now = self._read_daily_remaining(self.nav.capture(check_drift=False))
+                rem_now = self._read_daily_remaining(self.nav.capture())
                 daily_final_rem = rem_now
                 details.append(f"每日悬赏剩余{rem_now}次(打悬赏已关)")
 
@@ -1166,7 +1166,7 @@ class CallBountyCampTask(BaseTask):
         self.nav.tap(1090, 400, wait=1.8)
         self.nav.wait_stable(timeout=2.5, interval=0.35)
         helper = BountyDailyTask(self.nav, self.cfg)
-        hall_img = self.nav.capture(check_drift=False)
+        hall_img = self.nav.capture()
         _, _, rem_ss_hall = helper._read_hall_remaining_counts(hall_img)
         logger.info("[专蹲SS+悬赏] 大厅扫描本周 SS+ 剩余次数: %s", rem_ss_hall if rem_ss_hall is not None else "待展开核验")
         if rem_ss_hall == 0:
@@ -1199,14 +1199,14 @@ class WorkshopDailyTask(BaseTask):
 
         # Calibrated on exp_audit_asm_1.png, exp_d2_workshop.png, exp_d3_workshop_map.png:
         # Assembly page 2 left-mid card '创意工坊' (410,400) -> swipe left only if not already on page 2!
-        img = self.nav.capture(check_drift=False)
+        img = self.nav.capture()
         if not self.nav.vision.has_text(img, ["创意工坊", "忍村试炼"], roi=(200, 100, 1050, 620)):
             self.nav.swipe(1100, 360, 300, 360, ms=420, wait=0.95)
-            img = self.nav.capture(check_drift=False)
+            img = self.nav.capture()
         if not self.nav.tap_text(["创意工坊", "合作玩法上线"], roi=(200, 100, 620, 620), wait=2.2, img=img):
             self.nav.tap(410, 400, wait=2.2)
 
-        inner = self.nav.capture(check_drift=False)
+        inner = self.nav.capture()
         if not self.nav.vision.has_text(inner, ["地图作品", "工坊挑战", "工坊赏金", "随机匹配"]):
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "error", "未能进入创意工坊页面")
@@ -1237,7 +1237,7 @@ class WorkshopDailyTask(BaseTask):
 
         # Default: Open first featured map card at (490, 315) and tap '单人挑战' at (956, 682)
         self.nav.tap(490, 315, wait=1.5)
-        detail = self.nav.capture(check_drift=False)
+        detail = self.nav.capture()
         if not self.nav.tap_text(["单人挑战", "开始挑战", "开始"], roi=(760, 620, 1100, 718), wait=2.4, img=detail):
             self.nav.tap(956, 682, wait=2.4)
 
@@ -1265,16 +1265,16 @@ class SnowRealmEventTask(BaseTask):
 
         # Calibrated on exp_audit_asm_0.png & exp_d2_snow_realm.png:
         # Brush font '雪落忍界' sits at left card (375, 400) on Page 1; swipe right first if currently on Page 2!
-        img = self.nav.capture(check_drift=False)
+        img = self.nav.capture()
         if self.nav.vision.has_text(img, ["忍村试炼", "创意工坊"], roi=(300, 100, 1200, 620)):
             self.nav.swipe(250, 360, 1100, 360, ms=420, wait=0.8)
-            img = self.nav.capture(check_drift=False)
+            img = self.nav.capture()
         if not self.nav.vision.has_text(img, ["结束", "雪落"], roi=(180, 100, 560, 700)):
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "ok", "当前集会所无雪落忍界活动，跳过")
 
         self.nav.tap(375, 400, wait=2.2)
-        sr_img = self.nav.capture(check_drift=False)
+        sr_img = self.nav.capture()
         if not self.nav.vision.has_text(sr_img, ["活动剩余", "任务", "商店", "排行榜"]):
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "error", "未能进入雪落忍界界面")
@@ -1283,7 +1283,7 @@ class SnowRealmEventTask(BaseTask):
         self.nav.tap(1095, 88, wait=1.3)
         claimed = 0
         for _ in range(5):
-            cur = self.nav.capture(check_drift=False)
+            cur = self.nav.capture()
             box = self.nav.vision.find_text(cur, ["一键领取", "领取"], roi=(200, 140, 1180, 660))
             if box and "已领取" not in box.text and not self.nav.vision.has_paid_currency(
                 cur, (max(0, box.x1 - 40), max(0, box.y1 - 20), min(1280, box.x2 + 40), min(720, box.y2 + 20))

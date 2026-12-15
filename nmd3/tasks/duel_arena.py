@@ -588,10 +588,10 @@ class ArenaDailyTask(BaseTask):
         done_cnt = 0
         incomplete: List[str] = []
         for i in range(4):
-            cur = initial_img if (i == 0 and initial_img is not None) else self.nav.capture(check_drift=False)
+            cur = initial_img if (i == 0 and initial_img is not None) else self.nav.capture()
             done_cnt, claimable_ys, incomplete = self.inspect_weekly_challenges(cur, self.nav.vision)
             if claimable_ys:
-                self.nav.tap(1188, claimable_ys[0], wait=1.0, check_drift=False)
+                self.nav.tap(1188, claimable_ys[0], wait=1.0)
                 self.nav.dismiss_reward_popups(2)
                 claimed += 1
                 continue
@@ -599,7 +599,7 @@ class ArenaDailyTask(BaseTask):
                 break
             box = self.nav.vision.find_text(cur, ["领取"], roi=(1100, 165, 1270, 465))
             if box and "已领取" not in box.text and "已完成" not in box.text:
-                self.nav.tap(box.cx, box.cy, wait=1.0, check_drift=False)
+                self.nav.tap(box.cx, box.cy, wait=1.0)
                 self.nav.dismiss_reward_popups(2)
                 claimed += 1
                 continue
@@ -633,11 +633,11 @@ class ArenaDailyTask(BaseTask):
         """
         if not already_in_prep:
             if difficulty == "疾风模式":
-                nav.tap(1085, 562, wait=1.8, check_drift=False)
+                nav.tap(1085, 562, wait=1.8)
             else:
-                nav.tap(1085, 635, wait=1.8, check_drift=False)
+                nav.tap(1085, 635, wait=1.8)
 
-        prep = nav.capture(check_drift=False)
+        prep = nav.capture()
         if not nav.vision.has_text(prep, ["开始游戏", "开始游", "备战道具", "饭团选择", "随机祝福"]):
             return "not_started"
 
@@ -645,7 +645,7 @@ class ArenaDailyTask(BaseTask):
         prep_rb = nav.vision.read_rice_balls(prep, on_prep_screen=True)
         if prep_rb == 0:
             logger.warning("[安全保护] 竞技场备战页检测到当前饭团=0，先暂退让其他任务补充饭团！")
-            nav.tap(60, 52, wait=1.1, check_drift=False)
+            nav.tap(60, 52, wait=1.1)
             return "no_ticket"
 
         if a_cfg.get("free_blessing", True):
@@ -654,9 +654,9 @@ class ArenaDailyTask(BaseTask):
                 broi = (max(0, fb.x1 - 45), max(0, fb.y1 - 25), min(1279, fb.x2 + 45), min(719, fb.y2 + 25))
                 if not nav.vision.has_jade_icon(prep, broi, min_pixels=50):
                     logger.info("[竞技场] 领取「随机祝福 - 本次免费」(%d, %d)...", fb.cx, fb.cy)
-                    nav.tap(fb.cx, fb.cy, wait=1.2, check_drift=False)
+                    nav.tap(fb.cx, fb.cy, wait=1.2)
                     nav.dismiss_reward_popups(2)
-                    prep = nav.capture(check_drift=False)
+                    prep = nav.capture()
 
         # Toggle owned prep items ONLY when explicitly opted in & NOT already checked — tap LEFT row (920, cy),
         # NEVER blindly tap the right yellow Ninbi BUY button (1168, cy)!
@@ -670,8 +670,8 @@ class ArenaDailyTask(BaseTask):
                     prep, row_roi[1], row_roi[3]
                 ):
                     logger.info("[竞技场] 勾选自有备战道具「%s」...", kw_label)
-                    nav.tap(920, (row_roi[1] + row_roi[3]) // 2, wait=0.7, check_drift=False)
-                    prep = nav.capture(check_drift=False)
+                    nav.tap(920, (row_roi[1] + row_roi[3]) // 2, wait=0.7)
+                    prep = nav.capture()
 
         start_btn = nav.vision.find_text(prep, ["开始游戏", "开始游", "出发", "开始"], roi=(820, 560, 1245, 705))
         if not (start_btn or nav.vision.has_text(prep, ["备战道具", "饭团选择"])):
@@ -681,10 +681,10 @@ class ArenaDailyTask(BaseTask):
         s_roi = (max(0, sx - 90), max(0, sy - 35), min(1279, sx + 90), min(719, sy + 35))
         if nav.vision.has_paid_currency(prep, s_roi, is_price_strip=False):
             logger.warning("[安全拦截] 竞技场开始按钮区域检测到勾玉/付费标识，停止跑图！")
-            nav.tap(60, 52, wait=1.0, check_drift=False)
+            nav.tap(60, 52, wait=1.0)
             return "jade_blocked"
 
-        nav.tap(sx, sy, wait=2.2, check_drift=False)
+        nav.tap(sx, sy, wait=2.2)
         after_start = nav.adb.screencap_fast()
         after_s_txt = nav.vision.read_text_concat(after_start)
         if any(k in after_s_txt for k in ("饭团不足", "购买饭团", "体力不足", "门票不足", "勾玉购买", "是否消耗")):

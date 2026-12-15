@@ -1096,6 +1096,9 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
         def dismiss_reward_popups(self, n=2):
             pass
 
+        def set_expected_pages(self, pages):
+            pass
+
         def return_home(self):
             self.return_home_calls += 1
             return True
@@ -1322,6 +1325,9 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
         def dismiss_reward_popups(self, n=2):
             pass
 
+        def set_expected_pages(self, pages):
+            pass
+
     cfg_mt = copy.deepcopy(DEFAULT_CONFIG)
     cfg_mt["daily"]["maotai_daily_gift"] = True
     nav_mt_ok = _FakeMaotaiNav("确定花费6龙玉购买")
@@ -1411,12 +1417,12 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     sp_adb = _SpeedMockAdb()
     sp_nav = GameNavigator(adb=sp_adb, vision=v, cfg=DEFAULT_CONFIG)
     sp_nav.set_expected_pages({"shop"})
-    sp_nav.capture(handle_interrupts=False, check_drift=False)
-    sp_nav.capture(handle_interrupts=False, check_drift=False)
-    sp_nav.capture(handle_interrupts=False, check_drift=False)
+    sp_nav.capture(handle_interrupts=False, check_drift=True)
+    sp_nav.capture(handle_interrupts=False, check_drift=True)
+    sp_nav.capture(handle_interrupts=False, check_drift=True)
     # 3 rapid captures -> is_game_foreground() must only be called ONCE (10s throttle!)
     assert sp_adb.fg_calls == 1, f"Expected throttled fg_calls=1, got {sp_adb.fg_calls}"
-    # Immediate tap right after capture() (<0.65s) must NOT trigger redundant screencap_fast()
+    # Immediate tap right after drift-checked capture() (<0.50s) must NOT trigger redundant screencap_fast()
     caps_before = sp_adb.cap_calls
     sp_nav.tap(500, 400, wait=0.0)
     assert sp_adb.cap_calls == caps_before, "Immediate post-capture tap should skip redundant drift screencap!"
@@ -1733,6 +1739,44 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     cats = RegionHangupTask._collect_enabled_categories(rc_cats)
     assert cats == {"clan_boss", "mentor_boss", "story_boss", "weekend_ghost_hunt", "event:镜界百器", "event:海音长鸣"}, f"Bad cats: {cats}"
     assert DEFAULT_CONFIG["region"]["max_runs"] == 0 and DEFAULT_CONFIG["region"]["duration_minutes"] == 10
+
+    # (j) Anti-interference regression: capture(check_drift=False) MUST NEVER poison _pre_action_drift_guard()!
+    from nmd3.core.navigator import PageDriftError
+
+    tap_log_guard = []
+
+    class _MockDriftAdb:
+        action_delay_ms = 50
+
+        def __init__(self, frame):
+            self.frame = frame
+
+        def is_game_foreground(self):
+            return True
+
+        def screencap(self):
+            return self.frame
+
+        def screencap_fast(self):
+            return self.frame
+
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            tap_log_guard.append((x, y))
+
+    fake_home_img = np.full((720, 1280, 3), 240, dtype=np.uint8)
+    nav_drift = GameNavigator(adb=_MockDriftAdb(fake_home_img), vision=v, cfg=DEFAULT_CONFIG)
+    nav_drift.detect_page = lambda _im: "home"
+    nav_drift.handle_global_popups = lambda im: im
+    nav_drift.set_expected_pages({"clan", "clan_pray", "clan_boss", "clan_prep", "profile"})
+    # Even right after capture(check_drift=False), the very next tap() MUST still detect drift to 'home' BEFORE tapping!
+    nav_drift.capture(handle_interrupts=False, check_drift=False)
+    caught_drift = False
+    try:
+        nav_drift.tap(412, 480, wait=0.0)
+    except PageDriftError as pe:
+        caught_drift = (pe.actual == "home")
+    assert caught_drift, "tap() failed to catch Home drift right after capture(check_drift=False)!"
+    assert tap_log_guard == [], f"Blind tap leaked onto Home screen before drift guard fired: {tap_log_guard}"
 
 
 if __name__ == "__main__":

@@ -160,7 +160,7 @@ class VillageTrialTask(BaseTask):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
         # Swipe left on Assembly hall to reveal 忍村试炼 only if not already on page 2
-        asm_img = self.nav.capture(check_drift=False)
+        asm_img = self.nav.capture()
         if not self.nav.vision.has_text(asm_img, ["忍村试炼"], roi=(480, 100, 1050, 620)):
             self.nav.swipe(1100, 360, 300, 360, ms=400, wait=0.9)
             img = self.nav.capture()

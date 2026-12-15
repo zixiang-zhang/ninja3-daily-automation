@@ -112,6 +112,8 @@ class GameNavigator:
 
         self._last_img: Optional[np.ndarray] = None
         self._last_capture_ts: float = 0.0
+        self._last_drift_verified_img: Optional[np.ndarray] = None
+        self._last_drift_verified_ts: float = 0.0
         self._last_fg_check_ts: float = 0.0
         self._fg_check_interval: float = 10.0
         self._last_change_ts: float = time.time()
@@ -121,9 +123,14 @@ class GameNavigator:
 
     def set_expected_pages(self, pages: Iterable[str]) -> None:
         self._expected_pages = set(pages)
+        # Always require a fresh verification after changing expected pages
+        self._last_drift_verified_ts = 0.0
+        self._last_drift_verified_img = None
 
     def clear_expected_pages(self) -> None:
         self._expected_pages = None
+        self._last_drift_verified_ts = 0.0
+        self._last_drift_verified_img = None
 
     def check_control(self) -> None:
         if self._stop_check and self._stop_check():
@@ -372,9 +379,13 @@ class GameNavigator:
             if actual not in ("unknown", "reward_modal") and actual not in self._expected_pages:
                 self._last_img = img
                 self._last_capture_ts = time.time()
+                self._last_drift_verified_ts = 0.0
+                self._last_drift_verified_img = None
                 raise PageDriftError(self._expected_pages, actual)
+            # Only stamp drift-verified freshness when check_drift=True actually passed!
+            self._last_drift_verified_img = img
+            self._last_drift_verified_ts = time.time()
 
-        # Stamp freshness AFTER popup & drift checks so an immediate follow-up tap() skips redundant re-capture
         self._last_img = img
         self._last_capture_ts = time.time()
         return img
@@ -383,37 +394,53 @@ class GameNavigator:
         """Ultra-fast pre-tap / pre-swipe interference guard.
 
         Prevents blind clicks on the wrong screen when the user manually presses Back to Home
-        or switches to another screen (e.g. 武器/好友/邮件) during a wait between actions!
+        or switches to another screen (e.g. 武器/好友/邮件/聊天) during a wait between actions!
+        NEVER fooled by an earlier `capture(check_drift=False)` call because drift freshness
+        is tracked separately (`_last_drift_verified_ts` / `_last_drift_verified_img`).
         """
         if self._expected_pages is None or self.adb is None:
             return
-        # Skip when capture() JUST verified the live frame (<0.65s ago, before any intervening tap/swipe!)
-        if (time.time() - self._last_capture_ts) < 0.65:
+        # Skip ONLY when a drift-CHECKED frame JUST passed (<0.50s ago, with no intervening tap/swipe!)
+        if (time.time() - self._last_drift_verified_ts) < 0.50:
             return
         img = self.adb.screencap_fast()
         if img is None or img.size == 0:
             return
 
         # 1. Instant <4ms Home template check whenever task is NOT expecting Home
+        #    (matches detect_page() tolerance so snow / red dot on mail NEVER bypasses Home detection!)
         if "home" not in self._expected_pages:
             m_shop = self.vision.match_template(img, "home_shop", roi=(500, 590, 640, 710), threshold=0.80)
             m_summon = self.vision.match_template(img, "home_summon", roi=(610, 590, 745, 710), threshold=0.78)
-            m_mail = self.vision.match_template(img, "home_mail", roi=(1110, 10, 1185, 75), threshold=0.72)
-            if m_shop and m_summon and m_mail:
-                self._last_img = img
-                self._last_capture_ts = time.time()
-                raise PageDriftError(self._expected_pages, "home")
+            if m_shop and m_summon:
+                m_mail = self.vision.match_template(img, "home_mail", roi=(1110, 10, 1185, 75), threshold=0.65)
+                bot_bright = self.vision.mean_brightness(img, (520, 600, 720, 700))
+                top_bright = self.vision.mean_brightness(img, (1110, 10, 1185, 75))
+                if (m_mail and bot_bright >= 72.0) or (bot_bright >= 76.0 and top_bright >= 100.0):
+                    self._last_img = img
+                    self._last_capture_ts = time.time()
+                    self._last_drift_verified_ts = 0.0
+                    self._last_drift_verified_img = None
+                    raise PageDriftError(self._expected_pages, "home")
 
-        # 2. If screen visually jumped since last frame, classify full page (after clearing benign global popups)
-        if self._last_img is None or self.vision.screen_diff(self._last_img, img) > 5.0:
+        # 2. If screen has no verified baseline yet OR visually jumped since last verified frame,
+        #    classify full page (after clearing benign global popups) and abort immediately on drift!
+        if (
+            self._last_drift_verified_img is None
+            or self.vision.screen_diff(self._last_drift_verified_img, img) > 4.0
+        ):
             img = self.handle_global_popups(img)
             actual = self.detect_page(img)
             self._last_img = img
             self._last_capture_ts = time.time()
             if actual not in ("unknown", "reward_modal") and actual not in self._expected_pages:
+                self._last_drift_verified_ts = 0.0
+                self._last_drift_verified_img = None
                 raise PageDriftError(self._expected_pages, actual)
+            self._last_drift_verified_img = img
+            self._last_drift_verified_ts = time.time()
         else:
-            self._last_capture_ts = time.time()
+            self._last_drift_verified_ts = time.time()
 
     def save_shot(self, img: np.ndarray, prefix: str, subfolder: str = "rewards") -> Optional[Path]:
         if subfolder == "rewards" and not self.save_rewards:
@@ -435,11 +462,12 @@ class GameNavigator:
         check_drift: bool = True,
     ) -> None:
         self.check_control()
-        if check_drift and humanize and self._expected_pages is not None:
+        if check_drift and self._expected_pages is not None:
             self._pre_action_drift_guard()
         self.adb.tap(x, y, jitter=jitter, delay_after=0.0)
-        # Invalidate capture freshness so any consecutive blind tap() without capture() STILL triggers drift guard!
+        # Invalidate capture & drift freshness so any consecutive blind tap() without capture() STILL triggers drift guard!
         self._last_capture_ts = 0.0
+        self._last_drift_verified_ts = 0.0
         if wait > 0:
             if humanize:
                 self.sleep(self._scale_wait(wait, with_extra=True))
@@ -458,10 +486,11 @@ class GameNavigator:
         check_drift: bool = True,
     ) -> None:
         self.check_control()
-        if check_drift and humanize and self._expected_pages is not None:
+        if check_drift and self._expected_pages is not None:
             self._pre_action_drift_guard()
         self.adb.swipe(x1, y1, x2, y2, duration_ms=ms, delay_after=0.0, humanize=humanize)
         self._last_capture_ts = 0.0
+        self._last_drift_verified_ts = 0.0
         if wait > 0:
             if humanize:
                 self.sleep(self._scale_wait(wait, with_extra=False))

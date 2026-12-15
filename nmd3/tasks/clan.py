@@ -100,31 +100,29 @@ class ClanDailyTask(BaseTask):
     def _safe_back_to_clan_hall(self, max_taps: int = 2) -> None:
         """Back out of a Clan sub-screen (祈福/首领/深渊冒险/备战副本) to Clan Hall — NEVER taps (60,52) once in Hall!"""
         for _ in range(max_taps):
-            cur = self.nav.capture(check_drift=False)
+            cur = self.nav.capture()
             if self._dismiss_stray_profile(cur):
                 continue
             if self._is_clan_hall(cur):
-                return
-            if self.nav.is_home(cur):
                 return
             self.nav.tap(60, 52, wait=1.6, jitter=4)
 
     def _ensure_clan_right_room(self) -> bool:
         """From Clan Left Room (dbg_clan_enter.png), tap exact '>' chevron (1168, 368) / '备战副本' bubble (1085, 365) and VERIFY Right Room."""
         for tap_xy in ((1168, 368), (1085, 365), (1168, 368), (1160, 368)):
-            cur = self.nav.capture(check_drift=False)
+            cur = self.nav.capture()
             if self._dismiss_stray_profile(cur):
-                cur = self.nav.capture(check_drift=False)
+                cur = self.nav.capture()
             if self._is_clan_right_room(cur):
                 return True
             if not self._is_clan_hall(cur):
                 self._safe_back_to_clan_hall(2)
-                cur = self.nav.capture(check_drift=False)
+                cur = self.nav.capture()
                 if self._is_clan_right_room(cur):
                     return True
             if self._is_clan_hall(cur):
                 self.nav.tap(tap_xy[0], tap_xy[1], wait=2.2, jitter=3)
-        return self._is_clan_right_room(self.nav.capture(check_drift=False))
+        return self._is_clan_right_room(self.nav.capture())
 
     def _do_clan_pray(self) -> str:
         # Tap exact center of left lottery wheel at (412, 480) (verified on e09c_clan_left.png after zoom settles)
@@ -132,7 +130,7 @@ class ClanDailyTask(BaseTask):
         img = None
         for tap_xy in ((412, 480), (400, 495)):
             self.nav.tap(tap_xy[0], tap_xy[1], wait=1.6)
-            img = self.nav.capture(check_drift=False)
+            img = self.nav.capture()
             if self._dismiss_stray_profile(img):
                 continue
             if self.nav.vision.has_text(img, ["家族祈福", "今日已祈福", "祈福"]):
@@ -154,7 +152,7 @@ class ClanDailyTask(BaseTask):
             logger.info("[家族祈福] 检测到免费祈福 (%s)，执行祈福...", txt)
             self.nav.tap(305, 650, wait=5.5)  # Wait for lottery wheel spin animation
             self.nav.dismiss_reward_popups(4)
-            after_img = self.nav.capture(check_drift=False)
+            after_img = self.nav.capture()
             after_txt = self.nav.vision.read_text_concat(after_img, roi=area_roi)
             if (
                 self.nav.vision.has_jade_icon(after_img, btn_roi, min_pixels=70)
@@ -173,7 +171,7 @@ class ClanDailyTask(BaseTask):
         if allow_jade:
             jade_done = 0
             for _ in range(min(extra_jade_prays, 4)):
-                cur = self.nav.capture(check_drift=False)
+                cur = self.nav.capture()
                 cur_txt = self.nav.vision.read_text_concat(cur, roi=area_roi)
                 if "5/5" in cur_txt:
                     break
@@ -193,7 +191,7 @@ class ClanDailyTask(BaseTask):
         img = None
         for _ in range(2):
             self.nav.tap(225, 168, wait=1.8)
-            img = self.nav.capture(check_drift=False)
+            img = self.nav.capture()
             if self._dismiss_stray_profile(img):
                 continue
             if self.nav.vision.has_text(img, ["家族首领", "本周已完成首领击杀", "首领击杀", "切换"]):
@@ -237,7 +235,7 @@ class ClanDailyTask(BaseTask):
         img = None
         for tap_xy in ((1145, 435), (1150, 228), (1135, 455)):
             self.nav.tap(tap_xy[0], tap_xy[1], wait=2.1, jitter=6)
-            img = self.nav.capture(check_drift=False)
+            img = self.nav.capture()
             if self._dismiss_stray_profile(img):
                 continue
             if self.nav.vision.has_text(img, ["深渊冒险", "深渊挑战", "当前备战祝福", "深渊卡牌", "深渊积分"]):
@@ -251,7 +249,7 @@ class ClanDailyTask(BaseTask):
         for _ in range(2):
             if not self.nav.tap_text("备战副本", roi=(240, 500, 580, 635), wait=1.6, img=img):
                 self.nav.tap(410, 560, wait=1.6)
-            img = self.nav.capture(check_drift=False)
+            img = self.nav.capture()
             if self.nav.vision.has_text(img, ["全族进度", "个人累计进度", "备战排行"]):
                 in_prep = True
                 break
@@ -263,12 +261,12 @@ class ClanDailyTask(BaseTask):
         # Use white-ringed red-dot badge detector (NOT raw red pixels, because the gift box itself is bright red!)
         if self.nav.vision.has_red_dot_badge(img, (440, 375, 585, 485), threshold=0.58):
             self.nav.tap(515, 440, wait=1.2)
-            pop = self.nav.capture(check_drift=False)
+            pop = self.nav.capture()
             if self.nav.tap_text(["一键领取", "领取"], roi=(300, 350, 980, 660), wait=1.0, img=pop):
                 self.nav.dismiss_reward_popups(2)
                 claimed_reward = True
             self.nav.tap(1150, 120, wait=0.8)
-            img = self.nav.capture(check_drift=False)
+            img = self.nav.capture()
 
         # Check personal progress: only challenge if 个人累计进度 is 0 (haven't done daily prep yet!)
         prog_txt = self.nav.vision.read_text_concat(img, roi=(145, 405, 430, 475))
@@ -331,19 +329,19 @@ class ClanDailyTask(BaseTask):
             return "非周五20:00深渊时段，跳过"
 
         self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("clan_abyss_slot", 0)))
-        if not self.nav.goto_home_entry("clan", wait=3.0, expected_pages={"clan", "clan_prep"}):
+        if not self.nav.goto_home_entry("clan", wait=3.0, expected_pages={"clan", "clan_prep", "profile"}):
             return "深渊无法进入家族"
         if not self._ensure_clan_right_room():
             return "深渊无法切入右侧大厅"
 
         self.nav.tap(1150, 420, wait=1.8)
-        img = self.nav.capture(check_drift=False)
+        img = self.nav.capture()
         if not self.nav.tap_text("深渊挑战", roi=(640, 490, 1080, 640), wait=1.8, img=img):
             self.nav.tap(860, 560, wait=1.8)
 
         leave_if_leader = bool(c_cfg.get("abyss_auto_leave_if_leader", True))
         room_timeout = max(30, int(c_cfg.get("abyss_auto_leave_timeout_sec", 90)))
-        cur = self.nav.capture(check_drift=False)
+        cur = self.nav.capture()
         if not self.nav.tap_text(["加入队伍", "快捷加入", "开始挑战", "进入"], roi=(200, 480, 1240, 715), wait=2.0, img=cur):
             self._safe_back_to_clan_hall(2)
             return "深渊当前无可加入队伍"
@@ -378,7 +376,7 @@ class ClanDailyTask(BaseTask):
         if want_pray or want_boss or want_prep:
             if want_prep or want_boss:
                 self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("clan_prep_slot", 0)))
-            if not self.nav.goto_home_entry("clan", wait=3.0, expected_pages={"clan", "clan_pray", "clan_boss", "clan_prep"}):
+            if not self.nav.goto_home_entry("clan", wait=3.0, expected_pages={"clan", "clan_pray", "clan_boss", "clan_prep", "profile"}):
                 return TaskResult(self.display_name, "error", "无法进入家族大厅")
             logger.info("[家族一站式] 已进入家族大厅，依次扫描：①家族祈福 → ②家族首领 → ③备战副本 → ④家族战...")
 

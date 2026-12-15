@@ -31,7 +31,7 @@ class WeekendEventTask(BaseTask):
     def _claim_visible_free_rewards(self) -> int:
         claimed = 0
         for _ in range(6):
-            cur = self.nav.capture(check_drift=False)
+            cur = self.nav.capture()
             boxes = self.nav.vision.find_all_text(
                 cur, ["一键领取", "领取奖励", "全部领取", "领取", "开箱", "开启"], roi=(60, 80, 1240, 700)
             )
@@ -59,10 +59,10 @@ class WeekendEventTask(BaseTask):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
         # Swipe to Assembly page 2 (far right card x=975..1265 hosts the rotating Weekend Event!) if not already there
-        img = self.nav.capture(check_drift=False)
+        img = self.nav.capture()
         if not self.nav.vision.has_text(img, ["忍村试炼", "创意工坊", "已结算", "已结束"] + list(self.KNOWN_EVENTS), roi=(400, 100, 1278, 695)):
             self.nav.swipe(1100, 360, 200, 360, ms=450, wait=0.95)
-            img = self.nav.capture(check_drift=False)
+            img = self.nav.capture()
         right_card_roi = (965, 100, 1278, 695)
         card_txt = self.nav.vision.read_text_concat(img, roi=right_card_roi)
         has_dot = self.nav.vision.has_red_dot_badge(img, (1210, 100, 1278, 175), threshold=0.58)
@@ -82,7 +82,7 @@ class WeekendEventTask(BaseTask):
         claimed = self._claim_visible_free_rewards()
 
         # Check common sub-buttons like 任务 / 奖励 / 排行奖励 inside weekend event screens
-        cur = self.nav.capture(check_drift=False)
+        cur = self.nav.capture()
         for sub_kw in ("任务", "奖励", "宝箱", "排行"):
             sub_box = self.nav.vision.find_text(cur, sub_kw, roi=(60, 20, 1265, 220))
             if sub_box and "已领" not in sub_box.text:
@@ -91,7 +91,7 @@ class WeekendEventTask(BaseTask):
                     self.nav.tap(sub_box.cx, sub_box.cy, wait=1.2)
                     claimed += self._claim_visible_free_rewards()
                     self.nav.tap(60, 52, wait=0.9)
-                    cur = self.nav.capture(check_drift=False)
+                    cur = self.nav.capture()
 
         if claimed > 0:
             details.append(f"{label}领取奖励 {claimed} 项")
@@ -104,7 +104,7 @@ class WeekendEventTask(BaseTask):
             max_m = max(1, min(10, int(w_cfg.get("max_matches", 4))))
             combat_mode = str(w_cfg.get("combat_mode", "auto"))
             for m_idx in range(max_m):
-                cur = self.nav.capture(check_drift=False)
+                cur = self.nav.capture()
                 start_box = self.nav.vision.find_text(cur, ["开始匹配", "单人匹配", "开始挑战", "开始游戏", "立即挑战"], roi=(300, 480, 1255, 715))
                 if not start_box:
                     break

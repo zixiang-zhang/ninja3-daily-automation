@@ -31,7 +31,7 @@ class MailClaimTask(BaseTask):
         for scroll_pass in range(3):
             found_on_page = False
             for _round in range(6):
-                cur = self.nav.capture(check_drift=False)
+                cur = self.nav.capture()
                 tapped_row = False
                 for ry in self.MAIL_ROW_YS:
                     # Red dot sits at top-right of each left-list mail card (x=358..404, y=ry-36..ry+8)
@@ -43,7 +43,7 @@ class MailClaimTask(BaseTask):
                         found_on_page = True
                         tapped_row = True
                         # If right mail body happens to have an individual '领取' button, claim it safely!
-                        body_img = self.nav.capture(check_drift=False)
+                        body_img = self.nav.capture()
                         claim_btn = self.nav.vision.find_text(body_img, ["领取"], roi=(620, 520, 1140, 670))
                         if claim_btn and "已领取" not in claim_btn.text:
                             self.nav.tap(claim_btn.cx, claim_btn.cy, wait=0.9)
@@ -53,9 +53,9 @@ class MailClaimTask(BaseTask):
                     break
             if not found_on_page and scroll_pass == 0:
                 # Scroll once just in case an unread mail sits below the 6th row
-                prev = self.nav.capture(check_drift=False)
+                prev = self.nav.capture()
                 self.nav.swipe(235, 540, 235, 190, ms=420, wait=0.7)
-                nxt = self.nav.capture(check_drift=False)
+                nxt = self.nav.capture()
                 if self.nav.vision.screen_diff(prev, nxt) < 1.5:
                     break
             elif not found_on_page:
@@ -650,7 +650,7 @@ class LimitedEventTask(BaseTask):
             logger.info("[累充每日] 检测到累计充值页免费「可领取」按钮 (txt=%s, red_dot=%s)，安全领取...", btn_txt, has_dot)
             self.nav.tap(745, 222, wait=1.3)
             self.nav.dismiss_reward_popups(3)
-            after = self.nav.capture(check_drift=False)
+            after = self.nav.capture()
             after_txt = self.nav.vision.read_text_concat(after, roi=btn_roi)
             after_dot = self.nav.vision.has_red_dot(after, dot_roi, min_pixels=25)
             if "已领取" in after_txt or not after_dot:
@@ -674,6 +674,7 @@ class LimitedEventTask(BaseTask):
             if self.nav.is_home(img):
                 return TaskResult(self.display_name, "ok", "顶部限时活动当前未打开额外页，已跳过")
 
+        self.nav.set_expected_pages({"limited_event", "maotai"})
         details: List[str] = []
         claimed_limited = 0
         cum_checked = False
@@ -694,7 +695,7 @@ class LimitedEventTask(BaseTask):
                 if any(skip in tab_txt for skip in ("特惠", "猫太")):
                     continue
                 self.nav.tap(114, sy, wait=1.1)
-                cur = self.nav.capture(check_drift=False)
+                cur = self.nav.capture()
                 is_cum_tab, cum_msg = self._try_claim_cum_recharge_daily(cur)
                 if is_cum_tab:
                     cum_checked = True
@@ -704,7 +705,7 @@ class LimitedEventTask(BaseTask):
         # Step 2: General safe free claim scan on top limited-event screen (only when limited_event_claim=True!)
         if want_limited:
             for _ in range(4):
-                cur = self.nav.capture(check_drift=False)
+                cur = self.nav.capture()
                 # Never click inside cumulative recharge page if want_cum is OFF!
                 if not want_cum and "累计充值" in self.nav.vision.read_text_concat(cur, roi=(250, 90, 1180, 700)):
                     break
@@ -763,12 +764,12 @@ class RedeemCodeTask(BaseTask):
         return ("兑换码" in lbl) and ("确定" in btn)
 
     def _ensure_redeem_modal_open(self) -> bool:
-        img = self.nav.capture(check_drift=False)
+        img = self.nav.capture()
         if self._is_redeem_modal_open(img):
             return True
         for _ in range(2):
             self.nav.tap(*self.BTN_REDEEM_ICON, wait=1.0, jitter=8)
-            img = self.nav.capture(check_drift=False)
+            img = self.nav.capture()
             if self._is_redeem_modal_open(img):
                 return True
         return False
@@ -790,7 +791,7 @@ class RedeemCodeTask(BaseTask):
             self.nav.tap(*self.IME_BAR_CONFIRM, wait=0.6, jitter=8)
 
             # Verify text actually entered the in-game white box (placeholder '请输入兑换码' should be gone)
-            img = self.nav.capture(check_drift=False)
+            img = self.nav.capture()
             box_txt = self.nav.vision.read_text_concat(img, roi=(575, 320, 865, 375))
             if box_txt and "请输入" not in box_txt:
                 return True
@@ -1145,7 +1146,7 @@ class RedDotSweepTask(BaseTask):
         cap_reached = False
         had_failure = False
         for _ in range(6):
-            cur = self.nav.capture(check_drift=False)
+            cur = self.nav.capture()
             pouches = [p for p in self.find_golden_pouches(cur) if 118 <= p[1] <= 622]
             if not pouches:
                 break
@@ -1170,7 +1171,7 @@ class RedDotSweepTask(BaseTask):
                 claimed += 1
             else:
                 # Re-check whether pouch turned gray (auto-claimed without popup)
-                after = self.nav.capture(check_drift=False)
+                after = self.nav.capture()
                 after_pouches = [p for p in self.find_golden_pouches(after) if 118 <= p[1] <= 622]
                 if len(after_pouches) < len(pouches):
                     claimed += 1
@@ -1204,13 +1205,13 @@ class RedDotSweepTask(BaseTask):
         # Keep scrolling UP (drag y=195 -> y=565, ~2.2 cards with ~1 card overlap) to claim stacked older pouches
         empty_pages = 0
         for page_i in range(10):
-            cur_before = self.nav.capture(check_drift=False)
+            cur_before = self.nav.capture()
             if self.nav.detect_page(cur_before) != "chat":
                 break
             prev_chat = cur_before[110:630, 80:650].copy()
             # Swipe safely inside text column x=330 (away from pouches x=485..605 & right friend strip x=733..872)
             self.nav.swipe(330, 195, 330, 565, ms=700, wait=0.55, humanize=False)
-            cur_after = self.nav.capture(check_drift=False)
+            cur_after = self.nav.capture()
             if self.nav.vision.screen_diff(prev_chat, cur_after[110:630, 80:650]) < 1.8:
                 # Reached the very top of this friend's chat history
                 break
@@ -1254,7 +1255,7 @@ class RedDotSweepTask(BaseTask):
         delta_claimed = 0
         delta_friends = 0
         visited_badge_ys: List[int] = []
-        cur = initial_img if initial_img is not None else self.nav.capture(check_drift=False)
+        cur = initial_img if initial_img is not None else self.nav.capture()
 
         for step in range(8):
             if friends_checked + delta_friends >= max_friends:
@@ -1318,13 +1319,13 @@ class RedDotSweepTask(BaseTask):
         envelope_notes: List[str] = []
         opp_runs: List[str] = []
 
-        cur = self.nav.capture(check_drift=False)
+        cur = self.nav.capture()
         if self.nav.detect_page(cur) != "chat":
             return [], []
 
         # Switch to 家族 tab (275, 38) — also collapses 私聊 right avatar strip cleanly!
         self.nav.tap(275, 38, wait=0.95, jitter=6)
-        clan_img = self.nav.capture(check_drift=False)
+        clan_img = self.nav.capture()
         if self.nav.detect_page(clan_img) != "chat":
             return [], []
 
@@ -1350,7 +1351,7 @@ class RedDotSweepTask(BaseTask):
                     logger.info("[家族红包] %s！", env_note)
                 else:
                     logger.info("[家族红包] %s。", env_note)
-                cur_p = self.nav.capture(check_drift=False)
+                cur_p = self.nav.capture()
                 if self.nav.detect_page(cur_p) != "chat":
                     break
             return claimed_notes, cur_p
@@ -1381,14 +1382,14 @@ class RedDotSweepTask(BaseTask):
                 break  # Only 1 opportunistic join; never camp in Clan Chat!
 
         # Step 3: If still on 家族 chat, scroll UP 4 recent pages (up to 8 if envelopes found) for pushed-up red packets
-        clan_img = self.nav.capture(check_drift=False)
+        clan_img = self.nav.capture()
         if self.nav.detect_page(clan_img) == "chat":
             max_hist_pages = 4
             page_i = 0
             while page_i < max_hist_pages and page_i < 8:
                 prev_chat = clan_img[90:635, 95:635].copy()
                 self.nav.swipe(330, 195, 330, 565, ms=700, wait=0.50, humanize=False)
-                clan_img = self.nav.capture(check_drift=False)
+                clan_img = self.nav.capture()
                 if self.nav.detect_page(clan_img) != "chat":
                     break
                 if self.nav.vision.screen_diff(prev_chat, clan_img[90:635, 95:635]) < 1.8:
@@ -1427,7 +1428,7 @@ class RedDotSweepTask(BaseTask):
 
             # 2. Up to 2 full Down + Up sweep cycles with gentle overlap drags (dy=220px / 900ms -> >2 avatars overlap)
             #    Stops IMMEDIATELY as soon as the top-left `私聊` tab red unread counter vanishes!
-            cur_img = self.nav.capture(check_drift=False)
+            cur_img = self.nav.capture()
             for cycle in range(2):
                 if friends_checked >= max_friends or self.nav.detect_page(cur_img) != "chat":
                     break
@@ -1459,7 +1460,7 @@ class RedDotSweepTask(BaseTask):
                     # Gentle 220px drag over 900ms (humanize=False for zero fling & >2 full avatars overlap)
                     prev_strip = cur_img[70:645, 735:870].copy()
                     self.nav.swipe(self.FRIEND_TAP_X, 520, self.FRIEND_TAP_X, 300, ms=900, wait=0.55, humanize=False)
-                    cur_img = self.nav.capture(check_drift=False)
+                    cur_img = self.nav.capture()
                     if self.nav.vision.screen_diff(prev_strip, cur_img[70:645, 735:870]) < 1.8:
                         at_bottom = True
 
@@ -1481,7 +1482,7 @@ class RedDotSweepTask(BaseTask):
                         break
                     prev_strip = cur_img[70:645, 735:870].copy()
                     self.nav.swipe(self.FRIEND_TAP_X, 300, self.FRIEND_TAP_X, 520, ms=900, wait=0.55, humanize=False)
-                    cur_img = self.nav.capture(check_drift=False)
+                    cur_img = self.nav.capture()
                     if self.nav.vision.screen_diff(prev_strip, cur_img[70:645, 735:870]) < 1.8:
                         at_top = True
                     dc, df, cap_reached, consecutive_pouch_fails, cur_img = self._sweep_visible_unread(
