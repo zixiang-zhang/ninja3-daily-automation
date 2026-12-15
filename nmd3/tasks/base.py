@@ -470,6 +470,10 @@ class CombatAdapter:
                     self.nav.tap(640, 665, wait=1.2, check_drift=False)
                     continue
 
+                if any(k in s_txt for k in ("购买饭团", "饭团不足", "是否消耗", "消耗勾玉", "补签", "确认购买")):
+                    logger.warning("[结算] 检测到购买/消耗确认框，拒绝点确定，改点取消/返回。")
+                    self.nav.tap_text(["取消", "返回", "离开"], roi=(160, 460, 900, 718), wait=1.3, img=s_img, check_drift=False)
+                    break
                 if self.nav.tap_text(["返回大厅", "返回", "确定", "离开", "退出", "继续"], roi=(160, 460, 1240, 718), wait=1.3, img=s_img, check_drift=False):
                     continue
 
@@ -612,20 +616,33 @@ class CombatAdapter:
                 self.nav.sleep(0.40 if effective_mode == "auto" else 2.0)
 
         logger.warning("[%s] 战斗等待超时 (%ds)，尝试安全退出...", label, max_seconds)
-        # Tap pause icon top-right (1242, 34) -> tap 主界面 (270, 110) or 关卡选择 (120, 110)
+        # Tap pause icon top-right, then ONLY proceed on positively-read
+        # pause/exit wording. Blind-tapping (270,110)/(810,528) on an
+        # unrecognised screen can confirm a purchase dialog.
         self.nav.tap(1242, 34, wait=1.0, check_drift=False)
         img = self.nav.adb.screencap()
+        pause_txt = self.nav.vision.read_text_concat(img, roi=(40, 40, 1030, 620))
+        if not any(k in pause_txt for k in ("关卡选择", "主界面", "退出", "放弃", "离开", "暂停")):
+            logger.warning("[%s] 超时后未识别到暂停菜单(%s)，不盲点退出。", label, pause_txt[:40])
+            return False
         if not self.nav.tap_text(["关卡选择", "主界面", "退出", "放弃", "离开"], roi=(40, 40, 1030, 620), wait=1.4, img=img, check_drift=False):
-            self.nav.tap(270, 110, wait=1.4, check_drift=False)
+            return False
         img = self.nav.adb.screencap()
-        if not self.nav.tap_text(["确定", "确认"], roi=(620, 460, 980, 600), wait=2.0, img=img, check_drift=False):
-            self.nav.tap(810, 528, wait=2.0, check_drift=False)
+        confirm_txt = self.nav.vision.read_text_concat(img, roi=(320, 220, 960, 620))
+        if any(k in confirm_txt for k in ("购买", "消耗勾玉", "饭团不足", "补签")):
+            logger.warning("[%s] 退出确认框疑似购买弹窗(%s)，拒绝确认。", label, confirm_txt[:40])
+            return False
+        if any(k in confirm_txt for k in ("退出", "放弃", "离开", "返回", "是否", "确定")):
+            self.nav.tap_text(["确定", "确认"], roi=(620, 460, 980, 600), wait=2.0, img=img, check_drift=False)
         return False
 
 
 class BaseTask(ABC):
     task_id: str = "base"
     display_name: str = "基础任务"
+    # False for tasks that spend currency: after an unexpected error the
+    # whole task is NOT replayed from scratch (it may already have spent).
+    idempotent: bool = True
     # Shared Home-entry hub identifier ("assembly" / "duel" / "chat" / "") for seamless consecutive handoff
     hub_key: str = ""
 
@@ -654,8 +671,10 @@ class BaseTask(ABC):
         from nmd3.core.navigator import KickedOfflineError, PageDriftError, StopRequested
 
         t0 = time.time()
-        max_drift_retries = int(self.cfg.get("safety", {}).get("max_drift_retries", 5))
-        max_error_retries = int(self.cfg.get("safety", {}).get("max_error_retries", 2))
+        max_drift_retries = max(0, min(5, int(self.cfg.get("safety", {}).get("max_drift_retries", 5))))
+        max_error_retries = max(0, min(2, int(self.cfg.get("safety", {}).get("max_error_retries", 2))))
+        if not self.idempotent:
+            max_error_retries = 0
         drift_count = 0
         error_count = 0
         logger.info("========== 开始执行模块: %s ==========", self.display_name)

@@ -200,6 +200,10 @@ class AdbClient:
         self._shell_lock = threading.Lock()
         self._shell_seq: int = 0
         self._shell_serial: str = ""
+        # True when the last fast-shell command was sent but its completion
+        # was never confirmed (timeout/EOF): it may already have executed,
+        # so callers must NOT blindly resend taps/swipes/keys.
+        self._last_shell_unknown: bool = False
         atexit.register(self.close_shell)
 
     def list_instances(self) -> List[EmulatorInstance]:
@@ -209,6 +213,7 @@ class AdbClient:
             out = subprocess.check_output(
                 [self.ldconsole_path, "list2"],
                 stderr=subprocess.STDOUT,
+                timeout=10.0,
                 creationflags=CREATE_NO_WINDOW,
             )
         except Exception:
@@ -345,6 +350,7 @@ class AdbClient:
         """Run a shell command over the persistent ADB shell pipe; returns None on error so caller falls back cleanly."""
         serial = self.ensure_connected()
         with self._shell_lock:
+            self._last_shell_unknown = False
             if not self._ensure_shell_unlocked(serial):
                 return None
             assert self._shell_proc is not None and self._shell_proc.stdin is not None and self._shell_queue is not None
@@ -366,7 +372,9 @@ class AdbClient:
             except Exception:
                 self._close_shell_unlocked()
                 return None
-
+            # From here the command is on the wire: any failure to see the
+            # done-marker means "unknown", not "not executed".
+            self._last_shell_unknown = True
             lines: List[str] = []
             deadline = time.monotonic() + timeout
             while True:
@@ -389,8 +397,15 @@ class AdbClient:
                     prefix = text_line.split(marker, 1)[0]
                     if prefix:
                         lines.append(prefix)
+                    self._last_shell_unknown = False
                     return "\n".join(lines)
                 lines.append(text_line)
+
+    def _action_fallback_ok(self, what: str) -> bool:
+        if self._last_shell_unknown:
+            logger.warning("[ADB] %s 已发出但未确认完成，拒绝重发以免重复点击；后续截图会核验画面状态。", what)
+            return False
+        return True
 
     def _detect_any_adb_device(self) -> Optional[str]:
         """Fallback for non-LDPlayer emulators (MuMu/BlueStacks/Nox) or already-connected ADB devices."""
@@ -489,8 +504,15 @@ class AdbClient:
                     chosen.width,
                     chosen.height,
                 )
+            elif self.instance_index >= 0:
+                # User pinned an instance: never fall back to an arbitrary ADB
+                # device (could be a USB phone / another account's emulator).
+                raise RuntimeError(
+                    f"指定的雷电模拟器实例 #{self.instance_index} 不存在或未被识别，"
+                    "已拒绝自动改连其他设备。请检查 instance_index 或先启动该实例。"
+                )
             else:
-                # Generic emulator / USB ADB auto-discovery
+                # Generic emulator / USB ADB auto-discovery (auto mode only)
                 found = self._detect_any_adb_device()
                 if not found:
                     raise RuntimeError("未检测到正在运行的模拟器或 ADB 设备，请先打开模拟器（并确认已开启 ADB 调试）。")
@@ -498,8 +520,18 @@ class AdbClient:
                 logger.info("自动连接到通用 ADB 设备: %s", self.serial)
 
         self.close_shell()
-        res = self._run_adb(["connect", self.serial], check=False)
-        logger.debug("adb connect %s -> %s", self.serial, res.stdout.decode("utf-8", errors="replace").strip())
+        if ":" in self.serial:  # network serial; USB serials need no connect
+            res = self._run_adb(["connect", self.serial], check=False, timeout=10.0)
+            out = (res.stdout + res.stderr).decode("utf-8", errors="replace")
+            logger.debug("adb connect %s -> %s", self.serial, out.strip())
+            if "connected to" not in out and "already connected" not in out:
+                self._connected = False
+                raise RuntimeError(f"ADB 连接失败 ({self.serial}): {out.strip()[:200]}")
+        state = self._run_adb(["-s", self.serial, "get-state"], check=False, timeout=10.0)
+        state_out = state.stdout.decode("utf-8", errors="replace").strip()
+        if state_out != "device":
+            self._connected = False
+            raise RuntimeError(f"ADB 设备未就绪 ({self.serial}): get-state={state_out!r}")
         self._connected = True
         self._auto_detect_game_package()
         return self.serial
@@ -621,7 +653,7 @@ class AdbClient:
         else:
             jx, jy = x, y
         sx, sy = self._scale_xy(jx, jy)
-        if self._exec_shell_fast(f"input tap {sx} {sy}", timeout=5.0) is None:
+        if self._exec_shell_fast(f"input tap {sx} {sy}", timeout=5.0) is None and self._action_fallback_ok("tap"):
             self._run_adb(["-s", serial, "shell", "input", "tap", str(sx), str(sy)])
         logger.debug("TAP (%d, %d) [canonical (%d, %d) on %dx%d]", sx, sy, x, y, self.actual_w, self.actual_h)
         if delay_after is not None:
@@ -650,7 +682,7 @@ class AdbClient:
             duration_ms = max(120, int(round(duration_ms * random.uniform(0.90, 1.10))))
         sx1, sy1 = self._scale_xy(x1, y1)
         sx2, sy2 = self._scale_xy(x2, y2)
-        if self._exec_shell_fast(f"input swipe {sx1} {sy1} {sx2} {sy2} {duration_ms}", timeout=6.0) is None:
+        if self._exec_shell_fast(f"input swipe {sx1} {sy1} {sx2} {sy2} {duration_ms}", timeout=6.0) is None and self._action_fallback_ok("swipe"):
             self._run_adb(
                 ["-s", serial, "shell", "input", "swipe", str(sx1), str(sy1), str(sx2), str(sy2), str(duration_ms)]
             )
@@ -685,13 +717,24 @@ class AdbClient:
         serial = self.ensure_connected()
         # Move cursor to end (123=KEYCODE_MOVE_END), then send DEL (67) batch in one fast shell command
         keys = ["123"] + ["67"] * max(8, min(60, max_chars))
-        if self._exec_shell_fast("input keyevent " + " ".join(keys), timeout=6.0) is None:
+        if self._exec_shell_fast("input keyevent " + " ".join(keys), timeout=6.0) is None and self._action_fallback_ok("clear_text"):
             self._run_adb(["-s", serial, "shell", "input", "keyevent"] + keys, check=False)
+
+    @staticmethod
+    def _quote_input_text(text: str) -> str:
+        """Quote text for the *remote* Android shell.
+
+        `adb shell input text <arg>` re-joins args into a remote shell line,
+        so unquoted `$(...)` / backticks / `|` in a gift code would execute
+        inside the emulator. Single-quote everything (escaping embedded
+        quotes the POSIX way); spaces become %s per `input text` convention.
+        """
+        safe = text.replace(" ", "%s").replace("\t", "%s")
+        return "'" + safe.replace("'", "'\\''") + "'"
 
     def input_text(self, text: str) -> None:
         serial = self.ensure_connected()
-        safe = text.replace(" ", "%s")
-        self._run_adb(["-s", serial, "shell", "input", "text", safe])
+        self._run_adb(["-s", serial, "shell", "input", "text", self._quote_input_text(text)])
 
     def input_unicode_text(self, text: str) -> bool:
         """Reliably input arbitrary Unicode (Chinese + English + digits) into the focused input field.
@@ -735,27 +778,58 @@ class AdbClient:
             self.input_text(val)
             return True
 
-        # 3. Non-LDPlayer Unicode fallback: sync Windows clipboard + Android KEYCODE_PASTE (279)
+        # 3. Non-LDPlayer Unicode fallback: sync Windows clipboard + Android KEYCODE_PASTE (279).
+        #    Save/restore the user's clipboard, and only paste if setting it
+        #    actually succeeded (otherwise we'd paste whatever was there before).
+        old_clip: Optional[str] = None
         try:
-            ps_val = val.replace("'", "''")
-            subprocess.run(
-                ["powershell", "-NoProfile", "-Command", f"Set-Clipboard -Value '{ps_val}'"],
-                stdout=subprocess.DEVNULL,
+            got = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+                stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 check=False,
                 timeout=5.0,
                 creationflags=CREATE_NO_WINDOW,
             )
+            if got.returncode == 0:
+                old_clip = got.stdout.decode("utf-8", errors="replace")
+            ps_val = val.replace("'", "''")
+            set_res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", f"Set-Clipboard -Value '{ps_val}'"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                check=False,
+                timeout=5.0,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if set_res.returncode != 0:
+                logger.warning("设置剪贴板失败，已取消粘贴以免粘入旧内容。")
+                return False
             time.sleep(0.25)
             self._run_adb(["-s", serial, "shell", "input", "keyevent", "279"], check=False)
             return True
         except Exception as e:
             logger.warning("剪贴板粘贴中文失败 (%s): %s", val, e)
             return False
+        finally:
+            if old_clip is not None:
+                time.sleep(0.3)  # let the emulator consume the paste first
+                try:
+                    subprocess.run(
+                        ["powershell", "-NoProfile", "-Command",
+                         f"Set-Clipboard -Value '{old_clip.replace(chr(39), chr(39) * 2)}'"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                        timeout=5.0,
+                        creationflags=CREATE_NO_WINDOW,
+                    )
+                except Exception:
+                    pass
 
     def keyevent(self, code: int | str) -> None:
         serial = self.ensure_connected()
-        if self._exec_shell_fast(f"input keyevent {code}", timeout=5.0) is None:
+        if self._exec_shell_fast(f"input keyevent {code}", timeout=5.0) is None and self._action_fallback_ok("keyevent"):
             self._run_adb(["-s", serial, "shell", "input", "keyevent", str(code)])
 
     def get_foreground_focus(self) -> str:

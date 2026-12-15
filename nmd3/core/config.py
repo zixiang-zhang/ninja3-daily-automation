@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import copy
+import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import yaml
+
+logger = logging.getLogger("nmd3.config")
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "emulator": {
@@ -359,6 +364,53 @@ def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]
     return result
 
 
+def _coerce_like(default: Any, value: Any, dotted: str) -> Any:
+    """Coerce a user-edited YAML value to the default's type.
+
+    Hand-edited configs commonly contain ``"false"`` / ``"15"`` strings; in
+    Python ``bool("false")`` is True, which silently flips a switch ON.
+    Unconvertible values fall back to the default instead of crashing later
+    at some distant ``int(...)`` / ``bool(...)`` call site.
+    """
+    if isinstance(default, dict):
+        if not isinstance(value, dict):
+            logger.warning("[配置] %s 应为映射，收到 %r，已用默认值", dotted, value)
+            return copy.deepcopy(default)
+        return {k: _coerce_like(default[k], value[k], f"{dotted}.{k}") if k in value else copy.deepcopy(default[k])
+                for k in default} | {k: copy.deepcopy(v) for k, v in value.items() if k not in default}
+    if isinstance(default, bool):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.strip().lower() in ("true", "false", "yes", "no", "on", "off", "1", "0"):
+            return value.strip().lower() in ("true", "yes", "on", "1")
+        if isinstance(value, (int, float)):
+            return bool(value)
+        logger.warning("[配置] %s 应为布尔，收到 %r，已用默认值 %r", dotted, value, default)
+        return default
+    if isinstance(default, int):
+        if isinstance(value, bool):
+            return int(value)
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            logger.warning("[配置] %s 应为整数，收到 %r，已用默认值 %r", dotted, value, default)
+            return default
+    if isinstance(default, float):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            logger.warning("[配置] %s 应为数字，收到 %r，已用默认值 %r", dotted, value, default)
+            return default
+    if isinstance(default, str):
+        return value if isinstance(value, str) else str(value)
+    if isinstance(default, list):
+        if isinstance(value, list):
+            return copy.deepcopy(value)
+        logger.warning("[配置] %s 应为列表，收到 %r，已用默认值", dotted, value)
+        return copy.deepcopy(default)
+    return copy.deepcopy(value)
+
+
 def load_config(path: str | Path) -> Dict[str, Any]:
     cfg_path = Path(path)
     if not cfg_path.exists():
@@ -366,14 +418,28 @@ def load_config(path: str | Path) -> Dict[str, Any]:
         return copy.deepcopy(DEFAULT_CONFIG)
     with cfg_path.open("r", encoding="utf-8") as f:
         user_cfg = yaml.safe_load(f) or {}
-    return deep_merge(DEFAULT_CONFIG, user_cfg)
+    if not isinstance(user_cfg, dict):
+        raise ValueError(f"配置文件格式错误（顶层应为映射）: {cfg_path}")
+    merged = deep_merge(DEFAULT_CONFIG, user_cfg)
+    return _coerce_like(DEFAULT_CONFIG, merged, "config")
 
 
 def save_config(cfg: Dict[str, Any], path: str | Path) -> None:
+    """Atomically write config (tmp file + replace) so a crash mid-write
+    cannot truncate config.yaml into an unparseable state."""
     cfg_path = Path(path)
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    with cfg_path.open("w", encoding="utf-8") as f:
-        yaml.safe_dump(cfg, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
+    fd, tmp_name = tempfile.mkstemp(dir=str(cfg_path.parent), prefix=cfg_path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            yaml.safe_dump(cfg, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
+        os.replace(tmp_name, cfg_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def list_presets(presets_dir: str | Path) -> list[str]:
@@ -383,35 +449,55 @@ def list_presets(presets_dir: str | Path) -> list[str]:
     return sorted(p.stem for p in pdir.glob("*.yaml") if p.is_file())
 
 
+def sanitize_preset_name(name: str) -> str:
+    """Strip path separators / traversal so a preset name can never escape presets_dir."""
+    safe = "".join(ch for ch in str(name).strip() if ch not in r'\/:*?"<>|').strip(". ")
+    return safe
+
+
+def _preset_path(presets_dir: str | Path, name: str) -> Optional[Path]:
+    safe = sanitize_preset_name(name)
+    if not safe:
+        return None
+    pdir = Path(presets_dir).resolve()
+    target = (pdir / f"{safe}.yaml").resolve()
+    if target.parent != pdir:
+        return None
+    return target
+
+
 def save_preset(cfg: Dict[str, Any], presets_dir: str | Path, name: str) -> Path:
-    safe_name = "".join(ch for ch in name.strip() if ch not in r'\/:*?"<>|') or "默认配置"
-    target = Path(presets_dir) / f"{safe_name}.yaml"
+    target = _preset_path(presets_dir, name) or (Path(presets_dir) / "默认配置.yaml")
     save_config(cfg, target)
     return target
 
 
 def load_preset(presets_dir: str | Path, name: str) -> Dict[str, Any]:
-    target = Path(presets_dir) / f"{name}.yaml"
+    target = _preset_path(presets_dir, name)
+    if target is None or not target.exists():
+        raise FileNotFoundError(f"配置模板不存在: {name}")
     return load_config(target)
 
 
 def delete_preset(presets_dir: str | Path, name: str) -> bool:
-    target = Path(presets_dir) / f"{name}.yaml"
-    if target.exists():
+    target = _preset_path(presets_dir, name)
+    if target is not None and target.exists():
         target.unlink()
         return True
     return False
 
 
 def rename_preset(presets_dir: str | Path, old_name: str, new_name: str) -> Optional[str]:
-    safe_new = "".join(ch for ch in new_name.strip() if ch not in r'\/:*?"<>|')
+    safe_new = sanitize_preset_name(new_name)
     if not safe_new:
         return None
-    src = Path(presets_dir) / f"{old_name}.yaml"
-    dst = Path(presets_dir) / f"{safe_new}.yaml"
-    if not src.exists():
+    src = _preset_path(presets_dir, old_name)
+    dst = _preset_path(presets_dir, safe_new)
+    if src is None or dst is None or not src.exists():
         return None
     if dst.exists() and dst != src:
-        dst.unlink()
+        # Never silently destroy another account's preset on a name collision.
+        logger.warning("[配置] 模板「%s」已存在，拒绝覆盖重命名", safe_new)
+        return None
     src.rename(dst)
     return safe_new

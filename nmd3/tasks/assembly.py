@@ -107,6 +107,17 @@ class BountyDailyTask(BaseTask):
         self.nav.tap_text(["世界招募", "招募"], roi=(100, 520, 900, 715), wait=0.8, img=room_img, check_drift=False)
 
     @staticmethod
+    def parse_call_counts(txt: str) -> Tuple[Optional[int], Optional[int]]:
+        """Parse 'S悬赏：X SS+悬赏：Y' (either order) without S stealing SS+'s number."""
+        t = (txt or "").upper()
+        m_ss = re.search(r"SS\+?[^/\d]{0,6}(\d+)", t)
+        # Remove the SS+ segment before looking for plain S, otherwise the
+        # first S of "SS+" matches and reads SS+'s count as S's.
+        t_no_ss = re.sub(r"SS\+?[^/\d]{0,6}\d+", " ", t)
+        m_s = re.search(r"(?<![A-Z])S(?![A-Z+])[^/\d]{0,6}(\d+)", t_no_ss)
+        return (int(m_s.group(1)) if m_s else None), (int(m_ss.group(1)) if m_ss else None)
+
+    @staticmethod
     def read_hall_remaining_counts(img: np.ndarray, vision) -> Tuple[Optional[int], Optional[int], Optional[int]]:
         """Read remaining counts DIRECTLY on the 悬赏令 Hall screen (verified on s01_bounty.png):
         - Left scroll '每日悬赏 今日奖励剩余次数：X'
@@ -118,13 +129,8 @@ class BountyDailyTask(BaseTask):
         m_d = re.search(r"剩余次数[^\d]{0,5}(\d+)", left_txt)
         if not m_d:
             m_d = re.search(r"(\d+)\s*$", left_txt.strip())
-        m_s = re.search(r"(?<!S)S[^/\d]{0,6}(\d+)", right_txt, re.IGNORECASE)
-        m_ss = re.search(r"SS\+?[^/\d]{0,6}(\d+)", right_txt, re.IGNORECASE)
-        return (
-            int(m_d.group(1)) if m_d else None,
-            int(m_s.group(1)) if m_s else None,
-            int(m_ss.group(1)) if m_ss else None,
-        )
+        rem_s, rem_ss = BountyDailyTask.parse_call_counts(right_txt)
+        return (int(m_d.group(1)) if m_d else None, rem_s, rem_ss)
 
     def is_enabled(self) -> bool:
         b = self.cfg.get("assembly", {}).get("bounty", {})
@@ -187,14 +193,19 @@ class BountyDailyTask(BaseTask):
             self.nav.dismiss_reward_popups(2)
             pop_after = self.nav.capture()
             after_txt = self.nav.vision.read_text_concat(pop_after, roi=(420, 140, 860, 545))
-            if "免费" not in after_txt or "0/4" not in after_txt:
+            # Success is proven by the remaining count going UP (checked
+            # below), not by popup wording disappearing.
+            if any(k in after_txt for k in ("领取成功", "已领取")):
                 claimed = True
         else:
             logger.info("[悬赏令] 购买奖励次数弹窗非免费或含勾玉(%s)，安全跳过。", pop_txt[:30])
 
-        # Always close 购买奖励次数 modal via its explicit X at (810, 170)
-        self.nav.tap(810, 170, wait=0.9)
+        # Close 购买奖励次数 modal via its X only if it is still open;
+        # blind-tapping (810,170) on the board behind it can hit a card.
         img_after = self.nav.capture()
+        if self.nav.vision.has_text(img_after, ["购买奖励次数"], roi=(420, 140, 860, 260)):
+            self.nav.tap(810, 170, wait=0.9)
+            img_after = self.nav.capture()
         if self.nav.vision.has_text(img_after, ["购买奖励次数"], roi=(420, 140, 860, 260)):
             self.nav.tap(810, 170, wait=0.9)
             img_after = self.nav.capture()
@@ -214,10 +225,16 @@ class BountyDailyTask(BaseTask):
         if not self.nav.vision.has_text(pop, ["与好友组队", "与家族成员"], roi=(280, 190, 860, 500)):
             return False, "未能打开悬赏200龙血弹窗"
 
+        # Only tap 领取/领取奖励. "直接完成" is deliberately NOT tapped:
+        # whether it costs 勾玉 is unconfirmed, and a daily-claim task must
+        # never guess on a spend button.
         claimed = 0
         for _ in range(4):
-            box = self.nav.vision.find_text(pop, ["领取奖励", "领取", "直接完成", "完成"], roi=(760, 215, 1040, 520))
-            if box and "已领取" not in box.text and "已完成" not in box.text:
+            box = self.nav.vision.find_text(pop, ["领取奖励", "领取"], roi=(760, 215, 1040, 520))
+            if box and "已领取" not in box.text and "已完成" not in box.text and "直接完成" not in box.text:
+                if self.nav.vision.has_paid_currency(pop, (box.x1 - 90, box.y1 - 25, box.x2 + 60, box.y2 + 25)):
+                    logger.warning("[200龙血] 领取按钮旁检测到付费货币，跳过。")
+                    break
                 self.nav.tap(box.cx, box.cy, wait=1.1)
                 self.nav.dismiss_reward_popups(2)
                 claimed += 1
@@ -515,7 +532,9 @@ class BountyDailyTask(BaseTask):
             gx2 = max(gx1 + 20, px - 195)
             gy2 = min(img.shape[0], py + 15)
             grade_txt = self.nav.vision.read_text_concat(img, roi=(gx1, gy1, gx2, gy2)).upper()
-            if any(g in grade_txt for g in want_upper if g in ("D", "C", "B", "A", "S")):
+            # Anchor on "X级": a bare letter anywhere (player name, BOSS) is not a grade.
+            found_grades = set(re.findall(r"(?<![A-Z])([DCBAS])\s*级", grade_txt))
+            if found_grades & {g for g in want_upper if g in ("D", "C", "B", "A", "S")}:
                 logger.info("[悬赏令] 发现匹配悬赏队伍 (%s)，极速点击「+」(%d, %d) 抢队...", grade_txt[:15], px, py)
                 self.nav.adb.tap(px, py, jitter=2, delay_after=0.0)
                 return True
@@ -650,9 +669,7 @@ class BountyDailyTask(BaseTask):
     def _read_call_remaining_in_scroll(self, img: np.ndarray) -> Tuple[Optional[int], Optional[int]]:
         """Read '剩余奖励次数: S悬赏: 1 / SS+悬赏: 1' top-left inside 召令悬赏 scroll."""
         txt = self._read_scroll_white_text(img, (75, 145, 580, 202))
-        m_s = re.search(r"(?<!S)S\s*[^/\d]{0,5}(\d+)", txt, re.IGNORECASE)
-        m_ss = re.search(r"SS\+?\s*[^/\d]{0,6}(\d+)", txt, re.IGNORECASE)
-        return (int(m_s.group(1)) if m_s else None), (int(m_ss.group(1)) if m_ss else None)
+        return self.parse_call_counts(txt)
 
     def _set_call_filter(self, want_s: bool, want_ss: bool) -> Tuple[bool, bool]:
         """Toggle the INDEPENDENT S (878,172) / SS+ (980,172) checkboxes to the wanted state and VERIFY each toggle."""

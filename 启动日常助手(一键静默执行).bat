@@ -16,7 +16,12 @@ if not defined PY_CMD (
     pause
     exit /b 1
 )
-%PY_CMD% run_cli.py
-echo.
-echo 执行完成，按任意键关闭窗口...
+%PY_CMD% run_cli.py --once
+if errorlevel 1 (
+    echo.
+    echo [提示] 本轮有模块异常或启动失败，请看上方日志。
+) else (
+    echo.
+    echo 执行完成，按任意键关闭窗口...
+)
 pause >nul

@@ -103,6 +103,9 @@ def test_templates_exist():
 
 
 def test_win_ocr_accuracy():
+    if sys.platform != "win32":
+        print("SKIP test_win_ocr_accuracy (Windows WinRT OCR only)")
+        return
     v = VisionEngine(BASE_DIR / "assets" / "templates")
     img = imread_unicode(BASE_DIR / "assets" / "templates" / "btn_reject.png")
     assert img is not None
@@ -2079,6 +2082,91 @@ def test_shop_limit_dragon_blood_and_maotai():
     assert ShenlongContractTask(_FakeShenlongNav("7日金钥匙礼包 68 神龙契约 查看详情 已售罄"), DEFAULT_CONFIG)._is_contract_modal_open(blank) is False
 
 
+def test_safety_regressions():
+    """Regressions for the 2026-12-15 safety review (fail-open guards etc.)."""
+    import tempfile
+
+    from nmd3.core.adb_client import AdbClient
+    from nmd3.core.config import delete_preset, load_config, rename_preset, save_preset
+    from nmd3.core.gift_codes import collect_candidate_codes, is_valid_gift_code
+    from nmd3.core.instance_lock import AlreadyRunningError, InstanceLock
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.tasks.assembly import BountyDailyTask
+
+    # S must not steal SS+'s remaining count, in either order
+    assert BountyDailyTask.parse_call_counts("SS+悬赏：1 S悬赏：0") == (0, 1)
+    assert BountyDailyTask.parse_call_counts("S悬赏: 1 / SS+悬赏: 1") == (1, 1)
+    assert BountyDailyTask.parse_call_counts("剩余奖励次数 S悬赏：2") == (2, None)
+
+    # Purchase-dialog wording blocks the yellow-确定 reward dismissal
+    assert GameNavigator.looks_like_purchase_dialog("饭团不足，是否消耗勾玉购买饭团？")
+    assert GameNavigator.looks_like_purchase_dialog("补签需要消耗勾玉")
+    assert not GameNavigator.looks_like_purchase_dialog("恭喜获得 忍币x1000")
+
+    # Home coords: no duplicate/stale entries, bottom entries present
+    coords = GameNavigator.HOME_COORDS
+    assert len(set(coords.values())) == len(coords)
+    for k in ("backpack", "ninja", "weapon", "treasure", "scroll"):
+        assert k in coords
+    assert "clan_war" not in coords and "notice" not in coords
+
+    # Gift codes: shell metachars rejected before adb shell
+    assert is_valid_gift_code("忍3B站高能常伴") and is_valid_gift_code("ut26nbww")
+    assert not is_valid_gift_code("$(reboot)") and not is_valid_gift_code("a b")
+    codes, _ = collect_candidate_codes(["$(id)", "正常码123"], auto_fetch=False, include_permanent=False)
+    assert [c.code for c in codes] == ["正常码123"]
+    assert AdbClient._quote_input_text("a b") == "'a%sb'"
+    assert "$(reboot)" in AdbClient._quote_input_text("$(reboot)")  # quoted, not executed
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        # Hand-edited YAML types coerced ("false" must not become True)
+        cfg_path = td / "c.yaml"
+        cfg_path.write_text(
+            'safety:\n  strict_no_rmb: "false"\n  action_delay_ms: "abc"\n'
+            'schedule:\n  daemon_poll_minutes: "20"\n',
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_path)
+        assert cfg["safety"]["strict_no_rmb"] is False
+        assert cfg["schedule"]["daemon_poll_minutes"] == 20
+        assert isinstance(cfg["safety"]["action_delay_ms"], int)
+        # Preset names cannot escape the presets dir; rename never overwrites
+        presets = td / "presets"
+        save_preset(cfg, presets, "x")
+        save_preset(cfg, presets, "y")
+        assert rename_preset(presets, "x", "y") is None
+        assert (presets / "x.yaml").exists() and (presets / "y.yaml").exists()
+        assert delete_preset(presets, "../c") is False and cfg_path.exists()
+        # Single-instance lock
+        lock = InstanceLock(td).acquire()
+        try:
+            try:
+                InstanceLock(td).acquire()
+                raise AssertionError("second lock should have failed")
+            except AlreadyRunningError:
+                pass
+        finally:
+            lock.release()
+        InstanceLock(td).acquire().release()
+
+    # Arena weekly: 未完成 / 完成0/3 are not completed
+    import numpy as np
+
+    class _V:
+        def __init__(self, txt):
+            self._t = txt
+
+        def read_text_concat(self, img, roi=None):
+            return self._t
+
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+    done, claimable, incomplete = ArenaDailyTask.inspect_weekly_challenges(blank, _V("未完成"))
+    assert done == 0 and len(incomplete) == 3
+    done, claimable, incomplete = ArenaDailyTask.inspect_weekly_challenges(blank, _V("已领取"))
+    assert done == 3
+
+
 if __name__ == "__main__":
     test_config_merge()
     test_mystery_shop_matcher()
@@ -2094,4 +2182,5 @@ if __name__ == "__main__":
     test_all_toggles_on_off_isolation()
     test_subcontrols_daemon_and_gui_roundtrip_ablation()
     test_shop_limit_dragon_blood_and_maotai()
+    test_safety_regressions()
     print("ALL OFFLINE UNIT & ABLATION TESTS PASSED!")

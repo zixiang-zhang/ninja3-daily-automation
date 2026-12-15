@@ -10,6 +10,7 @@ Features:
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import queue
@@ -37,6 +38,7 @@ from nmd3.core.config import (
     save_preset,
 )
 from nmd3.core.history import HistoryStore
+from nmd3.core.instance_lock import AlreadyRunningError, InstanceLock
 from nmd3.core.runner import TASK_CLASSES, DailyRunner
 from nmd3.gui_widgets import (
     FONT_FAMILY,
@@ -92,6 +94,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self.stop_event = threading.Event()
         self.pause_event = threading.Event()
         self.worker_thread: Optional[threading.Thread] = None
+        self._run_lock: Optional[InstanceLock] = None
+        self._probe_running = False
         self.log_queue: queue.Queue = queue.Queue()
 
         self.vars: Dict[str, tk.Variable] = {}
@@ -458,6 +462,10 @@ class Nmd3AssistantGUI(tk.Tk):
         )
 
     def _on_theme_change(self, _e=None) -> None:
+        if self.worker_thread and self.worker_thread.is_alive():
+            messagebox.showinfo("正在运行", "任务运行中不能切换主题（会重建界面并丢失停止按钮），请先停止任务。")
+            self._theme_var.set(self.theme_name)
+            return
         chosen = self._theme_var.get()
         if chosen not in THEMES or chosen == self.theme_name:
             return
@@ -1964,7 +1972,16 @@ class Nmd3AssistantGUI(tk.Tk):
             cur = cur.setdefault(p, {})
         cur[parts[-1]] = value
 
-    def _save_ui_to_config(self, silent: bool = False) -> None:
+    def _save_ui_to_config(self, silent: bool = False) -> bool:
+        try:
+            return self._save_ui_to_config_inner(silent=silent)
+        except tk.TclError as e:
+            # e.g. a Spinbox cleared to "" -> IntVar.get() raises; surface it
+            # instead of silently doing nothing (pythonw hides tracebacks).
+            messagebox.showwarning("配置未保存", f"有数字输入框为空或不是数字，请检查后重试。\n{e}")
+            return False
+
+    def _save_ui_to_config_inner(self, silent: bool = False) -> bool:
         if "daily.village_trial.prio_0" in self.vars:
             self.cfg["daily"]["village_trial"]["resource_priority"] = [
                 str(self.vars[f"daily.village_trial.prio_{i}"].get()) for i in range(6)
@@ -2016,7 +2033,7 @@ class Nmd3AssistantGUI(tk.Tk):
             ):
                 continue
             if k == "daily.battlepass_mode_label":
-                self.cfg["daily"]["battlepass_mode"] = "daily_only" if "仅" in str(var.get()) else "all"
+                self.cfg["daily"]["battlepass_mode"] = "all" if "所有" in str(var.get()) else "daily_only"
                 continue
             if k == "daily.beast_patrol.duration_label":
                 self.cfg["daily"]["beast_patrol"]["duration_hours"] = 8 if "8" in str(var.get()) else 2
@@ -2027,11 +2044,11 @@ class Nmd3AssistantGUI(tk.Tk):
                 continue
             if k == "daily.daily_silver_key_policy_label":
                 sp_map = {"仅免费": "free_only", "免费|4000": "free_4000", "免费|4000|8000": "free_4000_8000"}
-                self.cfg["daily"]["daily_silver_key_policy"] = sp_map.get(str(var.get()), "free_4000_8000")
+                self.cfg["daily"]["daily_silver_key_policy"] = sp_map.get(str(var.get()), "free_only")
                 continue
             if k == "daily.mystery_shop.max_buy_per_slot_label":
                 mapping = {"默认全买": 0, "最多1个": 1, "最多2个": 2, "最多3个": 3}
-                self.cfg["daily"]["mystery_shop"]["max_buy_per_slot"] = mapping.get(str(var.get()), 0)
+                self.cfg["daily"]["mystery_shop"]["max_buy_per_slot"] = mapping.get(str(var.get()), 1)
                 continue
             if k == "safety.speed_profile_label":
                 spd_map = {"极速(高配电脑)": "fast", "标准(推荐·流畅)": "normal", "稳健(低配/云机)": "safe"}
@@ -2065,6 +2082,7 @@ class Nmd3AssistantGUI(tk.Tk):
         save_config(self.cfg, CONFIG_PATH)
         if not silent:
             logging.getLogger("nmd3.gui").info("配置已保存到 %s", CONFIG_PATH)
+        return True
 
     def _save_as_new_preset(self) -> None:
         name = simpledialog.askstring("新增配置模板", "请输入新模板名称（如：大号全日常 / 专蹲SS+ / 省勾玉）：", parent=self)
@@ -2090,6 +2108,9 @@ class Nmd3AssistantGUI(tk.Tk):
         messagebox.showinfo("保存配置", f"已覆盖保存模板「{name}」！")
 
     def _load_selected_preset(self) -> None:
+        if self.worker_thread and self.worker_thread.is_alive():
+            messagebox.showinfo("正在运行", "任务运行中不能加载配置模板，请先停止任务。")
+            return
         avail = list_presets(PRESETS_DIR)
         name = self.preset_var.get().strip()
         if not avail:
@@ -2124,6 +2145,8 @@ class Nmd3AssistantGUI(tk.Tk):
         if not new_name or not new_name.strip() or new_name.strip() == old_name:
             return
         renamed = rename_preset(PRESETS_DIR, old_name, new_name.strip())
+        if not renamed:
+            messagebox.showwarning("修改名称", f"模板「{new_name.strip()}」已存在或名称无效，未做任何修改。")
         if renamed:
             self._selected_preset_name = renamed
             self.preset_combo.configure(values=list_presets(PRESETS_DIR))
@@ -2132,6 +2155,8 @@ class Nmd3AssistantGUI(tk.Tk):
 
     def _delete_selected_preset(self) -> None:
         name = self.preset_var.get().strip()
+        if name and not messagebox.askyesno("删除模板", f"确定删除配置模板「{name}」吗？此操作不可恢复。"):
+            return
         if name and delete_preset(PRESETS_DIR, name):
             if self._selected_preset_name == name:
                 self._selected_preset_name = ""
@@ -2160,13 +2185,21 @@ class Nmd3AssistantGUI(tk.Tk):
         messagebox.showinfo("清空已兑换台账", f"已清空 {cnt} 条历史兑换码记录，下次将重新检测所有有效码。")
 
     def _probe_emulator_connection(self) -> None:
-        self._save_ui_to_config(silent=True)
+        if self._probe_running:
+            return
+        if self.worker_thread and self.worker_thread.is_alive():
+            messagebox.showinfo("正在运行", "任务运行中不能检测连接（会与正在执行的 ADB 操作冲突）。")
+            return
+        if not self._save_ui_to_config(silent=True):
+            return
+        self._probe_running = True
+        probe_cfg = copy.deepcopy(self.cfg)
 
         def _worker():
             try:
                 from nmd3.core.adb_client import AdbClient
 
-                adb = AdbClient(self.cfg.get("emulator", {}), self.cfg.get("safety", {}))
+                adb = AdbClient(probe_cfg.get("emulator", {}), probe_cfg.get("safety", {}))
                 serial = adb.connect()
                 adb._auto_detect_game_package()
                 msg = f"连接成功！\n设备端口: {serial}\n分辨率: {adb.actual_w}x{adb.actual_h}\n游戏渠道包: {adb.game_package or '自动识别'}"
@@ -2174,6 +2207,8 @@ class Nmd3AssistantGUI(tk.Tk):
                 self.after(0, lambda: messagebox.showinfo("模拟器连接检测", msg))
             except Exception as e:
                 self.after(0, lambda err=str(e): messagebox.showerror("模拟器连接检测", f"连接失败：{err}"))
+            finally:
+                self._probe_running = False
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2395,7 +2430,14 @@ class Nmd3AssistantGUI(tk.Tk):
         if self.worker_thread and self.worker_thread.is_alive():
             messagebox.showinfo("正在运行", "当前已有任务正在执行，请先停止后再启动新任务。")
             return
-        self._save_ui_to_config(silent=True)
+        if not self._save_ui_to_config(silent=True):
+            return
+        try:
+            self._run_lock = InstanceLock(BASE_DIR).acquire()
+        except AlreadyRunningError as e:
+            messagebox.showwarning("已在运行", str(e))
+            return
+        run_cfg = copy.deepcopy(self.cfg)  # edits during the run must not mutate the running config
         self.stop_event.clear()
         self.pause_event.clear()
 
@@ -2425,13 +2467,14 @@ class Nmd3AssistantGUI(tk.Tk):
         self.btn_pause.set_state("normal")
         self.btn_pause.set_text("⏸ 暂停")
         self.btn_stop.set_state("normal")
+        self.btn_stop.set_text("■ 停止")
 
         def _worker():
             run_results = []
             run_error = ""
             try:
                 runner = DailyRunner(
-                    self.cfg,
+                    run_cfg,
                     BASE_DIR,
                     stop_check=self.stop_event.is_set,
                     pause_check=self.pause_event.is_set,
@@ -2461,6 +2504,9 @@ class Nmd3AssistantGUI(tk.Tk):
         only_task_ids: Optional[List[str]] = None,
         run_error: str = "",
     ) -> None:
+        if self._run_lock is not None:
+            self._run_lock.release()
+            self._run_lock = None
         self.btn_start_once.set_state("normal")
         self.btn_start_daemon.set_state("normal")
         for qb in self._quick_buttons:
@@ -2519,11 +2565,13 @@ class Nmd3AssistantGUI(tk.Tk):
     def _stop_run(self) -> None:
         self.stop_event.set()
         self.pause_event.clear()
+        self.btn_stop.set_state("disabled")
+        self.btn_stop.set_text("⏳ 正在停止...")
         logging.getLogger("nmd3.gui").warning("已发送停止信号，正在安全退出当前步骤...")
 
     def _poll_logs(self) -> None:
         try:
-            while True:
+            for _ in range(200):  # bound per-tick work; daemon logging must not freeze the UI
                 level, msg = self.log_queue.get_nowait()
                 if level in ("WARNING", "ERROR"):
                     tag = level
@@ -2539,14 +2587,32 @@ class Nmd3AssistantGUI(tk.Tk):
                 self.log_text.configure(state="disabled")
         except queue.Empty:
             pass
+        try:
+            lines = int(self.log_text.index("end-1c").split(".")[0])
+            if lines > 5000:  # 24h daemon must not grow the log widget unbounded
+                self.log_text.configure(state="normal")
+                self.log_text.delete("1.0", f"{lines - 4000}.0")
+                self.log_text.configure(state="disabled")
+        except Exception:
+            pass
         self.after(160, self._poll_logs)
 
-    def _on_close(self) -> None:
+    def _on_close(self, _waited_ms: int = 0) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
-            if not messagebox.askyesno("退出确认", "任务仍在运行中，确定要停止并退出吗？"):
+            if _waited_ms == 0:
+                if not messagebox.askyesno("退出确认", "任务仍在运行中，确定要停止并退出吗？"):
+                    return
+                self.stop_event.set()
+                self.pause_event.clear()
+                self.title("正在停止任务，请稍候...")
+            if _waited_ms < 30000:
+                # Wait for the worker to actually stop instead of destroying
+                # the window mid-tap-sequence; force-close after 30s.
+                self.after(500, lambda: self._on_close(_waited_ms + 500))
                 return
-            self.stop_event.set()
-            self.pause_event.clear()
+        if self._run_lock is not None:
+            self._run_lock.release()
+            self._run_lock = None
         self._save_ui_to_config(silent=True)
         self.destroy()
 

@@ -56,16 +56,19 @@ class GameNavigator:
         "activity": (55, 285),
         "patrol": (140, 285),
         "friends": (55, 365),
-        "clan_war": (140, 365),
         "chat": (55, 450),
+        "backpack": (55, 535),
         "maotai": (140, 365),  # Dynamically located on Home left panel (row 3 or row 4) via home_maotai template
         "top_limited": (505, 52),
         "mail": (1148, 42),
-        "notice": (1200, 42),
         "settings": (1250, 42),
+        "ninja": (55, 650),
+        "squad": (152, 650),
+        "weapon": (255, 650),
+        "treasure": (360, 650),
+        "scroll": (465, 650),
         "shop": (574, 650),
         "summon": (678, 650),
-        "squad": (152, 650),
         "right_limited": (995, 160),
         "story": (980, 300),
         "clan": (1035, 455),
@@ -954,6 +957,18 @@ class GameNavigator:
 
         return self.is_home(self.capture(handle_interrupts=True, check_drift=False))
 
+    # Wording that means the yellow 确定 would CONFIRM A PURCHASE / spend,
+    # not merely close a reward popup. Reward wording (恭喜获得 etc.) wins
+    # only when none of these are present.
+    PURCHASE_DIALOG_KEYWORDS = (
+        "购买饭团", "饭团不足", "是否消耗", "消耗勾玉", "消耗龙玉", "勾玉不足",
+        "龙玉不足", "补签", "购买次数", "确认购买", "是否购买", "充值",
+    )
+
+    @classmethod
+    def looks_like_purchase_dialog(cls, txt: str) -> bool:
+        return any(k in (txt or "") for k in cls.PURCHASE_DIALOG_KEYWORDS)
+
     def dismiss_reward_popups(self, max_clicks: int = 4) -> None:
         saved_exp = self._expected_pages
         self._expected_pages = None
@@ -966,9 +981,19 @@ class GameNavigator:
                     and self.vision.match_template(img, "home_mail", roi=(1110, 10, 1185, 75), threshold=0.72)
                 ):
                     break
-                # Fast <2ms template check: centered or bottom-left yellow '确定' button (safe even on summon results!)
+                # Yellow '确定' template alone is NOT proof of a reward popup:
+                # purchase confirmations use the same button. Read the modal
+                # text first and refuse to confirm anything that spends.
                 m = self.vision.match_template(img, "btn_confirm_yellow", roi=(150, 570, 780, 712), threshold=0.80)
                 if m:
+                    modal_txt = self.vision.read_text_concat(img, roi=(250, 120, 1030, 620))
+                    if self.looks_like_purchase_dialog(modal_txt):
+                        logger.warning("[安全拦截] 黄色确定疑似购买/消耗确认框(%s)，拒绝点击，改点取消。",
+                                       modal_txt[:40])
+                        if not self.tap_text(["取消", "关闭", "放弃"], roi=(250, 440, 900, 712),
+                                             wait=0.7, img=img, check_drift=False):
+                            break  # leave it for the caller / global popup handler
+                        continue
                     self.tap(m[0], m[1], wait=0.7, check_drift=False)
                     continue
                 # Single combined bottom strip OCR (replaces 2 separate OCR calls!)
@@ -994,6 +1019,9 @@ class GameNavigator:
         self.clear_expected_pages()
         if not self.return_home():
             logger.error("无法返回主界面，跳过入口: %s", entry_key)
+            return False
+        if entry_key not in self.HOME_COORDS:
+            logger.error("未知主界面入口: %s（可用: %s）", entry_key, ", ".join(sorted(self.HOME_COORDS)))
             return False
         x, y = self.HOME_COORDS[entry_key]
         for retry in range(4):

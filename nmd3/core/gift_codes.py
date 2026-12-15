@@ -44,10 +44,22 @@ class GiftCodeEntry:
     expire_ts: int = 0
 
 
+MAX_HTTP_BYTES = 2 * 1024 * 1024
+MAX_CANDIDATE_CODES = 100
+# Real codes are Chinese / ASCII alphanumerics (e.g. 忍3B站高能常伴, ut26nbww).
+# Anything else (shell metachars, whitespace, punctuation soup) is rejected
+# before it can reach `adb shell input text`.
+_CODE_RE = re.compile(r"^[0-9A-Za-z\u4e00-\u9fff_-]{2,40}$")
+
+
+def is_valid_gift_code(code: str) -> bool:
+    return bool(_CODE_RE.match((code or "").strip()))
+
+
 def _http_get_text(url: str, timeout: float = 12.0) -> str:
     req = urllib.request.Request(url, headers=HTTP_HEADERS)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+        return resp.read(MAX_HTTP_BYTES + 1)[:MAX_HTTP_BYTES].decode("utf-8", errors="replace")
 
 
 def parse_bwiki_ask_json(data: Dict[str, Any], source: str = "bwiki") -> List[GiftCodeEntry]:
@@ -67,7 +79,7 @@ def parse_bwiki_ask_json(data: Dict[str, Any], source: str = "bwiki") -> List[Gi
         code = str(raw_codes[0]).strip() if raw_codes else str(page_title).strip()
         # Strip accidental wiki suffix like （兑换码）
         code = re.sub(r"[（(]兑换码[）)]$", "", code).strip()
-        if not code or len(code) > 40 or code in seen:
+        if not is_valid_gift_code(code) or code in seen:
             continue
         seen.add(code)
 
@@ -112,7 +124,7 @@ def parse_bwiki_usable_html(html: str, source: str = "bwiki_html") -> List[GiftC
     seen: set[str] = set()
     for tag, raw_code in pattern.findall(usable_block):
         code = re.sub(r"[（(]兑换码[）)]$", "", raw_code.strip()).strip()
-        if not code or len(code) > 40 or code in seen:
+        if not is_valid_gift_code(code) or code in seen:
             continue
         seen.add(code)
         entries.append(GiftCodeEntry(code=code, tag=tag.strip() or "可用", source=source))
@@ -143,8 +155,11 @@ def fetch_bwiki_gift_codes(
         try:
             raw = _http_get_text(url, timeout=timeout)
             obj = json.loads(raw)
-            ask_succeeded = True
+            if isinstance(obj.get("query", {}).get("results"), dict):
+                ask_succeeded = True
             for entry in parse_bwiki_ask_json(obj, source="bwiki"):
+                if entry.expire_ts and entry.expire_ts <= cutoff_bj:
+                    continue  # second (可用) query must not resurrect expired codes
                 if entry.code not in seen:
                     seen.add(entry.code)
                     merged.append(entry)
@@ -211,8 +226,8 @@ def parse_custom_codes_payload(text: str, source: str = "custom_url") -> List[Gi
 
     entries: List[GiftCodeEntry] = []
     seen: set[str] = set()
-    for c in raw_items:
-        if 2 <= len(c) <= 40 and c not in seen:
+    for c in raw_items[:MAX_CANDIDATE_CODES]:
+        if is_valid_gift_code(c) and c not in seen:
             seen.add(c)
             entries.append(GiftCodeEntry(code=c, tag="自定义源", source=source))
     return entries
@@ -220,7 +235,10 @@ def parse_custom_codes_payload(text: str, source: str = "custom_url") -> List[Gi
 
 def fetch_custom_url_codes(url: str, timeout: float = 12.0) -> List[GiftCodeEntry]:
     url = (url or "").strip()
-    if not url or not url.startswith(("http://", "https://")):
+    # Plain http lets anyone on the path inject codes; allow it only for localhost.
+    if not url or not (url.startswith("https://") or url.startswith(("http://127.0.0.1", "http://localhost"))):
+        if url:
+            logger.warning("[兑换码] 自定义源必须是 https（或本机地址），已忽略: %s", url)
         return []
     try:
         raw = _http_get_text(url, timeout=timeout)
@@ -244,7 +262,9 @@ def collect_candidate_codes(
 
     def _add(entry: GiftCodeEntry, key: str) -> None:
         c = entry.code.strip()
-        if not c or c in seen:
+        if not is_valid_gift_code(c) or c in seen or len(merged) >= MAX_CANDIDATE_CODES:
+            if c and not is_valid_gift_code(c):
+                logger.warning("[兑换码] 跳过格式异常的码（来源=%s）: %r", key, c[:40])
             return
         seen.add(c)
         entry.code = c
@@ -342,6 +362,10 @@ class GiftCodeLedger:
                 self._data = {"version": 1, "codes": {}}
         except Exception as e:
             logger.warning("读取已兑换码记录失败 (%s)，将重新初始化: %s", self.path, e)
+            try:  # keep the corrupt file for manual recovery instead of overwriting it
+                self.path.replace(self.path.with_suffix(".json.bak"))
+            except OSError:
+                pass
             self._data = {"version": 1, "codes": {}}
 
     def save(self) -> None:

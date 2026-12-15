@@ -148,6 +148,7 @@ class ShenlongContractTask(BaseTask):
 
 
 class MysteryShopTask(BaseTask):
+    idempotent = False  # spends currency; never replay whole task after an error
     task_id = "mystery_shop"
     display_name = "神秘商店忍币自动扫货"
 
@@ -352,7 +353,12 @@ class MysteryShopTask(BaseTask):
 
                 # Determine how many remaining (e.g. 3/3 or 2/3); default 0 = buy all remaining!
                 m_rem = re.search(r"(\d+)\s*/\s*(\d+)", count_txt)
-                rem = int(m_rem.group(1)) if m_rem else 5
+                if not m_rem:
+                    # Remaining count unreadable: skip this slot rather than
+                    # guessing 5 and MAX-buying a possibly-勾玉 item.
+                    logger.warning("[神秘商店] 「%s」剩余次数读不到(%s)，跳过该格。", title_txt, count_txt)
+                    continue
+                rem = int(m_rem.group(1))
                 max_limit = int(ms_cfg.get("max_buy_per_slot", 0))
                 target_buys = min(rem, max_limit) if max_limit > 0 else rem
 
@@ -450,8 +456,15 @@ class MysteryShopTask(BaseTask):
                 logger.info("[神秘商店] 按用户配置执行第 %d/%d 次勾玉刷新...", jade_refreshes_done + 1, jade_refreshes_target)
                 self.nav.tap(1135, 540, wait=1.1)
                 c_pop = self.nav.capture()
-                self.nav.tap_text(["确定", "确认"], roi=(520, 440, 960, 620), wait=1.2, img=c_pop)
-                jade_refreshes_done += 1
+                pop_txt = self.nav.vision.read_text_concat(c_pop, roi=(320, 180, 960, 620))
+                if "刷新" not in pop_txt:
+                    logger.warning("[神秘商店] 勾玉刷新弹窗未确认(%s)，不点确定、不计数。", pop_txt[:40])
+                    self.nav.tap_text(["取消", "关闭"], roi=(320, 440, 960, 620), wait=0.8, img=c_pop)
+                    break
+                if self.nav.tap_text(["确定", "确认"], roi=(520, 440, 960, 620), wait=1.2, img=c_pop):
+                    jade_refreshes_done += 1
+                else:
+                    break
                 continue
             break
 
@@ -469,6 +482,7 @@ class MysteryShopTask(BaseTask):
 
 
 class BountyShopBooksTask(BaseTask):
+    idempotent = False  # spends currency; never replay whole task after an error
     task_id = "bounty_shop_books"
     display_name = "悬赏商店忍币购买C/D奖册"
 
@@ -679,6 +693,7 @@ class BountyShopBooksTask(BaseTask):
 
 
 class SummonFreeTask(BaseTask):
+    idempotent = False  # spends currency; never replay whole task after an error
     task_id = "summon_free"
     display_name = "召唤一站式(十日签到/咒印炼化/银钥匙)"
 
@@ -904,6 +919,7 @@ class SummonFreeTask(BaseTask):
 
 
 class MaotaiGiftTask(BaseTask):
+    idempotent = False  # spends currency; never replay whole task after an error
     """Opt-in 限时活动·猫太酬宾礼 daily gift claim / Dragon Jade purchase (DEFAULT OFF).
     NOTE: 猫太酬宾礼 is a limited-time event on the Home-screen left panel (NOT a permanent 商店 item!);
     when active it dynamically sits at row 3 (140, 365) or row 4 (140, 450), and auto-skips cleanly when inactive.
@@ -989,6 +1005,7 @@ class MaotaiGiftTask(BaseTask):
 
 
 class ShopAllInOneTask(BaseTask):
+    idempotent = False  # spends currency; never replay whole task after an error
     """Unified Shop Hub: enters 商店 ONCE and completes ALL shop-related daily/weekly actions seamlessly:
     1. 超值特惠 → 神龙契约每日领取 (if owned; safely skipped if not purchased)
     2. 限购商店 → 每周特惠「每周免费福利」(1万忍币袋，严格0勾玉/0龙玉/0真钱!)

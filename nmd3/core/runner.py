@@ -203,6 +203,7 @@ class DailyRunner:
         setattr(self.nav, "_cd_books_verified_in_run", False)
         res_before = self._safe_read_resources()
         results: List[TaskResult] = []
+        stopped = False
         target_set = set(only_task_ids) if only_task_ids else None
         mode = mode_label or ("单模块调试" if target_set else "一键执行日常")
 
@@ -276,7 +277,10 @@ class DailyRunner:
                     self.nav.return_home(max_steps=6)
                     chk_img = self.nav.capture(handle_interrupts=False, check_drift=False)
                     cur_rb = self.vision.read_rice_balls(chk_img) if self.nav.is_home(chk_img) else None
-                    if cur_rb is not None and cur_rb <= 0:
+                    if cur_rb is None:
+                        logger.info("[饭团调度] 饭团数量读不到（未知），本轮不盲目续跑，留待巡检。")
+                        break
+                    if cur_rb <= 0:
                         logger.info(
                             "[饭团调度] 其余任务完成后当前饭团仍为 0，暂留 %d 项待24h巡检/饭团自然恢复后再续跑。",
                             len(deferred_rice_ball),
@@ -309,15 +313,23 @@ class DailyRunner:
                         if retry_res.needs_rice_ball_retry:
                             still_deferred.append((res_idx, cls))
                     deferred_rice_ball = still_deferred
+        except (StopRequested, KickedOfflineError):
+            stopped = True
+            raise
         finally:
-            try:
-                sq_cfg = self.cfg.get("squad", {})
-                default_slot = int(sq_cfg.get("default_slot", 0)) if bool(sq_cfg.get("enabled", False)) else 0
-                if target_set is None and default_slot > 0:
-                    self.nav.switch_squad_preset(default_slot)
-                self.nav.return_home(max_steps=5)
-            except Exception:
-                pass
+            if not stopped:
+                # After Stop / 顶号, do NOT keep clicking (squad switch /
+                # return-home) on whatever screen is showing.
+                try:
+                    sq_cfg = self.cfg.get("squad", {})
+                    default_slot = int(sq_cfg.get("default_slot", 0)) if bool(sq_cfg.get("enabled", False)) else 0
+                    if target_set is None and default_slot > 0:
+                        self.nav.switch_squad_preset(default_slot)
+                    self.nav.return_home(max_steps=5)
+                except (StopRequested, KickedOfflineError):
+                    pass
+                except Exception:
+                    pass
             res_after = self._safe_read_resources()
             self.adb.close_shell()
             if results:
@@ -346,6 +358,8 @@ class DailyRunner:
         kicked_min = max(5, int(self.cfg.get("safety", {}).get("kicked_relogin_minutes", 60)))
 
         last_full_day: Optional[str] = None
+        full_attempt_day: Optional[str] = None
+        full_attempts = 0
         poll_cycle = 0
         pending_rice_ball_ids: List[str] = []
         name_to_id = {cls.display_name: cls.task_id for cls in TASK_CLASSES}
@@ -357,8 +371,17 @@ class DailyRunner:
             effective_day = (now - timedelta(hours=reset_h, minutes=reset_m)).strftime("%Y-%m-%d")
 
             try:
-                if last_full_day != effective_day:
-                    logger.info("[定时调度] 开始新一轮全量日常任务 (游戏日: %s)", effective_day)
+                if last_full_day != effective_day and not (
+                    full_attempt_day == effective_day and full_attempts >= 2
+                ):
+                    # Cap full-run attempts per game day: a mid-run crash must
+                    # not replay the whole (partly non-idempotent) daily list
+                    # every poll cycle all night.
+                    if full_attempt_day != effective_day:
+                        full_attempt_day = effective_day
+                        full_attempts = 0
+                    full_attempts += 1
+                    logger.info("[定时调度] 开始新一轮全量日常任务 (游戏日: %s, 第%d次尝试)", effective_day, full_attempts)
                     day_results = self.run_once(mode_label="24h定时全量")
                     pending_rice_ball_ids = [
                         name_to_id[r.name]
@@ -376,7 +399,7 @@ class DailyRunner:
                     # Check if any deferred Arena / Rank-Arena task is waiting for rice balls to regenerate!
                     if pending_rice_ball_ids:
                         cur_rb = self.vision.read_rice_balls(home_img)
-                        if cur_rb is None or cur_rb >= 1:
+                        if cur_rb is not None and cur_rb >= 1:
                             logger.info(
                                 "[定时调度] 检测到饭团已恢复 (当前=%s)，自动续跑未完竞技场任务: %s",
                                 cur_rb if cur_rb is not None else "可用",

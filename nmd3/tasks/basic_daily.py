@@ -113,6 +113,13 @@ class DailySignInTask(BaseTask):
         self.nav.tap_text("每日签到", roi=(10, 120, 260, 260), wait=0.8, img=img)
         img = self.nav.capture()
 
+        # If the page itself says today is already signed, do not tap the
+        # next day's card (which may open a 补签/paid prompt).
+        page_txt = self.nav.vision.read_text_concat(img, roi=(250, 200, 1265, 690))
+        if any(k in page_txt for k in ("今日已签到", "今天已签到", "今日已签")):
+            self.nav.clear_expected_pages()
+            self.nav.tap(1235, 45, wait=0.8)
+            return TaskResult(self.display_name, "ok", "今日已签到（页面已确认）")
         days_before = self._read_signin_count(img)
         if days_before < 0:
             self.nav.clear_expected_pages()
@@ -175,14 +182,15 @@ class DailySignInTask(BaseTask):
             self.nav.tap(1235, 45, wait=0.8)
 
         if days_before >= 0 and days_after > days_before:
-            msg = f"签到成功！本月累计签到 {days_before} → {days_after} 次 ({target_txt})"
-        elif days_before >= 0 and days_after == days_before:
-            msg = f"今日已签到 (本月累计签到 {days_after} 次)"
-        elif tapped_card:
-            msg = f"已执行 {target_txt} 签到检查 (原累计 {days_before} 次)"
-        else:
-            msg = f"今日已签到 (当前累计 {days_before} 次)"
-        return TaskResult(self.display_name, "ok", msg)
+            return TaskResult(self.display_name, "ok",
+                              f"签到成功！本月累计签到 {days_before} → {days_after} 次 ({target_txt})")
+        # Count did not move / could not be re-read: that is NOT proof of
+        # "already signed" (the tap may have missed or opened a 补签 prompt).
+        if tapped_card:
+            return TaskResult(self.display_name, "partial",
+                              f"已点击 {target_txt} 但累计签到未增长({days_before}→{days_after})，未确认签到成功")
+        return TaskResult(self.display_name, "partial",
+                          f"未定位到 {target_txt} 签到卡，未确认今日是否已签(累计 {days_before} 次)")
 
 
 class FriendRiceBallTask(BaseTask):

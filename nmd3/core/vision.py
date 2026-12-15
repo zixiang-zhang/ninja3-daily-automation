@@ -1,4 +1,4 @@
-"""Computer vision, lightning-fast Windows Native Chinese OCR (~80ms), optional PaddleOCR, and safety guards."""
+"""Computer vision, Windows Native Chinese OCR (WinRT), and safety guards."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import re
 import subprocess
 import tempfile
 import threading
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
@@ -139,7 +140,28 @@ class WinOcrBackend:
             self._tmp_dir / f"ocr_{os.getpid()}_{id(self)}_1.bmp",
         ]
         self._tmp_slot = 0
+        self.last_failed = False
+        self._stderr_tail: deque = deque(maxlen=20)
         atexit.register(self.close)
+
+    def _drain_stderr(self, stream) -> None:
+        # The PS worker writes full exceptions to stderr; if nobody drains
+        # the pipe it fills (~64KB) and the worker blocks forever.
+        try:
+            for line in stream:
+                self._stderr_tail.append(line.rstrip())
+        except Exception:
+            pass
+
+    def _readline_timeout(self, timeout: float = 6.0) -> Optional[str]:
+        assert self._proc is not None and self._proc.stdout is not None
+        result: list = []
+        t = threading.Thread(target=lambda: result.append(self._proc.stdout.readline()), daemon=True)
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            return None
+        return result[0] if result else ""
 
     def _ensure_started(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
@@ -163,15 +185,26 @@ class WinOcrBackend:
             errors="replace",
             creationflags=flags,
         )
-        ready = self._proc.stdout.readline().strip()
+        if self._proc.stderr is not None:
+            threading.Thread(target=self._drain_stderr, args=(self._proc.stderr,), daemon=True).start()
+        ready_line = self._readline_timeout(timeout=15.0)
+        ready = (ready_line or "").strip()
         if ready != "READY":
-            err = self._proc.stderr.read() if self._proc.stderr else ""
+            err = " ".join(list(self._stderr_tail)[-3:])
+            self.close()
             raise RuntimeError(f"WinOCR worker failed to start: {ready!r} {err[:200]}")
         logger.info("Windows 原生 OCR 引擎就绪。")
 
     def recognize(self, bgr_img: np.ndarray) -> List[TextBox]:
         with self._lock:
-            self._ensure_started()
+            self.last_failed = False
+            try:
+                self._ensure_started()
+            except Exception:
+                # No OCR at all must abort, not masquerade as "no text on
+                # screen" while coordinate taps continue blind.
+                self.last_failed = True
+                raise
             h, w = bgr_img.shape[:2]
             scale = 1.0
             # Upscale tiny cropped ROIs so WinRT OCR reads small numbers/glyphs accurately
@@ -184,20 +217,37 @@ class WinOcrBackend:
             # Write zero-compression BMP (~2ms vs ~70ms PNG!) into ping-pong temp slot (lossless & 1.9x faster WinRT decode!)
             ok, buf = cv2.imencode(".bmp", work)
             if not ok:
+                self.last_failed = True
                 return []
             tmp_file = self._tmp_files[self._tmp_slot]
             self._tmp_slot ^= 1
             tmp_file.write_bytes(buf.tobytes())
 
             assert self._proc is not None and self._proc.stdin and self._proc.stdout
-            self._proc.stdin.write(str(tmp_file) + "\n")
-            self._proc.stdin.flush()
-            line = self._proc.stdout.readline().strip()
+            try:
+                self._proc.stdin.write(str(tmp_file) + "\n")
+                self._proc.stdin.flush()
+            except Exception as e:
+                logger.warning("[OCR] 写入 worker 失败，重启 worker: %s", e)
+                self.last_failed = True
+                self.close()
+                return []
+            raw_line = self._readline_timeout(timeout=6.0)
+            if raw_line is None:
+                # WinRT hung: kill the worker so the next call restarts it
+                # instead of deadlocking the whole runner (Stop included).
+                logger.warning("[OCR] 识别超时(6s)，已重启 OCR worker。")
+                self.last_failed = True
+                self.close()
+                return []
+            line = raw_line.strip()
             if not line:
+                self.last_failed = True
                 return []
             try:
                 raw_items = json.loads(line)
             except json.JSONDecodeError:
+                self.last_failed = True
                 return []
 
             boxes: List[TextBox] = []
@@ -244,6 +294,7 @@ class VisionEngine:
         self._win_ocr: Optional[WinOcrBackend] = None
         self._ocr_cache: "OrderedDict[Tuple[Tuple[int, ...], bytes, Optional[ROI]], List[TextBox]]" = OrderedDict()
         self._ocr_cache_max: int = 12
+        self.last_ocr_failed: bool = False
 
     def _get_win_ocr(self) -> WinOcrBackend:
         if self._win_ocr is None:
@@ -253,24 +304,28 @@ class VisionEngine:
     def ocr(self, img: np.ndarray, roi: Optional[ROI] = None, min_score: float = 0.45) -> List[TextBox]:
         """Run fast OCR on full image or ROI; coordinates returned in canonical 1280x720 space."""
         sub, ox, oy = crop(img, roi)
-        step = 2 if (roi is not None and min(sub.shape[:2]) <= 260) else 8
-        sig = hashlib.blake2b(np.ascontiguousarray(sub[::step, ::step]), digest_size=16).digest()
+        # Step-2 sampling: step-8 missed small changes (price digits, popup
+        # buttons) and served stale OCR for a changed screen.
+        sig = hashlib.blake2b(np.ascontiguousarray(sub[::2, ::2]), digest_size=16).digest()
         cache_key = (img.shape, sig, roi)
         cached = self._ocr_cache.get(cache_key)
         if cached is not None:
             self._ocr_cache.move_to_end(cache_key)
-            return cached
+            self.last_ocr_failed = False
+            return [b for b in cached if b.score >= min_score]
 
-        raw_boxes = self._get_win_ocr().recognize(sub)
+        backend = self._get_win_ocr()
+        raw_boxes = backend.recognize(sub)
+        self.last_ocr_failed = bool(getattr(backend, "last_failed", False))
         boxes = [
             TextBox(b.text, b.score, b.x1 + ox, b.y1 + oy, b.x2 + ox, b.y2 + oy)
             for b in raw_boxes
-            if b.score >= min_score
         ]
-        self._ocr_cache[cache_key] = boxes
-        if len(self._ocr_cache) > self._ocr_cache_max:
-            self._ocr_cache.popitem(last=False)
-        return boxes
+        if not self.last_ocr_failed:  # never cache a failure as "no text"
+            self._ocr_cache[cache_key] = list(boxes)
+            if len(self._ocr_cache) > self._ocr_cache_max:
+                self._ocr_cache.popitem(last=False)
+        return [b for b in boxes if b.score >= min_score]
 
     def find_text(
         self,
@@ -532,6 +587,8 @@ class VisionEngine:
         if self.has_longyu_icon(img, roi, check_gold_pixels=is_price_strip):
             return True
         txt = self.read_text_concat(img, roi=roi)
+        if self.last_ocr_failed:
+            return True  # OCR down != safe; fail closed
         if self._has_rmb_price_text(txt) or "勾玉" in txt:
             return True
         return False
@@ -543,6 +600,8 @@ class VisionEngine:
         if self.has_longyu_icon(img, roi, check_gold_pixels=False):
             return False
         txt = self.read_text_concat(img, roi=roi)
+        if self.last_ocr_failed:
+            return False  # OCR down != safe; fail closed
         if self._has_rmb_price_text(txt):
             return False
         if strict_no_jade and "勾玉" in txt:

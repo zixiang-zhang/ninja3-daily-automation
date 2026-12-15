@@ -490,11 +490,15 @@ class CircleToggle(tk.Frame):
         self._refresh()
 
     def _on_click(self, _e=None) -> None:
+        if self._disabled:  # dimmed = master switch off; must not flip hidden sub-options
+            return
         self.var.set(not bool(self.var.get()))
         if self.command:
             self.command()
 
     def _on_enter(self, _e=None) -> None:
+        if self._disabled:
+            return
         self._hover = True
         self._refresh()
 

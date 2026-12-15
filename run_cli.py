@@ -13,7 +13,8 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from nmd3.core.config import load_config
-from nmd3.core.runner import DailyRunner, TASK_CLASSES
+from nmd3.core.instance_lock import AlreadyRunningError, InstanceLock
+from nmd3.core.runner import DailyRunner, TASK_CLASSES, get_task_registry
 
 
 def setup_logging(log_dir: Path, level_name: str = "INFO") -> None:
@@ -35,6 +36,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="忍者必须死3 雷电模拟器全自动日常助手 (CLI)")
     parser.add_argument("--config", default=str(BASE_DIR / "config.yaml"), help="配置文件路径")
     parser.add_argument("--daemon", action="store_true", help="启动 24 小时定时巡检模式")
+    parser.add_argument("--once", action="store_true", help="只跑一轮就退出（覆盖 config 里的 daemon 设置）")
     parser.add_argument("--task", action="append", help="仅运行指定 task_id (可多次指定)")
     parser.add_argument("--list-tasks", action="store_true", help="列出所有可用模块 ID")
     args = parser.parse_args()
@@ -45,20 +47,43 @@ def main() -> int:
             print(f"  {cls.task_id:<24} {cls.display_name}")
         return 0
 
-    cfg = load_config(args.config)
+    config_path = Path(args.config)
+    # An explicitly passed --config that does not exist is almost certainly a
+    # typo; silently generating a default all-on config and running it is not.
+    if args.config != str(BASE_DIR / "config.yaml") and not config_path.exists():
+        print(f"[错误] 配置文件不存在: {config_path}")
+        return 2
+    if args.task:
+        unknown = [t for t in args.task if t not in get_task_registry()]
+        if unknown:
+            print(f"[错误] 未知 task_id: {', '.join(unknown)}（用 --list-tasks 查看可用模块）")
+            return 2
+
+    cfg = load_config(config_path)
     log_dir = BASE_DIR / cfg.get("logging", {}).get("log_dir", "logs")
     setup_logging(log_dir, cfg.get("logging", {}).get("level", "INFO"))
 
-    runner = DailyRunner(cfg, BASE_DIR)
     try:
-        if args.daemon or cfg.get("schedule", {}).get("mode") == "daemon":
+        lock = InstanceLock(BASE_DIR).acquire()
+    except AlreadyRunningError as e:
+        print(f"[错误] {e}")
+        return 3
+    try:
+        runner = DailyRunner(cfg, BASE_DIR)
+        # --once wins over config; --daemon wins over --once only if both given is a user error.
+        if args.daemon and args.once:
+            print("[错误] --daemon 与 --once 不能同时使用。")
+            return 2
+        if args.daemon or (not args.once and cfg.get("schedule", {}).get("mode") == "daemon"):
             runner.run_daemon()
-        else:
-            runner.run_once(only_task_ids=args.task)
-        return 0
+            return 0
+        results = runner.run_once(only_task_ids=args.task)
+        return 1 if any(r.status == "error" for r in results) else 0
     except KeyboardInterrupt:
         logging.getLogger("nmd3.cli").info("收到 Ctrl+C，安全退出。")
         return 0
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":

@@ -302,6 +302,8 @@ class ArenaDailyTask(BaseTask):
         if learned_rec and learned_rec.get("wrong"):
             wrong_list = [str(w) for w in learned_rec.get("wrong", [])]
             for idx, opt in enumerate(options):
+                if not opt.strip():
+                    continue
                 opt_clean = self._normalize_quiz_option(opt)
                 is_known_wrong = any(
                     w == opt_clean or (len(w) >= 2 and (w in opt_clean or opt_clean in w))
@@ -310,7 +312,8 @@ class ArenaDailyTask(BaseTask):
                 if not is_known_wrong:
                     return idx, "错题排除"
 
-        return 0, "新题探索"
+        first_non_empty = next((i for i, o in enumerate(options) if o.strip()), 0)
+        return first_non_empty, "新题探索"
 
     def _pick_quiz_answer(self, question: str, options: List[str]) -> int:
         """Backward-compatible wrapper returning the best option index (0-based)."""
@@ -336,11 +339,14 @@ class ArenaDailyTask(BaseTask):
 
     def _read_option_bands(self, img) -> List[Tuple[str, Tuple[int, int]]]:
         """Read the 3 clean horizontal option slots (A / B / C) from the white options card."""
+        # Keep ALL bands (empty string when OCR reads nothing) so option
+        # indices stay aligned with the fixed green/red feedback bands;
+        # dropping an empty band shifts every later index by one and the
+        # self-learning DB records feedback against the wrong option.
         opts: List[Tuple[str, Tuple[int, int]]] = []
         for x1, y1, x2, y2, tap_xy in self.QUIZ_OPTION_BANDS:
             txt = self.nav.vision.read_text_concat(img, roi=(x1, y1, x2, y2)).strip()
-            if txt:
-                opts.append((txt, tap_xy))
+            opts.append((txt, tap_xy))
         return opts
 
     def _is_quiz_done_screen(self, img, bubble_txt: str) -> bool:
@@ -348,7 +354,7 @@ class ArenaDailyTask(BaseTask):
             return True
         bot_txt = self.nav.vision.read_text_concat(img, roi=(380, 560, 1260, 715))
         if any(k in bot_txt for k in ("本周累计答对", "累计答对", "每周一")):
-            if self._parse_question_number(bubble_txt) is None and not self._read_option_bands(img):
+            if self._parse_question_number(bubble_txt) is None and not any(t for t, _ in self._read_option_bands(img)):
                 return True
         return False
 
@@ -404,7 +410,7 @@ class ArenaDailyTask(BaseTask):
                     continue
 
             opts = self._read_option_bands(img)
-            if not opts:
+            if not any(t for t, _ in opts):
                 self.nav.dismiss_reward_popups(2)
                 empty_polls += 1
                 if empty_polls >= 5:
@@ -417,9 +423,10 @@ class ArenaDailyTask(BaseTask):
                 continue
 
             # Guard against non-question single button like "准备好了" / "继续" / "领取奖励"
-            if len(opts) == 1 and any(k in opts[0][0] for k in ("准备好了", "开始", "继续", "下一题", "确定", "领取奖励", "领奖")):
-                logger.info("[老板娘问答] 点击流程/领奖按钮「%s」...", opts[0][0])
-                self.nav.tap(opts[0][1][0], opts[0][1][1], wait=1.5)
+            non_empty_opts = [(t, xy) for t, xy in opts if t]
+            if len(non_empty_opts) == 1 and any(k in non_empty_opts[0][0] for k in ("准备好了", "开始", "继续", "下一题", "确定", "领取奖励", "领奖")):
+                logger.info("[老板娘问答] 点击流程/领奖按钮「%s」...", non_empty_opts[0][0])
+                self.nav.tap(non_empty_opts[0][1][0], non_empty_opts[0][1][1], wait=1.5)
                 self.nav.dismiss_reward_popups(3)
                 empty_polls = 0
                 continue
@@ -573,7 +580,11 @@ class ArenaDailyTask(BaseTask):
                 completed += 1
                 continue
             right_txt = vision.read_text_concat(img, roi=(1115, y1, 1260, y2))
-            if any(k in right_txt for k in ("已完成", "已领取", "完成")):
+            # "未完成" / "完成0/3" contain 完成 but are NOT completed.
+            if "未完成" in right_txt or re.search(r"完成\s*\d+\s*/", right_txt):
+                left_txt = vision.read_text_concat(img, roi=(895, y1, 1135, y2))
+                incomplete.append(left_txt[:22] if left_txt else f"周常{idx + 1}")
+            elif "已领取" in right_txt or "已完成" in right_txt:
                 completed += 1
             elif any(k in right_txt for k in ("领取", "可领")):
                 claimable_ys.append((y1 + y2) // 2)
