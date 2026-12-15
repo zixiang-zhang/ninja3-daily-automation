@@ -163,10 +163,14 @@ class GameNavigator:
         self.sleep(random.uniform(lo, hi))
 
     def detect_page(self, img: np.ndarray) -> str:
-        """Classify current screen into a canonical page ID (fast template check + cached OCR)."""
-        # 1. Fast Home template check (<10ms).
-        #    Require BOTH bottom Home icons (shop+summon, >=0.82) AND either mail icon OR bright non-dimmed sky at top-right
-        #    so moving snow / red dot on mail NEVER causes Home to fall through to 'unknown' (which would tap 忍阶!).
+        """3-Layer Hybrid Page Classifier:
+        Layer 1 (<6ms): Visual icon/button templates (Home 3-icon anchor, Call Bounty gold button).
+        Layer 2 (0ms extra): Spatial Zone OCR (top-left title bar / top tab bar / bottom nav bar) —
+            immune to body-text keyword pollution (e.g. '获取途径: 神秘商店' or chat/quest descriptions!).
+        Layer 3: Full-screen prioritized keyword fallback for brush-font headers & transient modals.
+        """
+        # ===== Layer 1: Fast Visual Templates (<6ms, zero OCR!) =====
+        # 1a. Home 3-icon anchor (shop + summon + mail OR bright sky so snow/red dot never misses Home)
         m_shop = self.vision.match_template(img, "home_shop", roi=(500, 590, 640, 710), threshold=0.82)
         m_summon = self.vision.match_template(img, "home_summon", roi=(610, 590, 745, 710), threshold=0.80)
         if m_shop and m_summon:
@@ -175,13 +179,21 @@ class GameNavigator:
             top_bright = self.vision.mean_brightness(img, (1110, 10, 1185, 75))
             if (m_mail and bot_bright >= 72.0) or (bot_bright >= 76.0 and top_bright >= 100.0):
                 return "home"
+        # 1b. Call Bounty scroll gold '我的召令悬赏' button template (<2ms)
+        if self.vision.match_template(img, "call_my_btn", roi=(960, 610, 1270, 718), threshold=0.82) is not None:
+            return "bounty"
 
-        # 2. Cached full-screen OCR (~80ms first time, 0ms thereafter on same frame)
-        txt = self.vision.read_text_concat(img)
+        # ===== Layer 2 + 3: Single Cached OCR Pass -> Spatial Zones + Priority Fallback =====
+        boxes = self.vision.ocr(img) if hasattr(self.vision, "ocr") else []
+        txt = "".join(b.text for b in boxes) if boxes else self.vision.read_text_concat(img)
         if not txt:
             return "unknown"
 
-        # Combat pause / return-home confirmation / relay / failure / chest settlement
+        top_left = "".join(b.text for b in boxes if b.cy <= 115 and b.cx <= 540) if boxes else ""
+        top_bar = "".join(b.text for b in boxes if b.cy <= 125) if boxes else ""
+        bot_bar = "".join(b.text for b in boxes if b.cy >= 595) if boxes else ""
+
+        # Highest-priority overlays/modals (combat states, reward/recharge modals, quiz, mail, chat)
         if "确定返回" in txt or "回到主界面" in txt:
             return "combat_confirm_exit"
         if "回到游戏" in txt and ("关卡选择" in txt or "主界面" in txt):
@@ -197,12 +209,8 @@ class GameNavigator:
             return "combat_settle"
         if any(k in txt for k in ("再抽一", "再抽十", "再抽", "再炼化")):
             return "reward_modal"
-
-        # Modals on top of Home (Recharge / 龙玉充值)
         if ("外观券" in txt and "龙玉" in txt) or any(k in txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉", "一大串龙玉")):
             return "recharge_popup"
-        # Boss Lady Quiz MUST be checked before all other game screens because trivia questions mention
-        # 家族首领, 家族祈福, 忍村试炼, 悬赏令, 神秘商店, 通灵兽, etc.!
         if any(k in txt for k in ("本周累计答对", "全部答完了")) or (
             any(k in txt for k in ("老板娘问答", "娘问答"))
             and not any(k in txt for k in ("组别榜", "周常挑战", "经典模式"))
@@ -210,6 +218,58 @@ class GameNavigator:
             return "arena_quiz"
         if "删除已读" in txt and "一键领取" in txt:
             return "mail"
+
+        # ===== Layer 2: Spatial Header / Tab / Bottom-Bar Zone Anchors (immune to body-text collisions!) =====
+        if boxes:
+            # Chat drawer top tabs (世界/家族/竞技场/地区/私聊) — never fooled by player messages in chat body!
+            if "私聊" in top_bar and any(k in top_bar for k in ("家族", "竞技场", "世界", "综合")):
+                return "chat"
+            # Shop top-left title or bottom navigation bar (超值特惠/外观商店/限购商店/神秘商店)
+            if any(k in top_left for k in ("限购商店", "煜购商", "神秘商店", "抻樘商", "推荐商店", "辊荐商", "抗荐商")) or (
+                sum(1 for k in ("超值特惠", "外观商店", "限购商店", "神秘商店") if k in bot_bar) >= 2
+            ):
+                return "shop"
+            # Bounty top-left title (每日悬赏/召令悬赏/悬赏令商店/悬赏令) — immune to '获取途径: 神秘商店'!
+            if any(k in top_left for k in ("每日悬赏", "召令悬赏", "悬赏令商", "悬赏令")):
+                return "bounty"
+            # Battle Pass top navigation tabs (试炼奖励/月度试炼/每日试炼) — immune to quest body text!
+            if any(k in top_bar for k in ("试炼奖励", "月度试炼", "每日试炼", "进阶战令")):
+                return "battlepass"
+            # Clan sub-screen titles
+            if "家族首领" in top_left:
+                return "clan_boss"
+            if any(k in top_left for k in ("深渊冒险", "备战副")):
+                return "clan_prep"
+            # Patrol / Assembly / Workshop / Arena Shop titles
+            if "通灵兽巡逻" in top_left:
+                return "patrol"
+            if "集会所" in top_left:
+                return "assembly"
+            if any(k in top_left for k in ("创意工坊", "创意工")):
+                return "workshop"
+            if any(k in top_left for k in ("竞技场商店", "竞技师嘀")):
+                return "arena_shop"
+
+        # ===== Layer 3: Full-Screen Prioritized Fallback (handles brush-font titles & secondary modals) =====
+
+        # Chat Drawer MUST be checked before Activity / Friends / Settings / Bounty / Shop / Summon,
+        # because players & system broadcasts inside Chat frequently mention 每日签到/兑换码/悬赏令/神秘商店/添加好友!
+        if (
+            any(k in txt for k in ("世界频道", "综合频道", "50个字符", "已开启筛选"))
+            or ("私聊" in txt and ("发送" in txt or "家族" in txt or "竞技场" in txt or "世界" in txt))
+            or ("发送" in txt and "世界" in txt and "家族" in txt)
+        ):
+            return "chat"
+
+        # Rank & Battle Pass MUST be checked before Activity / Friends, because daily/monthly quest lists
+        # mention 每日签到 / 收取饭团 / 悬赏令 / 家族祈福 / 3V3!
+        if any(k in txt for k in ("忍阶宝箱", "当前忍阶", "特殊忍阶", "忍阶预览")) or (
+            "下一忍阶" in txt and "下一忍阶目标" not in txt
+        ):
+            return "rank"
+        if any(k in txt for k in ("试炼奖励", "月度试炼", "每日试炼", "进阶战令", "进阶黄金战令", "今日试炼进度")):
+            return "battlepass"
+
         if "每日签到" in txt or "本月累计签到" in txt or "忍生纪念册" in txt:
             return "activity"
         # Check limited_event BEFORE maotai because the 雪寂寒芒现 hub has a '猫太酬宾礼' sidebar tab!
@@ -224,26 +284,13 @@ class GameNavigator:
         if "不停服维护公告" in txt or "防沉迷系统公告" in txt or "维护游戏公平声明" in txt:
             return "notice"
 
-        # Profile & top limited-event screens
+        # Profile & Friends & Backpack
         if "个人信息" in txt and ("搭配" in txt or "录像收藏" in txt or "人气值" in txt):
             return "profile"
-        # Friends & Chat & Backpack
         if any(k in txt for k in ("好友列表", "添加好友", "收取饭团", "拜师请求", "好友请求")):
             return "friends"
         if "礼包" in txt and "碎片" in txt and ("货币" in txt or "全部" in txt or "道具" in txt):
             return "backpack"
-        if (
-            any(k in txt for k in ("世界频道", "综合频道", "50个字符", "已开启筛选"))
-            or ("私聊" in txt and ("发送" in txt or "家族" in txt or "竞技场" in txt))
-            or ("发送" in txt and "世界" in txt and "家族" in txt)
-        ):
-            return "chat"
-
-        # Rank & Battle Pass
-        if any(k in txt for k in ("忍阶宝箱", "下一忍阶", "当前忍阶", "特殊忍阶", "忍阶预览")):
-            return "rank"
-        if any(k in txt for k in ("试炼奖励", "月度试炼", "每日试炼", "进阶战令", "今日试炼进度")):
-            return "battlepass"
 
         # Cabin & Patrol
         if any(k in txt for k in ("小屋商店", "小屋图鉴", "管理家具", "家具", "随机访问", "的小屋", "选择忍者", "选樨忍者", "开始修炼")):
@@ -253,40 +300,45 @@ class GameNavigator:
 
         # Check Bounty screens BEFORE Shop/Workshop/Duel because 我的召令悬赏 empty-state tip says
         # '召令悬赏获取途径：竞技场抽奖，神秘商店，悬赏令商店，创意工坊商店'!
+        # Also exclude 3V3 match lobby ('单人匹配'/'3V3'/'排位') from the '创建队伍' cue.
         if not any(
             s in txt for s in ("超值特惠", "外观商店", "推荐商店", "距离自动刷新", "每周特惠", "限购商店", "煜购商")
-        ) and any(
-            k in txt
-            for k in (
-                "每日悬赏",
-                "召令悬赏",
-                "我的召令悬赏",
-                "我的召令",
-                "当前还未获得",
-                "还未获得悬赏",
-                "悬赏获取途径",
-                "赏获取途径",
-                "当前没有队伍",
-                "残卷兑换",
-                "悬赏令商店",
-                "悬赏令商",
-                "与好友组队",
-                "购买奖励次数",
-                "快捷加入",
-                "创建队伍",
-                "寻找队伍",
-                "寻我队伍",
+        ) and (
+            any(
+                k in txt
+                for k in (
+                    "每日悬赏",
+                    "召令悬赏",
+                    "我的召令悬赏",
+                    "我的召令",
+                    "当前还未获得",
+                    "还未获得悬赏",
+                    "悬赏获取途径",
+                    "赏获取途径",
+                    "当前没有队伍",
+                    "残卷兑换",
+                    "悬赏令商店",
+                    "悬赏令商",
+                    "与好友组队",
+                    "购买奖励次数",
+                    "快捷加入",
+                    "寻找队伍",
+                    "寻我队伍",
+                )
             )
+            or ("创建队伍" in txt and not any(v in txt for v in ("单人匹配", "3V3", "3v3", "排位")))
         ):
             return "bounty"
 
-        # Shop, Ninja/Weapon/Gear & Summon
-        # IMPORTANT: Check Summon 10-day sign-in ('结神符'/'限定十抽'/'连续登录') BEFORE ninja_gear,
-        # because Summon background has '武器回收' at top-right! Real 武器 screen has 武器等级/攻击力/主武器/副武器/武器炼化.
+        # Shop, Summon, Arena (BEFORE ninja_gear because Arena Prep displays 攻击力/得分加成 on the left!)
         if any(k in txt for k in ("神龙契约", "神秘商店", "超值特惠", "限购商店", "外观商店", "推荐商店", "距离自动刷新")):
             return "shop"
         if any(k in txt for k in ("金钥宝库", "白银武库", "缘结神宫", "限定十抽", "十日签到", "结神符", "召唤一次", "召唤十次", "咒印炼化", "勾玉炼化")):
             return "summon"
+        if any(k in txt for k in ("猫猫抽奖", "竞技场商店", "升组奖励")):
+            return "arena_shop"
+        if any(k in txt for k in ("组别榜", "周常挑战", "经典模式", "当前排名奖励", "备战道具", "备战遒具", "随机祝福", "饭团选择")):
+            return "arena"
         if (
             "购买" not in txt
             and any(
@@ -326,21 +378,19 @@ class GameNavigator:
             return "bounty"
         if any(k in txt for k in ("忍村试炼", "关卡列表", "战斗部署", "剩余挑战次数")):
             return "village_trial"
-        if "创意工坊" in txt and "集会所" not in txt:
+        if any(k in txt for k in ("地图作品", "工坊挑战", "工坊赏金")) or ("创意工坊" in txt and "集会所" not in txt):
             return "workshop"
         if "雪落忍界" in txt and ("单人模式" in txt or "多人模式" in txt):
             return "snow_realm"
         if any(k in txt for k in ("集会所", "四象探秘")):
             return "assembly"
 
-        # Duel & Arena Sub-screens
-        if any(k in txt for k in ("猫猫抽奖", "竞技场商店", "升组奖励")):
-            return "arena_shop"
-        if any(k in txt for k in ("3V3决斗场", "匹配模式", "排位模式", "卡包商店", "单人匹配", "难度选择")):
+        # Duel & 3V3 Sub-screens (require 3V3/排位/卡包/单人匹配 cues — never hijack generic weekend 难度选择!)
+        if any(k in txt for k in ("3V3决斗场", "排位模式", "卡包商店", "单人匹配")) or (
+            "匹配模式" in txt and not any(w in txt for w in ("雪落忍界", "创意工坊", "竞速", "乱斗"))
+        ) or ("难度选择" in txt and any(v in txt for v in ("宗师", "炼狱", "修罗", "邀请", "匹配中"))):
             return "mode_3v3"
-        if any(k in txt for k in ("组别榜", "周常挑战", "经典模式", "当前排名奖励", "备战道具", "随机祝福", "饭团选择")):
-            return "arena"
-        if "决斗场" in txt or ("竞技场" in txt and "赛事" in txt):
+        if "决斗场" in txt or ("竞技场" in txt and "赛事" in txt) or ("当前排名第" in txt and "赛事" in txt):
             return "duel"
 
         # Story & Squad screens

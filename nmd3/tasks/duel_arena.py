@@ -808,7 +808,8 @@ class ArenaDailyTask(BaseTask):
         #    If 饭团不足 midway, cleanly exit with needs_rice_ball_retry=True so other tasks run & refill rice balls!
         rice_ball_shortage = False
         if a_cfg.get("run_arena_enabled", False):
-            self.nav.clear_expected_pages()
+            # Keep expected_pages={"duel", "arena", "arena_quiz", "arena_shop"} active across lobby & Prep!
+            # CombatAdapter automatically clears & restores expected_pages around active gameplay.
             difficulty = str(a_cfg.get("difficulty", "经典模式"))
             run_until_weekly = bool(a_cfg.get("run_until_weekly_done", True))
             runs_done = 0

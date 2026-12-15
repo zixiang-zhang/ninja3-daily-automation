@@ -455,12 +455,12 @@ class BountyDailyTask(BaseTask):
         consecutive_no_room = 0
 
         for _attempt in range(max_runs + 6):
-            img = self.nav.capture(check_drift=False)
+            img = self.nav.capture()
             # Make sure we are on the 每日悬赏 scroll board
             if not self.nav.vision.has_text(img, ["快捷加入", "创建队伍", "今日奖励剩余次数"]):
                 if self.nav.vision.has_text(img, ["每日悬赏", "召令悬赏"]):
                     self.nav.tap(360, 400, wait=3.2)
-                    img = self.nav.capture(check_drift=False)
+                    img = self.nav.capture()
                 else:
                     break
 
@@ -537,7 +537,7 @@ class BountyDailyTask(BaseTask):
                 if completed >= max_runs or (rem_after is not None and rem_after <= 0):
                     return completed, rem_after
 
-        final_rem = self._read_daily_remaining(self.nav.capture(check_drift=False))
+        final_rem = self._read_daily_remaining(self.nav.capture())
         return completed, final_rem
 
     @staticmethod
@@ -761,7 +761,7 @@ class BountyDailyTask(BaseTask):
         need_star_filter = want_ss_cfg and allowed_stars != {1, 2, 3, 4, 5, 6}
         star_desc = ",".join(f"{s}星" for s in sorted(allowed_stars)) if need_star_filter else "1~6星全选"
 
-        hall = self.nav.capture(check_drift=False)
+        hall = self.nav.capture()
         call_txt = self.nav.vision.read_text_concat(hall, roi=(700, 485, 1140, 615))
         m_s = re.search(r"(?<!S)S\s*[^/\d]{0,6}(\d+)", call_txt, re.IGNORECASE)
         m_ss = re.search(r"SS\+?\s*[^/\d]{0,6}(\d+)", call_txt, re.IGNORECASE)

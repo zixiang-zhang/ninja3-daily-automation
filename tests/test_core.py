@@ -1778,25 +1778,41 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     assert caught_drift, "tap() failed to catch Home drift right after capture(check_drift=False)!"
     assert tap_log_guard == [], f"Blind tap leaked onto Home screen before drift guard fired: {tap_log_guard}"
 
-    # (k) Regression: 我的召令悬赏 empty-state mentions '神秘商店/竞技场/创意工坊/训练所' -> MUST classify as 'bounty', NOT 'shop'!
+    # (k) Regression: cross-page keyword collision tests across ALL tricky real screens!
     if SCRATCH_DIR is not None:
         nav_cls = GameNavigator(adb=None, vision=v, cfg=DEFAULT_CONFIG)
-        my_call_p = SCRATCH_DIR / "exp_gap_my_call.png"
-        if my_call_p.exists():
-            assert nav_cls.detect_page(imread_unicode(my_call_p)) == "bounty", "我的召令悬赏 must classify as bounty, not shop!"
-        lim_bounty_p = SCRATCH_DIR / "exp_hub2_lim_bounty_shop_p1.png"
-        if lim_bounty_p.exists():
-            assert nav_cls.detect_page(imread_unicode(lim_bounty_p)) == "shop", "限购商店→悬赏商店 must stay shop!"
-        lim_bounty_p2 = SCRATCH_DIR / "exp_hub2_lim_bounty_shop_p2.png"
-        if lim_bounty_p2.exists():
-            assert nav_cls.detect_page(imread_unicode(lim_bounty_p2)) == "shop", "限购商店→悬赏商店 p2 must stay shop!"
-        # Also verify text-only synthetic empty 我的召令悬赏 even without SCRATCH_DIR!
-    class _SynthVis:
-        def match_template(self, *a, **kw):
-            return None
-        def read_text_concat(self, *a, **kw):
-            return "@召令悬赏。 训练所 当前还未获得悬赏令 召令悬赏获取途径：竞技场抽奖，神秘商店，悬赏令商店，创意工坊商店 寻找队伍"
-    assert GameNavigator(adb=None, vision=_SynthVis(), cfg=DEFAULT_CONFIG).detect_page(blank) == "bounty"
+        for fname, expected_pg in (
+            ("exp_gap_my_call.png", "bounty"),           # mentions 神秘商店/竞技场/创意工坊/训练所
+            ("exp_arena_prep.png", "arena"),             # mentions 攻击力/得分加成 (must NOT be ninja_gear!)
+            ("exp_3v3_casual_real.png", "mode_3v3"),     # mentions 创建队伍 + 单人匹配 (must NOT be bounty!)
+            ("exp_d3_workshop_map.png", "workshop"),     # truncated 创意工 + 地图作品/工坊赏金
+            ("e11_duel.png", "duel"),                    # brush-font 决斗场 + 当前排名第32名/赛事
+            ("exp_hub2_lim_bounty_shop_p1.png", "shop"), # 限购商店→悬赏商店 stays shop
+            ("exp_hub2_lim_bounty_shop_p2.png", "shop"),
+        ):
+            fp = SCRATCH_DIR / fname
+            if fp.exists():
+                got_pg = nav_cls.detect_page(imread_unicode(fp))
+                assert got_pg == expected_pg, f"{fname}: expected {expected_pg!r}, got {got_pg!r}"
+
+    # Synthetic cross-page text-only regressions (work cleanly on ANY machine without local scratch screenshots!)
+    for sample_txt, expected_pg in (
+        ("@召令悬赏。 训练所 当前还未获得悬赏令 召令悬赏获取途径：竞技场抽奖，神秘商店，悬赏令商店，创意工坊商店 寻找队伍", "bounty"),
+        ("攻击力 5072 生命值 828 得分加成 1228% 备战遒具 随机祝福 本次免费 开始游戏", "arena"),
+        ("好友 最近 创建队伍成功 单人匹配 宗师 炼狱 聊天", "mode_3v3"),
+        ("私聊 家族 竞技场 发送 玩家A: 记得去每日签到领兑换码和神秘商店买碎片", "chat"),
+        ("每日试炼 进阶战令 完成每日签到 在好友列表收取饭团 试炼奖励", "battlepass"),
+        ("忍阶宝箱 当前忍阶 每日任务 完成每日签到 收取饭团", "rank"),
+    ):
+        class _SynthVis:
+            def __init__(self, t):
+                self._t = t
+            def match_template(self, *a, **kw):
+                return None
+            def read_text_concat(self, *a, **kw):
+                return self._t
+        got_s = GameNavigator(adb=None, vision=_SynthVis(sample_txt), cfg=DEFAULT_CONFIG).detect_page(blank)
+        assert got_s == expected_pg, f"Synthetic detect_page failed: expected {expected_pg!r}, got {got_s!r} for {sample_txt[:40]}"
 
 
 if __name__ == "__main__":
