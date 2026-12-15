@@ -6,7 +6,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import cv2
 import numpy as np
@@ -23,30 +23,28 @@ class TaskResult:
     summary: str = ""
     details: List[str] = field(default_factory=list)
     duration_sec: float = 0.0
+    needs_rice_ball_retry: bool = False  # True when stopped partway due to 饭团不足 so runner retries after other tasks!
 
 
 class CombatAdapter:
-    """Real Ninja Must Die 3 Combat Engine verified on 1280x720 live battle HUD.
+    """Real Ninja Must Die 3 Combat Engine verified on 1280x720 live Arena & Bounty HUD.
 
     Exact measured HUD coordinates (1280x720):
       - 忍术大招 (Ultimate):        (76, 330)   [top-left (55, 58) during dragon dash]
+      - 忍术分段子球 (Sub-Orbs):    (185, 250) / (205, 405)  [e.g. 绯斩小椒 白虎/朱雀]
       - 下翻 / 下滑 (Flip/Slide):   (190, 622)
-      - 主武器技能 (Primary):       (380, 622)  [bright white ring when ready]
-      - 副武器技能 (Secondary):     (520, 622)
-      - 主动技能 / 秘卷 (Active):   (636, 622)  [bright white ring when ready]
-      - 通灵宝珠 (Boss Beast):      (745, 622)  [appears in BOSS fights]
-      - 连携技能 (Link/Synergy):    (900, 622)
+      - 主武器技能 (Primary):       (380, 622)  [8-octant glowing white/gold ring when ready]
+      - 充能/主动技 (Charge/Active):(520, 622)  [orange charge ring when ready]
+      - 流派/通灵珠 (Active/Beast): (636, 622)
+      - 通灵宝珠 (Boss Beast):      (745, 622)  [appears in Bounty BOSS fights]
+      - 副武器/连携 (Secondary):    (900, 622)
       - 跳跃 (Jump):                (1090, 622)
       - 暂停 (Pause):               (1242, 34)
-
-    Modes:
-      - "auto" (default): Actively fires Ultimate whenever charged, triggers ready Primary/Secondary Weapons,
-                          Active Scroll, Summon Beast, Link Skill, 3V3 Cards, plus Jump/Flip dodge rhythm!
-      - "idle":           Stands idle without pressing combat buttons until settlement.
     """
 
-    # Canonical 1280x720 combat button coordinates (live-verified on exp_hud_live1/2/3.png)
+    # Canonical 1280x720 combat button coordinates (live-verified on Arena + Bounty frames)
     ULTIMATE_XY = (76, 330)
+    ULT_SUB_ORBS = ((185, 250), (205, 405))
     FLIP_XY = (190, 622)
     PRIMARY_WEAPON_XY = (380, 622)
     SECONDARY_WEAPON_XY = (520, 622)
@@ -55,53 +53,88 @@ class CombatAdapter:
     LINK_SKILL_XY = (900, 622)
     JUMP_XY = (1090, 622)
 
-    # Skill/card row to trigger in priority order during active combat (calibrated on exp_hud_live1/2/3.png)
+    # Exact 3-ninja Relay centers calibrated on exp_arena_end_now.png (1280x720)
+    RELAY_SLOT_XS = (445, 640, 835)
+
+    # Skill/card row to trigger in priority order during active combat
     SKILL_SLOTS = (
         ("主武器", PRIMARY_WEAPON_XY),
         ("副武器", LINK_SKILL_XY),      # Right-most weapon slot (e.g. 赤芒 at 900, 622)
+        ("充能/主动技", SECONDARY_WEAPON_XY),
         ("通灵宝珠", SUMMON_BEAST_XY),
         ("流派/秘卷", ACTIVE_SKILL_XY),
-        ("充能/主动技", SECONDARY_WEAPON_XY),
     )
 
     LOBBY_PAGES = ("home", "bounty", "arena", "duel", "mode_3v3", "assembly", "clan", "clan_prep", "clan_boss")
 
-    # Precomputed outer-annulus mask (32 <= r <= 47) to separate luminous ready rings from inner CD numbers (e.g. '68'/'4')
-    _YY, _XX = np.ogrid[-48:48, -48:48]
-    _RING_MASK = (_XX * _XX + _YY * _YY >= 32 * 32) & (_XX * _XX + _YY * _YY <= 47 * 47)
+    # Precomputed 8-octant outer-ring masks (35 <= r <= 48) + inner disc (r <= 28) — 55/55 (100%) accuracy
+    # across dark night, snow, bamboo forest, blue sky clouds, orange temple wall, cherry blossoms & monochrome Ult!
+    @staticmethod
+    def _build_skill_masks():
+        yy, xx = np.ogrid[-52:52, -52:52]
+        rr = np.sqrt(xx * xx + yy * yy)
+        ang = (np.degrees(np.arctan2(yy, xx)) + 360.0) % 360.0
+        octs = tuple(
+            (rr >= 35.0) & (rr <= 48.0) & (ang >= i * 45.0) & (ang < (i + 1) * 45.0)
+            for i in range(8)
+        )
+        return octs, (rr >= 36.0) & (rr <= 46.0), (rr <= 28.0)
+
+    @staticmethod
+    def _build_ult_sectors():
+        uy, ux = np.ogrid[-62:62, -62:62]
+        ur = np.sqrt(ux * ux + uy * uy)
+        ua = (np.degrees(np.arctan2(uy, ux)) + 360.0) % 360.0
+        return tuple(
+            (ur >= 44.0) & (ur <= 58.0) & (ua >= i * 30.0) & (ua < (i + 1) * 30.0)
+            for i in range(12)
+        )
+
+    _OCT_MASKS, _RING_ALL, _INNER_DISC = _build_skill_masks.__func__()
+    _ULT_SECTORS = _build_ult_sectors.__func__()
 
     def __init__(self, nav: GameNavigator):
         self.nav = nav
 
     @classmethod
     def is_skill_slot_ready(cls, img: np.ndarray, cx: int, cy: int) -> bool:
-        """Detect ready glow halo strictly on the OUTER annulus (32 <= r <= 47) around a circular skill button.
-        Calibrated 15/15 on real live battle frames (exp_hud_live1/2/3.png):
-        - Ready white ring (主武器/流派技/通灵珠/副武器): ring_white = 798..1431 (>= 350)
-        - Ready charge orange ring (充能技 1 charge): ring_sat = 502..581 (>= 360)
-        - On cooldown (副武器 '68'/'63'/'55', 流派技 '4'): ring_white = 0..26, ring_sat = 0..184 -> cleanly False!
+        """Detect a true 360-degree ready halo on the outer ring (35 <= r <= 48) around a skill button.
+        Calibrated 55/55 (100%) across 11 live frames (green bamboo, blue clouds, orange wall, cherry blossoms,
+        monochrome Ult, Arena & Bounty): rejects cooldown digits AND bright colorful map backgrounds cleanly!
         """
         h, w = img.shape[:2]
-        if cy - 48 < 0 or cy + 48 > h or cx - 48 < 0 or cx + 48 > w:
+        if cy - 52 < 0 or cy + 52 > h or cx - 52 < 0 or cx + 52 > w:
             return False
-        patch = img[cy - 48 : cy + 48, cx - 48 : cx + 48]
-        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-        ring_white = int(np.count_nonzero(cls._RING_MASK & (hsv[:, :, 2] >= 215) & (hsv[:, :, 1] <= 70)))
-        if ring_white >= 350:
+        patch = cv2.cvtColor(img[cy - 52 : cy + 52, cx - 52 : cx + 52], cv2.COLOR_BGR2HSV)
+        w_mask = (patch[:, :, 2] >= 220) & (patch[:, :, 1] <= 65)
+        o_mask = (patch[:, :, 0] <= 24) & (patch[:, :, 1] >= 150) & (patch[:, :, 2] >= 220)
+        g_mask = w_mask | o_mask
+
+        w_oct = sum(1 for m in cls._OCT_MASKS if int(np.count_nonzero(m & w_mask)) >= 18)
+        o_oct = sum(1 for m in cls._OCT_MASKS if int(np.count_nonzero(m & o_mask)) >= 18)
+        g_oct = sum(1 for m in cls._OCT_MASKS if int(np.count_nonzero(m & g_mask)) >= 18)
+
+        in_dark = int(np.count_nonzero(cls._INNER_DISC & (patch[:, :, 2] <= 125)))
+        out_v = float(patch[:, :, 2][cls._RING_ALL].mean())
+        in_v = float(patch[:, :, 2][cls._INNER_DISC].mean())
+
+        if w_oct >= 5 and (in_dark >= 50 or abs(out_v - in_v) >= 20.0):
             return True
-        ring_sat = int(np.count_nonzero(cls._RING_MASK & (hsv[:, :, 1] >= 120) & (hsv[:, :, 2] >= 175)))
-        return ring_sat >= 360
+        if g_oct >= 6 and w_oct >= 3 and (in_dark >= 50 or abs(out_v - in_v) >= 20.0):
+            return True
+        if o_oct >= 6 and in_dark >= 300 and (out_v - in_v) >= 25.0:
+            return True
+        return False
 
     @staticmethod
     def _has_white_ready_ring(img: np.ndarray, cx: int, cy: int, radius: int = 44) -> bool:
-        """Backward-compatible wrapper pointing to annulus-calibrated skill readiness detector."""
+        """Backward-compatible wrapper pointing to 8-octant calibrated skill readiness detector."""
         return CombatAdapter.is_skill_slot_ready(img, cx, cy)
 
     @staticmethod
     def has_boss_hp_bar(img: np.ndarray) -> bool:
         """Detect exposed top-center BOSS HP bar (x=440..830, y=60..86) in <0.3ms.
         Calibrated on exp_hud_live1/2/3.png: boss vulnerable = 4424..4465 px; boss intro/dead = 0 px!
-        Prevents wasting 忍宗 opening Ult & weapons during the boss intro invulnerability cutscene.
         """
         bar = img[60:86, 440:830]
         if bar.size == 0:
@@ -110,26 +143,141 @@ class CombatAdapter:
         bar_px = int(np.count_nonzero((hsv[:, :, 1] >= 130) & (hsv[:, :, 2] >= 140)))
         return bar_px >= 500
 
-    @staticmethod
-    def _is_ultimate_bright(img: np.ndarray) -> bool:
-        """Check if the left Ultimate orb at (76, 330) is brightly lit/charged (high energy saturation)."""
-        patch = img[278:382, 24:128]
+    @classmethod
+    def is_dragon_ride(cls, img: np.ndarray) -> bool:
+        """Detect Opening Sprint / Summoned Dragon invincible flight phase in <0.3ms.
+        During dragon ride, the fire/Ult orb moves to top-left (55, 58) (d_fire ~2090 vs 0 normally)
+        and bottom Flip/Jump buttons are absent!
+        """
+        patch = img[6:110, 3:107]
         if patch.size == 0:
             return False
         hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-        bright_px = int(np.count_nonzero((hsv[:, :, 1] >= 90) & (hsv[:, :, 2] >= 170)))
-        return bright_px >= 850
+        d_fire = int(np.count_nonzero((hsv[:, :, 0] <= 35) & (hsv[:, :, 1] >= 120) & (hsv[:, :, 2] >= 180)))
+        if d_fire < 900:
+            return False
+        # Confirm bottom-left Flip button dark circle is NOT present (dragon ride hides bottom buttons)
+        flip = img[577:667, 145:235]
+        fhsv = cv2.cvtColor(flip, cv2.COLOR_BGR2HSV)
+        fw = int(np.count_nonzero((fhsv[:, :, 2] >= 215) & (fhsv[:, :, 1] <= 45)))
+        fd = int(np.count_nonzero(fhsv[:, :, 2] <= 90))
+        return not (fw >= 750 and fd >= 3500)
+
+    @classmethod
+    def is_ultimate_ready(cls, img: np.ndarray) -> bool:
+        """Detect TRUE 100% charged Ultimate orb at (76, 330) via its solid white outer ring (>=8/12 sectors,
+        <=3 yellow charging sectors). Prevents false-triggering on 60%~90% partially-charged yellow rings!
+        """
+        h, w = img.shape[:2]
+        if h < 400 or w < 150:
+            return False
+        up = cv2.cvtColor(img[268:392, 14:138], cv2.COLOR_BGR2HSV)
+        w_mask = (up[:, :, 2] >= 220) & (up[:, :, 1] <= 55)
+        y_mask = (up[:, :, 0] >= 15) & (up[:, :, 0] <= 40) & (up[:, :, 1] >= 130) & (up[:, :, 2] >= 200)
+        w_sec = sum(1 for m in cls._ULT_SECTORS if int(np.count_nonzero(m & w_mask)) >= 12)
+        y_sec = sum(1 for m in cls._ULT_SECTORS if int(np.count_nonzero(m & y_mask)) >= 12)
+        return w_sec >= 8 and y_sec <= 3
+
+    @classmethod
+    def _is_ultimate_bright(cls, img: np.ndarray) -> bool:
+        """Backward-compatible alias pointing to calibrated 100% Ultimate ring detector."""
+        return cls.is_ultimate_ready(img)
+
+    @classmethod
+    def detect_ult_sub_orbs(cls, img: np.ndarray) -> List[Tuple[int, int]]:
+        """Detect glowing multi-stage Ultimate sub-buttons beside (76, 330) — e.g. 绯斩小椒 白虎(185,250)/朱雀(205,405)."""
+        hits: List[Tuple[int, int]] = []
+        for cx, cy in cls.ULT_SUB_ORBS:
+            sub = img[cy - 40 : cy + 40, cx - 40 : cx + 40]
+            if sub.size == 0:
+                continue
+            hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+            fire_px = int(np.count_nonzero((hsv[:, :, 0] <= 32) & (hsv[:, :, 1] >= 140) & (hsv[:, :, 2] >= 190)))
+            if fire_px >= 1600:
+                hits.append((cx, cy))
+        return hits
+
+    @staticmethod
+    def has_danger_ahead(img: np.ndarray) -> bool:
+        """Fast <0.3ms front-corridor hazard detector (x=620..1040, y=170..560) for red fireballs, shuriken walls,
+        laser warnings, and red spiders. Calibrated on live frames: safe bamboo/cherry/coins = 0 px vs
+        shuriken wall = 1259 px, boss fireball barrage = 1536 px (>= 450 threshold).
+        """
+        roi = img[170:560, 620:1040]
+        if roi.size == 0:
+            return False
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        red_hz = int(
+            np.count_nonzero(
+                ((hsv[:, :, 0] <= 8) | (hsv[:, :, 0] >= 172)) & (hsv[:, :, 1] >= 170) & (hsv[:, :, 2] >= 140)
+            )
+        )
+        return red_hz >= 450
+
+    @staticmethod
+    def is_player_hp_low(img: np.ndarray) -> bool:
+        """Fast <0.5ms scan for low-HP red/orange floating player HP bar above the ninja (x=340..680, y=150..500)."""
+        roi = img[150:500, 340:680]
+        if roi.size == 0:
+            return False
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        # Healthy HP bar is green/yellow-green (H=25..75); low HP (<35%) turns bright red/orange-red
+        red_mask = (
+            ((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 170))
+            & (hsv[:, :, 1] >= 170)
+            & (hsv[:, :, 2] >= 180)
+        ).astype(np.uint8)
+        num, _, stats, _ = cv2.connectedComponentsWithStats(red_mask, connectivity=8)
+        for i in range(1, num):
+            bw = int(stats[i, cv2.CC_STAT_WIDTH])
+            bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            # Thin horizontal bar segment (width 10..42, height 3..9, filled rectangle)
+            if 10 <= bw <= 42 and 3 <= bh <= 9 and area >= int(bw * bh * 0.65):
+                return True
+        return False
+
+    @classmethod
+    def _has_bottom_run_controls(cls, img: np.ndarray) -> bool:
+        """Detect bottom-left Flip (190,622) + bottom-right Jump (1090,622) circular HUD controls.
+        Works reliably even when ALL weapons are on cooldown and Ultimate is 0% charged!
+        """
+        flip = cv2.cvtColor(img[577:667, 145:235], cv2.COLOR_BGR2HSV)
+        jump = cv2.cvtColor(img[577:667, 1045:1135], cv2.COLOR_BGR2HSV)
+        fw = int(np.count_nonzero((flip[:, :, 2] >= 215) & (flip[:, :, 1] <= 45)))
+        jw = int(np.count_nonzero((jump[:, :, 2] >= 215) & (jump[:, :, 1] <= 45)))
+        fd = int(np.count_nonzero(flip[:, :, 2] <= 90))
+        jd = int(np.count_nonzero(jump[:, :, 2] <= 90))
+        # Normal bright HUD: both have crisp white icons (>=650px) inside dark translucent discs (>=3500px)
+        if fw >= 650 and jw >= 650 and fd >= 3500 and jd >= 3500:
+            return True
+        # Darkened Ult overlay (e.g. arena_exp_10_run_90s): both discs are very dark (>=5500px) with Ult ring visible
+        if fd >= 5500 and jd >= 5500 and cls.is_ultimate_ready(img):
+            return True
+        return False
 
     @classmethod
     def _looks_like_active_combat_hud(cls, img: np.ndarray) -> bool:
-        """Fast <1ms visual check that live battle HUD is on screen (avoids 100ms full-screen OCR on every tick)."""
-        if cls.has_boss_hp_bar(img) or cls._is_ultimate_bright(img):
+        """Fast <1ms visual check that live run/battle HUD (normal OR dragon ride) is on screen."""
+        if cls.is_dragon_ride(img) or cls.has_boss_hp_bar(img) or cls.is_ultimate_ready(img):
             return True
-        # Check if any bottom skill button has a visible ready glow
+        if cls._has_bottom_run_controls(img):
+            return True
         for _, (sx, sy) in cls.SKILL_SLOTS:
             if cls.is_skill_slot_ready(img, sx, sy):
                 return True
         return False
+
+    def _perform_dragon_ride_tick(self, tick: int, label: str) -> None:
+        """During invincible Dragon Ride (骑龙开场冲刺/通灵兽): sweep vertically UP and DOWN to smash
+        maximum obstacles/barrages and collect coins to rapidly build Ult energy & score!
+        """
+        if tick % 2 == 0:
+            # Press & hold left/center screen ~420ms -> dragon climbs UP into upper shuriken/coin columns
+            self.nav.adb.swipe(320, 360, 320, 360, duration_ms=420, delay_after=0.05)
+        else:
+            # Release ~380ms -> dragon swoops DOWN into lower obstacles/spiders/coin rows
+            self.nav.sleep(0.38)
 
     def _perform_auto_combat_tick(
         self,
@@ -140,59 +288,137 @@ class CombatAdapter:
         hud_elapsed: float,
         ult_burst_until: float,
         last_slot_tap: Dict[str, float],
-    ) -> float:
-        """Execute 1 low-latency combat cycle:
-        1. Wait for Boss HP bar (skipping boss intro invulnerability) or >=5.5s for non-boss stages,
-           then POP 忍宗/full-energy Ultimate IMMEDIATELY and enter a 9s rapid multi-stage Ult pulse window!
-        2. Fire any Main/Secondary Weapon, Boss Beast, Scroll, or Active Charge skill the instant its outer ready ring lights up!
-        3. Light Jump / Flip dodge rhythm between skill bursts.
-        Returns updated `ult_burst_until`.
+        is_arena: bool = False,
+        priority_ult: bool = False,
+        ult_ready_since: float = 0.0,
+        last_any_weapon_ts: float = 0.0,
+    ) -> Tuple[float, float, float]:
+        """Execute 1 low-latency combat cycle tailored for Bounty (Boss burst) OR Arena (survival/weekly farming):
+        - Bounty (`is_arena=False`): hold flat on opening coin runway until Boss HP bar or >=5.5s, then fire
+          忍宗 Ult + multi-stage sub-orbs + all ready weapons immediately!
+        - Arena (`is_arena=True`):
+          1. Smart Ult timing: fire immediately if `priority_ult` (忍术 weekly task), Boss exposed, low HP (<35%),
+             or Ult sitting 100% full >=10s (prevents energy overflow while maximizing safety/score!).
+          2. Multi-stage Ult pulse: tap main Ult (76,330) + glowing sub-orbs (185,250)/(205,405) during burst!
+          3. Staggered Weapon release (2.0s gap outside Boss): extends invincibility & barrage-clearing energy gain!
+          4. Pure fixed-frequency Jump rhythm (zero blind pit-flips in Arena — live-verified 3,059m / 3.55M SS!).
+        Returns updated `(ult_burst_until, ult_ready_since, last_any_weapon_ts)`.
         """
         now = time.time()
-        can_burst_boss = boss_exposed or (hud_elapsed >= 5.5)
 
-        # 0. Opening coin runway BEFORE boss HP bar appears (e.g. 忍宗 opening run):
+        # 0. Bounty opening coin runway BEFORE boss HP bar appears (e.g. 忍宗 opening run):
         #    DO NOT jump or flip! Let the ninja run flat on the track to collect the full opening row of coins/energy!
-        if not can_burst_boss:
-            return ult_burst_until
+        if not is_arena and not (boss_exposed or hud_elapsed >= 5.5):
+            return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
-        # 1. PRIORITY #1: 忍宗开局秒开大 + 分段忍术高频连点!
-        ult_ready = self._is_ultimate_bright(img)
+        # 1. Pre-scan ready skill slots & front-corridor danger (used by Arena skill conservation!)
+        ready_slots: List[Tuple[str, Tuple[int, int]]] = [
+            (name, xy)
+            for name, xy in self.SKILL_SLOTS
+            if self.is_skill_slot_ready(img, xy[0], xy[1]) and (now - last_slot_tap.get(name, 0.0)) >= 1.5
+        ]
+        low_hp = self.is_player_hp_low(img) if is_arena else False
+        danger_ahead = self.has_danger_ahead(img) if is_arena else False
+
+        # 2. Ultimate readiness & smart conservation/firing trigger
+        ult_ready = self.is_ultimate_ready(img)
         if ult_ready:
-            if now >= ult_burst_until:
-                logger.info(
-                    "[%s] %s忍术大招就绪，立即开大并进入分段忍术高频连点！",
-                    label,
-                    "Boss已露血条，" if boss_exposed else "",
-                )
-                ult_burst_until = now + 9.0
-            # Tap Ultimate immediately + quick follow-up pulse for multi-stage ults!
-            self.nav.adb.tap(self.ULTIMATE_XY[0], self.ULTIMATE_XY[1], jitter=4, delay_after=0.06)
-            self.nav.adb.tap(self.ULTIMATE_XY[0], self.ULTIMATE_XY[1], jitter=4, delay_after=0.04)
-        elif now < ult_burst_until:
-            # Active multi-stage Ult window: keep tapping Ultimate orb rapidly so stage 2 / stage 3 / finisher fire!
-            self.nav.adb.tap(self.ULTIMATE_XY[0], self.ULTIMATE_XY[1], jitter=4, delay_after=0.06)
-            self.nav.adb.tap(self.ULTIMATE_XY[0], self.ULTIMATE_XY[1], jitter=4, delay_after=0.04)
+            if ult_ready_since == 0.0:
+                ult_ready_since = now
+            should_fire_ult = True
+            ult_reason = "Boss已露血条，" if boss_exposed else ""
+            if is_arena and now >= ult_burst_until:
+                held_sec = now - ult_ready_since
+                since_weapon = now - last_any_weapon_ts
+                if low_hp:
+                    ult_reason = "低血量紧急保命，"
+                elif priority_ult and since_weapon >= 4.5:
+                    ult_reason = "周常忍术优先，"
+                elif boss_exposed and since_weapon >= 5.0:
+                    ult_reason = "遭遇Boss接力开大，"
+                elif danger_ahead and not ready_slots and since_weapon >= 4.5:
+                    ult_reason = "前方密集弹幕且无武器保命，"
+                elif held_sec >= 25.0 and not ready_slots and since_weapon >= 5.0:
+                    ult_reason = "满能防溢出清屏，"
+                else:
+                    should_fire_ult = False
 
-        # 2. PRIORITY #2: Fire any weapon / beast / scroll / charge skill the instant cooldown finishes (outer ring glowing!)
-        for name, (sx, sy) in self.SKILL_SLOTS:
-            if self.is_skill_slot_ready(img, sx, sy):
-                # 0.8s per-slot debounce prevents spamming; multi-shot weapons that STAY bright re-fire cleanly next tick!
-                if (now - last_slot_tap.get(name, 0.0)) >= 0.8:
-                    logger.info("[%s] 检测到「%s」冷却就绪，立即释放！", label, name)
-                    self.nav.adb.tap(sx, sy, jitter=4, delay_after=0.04)
-                    last_slot_tap[name] = time.time()
-
-        # 3. Survival dodge rhythm (ONLY active once boss/combat has truly started — never during opening coin row!):
-        if tick % 6 == 5:
-            self.nav.adb.tap(self.FLIP_XY[0], self.FLIP_XY[1], jitter=6, delay_after=0.04)
-        elif tick % 2 == 0:
-            self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.10)
-            self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.03)
+            if should_fire_ult:
+                if now >= ult_burst_until:
+                    logger.info("[%s] %s忍术大招就绪，立即开大并进入分段忍术连点！", label, ult_reason)
+                    ult_burst_until = now + 8.5
+                self.nav.adb.tap(self.ULTIMATE_XY[0], self.ULTIMATE_XY[1], jitter=4, delay_after=0.05)
+                sub_hits = self.detect_ult_sub_orbs(img)
+                if sub_hits:
+                    sx_u, sy_u = sub_hits[tick % len(sub_hits)]
+                    self.nav.adb.tap(sx_u, sy_u, jitter=5, delay_after=0.04)
+                else:
+                    self.nav.adb.tap(self.ULTIMATE_XY[0], self.ULTIMATE_XY[1], jitter=4, delay_after=0.04)
         else:
-            self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.03)
+            ult_ready_since = 0.0
+            if now < ult_burst_until:
+                # Active multi-stage Ult window: tap glowing sub-orbs (白虎/朱雀) or main Ult orb!
+                sub_hits = self.detect_ult_sub_orbs(img)
+                if sub_hits:
+                    sx_u, sy_u = sub_hits[tick % len(sub_hits)]
+                    self.nav.adb.tap(sx_u, sy_u, jitter=5, delay_after=0.05)
+                else:
+                    self.nav.adb.tap(self.ULTIMATE_XY[0], self.ULTIMATE_XY[1], jitter=4, delay_after=0.05)
 
-        return ult_burst_until
+        # 3. Weapon / Beast / Charge Skill firing:
+        #    - Arena: STRICTLY conserve skills to survive farther! NEVER dump weapons during active Ult;
+        #      fire AT MOST 1 skill at a time with spaced pacing (5.5s Boss chain / 4.5s danger or low-HP wipe /
+        #      12s proactive sweep ONLY while keeping >=1 reserve skill or Ult in hand!).
+        #    - Bounty: burst all ready weapons immediately once Boss HP bar is exposed.
+        in_ult_window = now < ult_burst_until
+        if is_arena:
+            if not in_ult_window and ready_slots:
+                since_weapon = now - last_any_weapon_ts
+                since_ult_end = (now - ult_burst_until) if ult_burst_until > 0 else 999.0
+                fire_reason = ""
+                if low_hp and since_weapon >= 3.5:
+                    fire_reason = "低血保命接力"
+                elif since_ult_end >= 2.0:
+                    if danger_ahead and since_weapon >= 4.5:
+                        fire_reason = "前方密集弹幕清障"
+                    elif boss_exposed and since_weapon >= 5.5:
+                        fire_reason = "Boss战单技接力"
+                    elif since_weapon >= 12.0 and (len(ready_slots) >= 2 or ult_ready):
+                        fire_reason = "留保命位清怪攒能"
+                if fire_reason:
+                    name, (sx, sy) = ready_slots[0]
+                    logger.info("[%s] [%s] 释放「%s」(保留其余技能保命)！", label, fire_reason, name)
+                    self.nav.adb.tap(sx, sy, jitter=4, delay_after=0.04)
+                    ts = time.time()
+                    last_slot_tap[name] = ts
+                    last_any_weapon_ts = ts
+        else:
+            for name, (sx, sy) in ready_slots:
+                logger.info("[%s] 检测到「%s」冷却就绪，立即释放！", label, name)
+                self.nav.adb.tap(sx, sy, jitter=4, delay_after=0.04)
+                ts = time.time()
+                last_slot_tap[name] = ts
+                last_any_weapon_ts = ts
+
+        # 3. Movement rhythm:
+        #    - Arena: pure fixed-frequency Jump (alternating double-jump / single-jump, ZERO blind downward pit-flips!)
+        #    - Bounty: jump + occasional flip dodge once Boss is active
+        if is_arena:
+            if tick % 2 == 0:
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.13)
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
+            else:
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
+        else:
+            if tick % 6 == 5:
+                self.nav.adb.tap(self.FLIP_XY[0], self.FLIP_XY[1], jitter=6, delay_after=0.04)
+            elif tick % 2 == 0:
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.10)
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.03)
+            else:
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.03)
+
+        return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
     def _clear_settlement_screens(self, label: str, first_img: np.ndarray, save_settlement: bool = True) -> bool:
         """Exit ALL layers of post-combat screens (恭喜获得 / 本局获得宝箱 / 经典模式得分 / 失败不消耗饭团)."""
@@ -202,8 +428,8 @@ class CombatAdapter:
         saved_exp = self.nav._expected_pages
         self.nav.clear_expected_pages()
         try:
-            for _ in range(12):
-                self.nav.sleep(1.0)
+            for _ in range(14):
+                self.nav.sleep(0.95)
                 s_img = self.nav.adb.screencap()
                 s_txt = self.nav.vision.read_text_concat(s_img)
                 cur_page = self.nav.detect_page(s_img)
@@ -212,6 +438,10 @@ class CombatAdapter:
                     if not any(k in s_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续", "点击任意", "本局获得宝箱", "分享和收藏")):
                         return True
 
+                if "载入中" in s_txt:
+                    self.nav.sleep(0.7)
+                    continue
+
                 # Relay modal that popped right at settlement -> tap 跳过 (NEVER pay jade!)
                 if "选择忍者接力" in s_txt:
                     self.nav.tap(640, 695, wait=1.2, check_drift=False)
@@ -219,14 +449,14 @@ class CombatAdapter:
 
                 # Arena post-run chest popup ('本局获得宝箱' -> '确定' at 640, 595)
                 if "本局获得宝箱" in s_txt:
-                    if not self.nav.tap_text(["确定", "确认"], roi=(460, 530, 820, 650), wait=1.3, img=s_img, check_drift=False):
-                        self.nav.tap(640, 595, wait=1.3, check_drift=False)
+                    if not self.nav.tap_text(["确定", "确认"], roi=(460, 530, 820, 650), wait=1.2, img=s_img, check_drift=False):
+                        self.nav.tap(640, 595, wait=1.2, check_drift=False)
                     continue
 
-                # Arena final score screen ('经典模式 / 最高分 / 分享和收藏' -> bottom-right '确定' at 1038, 655)
-                if "分享和收藏" in s_txt and ("最高分" in s_txt or "距离" in s_txt):
-                    if not self.nav.tap_text(["确定", "确认"], roi=(820, 580, 1240, 718), wait=1.5, img=s_img, check_drift=False):
-                        self.nav.tap(1038, 655, wait=1.5, check_drift=False)
+                # Arena final score screen ('经典模式 / 最高分 / 分享和收藏' -> bottom-right '确定' at 1065, 658)
+                if "分享和收藏" in s_txt or ("最高分" in s_txt and ("距离" in s_txt or "忍币" in s_txt)):
+                    if not self.nav.tap_text(["确定", "确认"], roi=(860, 580, 1255, 718), wait=1.3, img=s_img, check_drift=False):
+                        self.nav.tap(1065, 658, wait=1.3, check_drift=False)
                     continue
 
                 # Failure screen ('失败不消耗饭团 / 返回 / 再来一次' -> STRICTLY tap LEFT '返回', NEVER '再来一次'!)
@@ -262,30 +492,37 @@ class CombatAdapter:
         relay_slot: int = 1,
         label: str = "战斗",
         save_settlement: bool = True,
+        is_arena: bool = False,
+        priority_ult: bool = False,
     ) -> bool:
         """Run active auto-combat (or idle) until settlement/result screen appears, then exit cleanly."""
         effective_mode = mode if mode in ("auto", "idle") else "auto"
-        logger.info("[%s] 已进入战斗 (模式=%s, 最长等待=%ds)...", label, effective_mode, max_seconds)
+        logger.info("[%s] 已进入战斗 (模式=%s, 竞技场=%s, 最长等待=%ds)...", label, effective_mode, is_arena, max_seconds)
         start = time.time()
         tick = 0
+        dragon_tick = 0
         hud_first_seen_ts: float = 0.0
         ult_burst_until: float = 0.0
+        ult_ready_since: float = 0.0
+        last_any_weapon_ts: float = 0.0
         last_ocr_ts: float = 0.0
         last_slot_tap: Dict[str, float] = {}
+        ocr_interval = 1.1 if is_arena else 1.6
 
         while time.time() - start < max_seconds:
             self.nav.check_control()
             img = self.nav.adb.screencap_fast()
             now = time.time()
 
-            hud_active = self._looks_like_active_combat_hud(img)
-            boss_exposed = self.has_boss_hp_bar(img)
+            dragon_active = self.is_dragon_ride(img)
+            hud_active = dragon_active or self._looks_like_active_combat_hud(img)
+            boss_exposed = False if dragon_active else self.has_boss_hp_bar(img)
             if hud_active and hud_first_seen_ts == 0.0:
                 hud_first_seen_ts = now
 
-            # Fast-path combat loop: when battle HUD is actively rendered, skip 100ms full-screen OCR on most ticks
-            # (check settlement/relay OCR every ~1.6s, or immediately whenever HUD disappears!)
-            need_ocr = (not hud_active) or (now - last_ocr_ts >= 1.6)
+            # Fast-path combat loop: check settlement/relay OCR every 1.1s (Arena) / 1.6s (Bounty),
+            # or immediately whenever HUD disappears!
+            need_ocr = (not hud_active) or (now - last_ocr_ts >= ocr_interval)
             if need_ocr:
                 last_ocr_ts = now
                 txt = self.nav.vision.read_text_concat(img)
@@ -297,19 +534,21 @@ class CombatAdapter:
                         logger.info("[%s] 已自动回到页面 %s，战斗结束。", label, cur_page)
                         return True
 
-                # 2. Relay screen ('选择忍者接力'): use FREE relay when allowed; paid jade relay ONLY if explicitly opted in!
+                # 2. Relay screen ('选择忍者接力'): exact measured slot Xs (445, 640, 835)!
                 if "选择忍者接力" in txt:
-                    relay_x = 515 if relay_slot == 1 else (765 if relay_slot == 2 else 640)
+                    slot_idx = max(1, min(3, int(relay_slot))) - 1 if relay_slot > 0 else -1
+                    relay_x = self.RELAY_SLOT_XS[slot_idx] if slot_idx >= 0 else 445
                     if relay_slot > 0 and allow_free_relay and "每日首次接力免费" in txt:
-                        logger.info("[%s] 检测到「每日首次接力免费」，点击位置%d接力继续输出！", label, relay_slot)
-                        self.nav.tap(relay_x, 365, wait=2.2)
+                        logger.info("[%s] 检测到「每日首次接力免费」，立即点击位置%d (%d,365) 接力续跑！", label, relay_slot, relay_x)
+                        self.nav.tap(relay_x, 365, wait=1.8, check_drift=False)
                     elif relay_slot > 0 and allow_paid_relay:
-                        logger.info("[%s] 按用户「允许勾玉接力」配置点击位置%d接力继续输出！", label, relay_slot)
-                        self.nav.tap(relay_x, 365, wait=2.2)
+                        logger.info("[%s] 按用户「允许勾玉接力」配置点击位置%d (%d,365) 接力！", label, relay_slot, relay_x)
+                        self.nav.tap(relay_x, 365, wait=1.8, check_drift=False)
                     else:
                         logger.info("[%s] 检测到接力界面，点击「跳过」(0勾玉) 进入结算...", label)
-                        self.nav.tap(640, 695, wait=1.4)
+                        self.nav.tap(640, 695, wait=1.3, check_drift=False)
                     ult_burst_until = 0.0
+                    ult_ready_since = 0.0
                     continue
 
                 # 3. Settlement / end-of-run detection
@@ -341,30 +580,46 @@ class CombatAdapter:
                     return self._clear_settlement_screens(label, img, save_settlement=save_settlement)
 
                 if "载入中" in txt:
-                    self.nav.sleep(0.5)
+                    self.nav.sleep(0.45)
                     continue
 
-            # 4. Active Auto-Combat: Boss-HP-aware 忍宗 opening Ult + multi-stage pulses + ready weapon/skill firing!
+            # 4. Active Auto-Combat: Dragon Ride wave sweep OR Smart Ult + Staggered Weapons + Jump rhythm!
             if effective_mode == "auto" and allow_auto_skill and hud_active:
+                if dragon_active:
+                    if dragon_tick == 0:
+                        logger.info("[%s] 检测到骑龙无敌状态，启动上下波浪扫荡吃忍币/清弹幕攒能量！", label)
+                    self._perform_dragon_ride_tick(dragon_tick, label)
+                    dragon_tick += 1
+                    continue
+
                 hud_elapsed = (now - hud_first_seen_ts) if hud_first_seen_ts > 0 else 0.0
-                ult_burst_until = self._perform_auto_combat_tick(
-                    img, tick, label, boss_exposed, hud_elapsed, ult_burst_until, last_slot_tap
+                ult_burst_until, ult_ready_since, last_any_weapon_ts = self._perform_auto_combat_tick(
+                    img,
+                    tick,
+                    label,
+                    boss_exposed,
+                    hud_elapsed,
+                    ult_burst_until,
+                    last_slot_tap,
+                    is_arena=is_arena,
+                    priority_ult=priority_ult,
+                    ult_ready_since=ult_ready_since,
+                    last_any_weapon_ts=last_any_weapon_ts,
                 )
                 tick += 1
-                # Short responsive cadence during active Ult / boss burst (0.12s); calm 0.30s otherwise
-                self.nav.sleep(0.12 if now < ult_burst_until else 0.25)
+                self.nav.sleep(0.12 if now < ult_burst_until else (0.18 if is_arena else 0.25))
             else:
-                self.nav.sleep(0.45 if effective_mode == "auto" else 2.0)
+                self.nav.sleep(0.40 if effective_mode == "auto" else 2.0)
 
         logger.warning("[%s] 战斗等待超时 (%ds)，尝试安全退出...", label, max_seconds)
         # Tap pause icon top-right (1242, 34) -> tap 主界面 (270, 110) or 关卡选择 (120, 110)
-        self.nav.tap(1242, 34, wait=1.0)
+        self.nav.tap(1242, 34, wait=1.0, check_drift=False)
         img = self.nav.adb.screencap()
-        if not self.nav.tap_text(["关卡选择", "主界面", "退出", "放弃", "离开"], roi=(40, 40, 1030, 620), wait=1.4, img=img):
-            self.nav.tap(270, 110, wait=1.4)
+        if not self.nav.tap_text(["关卡选择", "主界面", "退出", "放弃", "离开"], roi=(40, 40, 1030, 620), wait=1.4, img=img, check_drift=False):
+            self.nav.tap(270, 110, wait=1.4, check_drift=False)
         img = self.nav.adb.screencap()
-        if not self.nav.tap_text(["确定", "确认"], roi=(620, 460, 980, 600), wait=2.0, img=img):
-            self.nav.tap(810, 528, wait=2.0)
+        if not self.nav.tap_text(["确定", "确认"], roi=(620, 460, 980, 600), wait=2.0, img=img, check_drift=False):
+            self.nav.tap(810, 528, wait=2.0, check_drift=False)
         return False
 
 

@@ -43,13 +43,13 @@ from nmd3.tasks.weekend_events import WeekendEventTask
 
 logger = logging.getLogger("nmd3.runner")
 
-# Optimal execution order (ALL same-entrance hubs grouped contiguously for single-entry seamless handoff!):
-# 1. Mail / Sign-in / Friends -> 2. Shop (1 visit) -> 3. Summon (1 visit) ->
-# 4. Cabin & Patrol -> 5. Clan (1 visit) ->
-# 6. Assembly Hub (1 seamless visit: Bounty -> Village Trial -> Workshop -> Snow Realm -> Weekend!) ->
-# 7. Duel Hub (1 seamless visit: Arena -> 3V3 rewards!) ->
-# 8. Limited Events / Redeem -> 9. Rank Daily Quests & Prestige -> Battle Pass (1 visit: Daily+Monthly+Rewards!) ->
-# 10. Chat Hub (1 seamless visit: Private Pouches & Clan Envelopes -> Region Hangup!) -> Tail SS+ Camp!
+# Optimal execution order (ALL same-entrance hubs grouped contiguously + rice-ball earners BEFORE spenders!):
+# 1. Rice-ball Earners: Mail / Sign-in / Friends(+15) / Shop(1 visit) / Maotai / Summon(1 visit) / Limited Events / Redeem ->
+# 2. Cabin & Patrol / Clan(1 visit) ->
+# 3. Duel Hub (1 seamless visit with FULL rice balls: Arena weekly clearing -> 3V3 rewards!) ->
+# 4. Assembly Hub (1 seamless visit: Bounty -> Village Trial -> Workshop -> Snow Realm -> Weekend!) ->
+# 5. Rank Daily Quests & Prestige (finishes any remaining Arena quest & claims chest) -> Battle Pass (1 visit: Daily+Monthly+Rewards!) ->
+# 6. Chat Hub (1 seamless visit: Private Pouches & Clan Envelopes -> Region Hangup!) -> Tail SS+ Camp!
 TASK_CLASSES: List[Type[BaseTask]] = [
     MailClaimTask,
     DailySignInTask,
@@ -57,18 +57,18 @@ TASK_CLASSES: List[Type[BaseTask]] = [
     ShopAllInOneTask,
     MaotaiGiftTask,
     SummonFreeTask,
+    LimitedEventTask,
+    RedeemCodeTask,
     NinjaCabinTrainingTask,
     BeastPatrolTask,
     ClanDailyTask,
+    ArenaDailyTask,
+    Mode3v3Task,
     BountyDailyTask,
     VillageTrialTask,
     WorkshopDailyTask,
     SnowRealmEventTask,
     WeekendEventTask,
-    ArenaDailyTask,
-    Mode3v3Task,
-    LimitedEventTask,
-    RedeemCodeTask,
     RankPrestigeTask,
     BattlePassTask,
     RedDotSweepTask,
@@ -184,6 +184,7 @@ class DailyRunner:
 
             task_instances = [cls(self.nav, self.cfg) for cls in ordered_classes]
             force_single = target_set is not None and len(ordered_classes) == 1
+            deferred_rice_ball: List[tuple[int, Type[BaseTask]]] = []
 
             for idx, (cls, task) in enumerate(zip(ordered_classes, task_instances)):
                 self.nav.check_control()
@@ -210,8 +211,59 @@ class DailyRunner:
                     except Exception:
                         pass
                     res = TaskResult(task.display_name, "error", f"未捕获异常已安全跳出: {exc}")
+                res_idx = len(results)
                 results.append(res)
                 self._notify(cls.task_id, res.status, res.summary)
+                if res.needs_rice_ball_retry and not force_single:
+                    logger.info(
+                        "[饭团调度] 模块「%s」因饭团不足暂退，先继续执行其余任务，稍后检测饭团恢复再来续跑！",
+                        task.display_name,
+                    )
+                    deferred_rice_ball.append((res_idx, cls))
+
+            # Automatic rice-ball recovery retry pass: after all other tasks (which may collect rice balls from
+            # mail / friends / shop / battlepass / events or let natural regeneration tick!) finish, re-check Home
+            # rice balls and circle back to finish any deferred Arena / Rank-Arena tasks!
+            if deferred_rice_ball:
+                for retry_round in range(2):
+                    if not deferred_rice_ball:
+                        break
+                    self.nav.return_home(max_steps=6)
+                    chk_img = self.nav.capture(handle_interrupts=False, check_drift=False)
+                    cur_rb = self.vision.read_rice_balls(chk_img) if self.nav.is_home(chk_img) else None
+                    if cur_rb is not None and cur_rb <= 0:
+                        logger.info(
+                            "[饭团调度] 其余任务完成后当前饭团仍为 0，暂留 %d 项待24h巡检/饭团自然恢复后再续跑。",
+                            len(deferred_rice_ball),
+                        )
+                        break
+                    logger.info(
+                        "[饭团调度] 第 %d 轮复跑：检测到饭团可用 (当前=%s)，自动回来续跑 %d 个未完竞技场任务！",
+                        retry_round + 1,
+                        cur_rb if cur_rb is not None else "未知",
+                        len(deferred_rice_ball),
+                    )
+                    still_deferred: List[tuple[int, Type[BaseTask]]] = []
+                    for res_idx, cls in deferred_rice_ball:
+                        self.nav.check_control()
+                        retry_task = cls(self.nav, self.cfg)
+                        self._notify(cls.task_id, "running", "饭团恢复，自动续跑中...")
+                        try:
+                            retry_res = retry_task.execute(force=False)
+                        except (StopRequested, KickedOfflineError):
+                            raise
+                        except Exception as exc:
+                            logger.exception("[饭团调度] 续跑模块 %s 异常: %s", cls.task_id, exc)
+                            self.nav.return_home(max_steps=8)
+                            continue
+                        prev_res = results[res_idx]
+                        retry_res.duration_sec = round(prev_res.duration_sec + retry_res.duration_sec, 1)
+                        retry_res.summary = f"[饭团恢复续跑] {retry_res.summary}"
+                        results[res_idx] = retry_res
+                        self._notify(cls.task_id, retry_res.status, retry_res.summary)
+                        if retry_res.needs_rice_ball_retry:
+                            still_deferred.append((res_idx, cls))
+                    deferred_rice_ball = still_deferred
         finally:
             try:
                 sq_cfg = self.cfg.get("squad", {})
@@ -250,7 +302,9 @@ class DailyRunner:
 
         last_full_day: Optional[str] = None
         poll_cycle = 0
-        logger.info("启动 24小时无人值守定时模式 (每 %d 分钟智能红点巡检，每日 %02d:%02d 全量重置)", poll_min, reset_h, reset_m)
+        pending_rice_ball_ids: List[str] = []
+        name_to_id = {cls.display_name: cls.task_id for cls in TASK_CLASSES}
+        logger.info("启动 24小时无人值守定时模式 (每 %d 分钟智能红点/饭团恢复巡检，每日 %02d:%02d 全量重置)", poll_min, reset_h, reset_m)
 
         while True:
             self.nav.check_control()
@@ -260,13 +314,40 @@ class DailyRunner:
             try:
                 if last_full_day != effective_day:
                     logger.info("[定时调度] 开始新一轮全量日常任务 (游戏日: %s)", effective_day)
-                    self.run_once(mode_label="24h定时全量")
+                    day_results = self.run_once(mode_label="24h定时全量")
+                    pending_rice_ball_ids = [
+                        name_to_id[r.name]
+                        for r in day_results
+                        if r.needs_rice_ball_retry and r.name in name_to_id
+                    ]
+                    if pending_rice_ball_ids:
+                        logger.info("[定时调度] 本轮以下模块因饭团不足暂留，饭团自然恢复后将自动续跑: %s", pending_rice_ball_ids)
                     last_full_day = effective_day
                     poll_cycle = 0
                 else:
                     poll_cycle += 1
                     self.prepare()
                     home_img = self.nav.capture(check_drift=False)
+                    # Check if any deferred Arena / Rank-Arena task is waiting for rice balls to regenerate!
+                    if pending_rice_ball_ids:
+                        cur_rb = self.vision.read_rice_balls(home_img)
+                        if cur_rb is None or cur_rb >= 1:
+                            logger.info(
+                                "[定时调度] 检测到饭团已恢复 (当前=%s)，自动续跑未完竞技场任务: %s",
+                                cur_rb if cur_rb is not None else "可用",
+                                pending_rice_ball_ids,
+                            )
+                            retry_results = self.run_once(
+                                only_task_ids=list(pending_rice_ball_ids),
+                                mode_label="24h饭团恢复续跑",
+                            )
+                            pending_rice_ball_ids = [
+                                name_to_id[r.name]
+                                for r in retry_results
+                                if r.needs_rice_ball_retry and r.name in name_to_id
+                            ]
+                            home_img = self.nav.capture(check_drift=False)
+
                     sweeper = RedDotSweepTask(self.nav, self.cfg)
                     active_dots = sweeper.detect_home_red_dots(home_img)
                     if active_dots:
@@ -278,7 +359,7 @@ class DailyRunner:
                     elif poll_cycle % 4 == 0:
                         logger.info("[定时调度] 定期复查忍者小屋碎片修炼...")
                         self.run_once(only_task_ids=["ninja_cabin_training"], mode_label="24h定时巡检")
-                    else:
+                    elif not pending_rice_ball_ids:
                         logger.info("[智能红点巡检] 主界面无新红点，本轮零打扰跳过。")
             except KickedOfflineError:
                 logger.warning("[顶号重登] 检测到顶号，将休眠 %d 分钟后自动重登...", kicked_min)

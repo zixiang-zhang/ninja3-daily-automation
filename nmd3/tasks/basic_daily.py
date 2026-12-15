@@ -340,33 +340,32 @@ class RankPrestigeTask(BaseTask):
             claimed += 1
         return claimed
 
-    def _do_arena_run_from_rank(self, tap_xy: Tuple[int, int]) -> bool:
-        """Jump from 忍阶每日任务 '竞技场跑酷1次' -> run 1 classic arena match (auto-combat) until settled."""
-        logger.info("[忍阶每日任务] 点击前往执行「竞技场跑酷」...")
+    def _do_arena_run_from_rank(self, tap_xy: Tuple[int, int], quest_text: str = "") -> str:
+        """Jump from 忍阶每日任务 Arena quest -> run 1 battle-tested Arena match via ArenaDailyTask engine.
+        Returns 'ok', 'no_ticket', 'jade_blocked', or 'not_started'.
+        """
+        from nmd3.tasks.duel_arena import ArenaDailyTask
+
+        a_cfg = self.cfg.get("duel", {}).get("arena", {})
+        difficulty = "疾风模式" if "疾风" in quest_text else str(a_cfg.get("difficulty", "经典模式"))
+        priority_ult = any(k in quest_text for k in ("忍术", "大招"))
+        logger.info("[忍阶每日任务] 点击前往执行「%s」(模式=%s)...", quest_text or "竞技场跑酷", difficulty)
         self.nav.clear_expected_pages()
-        self.nav.tap(tap_xy[0], tap_xy[1], wait=2.2)
+        self.nav.tap(tap_xy[0], tap_xy[1], wait=2.2, check_drift=False)
         self.nav.dismiss_reward_popups(2)
         img = self.nav.capture(check_drift=False)
-        # If landed in 竞技场 lobby, tap 经典模式 at (1085, 635)
-        if self.nav.vision.has_text(img, ["经典模式", "疾风模式", "组别榜"]):
-            self.nav.tap(1085, 635, wait=1.8)
-            img = self.nav.capture(check_drift=False)
-        # Free blessing check at exact top-right '本次免费' (1168, 168) (strictly non-jade!)
-        fb = self.nav.vision.find_text(img, ["本次免费", "免费祝福", "免费"], roi=(1020, 120, 1265, 220))
-        if fb:
-            broi = (max(0, fb.x1 - 45), max(0, fb.y1 - 25), min(1279, fb.x2 + 45), min(719, fb.y2 + 25))
-            if not self.nav.vision.has_jade_icon(img, broi, min_pixels=50):
-                self.nav.tap(fb.cx, fb.cy, wait=1.2)
-                self.nav.dismiss_reward_popups(2)
-                img = self.nav.capture(check_drift=False)
-        # Tap 开始游戏 at (988, 628) (NEVER tap if jade icon inside button!)
-        start_btn = self.nav.vision.find_text(img, ["开始游戏", "开始游", "出发", "开始"], roi=(820, 560, 1245, 705))
-        if start_btn or self.nav.vision.has_text(img, ["备战道具", "饭团选择"]):
-            sx, sy = (start_btn.cx, start_btn.cy) if start_btn else (988, 628)
-            self.nav.tap(sx, sy, wait=4.0)
-            self.combat.run_until_settled(mode="auto", max_seconds=180, allow_free_relay=False, label="忍阶每日-竞技场")
-            return True
-        return False
+        already_prep = self.nav.vision.has_text(img, ["备战道具", "饭团选择", "开始游戏"]) and not self.nav.vision.has_text(
+            img, ["经典模式", "疾风模式", "组别榜"]
+        )
+        return ArenaDailyTask.run_single_arena_match(
+            self.nav,
+            self.combat,
+            a_cfg,
+            difficulty,
+            run_label="忍阶每日-竞技场",
+            priority_ult=priority_ult,
+            already_in_prep=already_prep,
+        )
 
     def _do_3v3_from_rank(self, tap_xy: Tuple[int, int], remaining: int) -> Tuple[int, str]:
         """Attempt casual 3V3 matches ('匹配模式', NEVER '排位模式'!) for 忍阶每日任务 when 3V3 is open (11:00~23:00)."""
@@ -415,9 +414,12 @@ class RankPrestigeTask(BaseTask):
         claimed = self._claim_all_ready_on_rank_page()
 
         auto_do = bool(self.cfg.get("daily", {}).get("rank_auto_do_daily_quests", True))
+        arena_runs_done = 0
+        rice_ball_shortage = False
         if auto_do:
-            attempted_types = set()
-            for _pass in range(3):
+            max_arena_runs = 6
+            noted_3v3 = False
+            for _pass in range(max_arena_runs + 4):
                 cur = self.nav.capture()
                 quests = self._read_active_daily_quests(cur)
                 if not quests:
@@ -430,23 +432,36 @@ class RankPrestigeTask(BaseTask):
                         claimed += 1
                         did_any = True
                         break
-                    if ("竞技场" in q_txt or "跑酷" in q_txt) and "arena" not in attempted_types:
-                        attempted_types.add("arena")
-                        if self._do_arena_run_from_rank(tap_xy):
-                            details.append("已完成忍阶每日-竞技场跑酷")
-                        did_any = True
-                        break
-                    if "3V3" in q_txt.upper() and "3v3" not in attempted_types:
-                        attempted_types.add("3v3")
-                        # User explicitly requested NOT automating 3V3 matches for now
-                        details.append("跳过3V3每日任务(暂不自动打3V3)")
+                    if "3V3" in q_txt.upper():
+                        if not noted_3v3:
+                            noted_3v3 = True
+                            # User explicitly requested NOT automating 3V3 matches for now
+                            details.append("跳过3V3每日任务(暂不自动打3V3)")
                         continue
+                    is_arena_quest = any(k in q_txt for k in ("竞技场", "跑酷", "经典模式", "疾风模式"))
+                    if is_arena_quest and arena_runs_done < max_arena_runs and not rice_ball_shortage:
+                        res_arena = self._do_arena_run_from_rank(tap_xy, q_txt)
+                        if res_arena == "ok":
+                            arena_runs_done += 1
+                            did_any = True
+                        elif res_arena == "no_ticket":
+                            rice_ball_shortage = True
+                            details.append("忍阶竞技场任务因饭团不足暂退，待饭团恢复再来续跑")
+                            did_any = True
+                        else:
+                            # Could not start Arena run -> don't spin infinitely
+                            arena_runs_done = max_arena_runs
+                        break
                 if not did_any:
                     break
-                # Re-open 下一忍阶 to claim newly completed prestige rewards!
+                # Re-open 下一忍阶 to claim newly completed prestige rewards & check if multi-run Arena quest is finished!
                 if not self._open_next_rank_page():
                     break
                 claimed += self._claim_all_ready_on_rank_page()
+                if rice_ball_shortage:
+                    break
+            if arena_runs_done > 0:
+                details.append(f"忍阶每日竞技场跑图x{arena_runs_done}")
 
         # Final strict check on 每日任务 completion
         final_img = self.nav.capture(check_drift=False)
@@ -464,7 +479,13 @@ class RankPrestigeTask(BaseTask):
             details.append("其余忍阶每日任务与宝箱均已完成(已按安全策略跳过3V3)")
             return TaskResult(self.display_name, "ok", "；".join(details), details=details)
         details.append(f"剩余未完每日任务: {'、'.join(rem_names)}")
-        return TaskResult(self.display_name, "partial", "；".join(details), details=details)
+        return TaskResult(
+            self.display_name,
+            "partial",
+            "；".join(details),
+            details=details,
+            needs_rice_ball_retry=rice_ball_shortage,
+        )
 
 
 class BattlePassTask(BaseTask):

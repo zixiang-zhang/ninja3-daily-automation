@@ -191,7 +191,7 @@ duel:
     cat_lottery_claim_chests: false
     run_arena_enabled: true
     run_until_weekly_done: true
-    max_weekly_runs: 10
+    max_weekly_runs: 20
     difficulty: 经典模式
     run_count: 1
     free_blessing: true

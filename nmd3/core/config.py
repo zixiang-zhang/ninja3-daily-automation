@@ -212,7 +212,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "cat_lottery_claim_chests": False,
             "run_arena_enabled": True,  # 参加竞技场 (+5试炼点/首次进组/忍阶声望/清周常)
             "run_until_weekly_done": True,  # 自动循环跑图直至右侧3项「周常挑战」全部完成并领奖 (已3/3则跳过跑图)
-            "max_weekly_runs": 10,  # 循环清周常单轮最多跑图场次上限 (1~30)
+            "max_weekly_runs": 20,  # 循环清周常单轮最多跑图场次上限 (1~30)
             "difficulty": "经典模式",  # 经典模式 / 疾风模式
             "run_count": 1,  # 仅在关闭「循环清周常」时生效：固定跑图场次
             "free_blessing": True,

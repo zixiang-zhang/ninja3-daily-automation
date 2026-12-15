@@ -312,6 +312,53 @@ class VisionEngine:
         boxes = self.ocr(img, roi=roi)
         return " ".join(b.text for b in boxes)
 
+    def read_framed_int(self, img: np.ndarray, roi: ROI) -> Optional[int]:
+        """Read single-digit (0..9) or multi-digit white UI integer via high-contrast framed canvas.
+        Solves Windows WinRT zh-Hans-CN OCR ignoring isolated 1-character digits ('0'..'9')!
+        """
+        sub, _, _ = crop(img, roi)
+        if sub.size == 0:
+            return None
+        hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+        mask = ((hsv[:, :, 2] >= 185) & (hsv[:, :, 1] <= 55)).astype(np.uint8) * 255
+        ys, xs = np.where(mask > 0)
+        if len(xs) < 4:
+            return None
+        crop_m = mask[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
+        if crop_m.shape[0] < 6 or crop_m.shape[1] < 3:
+            return None
+        scale = 44.0 / max(1, crop_m.shape[0])
+        new_w = max(8, min(220, int(round(crop_m.shape[1] * scale))))
+        crop_r = cv2.resize(crop_m, (new_w, 44), interpolation=cv2.INTER_CUBIC)
+        inv_r = cv2.bitwise_not(cv2.cvtColor(crop_r, cv2.COLOR_GRAY2BGR))
+        canvas = np.full((100, 185 + new_w + 135, 3), 255, dtype=np.uint8)
+        cv2.putText(canvas, "COUNT:", (18, 70), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (0, 0, 0), 3, cv2.LINE_AA)
+        canvas[28:72, 180 : 180 + new_w] = inv_r
+        cv2.putText(canvas, "END", (180 + new_w + 28, 70), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (0, 0, 0), 3, cv2.LINE_AA)
+        txt = " ".join(b.text for b in self._get_win_ocr().recognize(canvas))
+        m = re.search(r"COUNT\s*[:：]?\s*(\d+)", txt, flags=re.IGNORECASE)
+        if not m:
+            m = re.search(r"(\d+)", txt)
+        if not m:
+            return None
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+
+    def read_rice_balls(self, img: np.ndarray, on_prep_screen: bool = False) -> Optional[int]:
+        """Read current 饭团 integer count reliably on Home (756,22,822,54) or Arena Prep (878,28,932,60)."""
+        roi = (878, 28, 932, 60) if on_prep_screen else (756, 22, 822, 54)
+        val = self.read_framed_int(img, roi)
+        if val is not None and 0 <= val <= 999:
+            return val
+        if not on_prep_screen:
+            res = self.read_home_resources(img)
+            raw = res.get("饭团", "")
+            if raw.isdigit():
+                return int(raw)
+        return None
+
     def read_home_resources(self, img: np.ndarray) -> dict[str, str]:
         """Read top-bar 饭团 / 忍币 / 勾玉 from the Home screen for before/after audit proof."""
         res: dict[str, str] = {}
@@ -349,6 +396,10 @@ class VisionEngine:
                 if m:
                     val = m.group(1)
                     break
+            if not val and name == "饭团":
+                rb = self.read_framed_int(img, (756, 22, 822, 54))
+                if rb is not None and 0 <= rb <= 999:
+                    val = str(rb)
             if val:
                 res[name] = val
         return res

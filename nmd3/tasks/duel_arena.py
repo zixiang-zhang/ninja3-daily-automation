@@ -606,75 +606,138 @@ class ArenaDailyTask(BaseTask):
             break
         return claimed, done_cnt, incomplete
 
-    def _run_one_arena_match(self, a_cfg: dict, difficulty: str, run_label: str) -> str:
-        """Execute a single Arena match (prep -> free blessing -> optional buffs -> start -> Auto-Combat).
+    @staticmethod
+    def _is_prep_item_checked(img: np.ndarray, row_y1: int, row_y2: int) -> bool:
+        """Check white checkmark '✓' beside owned prep item (x=1040..1095) calibrated on arena_exp_02_prep.png."""
+        patch = img[row_y1 + 10 : row_y2 - 10, 1040:1095]
+        if patch.size == 0:
+            return False
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        white_px = int(np.count_nonzero((hsv[:, :, 2] >= 220) & (hsv[:, :, 1] <= 45)))
+        return white_px >= 90
+
+    @classmethod
+    def run_single_arena_match(
+        cls,
+        nav,
+        combat,
+        a_cfg: dict,
+        difficulty: str,
+        run_label: str,
+        priority_ult: bool = False,
+        already_in_prep: bool = False,
+    ) -> str:
+        """Execute a single Arena match (lobby -> prep -> free blessing -> optional owned buffs -> start -> Auto-Combat).
+        Reused by BOTH ArenaDailyTask (weekly clearing) AND RankPrestigeTask (daily Arena rank quest)!
         Returns 'ok', 'no_ticket', 'jade_blocked', or 'not_started'.
         """
-        if difficulty == "疾风模式":
-            self.nav.tap(1085, 562, wait=1.8, check_drift=False)
-        else:
-            self.nav.tap(1085, 635, wait=1.8, check_drift=False)
+        if not already_in_prep:
+            if difficulty == "疾风模式":
+                nav.tap(1085, 562, wait=1.8, check_drift=False)
+            else:
+                nav.tap(1085, 635, wait=1.8, check_drift=False)
 
-        prep = self.nav.capture(check_drift=False)
-        if a_cfg.get("free_blessing", True):
-            fb = self.nav.vision.find_text(prep, ["本次免费", "免费祝福", "免费"], roi=(1020, 120, 1265, 220))
-            if fb:
-                broi = (max(0, fb.x1 - 45), max(0, fb.y1 - 25), min(1279, fb.x2 + 45), min(719, fb.y2 + 25))
-                if not self.nav.vision.has_jade_icon(prep, broi, min_pixels=50):
-                    logger.info("[竞技场] 领取「随机祝福 - 本次免费」(%d, %d)...", fb.cx, fb.cy)
-                    self.nav.tap(fb.cx, fb.cy, wait=1.2, check_drift=False)
-                    self.nav.dismiss_reward_popups(2)
-                    prep = self.nav.capture(check_drift=False)
-
-        for opt_key, kw_label, row_roi in (
-            ("use_opening_sprint", "开场冲刺", (760, 225, 1255, 315)),
-            ("use_substitute_scroll", "替身卷轴", (760, 325, 1255, 415)),
-            ("use_resurrection_doll", "复活人偶", (760, 420, 1255, 535)),
-        ):
-            if a_cfg.get(opt_key, False):
-                if self.nav.vision.has_text(prep, kw_label, roi=row_roi) and not self.nav.vision.has_paid_currency(
-                    prep, (1080, row_roi[1], 1255, row_roi[3]), is_price_strip=False
-                ):
-                    logger.info("[竞技场] 勾选备战道具「%s」...", kw_label)
-                    self.nav.tap(1168, (row_roi[1] + row_roi[3]) // 2, wait=0.8, check_drift=False)
-                    prep = self.nav.capture(check_drift=False)
-
-        start_btn = self.nav.vision.find_text(prep, ["开始游戏", "开始游", "出发", "开始"], roi=(820, 560, 1245, 705))
-        if not (start_btn or self.nav.vision.has_text(prep, ["备战道具", "饭团选择"])):
+        prep = nav.capture(check_drift=False)
+        if not nav.vision.has_text(prep, ["开始游戏", "开始游", "备战道具", "饭团选择", "随机祝福"]):
             return "not_started"
 
-        sx, sy = (start_btn.cx, start_btn.cy) if start_btn else (988, 628)
-        s_roi = (max(0, sx - 90), max(0, sy - 35), min(1279, sx + 90), min(719, sy + 35))
-        if self.nav.vision.has_paid_currency(prep, s_roi, is_price_strip=False):
-            logger.warning("[安全拦截] 竞技场开始按钮区域检测到勾玉/付费标识，停止跑图！")
-            return "jade_blocked"
-
-        self.nav.tap(sx, sy, wait=2.2, check_drift=False)
-        after_start = self.nav.adb.screencap_fast()
-        after_s_txt = self.nav.vision.read_text_concat(after_start)
-        if any(k in after_s_txt for k in ("饭团不足", "购买饭团", "体力不足", "门票不足")):
-            logger.warning("[安全保护] 竞技场门票/饭团不足，取消购买并停止跑图！")
-            self.nav.tap(470, 528, wait=0.8, check_drift=False)
+        # Fast pre-check: if top-right 饭团 counter explicitly reads 0, exit Prep cleanly right away (0 Jade risk!)
+        prep_rb = nav.vision.read_rice_balls(prep, on_prep_screen=True)
+        if prep_rb == 0:
+            logger.warning("[安全保护] 竞技场备战页检测到当前饭团=0，先暂退让其他任务补充饭团！")
+            nav.tap(60, 52, wait=1.1, check_drift=False)
             return "no_ticket"
 
-        self.nav.sleep(1.8)
-        self.combat.run_until_settled(
+        if a_cfg.get("free_blessing", True):
+            fb = nav.vision.find_text(prep, ["本次免费", "免费祝福", "免费"], roi=(1020, 120, 1265, 220))
+            if fb:
+                broi = (max(0, fb.x1 - 45), max(0, fb.y1 - 25), min(1279, fb.x2 + 45), min(719, fb.y2 + 25))
+                if not nav.vision.has_jade_icon(prep, broi, min_pixels=50):
+                    logger.info("[竞技场] 领取「随机祝福 - 本次免费」(%d, %d)...", fb.cx, fb.cy)
+                    nav.tap(fb.cx, fb.cy, wait=1.2, check_drift=False)
+                    nav.dismiss_reward_popups(2)
+                    prep = nav.capture(check_drift=False)
+
+        # Toggle owned prep items ONLY when explicitly opted in & NOT already checked — tap LEFT row (920, cy),
+        # NEVER blindly tap the right yellow Ninbi BUY button (1168, cy)!
+        for opt_key, kw_label, row_roi in (
+            ("use_opening_sprint", "开场冲刺", (760, 220, 1110, 315)),
+            ("use_substitute_scroll", "替身卷轴", (760, 320, 1110, 415)),
+            ("use_resurrection_doll", "复活人偶", (760, 420, 1110, 520)),
+        ):
+            if a_cfg.get(opt_key, False):
+                if nav.vision.has_text(prep, kw_label, roi=row_roi) and not cls._is_prep_item_checked(
+                    prep, row_roi[1], row_roi[3]
+                ):
+                    logger.info("[竞技场] 勾选自有备战道具「%s」...", kw_label)
+                    nav.tap(920, (row_roi[1] + row_roi[3]) // 2, wait=0.7, check_drift=False)
+                    prep = nav.capture(check_drift=False)
+
+        start_btn = nav.vision.find_text(prep, ["开始游戏", "开始游", "出发", "开始"], roi=(820, 560, 1245, 705))
+        if not (start_btn or nav.vision.has_text(prep, ["备战道具", "饭团选择"])):
+            return "not_started"
+
+        sx, sy = (start_btn.cx, start_btn.cy) if start_btn else (995, 628)
+        s_roi = (max(0, sx - 90), max(0, sy - 35), min(1279, sx + 90), min(719, sy + 35))
+        if nav.vision.has_paid_currency(prep, s_roi, is_price_strip=False):
+            logger.warning("[安全拦截] 竞技场开始按钮区域检测到勾玉/付费标识，停止跑图！")
+            nav.tap(60, 52, wait=1.0, check_drift=False)
+            return "jade_blocked"
+
+        nav.tap(sx, sy, wait=2.2, check_drift=False)
+        after_start = nav.adb.screencap_fast()
+        after_s_txt = nav.vision.read_text_concat(after_start)
+        if any(k in after_s_txt for k in ("饭团不足", "购买饭团", "体力不足", "门票不足", "勾玉购买", "是否消耗")):
+            logger.warning("[安全保护] 竞技场饭团不足，取消购买并退出备战页（稍后饭团恢复再来续跑）！")
+            if not nav.tap_text(["取消", "关闭"], roi=(320, 440, 660, 620), wait=0.9, img=after_start, check_drift=False):
+                nav.tap(470, 528, wait=0.9, check_drift=False)
+            nav.tap(60, 52, wait=1.1, check_drift=False)
+            return "no_ticket"
+
+        nav.sleep(1.5)
+        combat.run_until_settled(
             mode=str(a_cfg.get("combat_mode", "auto")),
-            max_seconds=210,
+            max_seconds=360,
             allow_free_relay=bool(a_cfg.get("free_relay", True)),
             allow_paid_relay=bool(a_cfg.get("allow_paid_relay", False)),
             relay_slot=int(a_cfg.get("relay_slot", 1)),
             label=run_label,
+            is_arena=True,
+            priority_ult=priority_ult,
         )
         # Ensure we are back on Arena main lobby after settlement overlays
-        for _ in range(4):
-            back_img = self.nav.capture(check_drift=False)
-            if self.nav.detect_page(back_img) == "arena":
+        for _ in range(5):
+            back_img = nav.capture(check_drift=False)
+            if nav.detect_page(back_img) == "arena":
+                nav.dismiss_reward_popups(2)
                 break
-            if self.nav.tap_text(["确定", "继续", "返回"], roi=(200, 500, 1080, 718), wait=1.0, img=back_img, check_drift=False):
+            b_txt = nav.vision.read_text_concat(back_img)
+            if "载入中" in b_txt:
+                nav.sleep(0.8)
                 continue
-            self.nav.tap(640, 665, wait=0.9, check_drift=False)
+            if "本局获得宝箱" in b_txt:
+                nav.tap(640, 595, wait=1.2, check_drift=False)
+                continue
+            if "分享和收藏" in b_txt or ("最高分" in b_txt and "距离" in b_txt):
+                nav.tap(1065, 658, wait=1.3, check_drift=False)
+                continue
+            if nav.tap_text(["确定", "继续", "返回"], roi=(200, 500, 1250, 718), wait=1.1, img=back_img, check_drift=False):
+                continue
+            nav.tap(640, 665, wait=0.9, check_drift=False)
         return "ok"
+
+    def _run_one_arena_match(
+        self, a_cfg: dict, difficulty: str, run_label: str, priority_ult: bool = False
+    ) -> str:
+        """Instance wrapper delegating to reusable run_single_arena_match."""
+        return self.run_single_arena_match(
+            self.nav,
+            self.combat,
+            a_cfg,
+            difficulty,
+            run_label,
+            priority_ult=priority_ult,
+        )
 
     def run(self) -> TaskResult:
         a_cfg = self.cfg.get("duel", {}).get("arena", {})
@@ -724,8 +787,10 @@ class ArenaDailyTask(BaseTask):
                 )
             )
 
-        # 5. Arena Run: loop with Auto-Combat until all 3 周常挑战 are finished (when run_until_weekly_done=True),
+        # 5. Arena Run: loop with Auto-Combat until ALL 3 周常挑战 are finished & claimed (when run_until_weekly_done=True),
         #    or run fixed run_count matches when run_until_weekly_done=False!
+        #    If 饭团不足 midway, cleanly exit with needs_rice_ball_retry=True so other tasks run & refill rice balls!
+        rice_ball_shortage = False
         if a_cfg.get("run_arena_enabled", False):
             self.nav.clear_expected_pages()
             difficulty = str(a_cfg.get("difficulty", "经典模式"))
@@ -734,7 +799,7 @@ class ArenaDailyTask(BaseTask):
             stopped_reason = ""
 
             if run_until_weekly:
-                max_runs = max(1, min(30, int(a_cfg.get("max_weekly_runs", 10))))
+                max_runs = max(1, min(30, int(a_cfg.get("max_weekly_runs", 20))))
                 if not (weekly_checked and weekly_done_now >= 3):
                     for r in range(max_runs):
                         wc_c, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
@@ -742,18 +807,23 @@ class ArenaDailyTask(BaseTask):
                             details.append(f"周常领奖x{wc_c}")
                         if weekly_done_now >= 3:
                             break
+                        priority_ult = any("忍术" in t or "大招" in t for t in weekly_incomplete)
                         logger.info(
-                            "[竞技场] 周常进度 %d/3 (未完成: %s)，启动第 %d/%d 局自动跑图...",
+                            "[竞技场] 周常进度 %d/3 (未完成: %s%s)，启动第 %d/%d 局自动跑图...",
                             weekly_done_now,
                             "、".join(weekly_incomplete) or "进行中",
+                            "，忍术优先" if priority_ult else "",
                             r + 1,
                             max_runs,
                         )
-                        res_run = self._run_one_arena_match(a_cfg, difficulty, f"竞技场清周常第{r + 1}局")
+                        res_run = self._run_one_arena_match(
+                            a_cfg, difficulty, f"竞技场清周常第{r + 1}局", priority_ult=priority_ult
+                        )
                         if res_run == "ok":
                             runs_done += 1
                         elif res_run == "no_ticket":
-                            stopped_reason = "门票/饭团不足停止"
+                            rice_ball_shortage = True
+                            stopped_reason = "饭团不足暂退，待饭团恢复再来续跑"
                             break
                         elif res_run == "jade_blocked":
                             stopped_reason = "检测到勾玉拦截停止"
@@ -768,10 +838,11 @@ class ArenaDailyTask(BaseTask):
                             details.append(f"周常领奖x{wc_c2}")
                 if weekly_done_now >= 3:
                     if runs_done > 0:
-                        details.append(f"竞技场跑图x{runs_done}，周常挑战已全完成(3/3)")
+                        details.append(f"竞技场跑图x{runs_done}，周常挑战已全完成并领奖(3/3)")
                     else:
                         details.append("竞技场周常挑战已全完成(3/3)，无需跑图")
                 else:
+                    has_unverified = True
                     note = f"竞技场跑图x{runs_done}(周常进度{weekly_done_now}/3)"
                     if stopped_reason:
                         note += f"({stopped_reason})"
@@ -782,6 +853,10 @@ class ArenaDailyTask(BaseTask):
                     res_run = self._run_one_arena_match(a_cfg, difficulty, f"竞技场第{r + 1}次")
                     if res_run == "ok":
                         runs_done += 1
+                    elif res_run == "no_ticket":
+                        rice_ball_shortage = True
+                        stopped_reason = "饭团不足暂退"
+                        break
                     else:
                         break
                 if runs_done > 0:
@@ -790,10 +865,19 @@ class ArenaDailyTask(BaseTask):
                         wc_c2, _, _ = self._claim_weekly_panel_rewards()
                         if wc_c2:
                             details.append(f"周常领奖x{wc_c2}")
+                if rice_ball_shortage and runs_done < run_count:
+                    has_unverified = True
+                    details.append(f"剩余{run_count - runs_done}局待饭团恢复后补跑")
 
         self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
-        status = "partial" if has_unverified else "ok"
-        return TaskResult(self.display_name, status, "；".join(details) or "竞技场日常完成", details=details)
+        status = "partial" if (has_unverified or rice_ball_shortage) else "ok"
+        return TaskResult(
+            self.display_name,
+            status,
+            "；".join(details) or "竞技场日常完成",
+            details=details,
+            needs_rice_ball_retry=rice_ball_shortage,
+        )
 
 
 class Mode3v3Task(BaseTask):

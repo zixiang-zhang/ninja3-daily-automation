@@ -1494,6 +1494,147 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     reuse_nav.goto_home_entry = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Must reuse open hub!"))
     assert reuse_nav.enter_or_reuse_hub("assembly", expected_pages={"assembly", "village_trial"}) is True
 
+    # (f) Arena live-frame calibration: Dragon Ride, 8-octant skill ring on bright/orange/sky maps,
+    #     100% vs 90% Ult ring, multi-stage sub-orbs (白虎/朱雀), Prep checkmark, and 1-digit rice ball OCR!
+    if SCRATCH_DIR is not None:
+        dr30 = SCRATCH_DIR / "arena_exp_10_run_30s.png"
+        dr65 = SCRATCH_DIR / "arena_exp_10_run_65s.png"
+        ult90 = SCRATCH_DIR / "arena_exp_10_run_90s.png"
+        rdy150 = SCRATCH_DIR / "arena_exp_25_home_after.png"
+        prep2 = SCRATCH_DIR / "arena_exp_02_prep.png"
+        home4 = SCRATCH_DIR / "freshday_final_home.png"
+        if dr30.exists() and dr65.exists():
+            im30, im65 = imread_unicode(dr30), imread_unicode(dr65)
+            assert CombatAdapter.is_dragon_ride(im30) is True
+            assert CombatAdapter.is_dragon_ride(im65) is True
+            assert CombatAdapter.has_danger_ahead(im30) is False
+            assert CombatAdapter.has_danger_ahead(im65) is True  # Dense red shuriken wall ahead!
+            for cx in (380, 520, 636, 745, 900):
+                assert CombatAdapter.is_skill_slot_ready(im30, cx, 622) is False
+                assert CombatAdapter.is_skill_slot_ready(im65, cx, 622) is False
+        if ult90.exists():
+            im90 = imread_unicode(ult90)
+            assert CombatAdapter.is_dragon_ride(im90) is False
+            assert CombatAdapter.has_danger_ahead(im90) is False
+            assert len(CombatAdapter.detect_ult_sub_orbs(im90)) == 2, "Must detect both 白虎/朱雀 Ult sub-orbs!"
+            for cx in (380, 520, 636, 745, 900):
+                assert CombatAdapter.is_skill_slot_ready(im90, cx, 622) is False
+        if rdy150.exists():
+            im150 = imread_unicode(rdy150)
+            assert CombatAdapter.is_dragon_ride(im150) is False
+            assert CombatAdapter.has_danger_ahead(im150) is False
+            assert CombatAdapter._has_bottom_run_controls(im150) is True
+            assert CombatAdapter.is_ultimate_ready(im150) is True
+            assert CombatAdapter.is_skill_slot_ready(im150, 380, 622) is True
+            assert CombatAdapter.is_skill_slot_ready(im150, 520, 622) is False
+            assert CombatAdapter.is_skill_slot_ready(im150, 900, 622) is False
+
+            # Conservation check: during active Ult window in Arena, MUST NOT dump ready weapon (380, 622)!
+            import time as _time
+
+            tapped_xy = []
+            class _MockTapAdb:
+                def tap(self, x, y, jitter=0, delay_after=0.0):
+                    tapped_xy.append((x, y))
+            class _MockTapNav:
+                adb = _MockTapAdb()
+            ca_mock = CombatAdapter(_MockTapNav())
+            ca_mock._perform_auto_combat_tick(
+                im150, tick=1, label="保守测试", boss_exposed=True, hud_elapsed=30.0,
+                ult_burst_until=_time.time() + 5.0, last_slot_tap={}, is_arena=True,
+                priority_ult=False, ult_ready_since=_time.time() - 1.0, last_any_weapon_ts=0.0,
+            )
+            assert not any(x == 380 and y == 622 for x, y in tapped_xy), f"Dumped weapon during active Ult: {tapped_xy}"
+            # Also verify baton pacing: 2s after a weapon just fired on Boss, MUST NOT dump a second weapon OR Ult!
+            tapped_xy.clear()
+            ca_mock._perform_auto_combat_tick(
+                im150, tick=2, label="接力间隔测试", boss_exposed=True, hud_elapsed=35.0,
+                ult_burst_until=0.0, last_slot_tap={}, is_arena=True,
+                priority_ult=False, ult_ready_since=_time.time() - 1.0, last_any_weapon_ts=_time.time() - 2.0,
+            )
+            assert not any(x in (76, 380) for x, _ in tapped_xy), f"Dumped second skill too soon: {tapped_xy}"
+        if prep2.exists():
+            im_prep = imread_unicode(prep2)
+            assert ArenaDailyTask._is_prep_item_checked(im_prep, 220, 315) is True   # 开场冲刺 checked
+            assert ArenaDailyTask._is_prep_item_checked(im_prep, 320, 415) is True   # 替身卷轴 checked
+            assert ArenaDailyTask._is_prep_item_checked(im_prep, 420, 520) is False  # 通灵宝珠 unchecked
+            assert v.read_rice_balls(im_prep, on_prep_screen=True) == 5
+        if home4.exists():
+            im_h4 = imread_unicode(home4)
+            assert v.read_rice_balls(im_h4, on_prep_screen=False) == 4
+            assert v.read_home_resources(im_h4).get("饭团") == "4"
+
+    if UPLOADS_DIR is not None:
+        import cv2
+
+        u_boss = UPLOADS_DIR / "media_1797300272007_374d9d91.jpg"
+        if u_boss.exists():
+            im_ub = cv2.resize(imread_unicode(u_boss), (1280, 720))
+            assert CombatAdapter.is_dragon_ride(im_ub) is False
+            assert CombatAdapter._has_bottom_run_controls(im_ub) is True
+            # 90%-charged yellow Ult ring MUST NOT trigger 100%-ready white ring detector!
+            assert CombatAdapter.is_ultimate_ready(im_ub) is False
+            assert CombatAdapter.has_danger_ahead(im_ub) is True  # Boss red fireball barrage ahead!
+            # Only slot 520 (charge skill '24 [1]') is ready; orange wall & CD slots 380/636/745/900 MUST be False!
+            assert CombatAdapter.is_skill_slot_ready(im_ub, 520, 622) is True
+            for cx in (380, 636, 745, 900):
+                assert CombatAdapter.is_skill_slot_ready(im_ub, cx, 622) is False
+
+    # (g) Rice-ball ordering (earners -> Duel -> Assembly) & DailyRunner automatic rice-ball defer-and-retry test!
+    assert ids.index("friend_rice_ball") < ids.index("arena_daily") < ids.index("village_trial")
+
+    from nmd3.core import runner as runner_mod
+    from nmd3.tasks.base import BaseTask, TaskResult
+
+    call_log = []
+    rb_state = {"val": 0}
+
+    class _MockArenaShort(BaseTask):
+        task_id = "mock_arena"
+        display_name = "模拟竞技场"
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def run(self) -> TaskResult:
+            call_log.append(("arena", rb_state["val"]))
+            if rb_state["val"] <= 0:
+                return TaskResult(self.display_name, "partial", "饭团不足暂退", needs_rice_ball_retry=True)
+            return TaskResult(self.display_name, "ok", "周常3/3全完成", needs_rice_ball_retry=False)
+
+    class _MockOtherEarner(BaseTask):
+        task_id = "mock_other"
+        display_name = "模拟其他任务"
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def run(self) -> TaskResult:
+            call_log.append(("other", rb_state["val"]))
+            rb_state["val"] = 5  # Other tasks earned/recovered rice balls!
+            return TaskResult(self.display_name, "ok", "补充5饭团")
+
+    orig_classes = list(runner_mod.TASK_CLASSES)
+    try:
+        runner_mod.TASK_CLASSES[:] = [_MockArenaShort, _MockOtherEarner]
+        with tempfile.TemporaryDirectory() as td_r:
+            r_cfg = copy.deepcopy(DEFAULT_CONFIG)
+            r_cfg["logging"]["log_dir"] = td_r
+            dr = runner_mod.DailyRunner(r_cfg, Path(td_r))
+            dr.prepare = lambda: None
+            dr.adb.close_shell = lambda: None
+            dr.nav.return_home = lambda max_steps=6: True
+            dr.nav.capture = lambda **kw: blank
+            dr.nav.is_home = lambda _im: True
+            dr.vision.read_home_resources = lambda _im: {"饭团": str(rb_state["val"])}
+            dr.vision.read_rice_balls = lambda _im, on_prep_screen=False: rb_state["val"]
+            res_list = dr.run_once(mode_label="饭团不足暂退续跑测试")
+            assert call_log == [("arena", 0), ("other", 0), ("arena", 5)], f"Bad defer/retry sequence: {call_log}"
+            assert res_list[0].status == "ok" and "饭团恢复续跑" in res_list[0].summary
+            assert res_list[0].needs_rice_ball_retry is False
+    finally:
+        runner_mod.TASK_CLASSES[:] = orig_classes
+
 
 if __name__ == "__main__":
     test_config_merge()
