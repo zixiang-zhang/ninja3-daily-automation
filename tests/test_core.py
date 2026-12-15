@@ -1180,7 +1180,15 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 app.vars["daily.beast_patrol.extra_food"].set(True)
                 app.vars["assembly.bounty.team_mode_label"].set("自己创建队伍邀请族员好友")
                 app.vars["assembly.bounty.helper_enabled"].set(True)
-                app.vars["assembly.bounty.helper_mode_label"].set("无限帮打ABCDS")
+                app._helper_dropdown.open_popup()
+                assert app._helper_dropdown._popup is not None
+                for hg in ("D", "C", "B"):
+                    app.vars[f"assembly.bounty.helper_grade_{hg}"].set(False)
+                for hg in ("A", "S", "SS+"):
+                    app.vars[f"assembly.bounty.helper_grade_{hg}"].set(True)
+                assert app._helper_dropdown._val_lbl.cget("text") == "A/S/SS+"
+                app._helper_dropdown.close_popup()
+                assert app._helper_dropdown._popup is None
                 app.vars["assembly.bounty.camp_ss_plus_minutes"].set(0)
                 app.vars["assembly.workshop_daily.bounty_challenge_minutes"].set(20)
                 app.vars["daily.battlepass_mode_label"].set("仅每日试炼")
@@ -1235,7 +1243,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert reloaded["daily"]["beast_patrol"]["extra_food"] is True
                 assert reloaded["assembly"]["bounty"]["team_mode"] == "create_room"
                 assert reloaded["assembly"]["bounty"]["helper_enabled"] is True
-                assert reloaded["assembly"]["bounty"]["helper_mode"] == "ABCDS"
+                assert reloaded["assembly"]["bounty"]["helper_grades"] == ["A", "S", "SS+"]
                 assert reloaded["assembly"]["bounty"]["camp_ss_plus_minutes"] == 0
                 assert reloaded["assembly"]["bounty"]["call_bounty_timeout_sec"] == 0
                 assert reloaded["assembly"]["bounty"]["max_daily_runs"] == 0
@@ -1834,13 +1842,16 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
         got_s = GameNavigator(adb=None, vision=_SynthVis(sample_txt), cfg=DEFAULT_CONFIG).detect_page(blank)
         assert got_s == expected_pg, f"Synthetic detect_page failed: expected {expected_pg!r}, got {got_s!r} for {sample_txt[:40]}"
 
-    # (l) Unlimited SS+ camping, Helper toolman grade parser, & periodic timed-task interleaving!
-    assert BountyDailyTask.parse_helper_grades({"helper_enabled": False, "helper_mode": "ABCDS"}) == []
+    # (l) Unlimited SS+ camping, multi-select Helper grades (D/C/B/A/S/SS+), & periodic timed-task interleaving!
+    assert BountyDailyTask.parse_helper_grades({"helper_enabled": False, "helper_grades": ["A", "S", "SS+"]}) == []
+    assert BountyDailyTask.parse_helper_grades({"helper_enabled": True, "helper_grades": []}) == []
+    assert BountyDailyTask.parse_helper_grades({"helper_enabled": True, "helper_grades": ["SS+", "A", "S"]}) == ["A", "S", "SS+"]
+    assert BountyDailyTask.parse_helper_grades({"helper_enabled": True, "helper_grades": ["D", "C", "B", "A", "S", "SS+"]}) == ["D", "C", "B", "A", "S", "SS+"]
     assert BountyDailyTask.parse_helper_grades({"helper_enabled": True, "helper_mode": "A"}) == ["A"]
-    assert BountyDailyTask.parse_helper_grades({"helper_enabled": True, "helper_mode": "ABCD"}) == ["A", "B", "C", "D"]
-    assert BountyDailyTask.parse_helper_grades({"helper_enabled": True, "helper_mode": "ABCDS"}) == ["A", "B", "C", "D", "S"]
+    assert BountyDailyTask.parse_helper_grades({"helper_enabled": True, "helper_mode": "ABCD"}) == ["D", "C", "B", "A"]
+    assert BountyDailyTask.parse_helper_grades({"helper_enabled": True, "helper_mode": "ABCDS"}) == ["D", "C", "B", "A", "S"]
     assert BountyDailyTask.parse_helper_grades({"helper_mode": "off"}) == []
-    assert BountyDailyTask.parse_helper_grades({"helper_mode": "ABCD"}) == ["A", "B", "C", "D"]
+    assert BountyDailyTask.parse_helper_grades({"helper_mode": "ABCD"}) == ["D", "C", "B", "A"]
     assert DEFAULT_CONFIG["assembly"]["bounty"]["call_bounty_timeout_sec"] == 0
     assert DEFAULT_CONFIG["assembly"]["bounty"]["camp_ss_plus_minutes"] == 0
     assert DEFAULT_CONFIG["assembly"]["bounty"]["max_daily_runs"] == 0

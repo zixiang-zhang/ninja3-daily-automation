@@ -992,6 +992,338 @@ class ActivityPillBar(tk.Frame):
             self._refresh_one(name)
 
 
+class MultiCheckDropdown(tk.Frame):
+    """Compact multi-select dropdown whose popover lists each option with a checkable circle on the right."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        options: List[Tuple[str, str]],  # [(value_key, display_label), ...]
+        vars_map: Dict[str, tk.BooleanVar],
+        icons: IconCache,
+        theme: Dict[str, str],
+        empty_text: str = "未选难度",
+        all_text: str = "全难度 (D~SS+)",
+        width_chars: int = 14,
+        quick_presets: Optional[List[Tuple[str, List[str]]]] = None,
+        on_change: Optional[Callable[[], None]] = None,
+    ):
+        super().__init__(
+            parent,
+            bg=theme["surface"],
+            highlightbackground=theme["border"],
+            highlightthickness=1,
+            cursor="hand2",
+        )
+        self.options = options
+        self.vars_map = vars_map
+        self.icons = icons
+        self.theme = theme
+        self.empty_text = empty_text
+        self.all_text = all_text
+        self.quick_presets = quick_presets or []
+        self.on_change = on_change
+        self._dimmed = False
+        self._hovered = False
+        self._popup: Optional[tk.Toplevel] = None
+        self._row_widgets: Dict[str, Tuple[tk.Frame, tk.Label, tk.Label]] = {}
+        self._root_click_id: Optional[str] = None
+        self._root_wheel_id: Optional[str] = None
+        self._root_cfg_id: Optional[str] = None
+
+        self._val_lbl = tk.Label(
+            self,
+            text="",
+            bg=theme["surface"],
+            fg=theme["text"],
+            font=(FONT_FAMILY, 9),
+            width=width_chars,
+            anchor="w",
+            padx=7,
+            pady=2,
+            cursor="hand2",
+        )
+        self._val_lbl.pack(side="left", fill="y")
+
+        self._arrow_lbl = tk.Label(
+            self,
+            text="▾",
+            bg=theme["surface"],
+            fg=theme["text_sub"],
+            font=(FONT_FAMILY, 9),
+            padx=5,
+            pady=2,
+            cursor="hand2",
+        )
+        self._arrow_lbl.pack(side="right", fill="y")
+
+        for w in (self, self._val_lbl, self._arrow_lbl):
+            w.bind("<Button-1>", self._toggle_popup)
+            w.bind("<Enter>", self._on_enter)
+            w.bind("<Leave>", self._on_leave)
+
+        self.bind("<Destroy>", self._on_destroy, add="+")
+        for key, _lbl in self.options:
+            if key in self.vars_map:
+                self.vars_map[key].trace_add("write", self._on_var_changed)
+        self._refresh_summary()
+
+    def set_dimmed(self, dimmed: bool) -> None:
+        self._dimmed = bool(dimmed)
+        self._refresh_summary()
+
+    def selected_keys(self) -> List[str]:
+        return [k for k, _lbl in self.options if k in self.vars_map and bool(self.vars_map[k].get())]
+
+    def _format_summary(self) -> str:
+        picked = self.selected_keys()
+        if not picked:
+            return self.empty_text
+        if len(picked) == len(self.options):
+            return self.all_text
+        return "/".join(picked)
+
+    def _refresh_summary(self) -> None:
+        if not self.winfo_exists():
+            return
+        t = self.theme
+        summary = self._format_summary()
+        has_sel = bool(self.selected_keys())
+        bg = t["surface_hover"] if (self._hovered or self._popup is not None) else t["surface"]
+        bd = t["accent"] if (self._hovered or self._popup is not None) else t["border"]
+        fg = t["text_muted"] if (self._dimmed or not has_sel) else t["text"]
+        self.configure(bg=bg, highlightbackground=bd)
+        self._val_lbl.configure(text=summary, bg=bg, fg=fg)
+        self._arrow_lbl.configure(
+            text="▴" if self._popup is not None else "▾",
+            bg=bg,
+            fg=t["accent"] if self._popup is not None else t["text_sub"],
+        )
+
+    def _on_var_changed(self, *_args) -> None:
+        self._refresh_summary()
+        self._refresh_popup_rows()
+        if self.on_change:
+            try:
+                self.on_change()
+            except Exception:
+                pass
+
+    def _on_enter(self, _e=None) -> None:
+        self._hovered = True
+        self._refresh_summary()
+
+    def _on_leave(self, _e=None) -> None:
+        self._hovered = False
+        self._refresh_summary()
+
+    def _toggle_popup(self, _e=None):
+        if self._popup is not None and self._popup.winfo_exists():
+            self.close_popup()
+        else:
+            self.open_popup()
+        return "break"
+
+    def open_popup(self) -> None:
+        if self._popup is not None and self._popup.winfo_exists():
+            return
+        t = self.theme
+        pop = tk.Toplevel(self)
+        pop.wm_overrideredirect(True)
+        pop.attributes("-topmost", True)
+        self._popup = pop
+        self._row_widgets.clear()
+
+        box = tk.Frame(
+            pop,
+            bg=t["surface"],
+            highlightbackground=t["accent"],
+            highlightthickness=1,
+            padx=4,
+            pady=4,
+        )
+        box.pack(fill="both", expand=True)
+
+        for key, disp in self.options:
+            row = tk.Frame(box, bg=t["surface"], padx=8, pady=5, cursor="hand2")
+            row.pack(fill="x")
+            lbl = tk.Label(
+                row,
+                text=disp,
+                bg=t["surface"],
+                fg=t["text"],
+                font=(FONT_FAMILY, 9),
+                anchor="w",
+                width=11,
+                cursor="hand2",
+            )
+            lbl.pack(side="left", fill="x", expand=True)
+            checked = bool(self.vars_map[key].get()) if key in self.vars_map else False
+            ico = tk.Label(
+                row,
+                image=self.icons.circle_check(checked, False, False, t["surface"]),
+                bg=t["surface"],
+                bd=0,
+                cursor="hand2",
+            )
+            ico.pack(side="right", padx=(10, 0))
+            self._row_widgets[key] = (row, lbl, ico)
+
+            def _bind_row(k: str, r: tk.Frame, l: tk.Label, ic: tk.Label) -> None:
+                def _click(_ev=None):
+                    if k in self.vars_map:
+                        self.vars_map[k].set(not bool(self.vars_map[k].get()))
+                    return "break"
+
+                def _ent(_ev=None):
+                    c = bool(self.vars_map[k].get()) if k in self.vars_map else False
+                    r.configure(bg=t["surface_hover"])
+                    l.configure(bg=t["surface_hover"], fg=t["accent"])
+                    ic.configure(bg=t["surface_hover"], image=self.icons.circle_check(c, True, False, t["surface_hover"]))
+
+                def _lve(_ev=None):
+                    c = bool(self.vars_map[k].get()) if k in self.vars_map else False
+                    r.configure(bg=t["surface"])
+                    l.configure(bg=t["surface"], fg=t["text"])
+                    ic.configure(bg=t["surface"], image=self.icons.circle_check(c, False, False, t["surface"]))
+
+                for w in (r, l, ic):
+                    w.bind("<Button-1>", _click)
+                    w.bind("<Enter>", _ent)
+                    w.bind("<Leave>", _lve)
+
+            _bind_row(key, row, lbl, ico)
+
+        # Compact bottom bar with quick presets & Done button
+        tk.Frame(box, bg=t["border"], height=1).pack(fill="x", padx=4, pady=(4, 4))
+        foot = tk.Frame(box, bg=t["surface"], padx=4, pady=1)
+        foot.pack(fill="x")
+
+        presets = self.quick_presets or [("全选", [k for k, _ in self.options]), ("清空", [])]
+        for p_lbl, p_vals in presets:
+            pb = tk.Label(
+                foot,
+                text=p_lbl,
+                bg=t["surface"],
+                fg=t["accent"],
+                font=(FONT_FAMILY, 8),
+                padx=4,
+                pady=2,
+                cursor="hand2",
+            )
+            pb.pack(side="left")
+
+            def _apply_preset(_ev=None, vals=set(p_vals)):
+                for k, _ in self.options:
+                    if k in self.vars_map:
+                        self.vars_map[k].set(k in vals)
+                return "break"
+
+            pb.bind("<Button-1>", _apply_preset)
+
+        done_btn = tk.Label(
+            foot,
+            text="确定",
+            bg=t["accent"],
+            fg="#FFFFFF",
+            font=(FONT_FAMILY, 8, "bold"),
+            padx=8,
+            pady=2,
+            cursor="hand2",
+        )
+        done_btn.pack(side="right")
+        done_btn.bind("<Button-1>", lambda _e: (self.close_popup(), "break")[1])
+
+        pop.update_idletasks()
+        pop_w = max(self.winfo_width(), pop.winfo_reqwidth())
+        pop_h = pop.winfo_reqheight()
+        x = self.winfo_rootx()
+        y = self.winfo_rooty() + self.winfo_height() + 2
+        scr_h = self.winfo_screenheight()
+        if y + pop_h > scr_h - 36:
+            y = max(10, self.winfo_rooty() - pop_h - 2)
+        pop.wm_geometry(f"{pop_w}x{pop_h}+{x}+{y}")
+        pop.bind("<Escape>", lambda _e: self.close_popup())
+
+        root = self.winfo_toplevel()
+        self._root_click_id = root.bind("<Button-1>", self._on_outside_click, add="+")
+        self._root_wheel_id = root.bind("<MouseWheel>", self._on_root_wheel, add="+")
+        self._root_cfg_id = root.bind("<Configure>", self._on_root_configure, add="+")
+        self._refresh_summary()
+
+    def _refresh_popup_rows(self) -> None:
+        if self._popup is None or not self._popup.winfo_exists():
+            return
+        t = self.theme
+        for key, (row, _lbl, ico) in self._row_widgets.items():
+            if not row.winfo_exists():
+                continue
+            bg = row.cget("bg")
+            checked = bool(self.vars_map[key].get()) if key in self.vars_map else False
+            ico.configure(image=self.icons.circle_check(checked, bg == t["surface_hover"], False, bg))
+
+    def _is_inside_self_or_popup(self, widget) -> bool:
+        cur = widget
+        while cur is not None:
+            if cur is self or cur is self._popup:
+                return True
+            cur = getattr(cur, "master", None)
+        return False
+
+    def _on_outside_click(self, event) -> None:
+        if self._popup is None or not self._popup.winfo_exists():
+            self.close_popup()
+            return
+        if not self._is_inside_self_or_popup(getattr(event, "widget", None)):
+            self.close_popup()
+
+    def _on_root_wheel(self, event) -> None:
+        if self._popup is not None and self._popup.winfo_exists():
+            if not self._is_inside_self_or_popup(getattr(event, "widget", None)):
+                self.close_popup()
+
+    def _on_root_configure(self, event) -> None:
+        if self._popup is not None and self._popup.winfo_exists():
+            if getattr(event, "widget", None) is self.winfo_toplevel():
+                self.close_popup()
+
+    @staticmethod
+    def _safe_unbind(widget: tk.Misc, sequence: str, funcid: Optional[str]) -> None:
+        if not funcid:
+            return
+        try:
+            cur = widget.bind(sequence) or ""
+            lines = [ln for ln in cur.splitlines() if funcid not in ln]
+            widget.bind(sequence, "\n".join(lines))
+            widget.deletecommand(funcid)
+        except Exception:
+            pass
+
+    def close_popup(self) -> None:
+        try:
+            root = self.winfo_toplevel()
+            self._safe_unbind(root, "<Button-1>", self._root_click_id)
+            self._safe_unbind(root, "<MouseWheel>", self._root_wheel_id)
+            self._safe_unbind(root, "<Configure>", self._root_cfg_id)
+        except Exception:
+            pass
+        self._root_click_id = None
+        self._root_wheel_id = None
+        self._root_cfg_id = None
+        if self._popup is not None:
+            try:
+                if self._popup.winfo_exists():
+                    self._popup.destroy()
+            except Exception:
+                pass
+            self._popup = None
+        self._row_widgets.clear()
+        self._refresh_summary()
+
+    def _on_destroy(self, _e=None) -> None:
+        self.close_popup()
+
+
 class ScrollablePage(tk.Frame):
     """Smooth mousewheel-scrollable vertical page canvas."""
 

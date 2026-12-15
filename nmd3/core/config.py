@@ -178,7 +178,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "ss_plus_max_star": 6,
             "team_mode": "quick_join",  # quick_join (快捷加入陌生人队伍) / create_room (自己创建队伍邀请族员好友)
             "helper_enabled": False,  # 悬赏帮打工具人开关 (尾置无限帮打，期间定时穿插日常巡检)
-            "helper_mode": "A",  # "A"(无限帮打A) / "ABCD"(无限帮打ABCD) / "ABCDS"(无限帮打ABCDS)
+            "helper_grades": ["A"],  # 自由勾选要无限帮打的悬赏难度: D / C / B / A / S / SS+
+            "helper_mode": "A",  # 兼容旧配置字段 ("A" / "ABCD" / "ABCDS" 等)
             "helper_max_runs": 0,  # 0=无限帮打直至手动停止或次日重置
             "clear_own_s_bounty": False,  # 清理自己背包里的普通S召令悬赏
             "save_settlement_screenshots": True,  # 保存悬赏结算截图至 logs/rewards

@@ -162,6 +162,8 @@ assembly:
     ss_plus_max_star: 6
     team_mode: quick_join
     helper_enabled: false
+    helper_grades:
+    - A
     helper_mode: A
     helper_max_runs: 0
     clear_own_s_bounty: false

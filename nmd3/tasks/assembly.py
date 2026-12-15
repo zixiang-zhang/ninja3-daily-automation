@@ -60,25 +60,32 @@ class BountyDailyTask(BaseTask):
 
     @staticmethod
     def parse_helper_grades(b_cfg: dict) -> List[str]:
-        """Parse 悬赏帮打工具人 target grades (supports new helper_enabled + A/ABCD/ABCDS and legacy helper_mode)."""
-        raw_mode = str(b_cfg.get("helper_mode", "off")).strip().upper()
-        # Normalize Chinese labels if present
-        if "ABCDS" in raw_mode:
-            raw_mode = "ABCDS"
-        elif "ABCD" in raw_mode:
-            raw_mode = "ABCD"
-        elif "无限帮打A" in raw_mode:
-            raw_mode = "A"
-        if "helper_enabled" in b_cfg:
-            if not bool(b_cfg.get("helper_enabled", False)):
-                return []
-        elif raw_mode in ("", "OFF", "NONE", "FALSE"):
+        """Parse 悬赏帮打工具人 target grades (supports multi-select helper_grades [D/C/B/A/S/SS+] and legacy helper_mode)."""
+        valid_order = ("D", "C", "B", "A", "S", "SS+")
+        if "helper_enabled" in b_cfg and not bool(b_cfg.get("helper_enabled", False)):
             return []
-        if raw_mode == "ABCDS":
-            return ["A", "B", "C", "D", "S"]
-        if raw_mode == "ABCD":
-            return ["A", "B", "C", "D"]
-        if raw_mode in ("A", "B", "C", "D"):
+        raw_list = b_cfg.get("helper_grades")
+        if isinstance(raw_list, list):
+            picked = {str(g).strip().upper() for g in raw_list}
+            # When helper_enabled is explicitly True, honor exact list (empty list = nothing checked -> [])
+            if bool(b_cfg.get("helper_enabled", False)):
+                return [g for g in valid_order if g in picked]
+            # Legacy dict without helper_enabled: only use helper_grades if helper_mode isn't 'off'
+            raw_m = str(b_cfg.get("helper_mode", "off")).strip().upper()
+            if raw_m in ("", "OFF", "NONE", "FALSE"):
+                return []
+            return [g for g in valid_order if g in picked]
+
+        raw_mode = str(b_cfg.get("helper_mode", "off")).strip().upper()
+        if raw_mode in ("", "OFF", "NONE", "FALSE"):
+            return ["A"] if bool(b_cfg.get("helper_enabled", False)) else []
+        if "ABCDS" in raw_mode:
+            return ["D", "C", "B", "A", "S"]
+        if "ABCD" in raw_mode:
+            return ["D", "C", "B", "A"]
+        if "无限帮打A" in raw_mode:
+            return ["A"]
+        if raw_mode in ("D", "C", "B", "A", "S", "SS+"):
             return [raw_mode]
         return ["A"] if bool(b_cfg.get("helper_enabled", False)) else []
 
@@ -1041,15 +1048,72 @@ class BountyDailyTask(BaseTask):
             return True, f"召令悬赏已全部打完(参与{snatched}次, 剩余S:{final_s}/SS+:{final_ss})"
         return False, f"召令悬赏未抢满(已打{snatched}次, 仍剩S:{final_s}/SS+:{final_ss})"
 
+    def _helper_call_snatch_pass(
+        self,
+        want_s: bool,
+        want_ss: bool,
+        allowed_stars: set[int],
+        combat_mode: str,
+        max_refreshes: int = 4,
+    ) -> int:
+        """Run one S / SS+ call-bounty helper pass on the currently open 召令悬赏 scroll (ignores 0 remaining count!)."""
+        need_star_filter = want_ss and (not want_s) and allowed_stars != {1, 2, 3, 4, 5, 6}
+        lbl = f"帮打召令({'/'.join(g for g, ok in (('S', want_s), ('SS+', want_ss)) if ok)})"
+        self._set_call_filter(want_s, want_ss)
+        helped_now = 0
+        refreshes = 0
+        last_refresh_ts = 0.0
+        dead_slots: set = set()
+        while refreshes < max_refreshes:
+            self.nav.check_control()
+            s_img = self._fast_cap()
+            if not self._is_call_scroll_fast(s_img):
+                break
+            pts = self._find_bounty_join_plus_buttons(s_img)
+            chosen_pt: Optional[Tuple[int, int]] = None
+            for px, py in pts:
+                sk = (px // 80, py // 80)
+                if sk in dead_slots:
+                    continue
+                if need_star_filter:
+                    stars = self._detect_card_star_count(s_img, px, py)
+                    if stars is not None and stars not in allowed_stars:
+                        dead_slots.add(sk)
+                        continue
+                chosen_pt = (px, py)
+                break
+            if chosen_pt is not None:
+                entered, fought = self._join_call_room(chosen_pt[0], chosen_pt[1], lbl, combat_mode)
+                if fought:
+                    helped_now += 1
+                    self._clear_call_settlement()
+                    return helped_now
+                if entered:
+                    dead_slots.clear()
+                else:
+                    dead_slots.add((chosen_pt[0] // 80, chosen_pt[1] // 80))
+                continue
+            now = time.time()
+            if (self._is_call_refresh_ready(s_img) and now - last_refresh_ts >= 1.2) or (now - last_refresh_ts >= 6.5):
+                self.nav.adb.tap(1148, 174, jitter=2, delay_after=0.0)
+                last_refresh_ts = now
+                refreshes += 1
+                dead_slots.clear()
+        return helped_now
+
     def _run_helper_bounties(self, b_cfg: dict) -> int:
-        """Tail-stage 悬赏帮打工具人: infinitely (or up to helper_max_runs if >0) helps clear A / ABCD / ABCDS bounties,
-        periodically stepping out every daemon_poll_minutes to run enabled timed tasks, until Stop or 05:05 daily reset!
+        """Tail-stage 悬赏帮打工具人: infinitely (or up to helper_max_runs if >0) helps clear ANY custom subset of
+        D / C / B / A / S / SS+ bounties, stepping out every daemon_poll_minutes to run enabled timed tasks,
+        until manual Stop or 05:05 daily reset!
         """
         helper_grades = self.parse_helper_grades(b_cfg)
         if not helper_grades:
             return 0
-        daily_help = [g for g in helper_grades if g in ("A", "B", "C", "D")]
+        daily_help = [g for g in helper_grades if g in ("D", "C", "B", "A")]
         want_help_s = "S" in helper_grades
+        want_help_ss = "SS+" in helper_grades
+        want_call_help = want_help_s or want_help_ss
+        allowed_stars = self._get_allowed_ss_stars(b_cfg)
         raw_max = int(b_cfg.get("helper_max_runs", 0))
         max_help = raw_max if raw_max > 0 else 0  # 0 = infinite until Stop or daily reset!
         combat_mode = str(b_cfg.get("combat_mode", "auto"))
@@ -1058,7 +1122,7 @@ class BountyDailyTask(BaseTask):
         start_day = self._current_game_day()
         last_maint_ts = time.time()
         helped = 0
-        mode_tag = "".join(helper_grades)
+        mode_tag = "/".join(helper_grades)
         logger.info(
             "[悬赏帮打工具人] 启动无限帮打「%s」(%s，每 %d 分钟穿插定时任务)...",
             mode_tag,
@@ -1066,8 +1130,31 @@ class BountyDailyTask(BaseTask):
             int(maint_interval // 60),
         )
 
-        # Open 每日悬赏 board first
+        # Case 1: Pure S / SS+ call-bounty helper (no D/C/B/A checked) -> stay directly on 召令悬赏 scroll!
+        if want_call_help and not daily_help:
+            self.nav.tap(920, 400, wait=0.4)
+            self._wait_call_scroll_unrolled(timeout=6.0)
+            while self._current_game_day() == start_day:
+                self.nav.check_control()
+                if max_help > 0 and helped >= max_help:
+                    break
+                if time.time() - last_maint_ts >= maint_interval:
+                    if self._run_periodic_maintenance_and_reenter_bounty("悬赏帮打定时穿插巡检", reopen_scroll="call"):
+                        last_maint_ts = time.time()
+                if not self._is_call_scroll_fast(self._fast_cap()):
+                    self.nav.tap(920, 400, wait=0.4)
+                    self._wait_call_scroll_unrolled(timeout=5.0)
+                helped += self._helper_call_snatch_pass(
+                    want_help_s, want_help_ss, allowed_stars, combat_mode, max_refreshes=8
+                )
+            if self._is_call_scroll_fast(self._fast_cap()):
+                self.nav.tap(60, 52, wait=1.3)
+            return helped
+
+        # Case 2: Daily grades checked (D/C/B/A), optionally mixed with S / SS+ call passes!
+        all_daily_selected = set(daily_help) == {"D", "C", "B", "A"}
         self.nav.tap(360, 400, wait=2.6)
+        rounds_since_call = 0
         while self._current_game_day() == start_day:
             self.nav.check_control()
             if max_help > 0 and helped >= max_help:
@@ -1076,49 +1163,45 @@ class BountyDailyTask(BaseTask):
                 if self._run_periodic_maintenance_and_reenter_bounty("悬赏帮打定时穿插巡检", reopen_scroll="daily"):
                     last_maint_ts = time.time()
 
-            # When ABCDS mode is selected, periodically peek S call board for 1 quick pass every 3 daily attempts
-            if want_help_s and helped % 3 == 2:
+            # Mixed mode (daily + S/SS+): periodically peek 召令悬赏 scroll every 2 daily rounds
+            if want_call_help and rounds_since_call >= 2:
+                rounds_since_call = 0
                 if self._is_daily_board(self._fast_cap()):
                     self.nav.tap(60, 52, wait=1.3)
                 self.nav.tap(920, 400, wait=0.4)
                 self._wait_call_scroll_unrolled(timeout=5.0)
-                self._set_call_filter(True, False)
-                for _sref in range(3):
-                    self.nav.check_control()
-                    s_img = self._fast_cap()
-                    pts = self._find_bounty_join_plus_buttons(s_img)
-                    if pts:
-                        entered, fought = self._join_call_room(pts[0][0], pts[0][1], "帮打S召令", combat_mode)
-                        if fought:
-                            helped += 1
-                            self._clear_call_settlement()
-                        if entered:
-                            break
-                    self.nav.sleep(1.5)
-                    if self._is_call_refresh_ready(self._fast_cap()):
-                        self.nav.adb.tap(1148, 174, jitter=2, delay_after=0.0)
+                helped += self._helper_call_snatch_pass(
+                    want_help_s, want_help_ss, allowed_stars, combat_mode, max_refreshes=4
+                )
                 if self._is_call_scroll_fast(self._fast_cap()):
                     self.nav.tap(60, 52, wait=1.3)
                 self.nav.tap(360, 400, wait=2.4)
                 continue
 
-            if not daily_help:
-                break
             joined_img = None
             for _ref in range(6):
                 self.nav.check_control()
                 self._reset_room_ready_state()
-                self.nav.adb.tap(1115, 668, jitter=2, delay_after=0.0)
-                joined_img = self._wait_leave_daily_board(3.0)
-                if joined_img is not None:
-                    break
+                # When user selected specific daily grade(s) (e.g. only A or B/A), match exact card first!
+                if all_daily_selected:
+                    self.nav.adb.tap(1115, 668, jitter=2, delay_after=0.0)
+                    joined_img = self._wait_leave_daily_board(3.0)
+                    if joined_img is not None:
+                        break
                 cur = self._fast_cap()
                 if self._try_join_visible_card(cur, daily_help):
                     joined_img = self._wait_leave_daily_board(4.0)
                     if joined_img is not None:
                         break
+                if not all_daily_selected and "A" in daily_help and _ref == 5:
+                    # Last fallback on final refresh when A is included (in-game default quick-join matches A)
+                    self.nav.adb.tap(1115, 668, jitter=2, delay_after=0.0)
+                    joined_img = self._wait_leave_daily_board(3.0)
+                    if joined_img is not None:
+                        break
                 if self._is_daily_board(self._fast_cap()):
                     self.nav.tap(1148, 174, wait=1.1)
+            rounds_since_call += 1
             if joined_img is None:
                 self.nav.sleep(3.0)
                 continue

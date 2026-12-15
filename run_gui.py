@@ -45,6 +45,7 @@ from nmd3.gui_widgets import (
     CircleToggle,
     DashedDivider,
     IconCache,
+    MultiCheckDropdown,
     PillToggle,
     RoundedButton,
     ScrollablePage,
@@ -1445,16 +1446,43 @@ class Nmd3AssistantGUI(tk.Tk):
             helper_en_init = bool(b.get("helper_enabled", False))
         else:
             helper_en_init = raw_hm not in ("", "OFF", "NONE", "FALSE", "0")
-        hm_rev = {"A": "无限帮打A", "ABCD": "无限帮打ABCD", "ABCDS": "无限帮打ABCDS"}
+        raw_hg = b.get("helper_grades")
+        if isinstance(raw_hg, list):
+            cur_helper_grades = {str(x).strip().upper() for x in raw_hg}
+        elif "ABCDS" in raw_hm:
+            cur_helper_grades = {"D", "C", "B", "A", "S"}
+        elif "ABCD" in raw_hm:
+            cur_helper_grades = {"D", "C", "B", "A"}
+        elif raw_hm in ("D", "C", "B", "A", "S", "SS+"):
+            cur_helper_grades = {raw_hm}
+        else:
+            cur_helper_grades = {"A"}
         c1.register_toggle(
             CircleToggle(hm_cell, "悬赏帮打工具人", self._get_bool_var("assembly.bounty.helper_enabled", helper_en_init), self.icons, t)
         ).pack(side="left", padx=(0, 6))
-        self._make_combo(
+        helper_vars = {
+            g_code: self._get_bool_var(f"assembly.bounty.helper_grade_{g_code}", g_code in cur_helper_grades)
+            for g_code in ("D", "C", "B", "A", "S", "SS+")
+        }
+        self._helper_dropdown = MultiCheckDropdown(
             hm_cell,
-            self._get_str_var("assembly.bounty.helper_mode_label", hm_rev.get(raw_hm, "无限帮打A")),
-            ["无限帮打A", "无限帮打ABCD", "无限帮打ABCDS"],
-            width=13,
-        ).pack(side="left")
+            options=[
+                ("D", "D 级悬赏"),
+                ("C", "C 级悬赏"),
+                ("B", "B 级悬赏"),
+                ("A", "A 级悬赏"),
+                ("S", "S 级召令"),
+                ("SS+", "SS+ 级召令"),
+            ],
+            vars_map=helper_vars,
+            icons=self.icons,
+            theme=t,
+            empty_text="请选择难度",
+            all_text="全难度 (D~SS+)",
+            width_chars=13,
+            quick_presets=[("仅A", ["A"]), ("全选", ["D", "C", "B", "A", "S", "SS+"])],
+        )
+        c1.register_toggle(self._helper_dropdown).pack(side="left")
 
         self._add_circle(bg, c1, "assembly.bounty.save_settlement_screenshots", "悬赏结算截图", b.get("save_settlement_screenshots", True), 2, 1)
 
@@ -1922,6 +1950,14 @@ class Nmd3AssistantGUI(tk.Tk):
         if any(f"assembly.bounty.grade_{g}" in self.vars for g in ("D", "C", "B", "A", "S", "SS+")):
             self.cfg["assembly"]["bounty"]["target_grades"] = bounty_grades
 
+        helper_grades = [
+            g for g in ("D", "C", "B", "A", "S", "SS+")
+            if f"assembly.bounty.helper_grade_{g}" in self.vars and bool(self.vars[f"assembly.bounty.helper_grade_{g}"].get())
+        ]
+        if any(f"assembly.bounty.helper_grade_{g}" in self.vars for g in ("D", "C", "B", "A", "S", "SS+")):
+            self.cfg["assembly"]["bounty"]["helper_grades"] = helper_grades
+            self.cfg["assembly"]["bounty"]["helper_mode"] = "".join(helper_grades) or "A"
+
         ss_stars = [
             s for s in range(1, 7)
             if f"assembly.bounty.ss_star_{s}" in self.vars and bool(self.vars[f"assembly.bounty.ss_star_{s}"].get())
@@ -1947,6 +1983,7 @@ class Nmd3AssistantGUI(tk.Tk):
             if (
                 k.startswith("daily.village_trial.prio_")
                 or k.startswith("assembly.bounty.grade_")
+                or k.startswith("assembly.bounty.helper_grade_")
                 or k.startswith("assembly.bounty.ss_star_")
                 or ".diff_" in k
             ):
@@ -1960,10 +1997,6 @@ class Nmd3AssistantGUI(tk.Tk):
             if k == "assembly.bounty.team_mode_label":
                 val = str(var.get())
                 self.cfg["assembly"]["bounty"]["team_mode"] = "create_room" if ("创建" in val or "开房" in val) else "quick_join"
-                continue
-            if k == "assembly.bounty.helper_mode_label":
-                hm_map = {"无限帮打A": "A", "无限帮打ABCD": "ABCD", "无限帮打ABCDS": "ABCDS"}
-                self.cfg["assembly"]["bounty"]["helper_mode"] = hm_map.get(str(var.get()), "A")
                 continue
             if k == "daily.daily_silver_key_policy_label":
                 sp_map = {"仅免费": "free_only", "免费|4000": "free_4000", "免费|4000|8000": "free_4000_8000"}
