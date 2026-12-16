@@ -202,6 +202,22 @@ class GameNavigator:
         rw = int(np.count_nonzero((rh[:, :, 2] >= 210) & (rh[:, :, 1] <= 55)))
         return lw >= 260 and rw >= 260
 
+    def _is_home_fast(self, img: Optional[np.ndarray]) -> bool:
+        """Pure-template <4ms Home screen check (ZERO OCR!). Used right before any top-left back tap
+        (x<=120, y<=100) so a slow-unloading page (e.g. Cabin) that JUST finished returning to Home during
+        OCR NEVER gets a stale tap straight onto Home's 绝忍/忍阶 icon at (55, 65)!"""
+        if img is None or img.size == 0:
+            return False
+        m_shop = self.vision.match_template(img, "home_shop", roi=(500, 590, 640, 710), threshold=0.82)
+        m_summon = self.vision.match_template(img, "home_summon", roi=(610, 590, 745, 710), threshold=0.80)
+        if m_shop and m_summon:
+            m_mail = self.vision.match_template(img, "home_mail", roi=(1110, 10, 1185, 75), threshold=0.65)
+            bot_bright = self.vision.mean_brightness(img, (520, 600, 720, 700))
+            top_bright = self.vision.mean_brightness(img, (1110, 10, 1185, 75))
+            if (m_mail and bot_bright >= 72.0) or (bot_bright >= 76.0 and top_bright >= 100.0):
+                return True
+        return False
+
     def detect_page(self, img: np.ndarray) -> str:
         """3-Layer Zone-First Hybrid Page Classifier:
         Layer 1 (<6ms): Visual icon/button templates (Home 3-icon anchor, Call Bounty gold button).
@@ -211,15 +227,8 @@ class GameNavigator:
             merging with cached Layer 2 strips for 100% full-screen classification accuracy!
         """
         # ===== Layer 1: Fast Visual Templates (<6ms, zero OCR!) =====
-        # 1a. Home 3-icon anchor (shop + summon + mail OR bright sky so snow/red dot never misses Home)
-        m_shop = self.vision.match_template(img, "home_shop", roi=(500, 590, 640, 710), threshold=0.82)
-        m_summon = self.vision.match_template(img, "home_summon", roi=(610, 590, 745, 710), threshold=0.80)
-        if m_shop and m_summon:
-            m_mail = self.vision.match_template(img, "home_mail", roi=(1110, 10, 1185, 75), threshold=0.65)
-            bot_bright = self.vision.mean_brightness(img, (520, 600, 720, 700))
-            top_bright = self.vision.mean_brightness(img, (1110, 10, 1185, 75))
-            if (m_mail and bot_bright >= 72.0) or (bot_bright >= 76.0 and top_bright >= 100.0):
-                return "home"
+        if self._is_home_fast(img):
+            return "home"
         # 1b. Call Bounty scroll gold '我的召令悬赏' button template (<2ms)
         if self.vision.match_template(img, "call_my_btn", roi=(960, 610, 1270, 718), threshold=0.82) is not None:
             return "bounty"
@@ -864,7 +873,26 @@ class GameNavigator:
         prev_page: Optional[str] = None
         stuck_count = 0
         same_page_streak = 0
-        last_tapped_top_left = False
+        top_left_wait_left = 0
+
+        def _tap_top_left_back(x: int, y: int, wait: float, grace_steps: int = 4) -> bool:
+            """Safely tap a top-left back arrow overlapping Home's 绝忍/忍阶 icon (55, 65).
+            Runs a <4ms pure-template Home re-check RIGHT BEFORE tapping so a slow-unloading scene
+            (especially Cabin!) that JUST arrived at Home during OCR NEVER gets tapped into 忍阶!
+            Returns True if already arrived at Home (caller should immediately return True).
+            """
+            nonlocal top_left_wait_left
+            if self.adb is not None:
+                cap_fn = getattr(self.adb, "screencap_fast", None) or getattr(self.adb, "screencap", None)
+                if cap_fn is not None:
+                    fresh = cap_fn()
+                    if self._is_home_fast(fresh):
+                        self._last_img = fresh
+                        self._last_capture_ts = time.time()
+                        return True
+            self.tap(x, y, wait=wait, humanize=False, check_drift=False)
+            top_left_wait_left = grace_steps
+            return False
 
         for step in range(max_steps):
             img = self.capture(handle_interrupts=True, check_drift=False)
@@ -872,15 +900,19 @@ class GameNavigator:
             if page == "home":
                 return True
 
-            # Anti-rank-bounce guard: right after tapping top-left back arrow (60, 52), a fade-to-Home frame
-            # briefly classifies as 'unknown'. NEVER blindly tap (60, 52) again onto Home's 绝忍/忍阶 icon (55, 65)!
-            # Wait 0.55s and re-capture once so Home finishes fading in cleanly.
-            if page == "unknown" and last_tapped_top_left:
-                logger.debug("[回主界面] 刚点左上角返回且画面过渡中，等待 0.55s 确认是否已回到主界面...")
-                last_tapped_top_left = False
+            # Anti-rank-bounce guard: right after tapping a top-left back arrow (60, 52)/(66, 52),
+            # a slow scene unload or fade-to-Home frame briefly classifies as 'unknown'. NEVER blindly tap
+            # (60, 52) again onto Home's 绝忍/忍阶 icon (55, 65) — wait cleanly for Home to finish fading in!
+            if page == "unknown" and top_left_wait_left > 0 and not self._looks_like_combat_hud(img):
+                logger.debug(
+                    "[回主界面] 刚点左上角返回且画面过渡中(剩余缓冲=%d)，等待 0.55s 确认是否已回到主界面...",
+                    top_left_wait_left,
+                )
+                top_left_wait_left -= 1
                 self.sleep(0.55)
                 continue
-            last_tapped_top_left = False
+            if page != "unknown":
+                top_left_wait_left = 0
 
             if prev_img is not None and self.vision.screen_diff(prev_img, img) < 1.5:
                 stuck_count += 1
@@ -898,6 +930,11 @@ class GameNavigator:
             if any(cue in full_txt for cue in ("确定", "确认", "取消", "退出", "再玩", "离开", "解散", "兑换码", "龙玉")):
                 full_txt = f"{full_txt} {self.vision.read_text_concat(img, roi=self.DIALOG_MSG_ROI)}"
             logger.debug("[回主界面 step=%d] 当前页面=%s stuck=%d streak=%d", step + 1, page, stuck_count, same_page_streak)
+
+            # Never tap top-left while a loading transition is in progress!
+            if any(k in full_txt for k in ("载入中", "加载中")):
+                self.sleep(0.65)
+                continue
 
             # Active combat escape: if still running inside a stage/Arena/Bounty (60fps scrolling HUD -> page=='unknown'!),
             # tap Pause (1242, 34) (or Android BACK on retry) so next step cleanly exits via combat_pause -> combat_confirm_exit!
@@ -1046,11 +1083,11 @@ class GameNavigator:
                 if "限定十抽" in full_txt or "连续登录" in full_txt:
                     self.tap(35, 360, wait=0.8)
                 elif "咒印炼化" in full_txt or "勾玉炼化" in full_txt:
-                    self.tap(60, 52, wait=1.3)  # Circular back arrow inside 咒印炼化
-                    last_tapped_top_left = True
+                    if _tap_top_left_back(60, 52, wait=1.45):
+                        return True
                 else:
-                    self.tap(38, 48, wait=1.3)  # Summon back chevron `<`
-                    last_tapped_top_left = True
+                    if _tap_top_left_back(38, 48, wait=1.45):
+                        return True
                 continue
             if page == "shop":
                 if (
@@ -1059,13 +1096,13 @@ class GameNavigator:
                 ):
                     self.tap(640, 40, wait=0.8)
                 else:
-                    self.tap(60, 52, wait=1.3)
-                    last_tapped_top_left = True
+                    if _tap_top_left_back(60, 52, wait=1.45):
+                        return True
                 continue
             if page == "rank":
-                # 忍阶 back arrow (60, 52) overlaps Home's 绝忍 icon (55, 65) — use unscaled 1.45s wait so Home fully settles!
-                self.tap(60, 52, wait=1.45, humanize=False)
-                last_tapped_top_left = True
+                # 忍阶 back arrow (60, 52) overlaps Home's 绝忍 icon (55, 65) — unscaled 1.5s wait + fast Home re-check!
+                if _tap_top_left_back(60, 52, wait=1.5):
+                    return True
                 continue
             if page == "battlepass":
                 # NOTE: '大奖预览' permanently sits at bottom-left of normal 试炼奖励 page — NEVER treat it as a promo popup!
@@ -1073,36 +1110,40 @@ class GameNavigator:
                 if any(k in full_txt for k in ("进阶黄金战令", "迸阶黄金战令", "达成30级", "45购买", "¥45", "超值返利", "解锁更多")):
                     self.tap(180, 670, wait=0.8)
                 else:
-                    self.tap(55, 52, wait=1.35)
-                    last_tapped_top_left = True
+                    if _tap_top_left_back(55, 52, wait=1.45):
+                        return True
                 continue
             if page == "cabin":
                 if "小屋商店" in full_txt and "主题" in full_txt:
                     self.tap(1144, 72, wait=0.8)
                 else:
-                    self.tap(66, 52, wait=1.5)
-                    last_tapped_top_left = True
+                    # Cabin is a heavy 3D/animated room whose exit to Home takes ~2.0-2.5s!
+                    # Unscaled 2.5s wait + pre-tap _is_home_fast() check completely prevents the 2nd tap
+                    # from landing on Home's 绝忍/忍阶 icon at (55, 65)!
+                    if _tap_top_left_back(66, 52, wait=2.5, grace_steps=5):
+                        return True
                 continue
             if page == "clan":
                 if "家族商店" in full_txt:
-                    self.tap(60, 52, wait=1.5)
+                    if _tap_top_left_back(60, 52, wait=1.55):
+                        return True
                 else:
-                    self.tap(88, 62, wait=1.5)  # Clan Hall Home icon
-                last_tapped_top_left = True
+                    if _tap_top_left_back(88, 62, wait=1.6):  # Clan Hall Home icon
+                        return True
                 continue
             if page == "friends":
                 if "收取饭团" in full_txt and ("全部回赠" in full_txt or "全部收取" in full_txt):
                     self.tap(60, 50, wait=0.9)
                 else:
-                    self.tap(60, 52, wait=1.35)
-                    last_tapped_top_left = True
+                    if _tap_top_left_back(60, 52, wait=1.45):
+                        return True
                 continue
             if page == "profile":
                 self.tap(1164, 92, wait=0.8)
                 continue
             if page == "limited_event":
-                self.tap(62, 60, wait=1.3)
-                last_tapped_top_left = True
+                if _tap_top_left_back(62, 60, wait=1.45):
+                    return True
                 continue
             if page == "bounty" and "购买奖励次数" in full_txt:
                 self.tap(810, 170, wait=0.8)
@@ -1111,10 +1152,10 @@ class GameNavigator:
                 self.tap(1020, 158, wait=0.8)
                 continue
 
-            # Default: standard top-left circular back arrow (60, 52) — keep wait >=1.3s and flag last_tapped_top_left
-            # so a fading Home frame never triggers a double-tap onto Home's 忍阶 avatar icon at (55, 65)!
-            self.tap(60, 52, wait=1.35)
-            last_tapped_top_left = True
+            # Default: standard top-left circular back arrow (60, 52) — guarded by _tap_top_left_back()
+            # so a fading Home frame NEVER triggers a double-tap onto Home's 忍阶 avatar icon at (55, 65)!
+            if _tap_top_left_back(60, 52, wait=1.45):
+                return True
 
         return self.is_home(self.capture(handle_interrupts=True, check_drift=False))
 

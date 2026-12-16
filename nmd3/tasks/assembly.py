@@ -652,11 +652,11 @@ class BountyDailyTask(BaseTask):
                     if any(k in after_txt for k in ("快捷加入", "创建队伍", "今日奖励剩余次数")):
                         break
                     if any(k in after_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续")):
-                        self.nav.tap(640, 665, wait=0.8)
+                        self.nav.tap(640, 665, wait=0.8, check_drift=False)
                         continue
-                    if self.nav.tap_text(["确定", "返回", "离开队伍"], roi=(200, 500, 1080, 718), wait=1.0, img=after_img):
+                    if self.nav.tap_text(["确定", "返回", "离开队伍"], roi=(200, 500, 1080, 718), wait=1.0, img=after_img, check_drift=False):
                         continue
-                    self.nav.tap(640, 675, wait=0.8)
+                    self.nav.tap(640, 675, wait=0.8, check_drift=False)
 
                 after_img = self.nav.capture(check_drift=False)
                 rem_after = self._read_daily_remaining(after_img)
@@ -730,11 +730,11 @@ class BountyDailyTask(BaseTask):
                 return
             c_txt = read_zones_safe(self.nav.vision, c_img, ((240, 20, 1040, 195), (120, 560, 1265, 718)))
             if any(k in c_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续")):
-                self.nav.tap(640, 665, wait=0.7)
+                self.nav.tap(640, 665, wait=0.7, check_drift=False)
                 continue
-            if self.nav.tap_text(["确定", "返回", "离开队伍"], roi=(200, 480, 1080, 718), wait=0.9, img=c_img):
+            if self.nav.tap_text(["确定", "返回", "离开队伍"], roi=(200, 480, 1080, 718), wait=0.9, img=c_img, check_drift=False):
                 continue
-            self.nav.tap(640, 675, wait=0.7)
+            self.nav.tap(640, 675, wait=0.7, check_drift=False)
 
     def _join_call_room(self, px: int, py: int, label: str, combat_mode: str) -> Tuple[bool, bool]:
         """Tap the gold '+' ONCE, then touch NOTHING while joining (no refresh / no avatar taps!).
@@ -1253,11 +1253,11 @@ class BountyDailyTask(BaseTask):
                         break
                     after_txt = read_zones_safe(self.nav.vision, after_img, ((240, 20, 1040, 195), (120, 560, 1265, 718)))
                     if any(k in after_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续")):
-                        self.nav.tap(640, 665, wait=0.7)
+                        self.nav.tap(640, 665, wait=0.7, check_drift=False)
                         continue
-                    if self.nav.tap_text(["确定", "返回", "离开队伍"], roi=(200, 500, 1080, 718), wait=0.9, img=after_img):
+                    if self.nav.tap_text(["确定", "返回", "离开队伍"], roi=(200, 500, 1080, 718), wait=0.9, img=after_img, check_drift=False):
                         continue
-                    self.nav.tap(640, 675, wait=0.7)
+                    self.nav.tap(640, 675, wait=0.7, check_drift=False)
         return helped
 
     def _clear_own_s_bounty(self, b_cfg: dict) -> str:

@@ -3252,6 +3252,156 @@ def test_bp_exit_rank_green_return_claim_and_home_gate():
         RankPrestigeTask.claim_only_return_pass = orig_return_pass
 
 
+def test_pouch_no_clickthrough_to_send_and_cabin_no_rank_bounce():
+    """Regressions from 2026-12-16 17:02-17:06 live run:
+    1) RedDotSweepTask._claim_visible_pouches_once() MUST pass check_drift=False when closing '恭喜获得'
+       so _pre_action_drift_guard() -> handle_global_popups() NEVER closes '恭喜获得' first and leaks the tap
+       straight through onto Private Chat's '发送' button (x=606..668, y=667..701)!
+       Also plain '确定' in friend chat text MUST NOT trigger any tap near '发送'.
+    2) GameNavigator.return_home() exiting 'cabin' uses unscaled 2.5s wait AND a <4ms pre-tap _is_home_fast()
+       check right before any top-left back tap so slow-unloading Cabin NEVER double-taps Home's 绝忍/忍阶 icon (55,65)!
+    """
+    import numpy as np
+    from nmd3.core.config import DEFAULT_CONFIG
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.core.vision import TextBox
+    from nmd3.tasks.basic_daily import RedDotSweepTask
+
+    plain = np.full((720, 1280, 3), 40, dtype=np.uint8)
+    # Chat frame with 1 golden pouch painted at x=510..575, y=500..555 (HSV H~20, S~200, V~220 -> BGR (40, 160, 220))
+    chat_with_pouch = plain.copy()
+    chat_with_pouch[500:555, 510:575] = (40, 160, 220)
+
+    # 1. Private Chat pouch claim MUST NOT click through onto Chat '发送'
+    class _PouchAdb:
+        def __init__(self):
+            self.state = "chat_pouch"  # chat_pouch -> reward_popup -> chat_empty
+            self.taps = []
+            self.action_delay_ms = 0
+
+        def is_game_foreground(self):
+            return True
+
+        def screencap(self):
+            return chat_with_pouch if self.state == "chat_pouch" else plain
+
+        def screencap_fast(self):
+            return self.screencap()
+
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            self.taps.append((self.state, x, y))
+            if self.state == "chat_pouch" and 485 <= x <= 605 and 480 <= y <= 575:
+                self.state = "reward_popup"
+            elif self.state == "reward_popup" and 580 <= x <= 700 and 600 <= y <= 690:
+                self.state = "chat_empty"
+
+    class _PouchVision:
+        def __init__(self, adb):
+            self.adb = adb
+
+        def match_template(self, img, name, roi=None, threshold=0.75):
+            if name == "btn_confirm_yellow" and self.adb.state == "reward_popup":
+                return (640, 646, 0.96)
+            return None
+
+        def mean_brightness(self, img, roi=None):
+            return 120.0
+
+        def screen_diff(self, a, b, roi=None):
+            return 25.0  # force _pre_action_drift_guard to run handle_global_popups if check_drift=True!
+
+        def ocr(self, img, roi=None, min_score=0.45):
+            if self.adb.state == "reward_popup":
+                return [TextBox("恭喜获得 确定", 0.96, 540, 100, 740, 660)]
+            return [TextBox("私聊 发送 家族", 0.96, 60, 20, 660, 700)]
+
+        def read_text_concat(self, img, roi=None):
+            if self.adb.state == "reward_popup":
+                return "恭喜获得 确定"
+            return "私聊 发送 确定好了"  # friend chat contains '确定' — must NOT false-trigger!
+
+        def read_text_zones(self, img, rois, min_score=0.45):
+            return self.read_text_concat(img)
+
+        def find_text(self, img, kws, roi=None, exact=False, min_score=0.45):
+            return None
+
+    p_adb = _PouchAdb()
+    p_nav = GameNavigator(adb=p_adb, vision=_PouchVision(p_adb), cfg=DEFAULT_CONFIG)
+    p_nav.sleep = lambda s: None
+    p_nav.set_expected_pages({"chat"})
+    rd_task = RedDotSweepTask(p_nav, DEFAULT_CONFIG)
+    claimed, hit_cap, had_fail = rd_task._claim_visible_pouches_once()
+    assert claimed == 1 and not hit_cap and not had_fail, f"Unexpected pouch claim result: {(claimed, hit_cap, had_fail)}"
+    # Verify ZERO taps landed while state == 'chat_empty' (would have hit Chat '发送' button!)
+    chat_empty_taps = [(x, y) for st, x, y in p_adb.taps if st == "chat_empty"]
+    assert chat_empty_taps == [], f"Clicked through onto Private Chat after closing reward popup! taps={p_adb.taps}"
+
+    # 2. Cabin exit MUST NOT double-tap (66, 52) onto Home's 绝忍/忍阶 icon when Cabin finishes unloading during OCR!
+    class _CabinBounceAdb:
+        def __init__(self):
+            self.state = "cabin"
+            self.taps = []
+            self.fast_caps_after_tap = 0
+            self.action_delay_ms = 0
+
+        def is_game_foreground(self):
+            return True
+
+        def screencap(self):
+            return plain
+
+        def screencap_fast(self):
+            if len(self.taps) >= 1:
+                self.fast_caps_after_tap += 1
+                # Simulate Cabin finishing unload to Home right as step 2 prepares to tap (66, 52) again!
+                if self.fast_caps_after_tap >= 1:
+                    self.state = "home"
+            return plain
+
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            self.taps.append((self.state, x, y))
+            if self.state == "home" and x <= 100 and y <= 100:
+                self.state = "rank"  # Bug would open 忍阶!
+
+    class _CabinBounceVision:
+        def __init__(self, adb):
+            self.adb = adb
+            self.ocr_calls = 0
+
+        def match_template(self, img, name, roi=None, threshold=0.8):
+            if self.adb.state == "home" and name in ("home_shop", "home_summon", "home_mail"):
+                return (600, 650, 0.96)
+            return None
+
+        def mean_brightness(self, img, roi=None):
+            return 120.0
+
+        def screen_diff(self, a, b, roi=None):
+            return 0.0
+
+        def ocr(self, img, roi=None, min_score=0.45):
+            self.ocr_calls += 1
+            if self.adb.state == "cabin":
+                return [TextBox("小屋商店 管理家具", 0.95, 100, 600, 600, 680)]
+            if self.adb.state == "rank":
+                return [TextBox("忍阶宝箱 当前忍阶", 0.95, 600, 120, 1100, 260)]
+            return []
+
+        def read_text_concat(self, img, roi=None):
+            return " ".join(b.text for b in self.ocr(img))
+
+        def read_text_zones(self, img, rois, min_score=0.45):
+            return self.read_text_concat(img)
+
+    c_adb = _CabinBounceAdb()
+    c_nav = GameNavigator(adb=c_adb, vision=_CabinBounceVision(c_adb), cfg=DEFAULT_CONFIG)
+    c_nav.sleep = lambda s: None
+    assert c_nav.return_home(max_steps=6) is True
+    assert c_adb.taps == [("cabin", 66, 52)], f"Cabin exit must tap (66,52) ONCE and NEVER bounce into Rank! taps={c_adb.taps}"
+    assert c_adb.state == "home"
+
+
 if __name__ == "__main__":
     test_config_merge()
     test_mystery_shop_matcher()
@@ -3273,4 +3423,5 @@ if __name__ == "__main__":
     test_silver_key_drain_arena_rank_bar_quiz_chests_and_no_free_refresh()
     test_combat_escape_rank_offpage_and_repeat_signin_fixes()
     test_bp_exit_rank_green_return_claim_and_home_gate()
+    test_pouch_no_clickthrough_to_send_and_cabin_no_rank_bounce()
     print("ALL OFFLINE UNIT & ABLATION TESTS PASSED!")

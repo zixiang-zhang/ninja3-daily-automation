@@ -404,22 +404,25 @@ def claim_clan_red_envelope(nav, cx: int, cy: int, label: str = "家族红包") 
                 note = f"成功领取{label}"
 
     # Cleanly dismiss the centered red-envelope result popup back to 聊天 -> 家族
+    # Strictly use check_drift=False on modal dismiss taps so _pre_action_drift_guard() NEVER closes
+    # '恭喜获得' first and lets the tap click through onto Clan Chat's bottom '发送' button (606..668, 667..701)!
     for _ in range(3):
         cur = nav.adb.screencap()
         cur_txt = re.sub(r"\s+", "", nav.vision.read_text_concat(cur, roi=(240, 90, 1040, 640)))
         if any(k in cur_txt for k in ("发红包", "红包数量", "当前拥有")):
-            nav.tap(640, 42, wait=0.6)
+            nav.tap(640, 42, wait=0.6, check_drift=False)
             continue
         if parse_red_envelope_result_modal(cur, nav.vision) is not None:
             # Verified on exp_real_rp_1_opened.png -> exp_real_rp_2_after.png: dimmed left area closes modal!
-            nav.tap(200, 360, wait=0.65, jitter=8)
+            nav.tap(200, 360, wait=0.65, jitter=8, check_drift=False)
             continue
         if nav.detect_page(cur) == "chat":
             break
-        if nav.vision.match_template(cur, "btn_confirm_yellow", roi=(420, 560, 860, 712), threshold=0.75):
-            nav.tap(640, 646, wait=0.6, jitter=8)
+        m_ok = nav.vision.match_template(cur, "btn_confirm_yellow", roi=(420, 560, 860, 712), threshold=0.75)
+        if m_ok:
+            nav.tap(m_ok[0], m_ok[1], wait=0.6, jitter=6, check_drift=False)
         else:
-            nav.tap(200, 360, wait=0.6, jitter=8)
+            nav.tap(200, 360, wait=0.6, jitter=8, check_drift=False)
 
     return claimed_ok, note
 

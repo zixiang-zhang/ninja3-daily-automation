@@ -1383,11 +1383,15 @@ class RedDotSweepTask(BaseTask):
                 cap_reached = True
                 break
 
-            if "恭喜获得" in pop_txt or "确定" in pop_txt or self.nav.vision.match_template(
+            m_confirm = self.nav.vision.match_template(
                 pop, "btn_confirm_yellow", roi=(480, 580, 800, 710), threshold=0.75
-            ):
-                # Tap yellow 确定 at (640, 646) (verified on exp_pouch_after1.png!)
-                self.nav.tap(640, 646, wait=0.52, jitter=8)
+            )
+            pop_top = self.nav.vision.read_text_concat(pop, roi=(380, 30, 900, 190))
+            if m_confirm or any(k in pop_top for k in ("恭喜获得", "获得奖励")):
+                # CRITICAL: pass check_drift=False! Otherwise _pre_action_drift_guard() -> handle_global_popups()
+                # closes '恭喜获得' FIRST and then this tap clicks straight through onto Chat's '发送' button (606..668, 667..701)!
+                if m_confirm:
+                    self.nav.tap(m_confirm[0], m_confirm[1], wait=0.52, jitter=6, check_drift=False)
                 self.nav.dismiss_reward_popups(2)
                 claimed += 1
             else:
