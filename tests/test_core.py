@@ -2649,6 +2649,213 @@ def test_silver_key_drain_arena_rank_bar_quiz_chests_and_no_free_refresh():
     assert not any(800 <= tx <= 880 and 600 <= ty <= 670 for tx, ty in q_nav.taps), f"Should NOT tap non-glowing chest #1: {q_nav.taps}"
 
 
+def test_combat_escape_rank_offpage_and_repeat_signin_fixes():
+    """Regressions from 2026-12-16 15:01-15:16 live run log:
+    1) return_home() escapes active 60fps combat (HUD buttons + scrolling frames where screen_diff >= 1.5!)
+       by tapping Pause (1242,34) -> combat_pause -> combat_confirm_exit -> Home, never getting trapped!
+    2) RankPrestigeTask NEVER reads daily quests off-page (fixes '剩余未完每日任务: 9513') when re-entering Rank fails.
+    3) DailySignInTask ignores tooltip 'x3' when reading cumulative sign-in count, dismisses tooltip on tomorrow's card,
+       and cleanly reports '今日已签到' instead of false PARTIAL (15->3).
+    """
+    import numpy as np
+    from nmd3.core.config import DEFAULT_CONFIG
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.core.vision import TextBox
+    from nmd3.tasks.basic_daily import DailySignInTask, RankPrestigeTask
+
+    # 1. Active combat HUD escape during return_home() (even with changing frames every step!)
+    def _make_combat_frame(seed_val: int):
+        img = np.full((720, 1280, 3), (seed_val % 180, 90, 60), dtype=np.uint8)
+        # Paint white Jump & Flip buttons at bottom-left & bottom-right
+        img[610:660, 160:210] = (250, 250, 250)
+        img[610:660, 1070:1120] = (250, 250, 250)
+        return img
+
+    plain_frame = np.full((720, 1280, 3), 40, dtype=np.uint8)
+
+    class _CombatEscapeAdb:
+        def __init__(self):
+            self.state = "combat"
+            self.frame_seq = 0
+            self.taps = []
+            self.keys = []
+            self.action_delay_ms = 0
+
+        def is_game_foreground(self):
+            return True
+
+        def screencap(self):
+            self.frame_seq += 1
+            if self.state == "combat":
+                return _make_combat_frame(self.frame_seq * 47)
+            return plain_frame
+
+        def screencap_fast(self):
+            return self.screencap()
+
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            self.taps.append((x, y))
+            if self.state == "combat" and x == 1242 and y == 34:
+                self.state = "pause"
+            elif self.state == "pause" and x < 450:
+                self.state = "confirm"
+            elif self.state == "confirm" and x > 500:
+                self.state = "home"
+
+        def keyevent(self, code):
+            self.keys.append(code)
+            if self.state == "combat" and code == 4:
+                self.state = "pause"
+
+    class _CombatEscapeVision:
+        def __init__(self, adb):
+            self.adb = adb
+
+        def match_template(self, img, name, roi=None, threshold=0.8):
+            if self.adb.state == "home" and name in ("home_shop", "home_summon", "home_mail"):
+                return (600, 650, 0.95)
+            return None
+
+        def mean_brightness(self, img, roi=None):
+            return 120.0
+
+        def screen_diff(self, a, b, roi=None):
+            return float(np.abs(a.astype(np.int16) - b.astype(np.int16)).mean())
+
+        def ocr(self, img, roi=None, min_score=0.45):
+            st = self.adb.state
+            if st == "pause":
+                return [TextBox("回到游戏 主界面 重新开始", 0.95, 220, 100, 900, 360)]
+            if st == "confirm":
+                return [TextBox("确定返回主界面 取消 确定", 0.95, 360, 260, 900, 560)]
+            return []
+
+        def ocr_multi_roi(self, img, rois, min_score=0.45):
+            return self.ocr(img)
+
+        def read_text_concat(self, img, roi=None):
+            return " ".join(b.text for b in self.ocr(img))
+
+        def read_text_zones(self, img, rois, min_score=0.45):
+            return self.read_text_concat(img)
+
+        def find_text(self, img, kws, roi=None, exact=False, min_score=0.45):
+            st = self.adb.state
+            if st == "pause" and any(k in ("主界面", "退出") for k in kws):
+                return TextBox("主界面", 0.95, 220, 90, 320, 130)
+            if st == "confirm" and "确定" in kws:
+                return TextBox("确定", 0.95, 760, 500, 860, 560)
+            return None
+
+    esc_adb = _CombatEscapeAdb()
+    esc_nav = GameNavigator(adb=esc_adb, vision=_CombatEscapeVision(esc_adb), cfg=DEFAULT_CONFIG)
+    esc_nav.sleep = lambda s: None
+    assert esc_nav.return_home(max_steps=8) is True, f"Failed to escape active combat! state={esc_adb.state}, taps={esc_adb.taps}"
+    assert (1242, 34) in esc_adb.taps, f"Expected Pause tap (1242,34), got {esc_adb.taps}"
+
+    # 2. RankPrestigeTask MUST NOT read stray numbers ('9513') off-page when _open_next_rank_page() fails
+    class _RankOffPageVision:
+        def __init__(self):
+            self.on_rank = True
+
+        def read_text_concat(self, img, roi=None):
+            if self.on_rank:
+                return "竞技场跑酷1次 前往"
+            return "9513"
+
+        def find_text(self, img, kws, roi=None):
+            return TextBox("主线任务", 0.95, 620, 460, 720, 490) if self.on_rank else None
+
+        def find_all_text(self, img, kws, roi=None):
+            return []
+
+        def has_red_dot(self, img, roi=None):
+            return False
+
+    class _RankOffPageNav:
+        def __init__(self):
+            self.vision = _RankOffPageVision()
+            self.returned_home = False
+
+        def capture(self, check_drift=True):
+            return plain_frame
+
+        def return_home(self):
+            self.returned_home = True
+            return True
+
+    r_nav = _RankOffPageNav()
+    r_task = RankPrestigeTask(r_nav, DEFAULT_CONFIG)
+    open_calls = {"n": 0}
+
+    def _fake_open_rank():
+        open_calls["n"] += 1
+        if open_calls["n"] == 1:
+            return True
+        r_nav.vision.on_rank = False
+        return False
+
+    r_task._open_next_rank_page = _fake_open_rank
+    r_task._do_arena_run_from_rank = lambda xy, q: "timeout"
+    r_res = r_task.run()
+    assert r_res.status == "partial"
+    assert "9513" not in r_res.summary, f"Hallucinated off-page text in summary: {r_res.summary}"
+    assert "未能返回忍阶页复核每日任务" in r_res.summary and r_nav.returned_home is True
+
+    # 3. DailySignInTask ignores tooltip 'x3' and cleanly confirms already-signed-today after dismissing tooltip
+    class _SignInVision:
+        def __init__(self):
+            self.tooltip_open = False
+
+        def read_text_concat(self, img, roi=None):
+            if roi == (540, 215, 930, 280):
+                return "属性石 x3" if self.tooltip_open else "本月累计签到 15 次"
+            return ""
+
+        def find_text(self, img, kws, roi=None):
+            if "第16天" in (kws if isinstance(kws, list) else [kws]):
+                return TextBox("第16天", 0.95, 320, 520, 390, 560)
+            return None
+
+    class _SignInNav:
+        def __init__(self):
+            self.vision = _SignInVision()
+
+        def goto_home_entry(self, entry, wait=1.0, expected_pages=None):
+            return True
+
+        def capture(self, handle_interrupts=True, check_drift=True):
+            return plain_frame
+
+        def tap_text(self, kws, roi=None, wait=0.0, img=None, check_drift=True):
+            return False
+
+        def tap(self, x, y, wait=0.0, check_drift=True):
+            if 300 <= x <= 420 and y >= 500:
+                self.vision.tooltip_open = True  # Tomorrow's card pops item preview tooltip over header!
+            elif x == 120 and y == 420:
+                self.vision.tooltip_open = False  # Dismisses tooltip!
+
+        def dismiss_reward_popups(self, n=3):
+            pass
+
+        def clear_expected_pages(self):
+            pass
+
+        def detect_page(self, img):
+            return "activity"
+
+    s_nav = _SignInNav()
+    s_task = DailySignInTask(s_nav, DEFAULT_CONFIG)
+    # Unit check: '属性石 x3' MUST NOT parse as 3 days!
+    s_nav.vision.tooltip_open = True
+    assert s_task._read_signin_count(plain_frame) == -1
+    s_nav.vision.tooltip_open = False
+    assert s_task._read_signin_count(plain_frame) == 15
+    s_res = s_task.run()
+    assert s_res.status == "ok" and "今日已签到" in s_res.summary and "15" in s_res.summary, f"Unexpected sign-in result: {s_res}"
+
+
 if __name__ == "__main__":
     test_config_merge()
     test_mystery_shop_matcher()
@@ -2668,4 +2875,5 @@ if __name__ == "__main__":
     test_gui_stop_completion_state()
     test_bounty_combat_settlement_200blood_refresh_cap_and_log_fixes()
     test_silver_key_drain_arena_rank_bar_quiz_chests_and_no_free_refresh()
+    test_combat_escape_rank_offpage_and_repeat_signin_fixes()
     print("ALL OFFLINE UNIT & ABLATION TESTS PASSED!")

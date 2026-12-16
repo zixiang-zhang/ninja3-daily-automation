@@ -747,24 +747,41 @@ class CombatAdapter:
                 self.nav.sleep(0.40 if effective_mode == "auto" else 2.0)
 
         logger.warning("[%s] 战斗等待超时 (%ds)，尝试安全退出...", label, max_seconds)
-        # Tap pause icon top-right, then ONLY proceed on positively-read
-        # pause/exit wording. Blind-tapping (270,110)/(810,528) on an
-        # unrecognised screen can confirm a purchase dialog.
+        # Tap pause icon top-right (with Android BACK fallback if needed), then ONLY proceed on positively-read
+        # pause/exit wording. Blind-tapping on an unrecognised screen can confirm a purchase dialog.
+        pause_kws = ("关卡选择", "主界面", "退出", "放弃", "离开", "暂停", "回到游戏", "继续游戏", "重新开始")
         self.nav.tap(1242, 34, wait=1.0, check_drift=False)
         img = self.nav.adb.screencap()
-        pause_txt = self.nav.vision.read_text_concat(img, roi=(40, 40, 1030, 620))
-        if not any(k in pause_txt for k in ("关卡选择", "主界面", "退出", "放弃", "离开", "暂停")):
+        pause_txt = self.nav.vision.read_text_concat(img, roi=(40, 40, 1220, 660))
+        if not any(k in pause_txt for k in pause_kws):
+            # Fallback: Android BACK cleanly opens the in-game pause menu during gameplay
+            self.nav.adb.keyevent(4)
+            self.nav.sleep(1.0)
+            img = self.nav.adb.screencap()
+            pause_txt = self.nav.vision.read_text_concat(img, roi=(40, 40, 1220, 660))
+        if not any(k in pause_txt for k in pause_kws):
             logger.warning("[%s] 超时后未识别到暂停菜单(%s)，不盲点退出。", label, pause_txt[:40])
             return False
-        if not self.nav.tap_text(["关卡选择", "主界面", "退出", "放弃", "离开"], roi=(40, 40, 1030, 620), wait=1.4, img=img, check_drift=False):
+        if not self.nav.tap_text(
+            ["主界面", "关卡选择", "退出", "放弃", "离开", "结束"],
+            roi=(40, 40, 1220, 660),
+            wait=1.4,
+            img=img,
+            check_drift=False,
+        ):
             return False
         img = self.nav.adb.screencap()
-        confirm_txt = self.nav.vision.read_text_concat(img, roi=(320, 220, 960, 620))
-        if any(k in confirm_txt for k in ("购买", "消耗勾玉", "饭团不足", "补签")):
+        confirm_txt = self.nav.vision.read_text_concat(img, roi=(260, 180, 1020, 640))
+        if any(k in confirm_txt for k in ("购买", "消耗勾玉", "饭团不足", "补签", "龙玉")):
             logger.warning("[%s] 退出确认框疑似购买弹窗(%s)，拒绝确认。", label, confirm_txt[:40])
             return False
         if any(k in confirm_txt for k in ("退出", "放弃", "离开", "返回", "是否", "确定")):
-            self.nav.tap_text(["确定", "确认"], roi=(620, 460, 980, 600), wait=2.0, img=img, check_drift=False)
+            self.nav.tap_text(["确定", "确认"], roi=(520, 440, 1020, 640), wait=2.0, img=img, check_drift=False)
+        # Clear any post-quit settlement/chest screen cleanly so the next module never starts stuck!
+        after_quit = self.nav.adb.screencap()
+        after_q_txt = read_zones_safe(self.nav.vision, after_quit, (self.SETTLE_TOP_ROI, self.SETTLE_BOT_ROI))
+        if any(k in after_q_txt for k in ("分享和收藏", "本局获得宝箱", "恭喜获得", "确定", "返回")):
+            self._clear_settlement_screens(label, after_quit, save_settlement=False)
         return False
 
 

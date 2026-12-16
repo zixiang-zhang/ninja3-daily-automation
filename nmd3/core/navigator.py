@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Set
 
+import cv2
 import numpy as np
 
 from .adb_client import AdbClient
@@ -188,6 +189,19 @@ class GameNavigator:
             return self.vision.read_text_zones(img, rois)
         return " ".join(self.vision.read_text_concat(img, roi=r) for r in rois)
 
+    @staticmethod
+    def _looks_like_combat_hud(img: np.ndarray) -> bool:
+        """<1ms pixel check for the active combat Jump/Flip white buttons at bottom-left & bottom-right."""
+        if img is None or img.size == 0 or img.shape[0] < 700 or img.shape[1] < 1200:
+            return False
+        left_p = img[595:675, 145:225]
+        right_p = img[595:675, 1055:1135]
+        lh = cv2.cvtColor(left_p, cv2.COLOR_BGR2HSV)
+        rh = cv2.cvtColor(right_p, cv2.COLOR_BGR2HSV)
+        lw = int(np.count_nonzero((lh[:, :, 2] >= 210) & (lh[:, :, 1] <= 55)))
+        rw = int(np.count_nonzero((rh[:, :, 2] >= 210) & (rh[:, :, 1] <= 55)))
+        return lw >= 260 and rw >= 260
+
     def detect_page(self, img: np.ndarray) -> str:
         """3-Layer Zone-First Hybrid Page Classifier:
         Layer 1 (<6ms): Visual icon/button templates (Home 3-icon anchor, Call Bounty gold button).
@@ -221,9 +235,14 @@ class GameNavigator:
         modal_hdr = "".join(b.text for b in boxes if 115 <= b.cy <= 230 and 300 <= b.cx <= 980) if boxes else ""
 
         # High-priority overlays/modals already visible in Top/Bot/Modal-Title strips
-        if "确定返回" in zone_txt or "回到主界面" in zone_txt:
+        if (
+            any(k in zone_txt for k in ("确定返回", "回到主界面", "放弃本次", "退出本局", "退出战斗", "结束本局", "返回主界面", "确认退出"))
+            and not self.looks_like_purchase_dialog(zone_txt)
+        ):
             return "combat_confirm_exit"
-        if "回到游戏" in zone_txt and ("关卡选择" in zone_txt or "主界面" in zone_txt):
+        if any(k in zone_txt for k in ("回到游戏", "继续游戏")) and any(
+            k in zone_txt for k in ("关卡选择", "主界面", "重新开始", "退出", "放弃", "结束")
+        ):
             return "combat_pause"
         if "选择忍者接力" in zone_txt:
             return "combat_relay"
@@ -304,9 +323,14 @@ class GameNavigator:
             return "unknown"
 
         # Re-check centered overlays/modals that live strictly inside CENTER_BODY_ROI
-        if "确定返回" in txt or "回到主界面" in txt:
+        if (
+            any(k in txt for k in ("确定返回", "回到主界面", "放弃本次", "退出本局", "退出战斗", "结束本局", "返回主界面", "确认退出"))
+            and not self.looks_like_purchase_dialog(txt)
+        ):
             return "combat_confirm_exit"
-        if "回到游戏" in txt and ("关卡选择" in txt or "主界面" in txt):
+        if any(k in txt for k in ("回到游戏", "继续游戏")) and any(
+            k in txt for k in ("关卡选择", "主界面", "重新开始", "退出", "放弃", "结束")
+        ):
             return "combat_pause"
         if "选择忍者接力" in txt:
             return "combat_relay"
@@ -834,10 +858,12 @@ class GameNavigator:
         return self.detect_page(img) == "home"
 
     def return_home(self, max_steps: int = 14) -> bool:
-        """Universally escape from ANY screen, modal, combat pause, or stuck overlay back to Home."""
+        """Universally escape from ANY screen, modal, active combat, combat pause, or animated overlay back to Home."""
         self.clear_expected_pages()
         prev_img: Optional[np.ndarray] = None
+        prev_page: Optional[str] = None
         stuck_count = 0
+        same_page_streak = 0
         last_tapped_top_left = False
 
         for step in range(max_steps):
@@ -860,12 +886,30 @@ class GameNavigator:
                 stuck_count += 1
             else:
                 stuck_count = 0
+            if prev_page is not None and page == prev_page:
+                same_page_streak += 1
+            else:
+                same_page_streak = 0
             prev_img = img
+            prev_page = page
+            effective_stuck = max(stuck_count, same_page_streak)
 
             full_txt = self._read_zones(img, (self.TOP_ZONE_ROI, self.BOT_ZONE_ROI, self.MODAL_TITLE_ROI, self.DIALOG_BTN_ROI))
             if any(cue in full_txt for cue in ("确定", "确认", "取消", "退出", "再玩", "离开", "解散", "兑换码", "龙玉")):
                 full_txt = f"{full_txt} {self.vision.read_text_concat(img, roi=self.DIALOG_MSG_ROI)}"
-            logger.debug("[回主界面 step=%d] 当前页面=%s stuck=%d", step + 1, page, stuck_count)
+            logger.debug("[回主界面 step=%d] 当前页面=%s stuck=%d streak=%d", step + 1, page, stuck_count, same_page_streak)
+
+            # Active combat escape: if still running inside a stage/Arena/Bounty (60fps scrolling HUD -> page=='unknown'!),
+            # tap Pause (1242, 34) (or Android BACK on retry) so next step cleanly exits via combat_pause -> combat_confirm_exit!
+            if page == "unknown" and self._looks_like_combat_hud(img):
+                if same_page_streak >= 1:
+                    logger.info("[回主界面] 检测到仍处于战斗中，发送返回键暂停战斗以安全退出...")
+                    self.adb.keyevent(4)
+                    self.sleep(1.0)
+                else:
+                    logger.info("[回主界面] 检测到仍处于战斗中，点击右上角暂停按钮(1242, 34)安全退出...")
+                    self.tap(1242, 34, wait=1.0, check_drift=False)
+                continue
 
             # Explicit cancel on channel SDK / in-game Exit Game dialog
             if any(k in full_txt for k in ("再玩一", "再玩")) or ("退出游戏" in full_txt and "小米" in full_txt):
@@ -882,10 +926,15 @@ class GameNavigator:
 
             # Page-specific exact exit actions
             if page == "combat_confirm_exit":
-                self.tap(810, 528, wait=2.0)  # 确定返回主界面
+                if not self.looks_like_purchase_dialog(full_txt):
+                    if not self.tap_text(["确定", "确认"], roi=(520, 440, 1020, 640), wait=1.8, img=img):
+                        self.tap(810, 528, wait=1.8)  # 确定返回主界面
+                else:
+                    self.tap_text(["取消", "关闭"], roi=(260, 440, 720, 640), wait=0.9, img=img)
                 continue
             if page == "combat_pause":
-                self.tap(270, 110, wait=1.2)  # 主界面
+                if not self.tap_text(["主界面", "关卡选择", "退出", "放弃", "结束"], roi=(40, 40, 1180, 620), wait=1.3, img=img):
+                    self.tap(270, 110, wait=1.3)  # 主界面
                 continue
             if page == "combat_relay":
                 # NEVER spend jade on relay while returning home -> tap 跳过 at (640, 695)
@@ -1014,33 +1063,41 @@ class GameNavigator:
                 self.tap(1020, 158, wait=0.8)
                 continue
 
-            # Stagnation breaker: try in-game back/X spots before ever touching Android BACK (which triggers channel SDK exit!)
-            if stuck_count >= 2:
-                logger.info("[回主界面] 检测到画面停滞(stuck=%d)，尝试多位置关闭...", stuck_count)
-                if stuck_count == 2:
+            # Stagnation breaker: activates on BOTH static screens (stuck_count) AND 60fps animated screens (same_page_streak)!
+            if effective_stuck >= 2:
+                logger.info("[回主界面] 检测到画面停滞(page=%s, stuck=%d, streak=%d)，尝试多位置关闭...", page, stuck_count, same_page_streak)
+                if effective_stuck == 2:
                     self.tap(60, 52, wait=0.6)
                     self.tap(35, 360, wait=0.5)
                     self.tap(1170, 92, wait=0.5)
                     self.tap(1235, 45, wait=0.5)
-                elif stuck_count == 3:
-                    self.tap(38, 48, wait=0.6)
-                    self.tap(88, 62, wait=0.8)
-                    self.tap(640, 675, wait=0.6)
-                elif stuck_count == 4:
+                elif effective_stuck == 3:
+                    if page == "unknown":
+                        # Try Pause icon (1242, 34) in case an animated combat/minigame screen missed HUD detection
+                        self.tap(1242, 34, wait=0.8, check_drift=False)
+                    else:
+                        self.tap(38, 48, wait=0.6)
+                        self.tap(88, 62, wait=0.8)
+                        self.tap(640, 675, wait=0.6)
+                elif effective_stuck == 4:
                     self.tap(1038, 655, wait=0.6, check_drift=False)
                     self.tap(330, 650, wait=0.6, check_drift=False)
-                elif stuck_count == 5:
+                elif effective_stuck == 5:
                     # Dismiss unknown centered/bottom overlays (red envelope modal, task modal ×, cabin dispatch bar)
                     self.tap(200, 360, wait=0.5, check_drift=False)
                     self.tap(640, 40, wait=0.5, check_drift=False)
                     self.tap(1190, 108, wait=0.5, check_drift=False)
-                elif stuck_count == 6:
-                    # Single controlled Android BACK to break out of unknown modals (next loop cancels any SDK exit dialog!)
+                elif effective_stuck == 6:
+                    # Single controlled Android BACK to break out of unknown modals/combat (next loop cancels any SDK exit dialog!)
                     self.adb.keyevent(4)
                     self.sleep(0.9)
                 else:
-                    # Last resort: tap top-left back arrow again instead of spamming SDK exit keyevent(4)
-                    self.tap(60, 52, wait=1.0, check_drift=False)
+                    # Alternate top-left back & Android BACK on persistent unknown stalls
+                    if page == "unknown" and effective_stuck % 2 == 1:
+                        self.adb.keyevent(4)
+                        self.sleep(0.9)
+                    else:
+                        self.tap(60, 52, wait=1.0, check_drift=False)
                 continue
 
             # Default: standard top-left circular back arrow (60, 52) — keep wait >=1.3s and flag last_tapped_top_left

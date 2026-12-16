@@ -830,7 +830,7 @@ class ArenaDailyTask(BaseTask):
             return "no_ticket"
 
         nav.sleep(1.5)
-        combat.run_until_settled(
+        settled = combat.run_until_settled(
             mode=str(a_cfg.get("combat_mode", "auto")),
             max_seconds=360,
             allow_free_relay=bool(a_cfg.get("free_relay", True)),
@@ -840,10 +840,11 @@ class ArenaDailyTask(BaseTask):
             is_arena=True,
             priority_ult=priority_ult,
         )
-        # Ensure we are back on Arena main lobby after settlement overlays
+        # Ensure we are back on Arena main lobby (or Home after timeout quit)
         for _ in range(5):
             back_img = nav.capture(check_drift=False)
-            if nav.detect_page(back_img) == "arena":
+            pg_back = nav.detect_page(back_img)
+            if pg_back in ("arena", "home"):
                 nav.dismiss_reward_popups(2)
                 break
             b_txt = read_zones_safe(nav.vision, back_img, ((260, 20, 1020, 195), (120, 540, 1265, 718)))
@@ -859,7 +860,7 @@ class ArenaDailyTask(BaseTask):
             if nav.tap_text(["确定", "继续", "返回"], roi=(200, 500, 1250, 718), wait=1.1, img=back_img, check_drift=False):
                 continue
             nav.tap(640, 665, wait=0.9, check_drift=False)
-        return "ok"
+        return "ok" if settled else "timeout"
 
     def _run_one_arena_match(
         self, a_cfg: dict, difficulty: str, run_label: str, priority_ult: bool = False

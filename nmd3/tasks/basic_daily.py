@@ -102,8 +102,15 @@ class DailySignInTask(BaseTask):
 
     def _read_signin_count(self, img) -> int:
         header = self.nav.vision.read_text_concat(img, roi=(540, 215, 930, 280))
-        m = re.search(r"(\d+)", header)
-        return int(m.group(1)) if m else -1
+        # Require '累计签到 / 签到 / 次' context so an item preview tooltip ('x3') can NEVER be misread as days=3!
+        m = re.search(r"(?:累计签到|签到)[^\d]{0,8}(\d+)", header)
+        if not m:
+            m = re.search(r"(\d+)\s*次", header)
+        if m:
+            val = int(m.group(1))
+            if 0 <= val <= 31:
+                return val
+        return -1
 
     def run(self) -> TaskResult:
         if not self.nav.goto_home_entry("activity", wait=1.5, expected_pages={"activity"}):
@@ -136,41 +143,45 @@ class DailySignInTask(BaseTask):
         above_txt = f"第{target_day - 5}天" if target_day > 5 else ""
 
         tapped_card = False
+        got_reward = False
+        saw_paid_prompt = False
         # Gentle zero-fling scroll (~1 row per step) to bring target_day cleanly into view
         max_scrolls = max(1, target_row + 1)
         for step in range(max_scrolls + 1):
             cur = self.nav.capture()
+            tap_xy = None
 
             # Method 1: Direct OCR match for "第{target_day}天"
             box = self.nav.vision.find_text(cur, target_txt, roi=(250, 275, 1265, 690))
             if box:
-                tap_y = min(675, box.cy + 85)
-                logger.info("[每日签到] 定位到 %s (%d, %d)，点击签到...", target_txt, box.cx, tap_y)
-                self.nav.tap(box.cx, tap_y, wait=1.3)
+                tap_xy = (box.cx, min(675, box.cy + 85))
+                logger.info("[每日签到] 定位到 %s (%d, %d)，点击签到...", target_txt, tap_xy[0], tap_xy[1])
+            else:
+                # Method 2: Infer position directly ABOVE "第{target_day + 5}天" (handles top-clipped headers!)
+                below_box = self.nav.vision.find_text(cur, below_txt, roi=(250, 420, 1265, 715))
+                if below_box:
+                    tap_xy = (target_x, max(315, below_box.cy - 135))
+                    logger.info("[每日签到] 通过下方 %s 定位到 %s (%d, %d)，点击签到...", below_txt, target_txt, tap_xy[0], tap_xy[1])
+                elif above_txt:
+                    # Method 3: Infer position directly BELOW "第{target_day - 5}天" if near bottom
+                    above_box = self.nav.vision.find_text(cur, above_txt, roi=(250, 275, 1265, 480))
+                    if above_box and above_box.cy < 360:
+                        tap_xy = (target_x, min(675, above_box.cy + 290))
+                        logger.info("[每日签到] 通过上方 %s 定位到 %s (%d, %d)，点击签到...", above_txt, target_txt, tap_xy[0], tap_xy[1])
+
+            if tap_xy is not None:
+                self.nav.tap(tap_xy[0], tap_xy[1], wait=1.3)
+                pop = self.nav.capture(handle_interrupts=False, check_drift=False)
+                pop_top = self.nav.vision.read_text_concat(pop, roi=(320, 20, 960, 200))
+                pop_mid = self.nav.vision.read_text_concat(pop, roi=(280, 220, 1000, 560))
+                if any(k in pop_top for k in ("恭喜获得", "获得奖励", "签到成功", "领取成功")):
+                    got_reward = True
+                if any(k in pop_mid for k in ("补签", "消耗勾玉", "勾玉")):
+                    saw_paid_prompt = True
+                    self.nav.tap_text(["取消", "关闭"], roi=(260, 420, 720, 640), wait=0.8, img=pop, check_drift=False)
                 self.nav.dismiss_reward_popups(3)
                 tapped_card = True
                 break
-
-            # Method 2: Infer position directly ABOVE "第{target_day + 5}天" (handles top-clipped headers!)
-            below_box = self.nav.vision.find_text(cur, below_txt, roi=(250, 420, 1265, 715))
-            if below_box:
-                tap_y = max(315, below_box.cy - 135)
-                logger.info("[每日签到] 通过下方 %s 定位到 %s (%d, %d)，点击签到...", below_txt, target_txt, target_x, tap_y)
-                self.nav.tap(target_x, tap_y, wait=1.3)
-                self.nav.dismiss_reward_popups(3)
-                tapped_card = True
-                break
-
-            # Method 3: Infer position directly BELOW "第{target_day - 5}天" if near bottom
-            if above_txt:
-                above_box = self.nav.vision.find_text(cur, above_txt, roi=(250, 275, 1265, 480))
-                if above_box and above_box.cy < 360:
-                    tap_y = min(675, above_box.cy + 290)
-                    logger.info("[每日签到] 通过上方 %s 定位到 %s (%d, %d)，点击签到...", above_txt, target_txt, target_x, tap_y)
-                    self.nav.tap(target_x, tap_y, wait=1.3)
-                    self.nav.dismiss_reward_popups(3)
-                    tapped_card = True
-                    break
 
             if step < max_scrolls:
                 # Slow 750ms drag avoids Android inertial overscroll!
@@ -179,19 +190,37 @@ class DailySignInTask(BaseTask):
         self.nav.clear_expected_pages()
         after_img = self.nav.capture(check_drift=False)
         days_after = self._read_signin_count(after_img) if self.nav.detect_page(after_img) == "activity" else -1
+        # If tapping tomorrow's card opened an item preview tooltip covering the top header, dismiss it & re-read!
+        if tapped_card and days_after < 0:
+            self.nav.tap(120, 420, wait=0.7, check_drift=False)
+            after_img = self.nav.capture(check_drift=False)
+            days_after = self._read_signin_count(after_img) if self.nav.detect_page(after_img) == "activity" else -1
         if self.nav.detect_page(after_img) == "activity":
             self.nav.tap(1235, 45, wait=0.8)
 
-        if days_before >= 0 and days_after > days_before:
-            return TaskResult(self.display_name, "ok",
-                              f"签到成功！本月累计签到 {days_before} → {days_after} 次 ({target_txt})")
-        # Count did not move / could not be re-read: that is NOT proof of
-        # "already signed" (the tap may have missed or opened a 补签 prompt).
+        if got_reward or (days_before >= 0 and days_after > days_before):
+            return TaskResult(
+                self.display_name,
+                "ok",
+                f"签到成功！本月累计签到 {days_before} → {days_after if days_after >= 0 else target_day} 次 ({target_txt})",
+            )
+        if tapped_card and not saw_paid_prompt and days_after == days_before and days_before >= 1:
+            return TaskResult(
+                self.display_name,
+                "ok",
+                f"今日已签到(本月累计 {days_before} 次，{target_txt}暂不可签)",
+            )
         if tapped_card:
-            return TaskResult(self.display_name, "partial",
-                              f"已点击 {target_txt} 但累计签到未增长({days_before}→{days_after})，未确认签到成功")
-        return TaskResult(self.display_name, "partial",
-                          f"未定位到 {target_txt} 签到卡，未确认今日是否已签(累计 {days_before} 次)")
+            return TaskResult(
+                self.display_name,
+                "partial",
+                f"已点击 {target_txt} 但累计签到未增长({days_before}→{days_after})，未确认签到成功",
+            )
+        return TaskResult(
+            self.display_name,
+            "partial",
+            f"未定位到 {target_txt} 签到卡，未确认今日是否已签(累计 {days_before} 次)",
+        )
 
 
 class FriendRiceBallTask(BaseTask):
@@ -433,6 +462,7 @@ class RankPrestigeTask(BaseTask):
         auto_do = bool(self.cfg.get("daily", {}).get("rank_auto_do_daily_quests", True))
         arena_runs_done = 0
         rice_ball_shortage = False
+        on_rank_page = True
         if auto_do:
             max_arena_runs = 6
             noted_3v3 = False
@@ -465,6 +495,10 @@ class RankPrestigeTask(BaseTask):
                             rice_ball_shortage = True
                             details.append("忍阶竞技场任务因饭团不足暂退，待饭团恢复再来续跑")
                             did_any = True
+                        elif res_arena == "timeout":
+                            details.append("忍阶竞技场跑图超时已安全退出")
+                            arena_runs_done = max_arena_runs
+                            did_any = True
                         else:
                             # Could not start Arena run -> don't spin infinitely
                             arena_runs_done = max_arena_runs
@@ -473,6 +507,7 @@ class RankPrestigeTask(BaseTask):
                     break
                 # Re-open 下一忍阶 to claim newly completed prestige rewards & check if multi-run Arena quest is finished!
                 if not self._open_next_rank_page():
+                    on_rank_page = False
                     break
                 claimed += self._claim_all_ready_on_rank_page()
                 if rice_ball_shortage:
@@ -480,11 +515,24 @@ class RankPrestigeTask(BaseTask):
             if arena_runs_done > 0:
                 details.append(f"忍阶每日竞技场跑图x{arena_runs_done}")
 
-        # Final strict check on 每日任务 completion
-        final_img = self.nav.capture(check_drift=False)
-        remaining_quests = self._read_active_daily_quests(final_img)
         if claimed > 0:
             details.insert(0, f"领取忍阶声望/宝箱 {claimed} 项")
+
+        # NEVER read daily quest cards off-page (prevents hallucinating stray numbers like '9513' from combat/lobby!)
+        if not on_rank_page:
+            self.nav.return_home()
+            details.append("未能返回忍阶页复核每日任务")
+            return TaskResult(
+                self.display_name,
+                "partial",
+                "；".join(details),
+                details=details,
+                needs_rice_ball_retry=rice_ball_shortage,
+            )
+
+        # Final strict check on 每日任务 completion (confirmed still on 下一忍阶)
+        final_img = self.nav.capture(check_drift=False)
+        remaining_quests = self._read_active_daily_quests(final_img)
 
         self.nav.return_home()
         if not remaining_quests:
