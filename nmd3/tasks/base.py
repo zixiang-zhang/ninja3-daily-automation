@@ -6,7 +6,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -24,6 +24,13 @@ class TaskResult:
     details: List[str] = field(default_factory=list)
     duration_sec: float = 0.0
     needs_rice_ball_retry: bool = False  # True when stopped partway due to 饭团不足 so runner retries after other tasks!
+
+
+def read_zones_safe(vision, img: np.ndarray, rois: Sequence[Tuple[int, int, int, int]]) -> str:
+    """Read text across tight UI ROIs without full-screen OCR (compatible with both VisionEngine & test mocks)."""
+    if hasattr(vision, "read_text_zones"):
+        return vision.read_text_zones(img, rois)
+    return " ".join(vision.read_text_concat(img, roi=r) for r in rois)
 
 
 class CombatAdapter:
@@ -515,6 +522,11 @@ class CombatAdapter:
 
         return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
+    # Tight settlement/relay OCR strips (1280x720) — avoids full-screen OCR during combat & settlement!
+    SETTLE_TOP_ROI = (240, 20, 1040, 195)
+    SETTLE_BOT_ROI = (120, 560, 1265, 718)
+    SETTLE_MID_ROI = (260, 220, 1020, 560)
+
     def _clear_settlement_screens(self, label: str, first_img: np.ndarray, save_settlement: bool = True) -> bool:
         """Exit ALL layers of post-combat screens (恭喜获得 / 本局获得宝箱 / 经典模式得分 / 失败不消耗饭团)."""
         logger.info("[%s] 检测到结算画面，正在退出结算...", label)
@@ -526,7 +538,7 @@ class CombatAdapter:
             for _ in range(14):
                 self.nav.sleep(0.95)
                 s_img = self.nav.adb.screencap()
-                s_txt = self.nav.vision.read_text_concat(s_img)
+                s_txt = read_zones_safe(self.nav.vision, s_img, (self.SETTLE_TOP_ROI, self.SETTLE_BOT_ROI))
                 cur_page = self.nav.detect_page(s_img)
 
                 if cur_page in self.LOBBY_PAGES:
@@ -536,6 +548,13 @@ class CombatAdapter:
                 if "载入中" in s_txt:
                     self.nav.sleep(0.7)
                     continue
+
+                # Coarse-to-fine: only scan centered body if top+bot didn't already identify the overlay!
+                if not any(
+                    k in s_txt
+                    for k in ("选择忍者接力", "本局获得宝箱", "分享和收藏", "恭喜获得", "点击空白处", "点击屏幕继续", "点击任意")
+                ):
+                    s_txt = f"{s_txt} {self.nav.vision.read_text_concat(s_img, roi=self.SETTLE_MID_ROI)}"
 
                 # Relay modal that popped right at settlement -> tap 跳过 (NEVER pay jade!)
                 if "选择忍者接力" in s_txt:
@@ -632,15 +651,19 @@ class CombatAdapter:
             if hud_active and hud_first_seen_ts == 0.0:
                 hud_first_seen_ts = now
 
-            # Fast-path combat loop: check settlement/relay OCR every 1.1s (Arena) / 1.6s (Bounty),
-            # or immediately whenever HUD disappears!
+            # Fast-path combat loop: check tight settlement/relay ROIs every 1.1s (Arena) / 1.6s (Bounty),
+            # or immediately whenever HUD disappears (NEVER run full-screen OCR while actively fighting!)
             need_ocr = (not hud_active) or (now - last_ocr_ts >= ocr_interval)
             if need_ocr:
                 last_ocr_ts = now
-                txt = self.nav.vision.read_text_concat(img)
-
-                # 1. Already returned cleanly to a lobby screen -> done!
-                cur_page = self.nav.detect_page(img)
+                if hud_active:
+                    txt = read_zones_safe(self.nav.vision, img, (self.SETTLE_TOP_ROI, self.SETTLE_BOT_ROI))
+                    cur_page = "unknown"
+                else:
+                    txt = read_zones_safe(
+                        self.nav.vision, img, (self.SETTLE_TOP_ROI, self.SETTLE_BOT_ROI, self.SETTLE_MID_ROI)
+                    )
+                    cur_page = self.nav.detect_page(img)
                 if cur_page in self.LOBBY_PAGES:
                     if not any(k in txt for k in ("恭喜获得", "点击空白处", "本局获得宝箱", "分享和收藏")):
                         logger.info("[%s] 已自动回到页面 %s，战斗结束。", label, cur_page)

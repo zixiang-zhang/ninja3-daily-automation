@@ -7,7 +7,7 @@ import logging
 import re
 from typing import Dict, List, Optional, Tuple
 
-from nmd3.tasks.base import BaseTask, TaskResult
+from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.shop_summon")
 
@@ -282,7 +282,7 @@ class MysteryShopTask(BaseTask):
             cur_shop = self.nav.capture(check_drift=False)
         if self.nav.detect_page(cur_shop) == "shop":
             logger.info("[神秘商店] 已在商店界面内，直接切往「神秘商店」无需退回主界面重进！")
-            cur_txt = self.nav.vision.read_text_concat(cur_shop)
+            cur_txt = read_zones_safe(self.nav.vision, cur_shop, ((20, 420, 1265, 610), (260, 90, 1020, 260)))
             if (
                 ("月卡" in cur_txt and "神龙契约" in cur_txt and "每日领取" in cur_txt)
                 or any(k in cur_txt for k in ("总计可领取", "专属头框", "专属头像框", "每30次额外领取"))
@@ -365,14 +365,19 @@ class MysteryShopTask(BaseTask):
                     continue
                 slot_allow_jade = has_jade
 
-                # Determine how many remaining (e.g. 3/3 or 2/3); default 0 = buy all remaining!
+                # Determine how many remaining (e.g. 3/3 or 2/3); also tolerate clipped trailing '/1' ('剩余次数：1/')
                 m_rem = re.search(r"(\d+)\s*/\s*(\d+)", count_txt)
-                if not m_rem:
-                    # Remaining count unreadable: skip this slot rather than
-                    # guessing 5 and MAX-buying a possibly-勾玉 item.
-                    logger.warning("[神秘商店] 「%s」剩余次数读不到(%s)，跳过该格。", title_txt, count_txt)
-                    continue
-                rem = int(m_rem.group(1))
+                if m_rem:
+                    rem = int(m_rem.group(1))
+                else:
+                    m_single = re.search(r"剩余[^\d]*(\d+)", count_txt)
+                    if m_single and 1 <= int(m_single.group(1)) <= 5:
+                        rem = int(m_single.group(1))
+                    else:
+                        # Remaining count unreadable: skip this slot rather than
+                        # guessing 5 and MAX-buying a possibly-勾玉 item.
+                        logger.warning("[神秘商店] 「%s」剩余次数读不到(%s)，跳过该格。", title_txt, count_txt)
+                        continue
                 max_limit = int(ms_cfg.get("max_buy_per_slot", 0))
                 target_buys = min(rem, max_limit) if max_limit > 0 else rem
 
@@ -829,7 +834,8 @@ class SummonFreeTask(BaseTask):
             self.nav.tap(1208, 368, wait=1.4)
 
         cur = self.nav.capture()
-        if not self.nav.vision.has_text(cur, ["咒印炼化", "勾玉炼化", "炼化1次"]):
+        seal_txt = read_zones_safe(self.nav.vision, cur, ((60, 10, 520, 125), (280, 580, 1200, 705)))
+        if not any(k in seal_txt for k in ("咒印炼化", "勾玉炼化", "炼化1次")):
             logger.info("[咒印炼化] 未能进入咒印炼化界面，跳过。")
             return False
 
@@ -858,7 +864,7 @@ class SummonFreeTask(BaseTask):
         for _ in range(4):
             self.nav.tap(60, 52, wait=1.2, check_drift=False)
             chk = self.nav.capture(check_drift=False)
-            chk_txt = self.nav.vision.read_text_concat(chk)
+            chk_txt = read_zones_safe(self.nav.vision, chk, ((60, 10, 560, 125), (100, 560, 1265, 718)))
             if any(k in chk_txt for k in ("再炼化", "再抽一", "再抽十")):
                 if not self.nav.tap_text(["确定", "确认"], roi=(100, 500, 620, 718), wait=1.0, img=chk, check_drift=False):
                     self.nav.tap(330, 650, wait=1.0, check_drift=False)
@@ -1126,7 +1132,7 @@ class MaotaiGiftTask(BaseTask):
             logger.info("[猫太酬宾礼] 按勾选使用龙玉购买每日礼包 (%s)...", btn_txt)
             self.nav.tap(1012, 527, wait=1.3)
             confirm = self.nav.capture()
-            c_txt = self.nav.vision.read_text_concat(confirm)
+            c_txt = self.nav.vision.read_text_concat(confirm, roi=(200, 90, 1080, 620))
             if any(k in c_txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉", "一大串龙玉", "余额不足", "龙玉不足")) or (
                 self.nav.strict_no_rmb and ("¥" in c_txt or "￥" in c_txt)
             ):

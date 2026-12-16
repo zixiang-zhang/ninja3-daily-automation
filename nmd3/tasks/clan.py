@@ -12,7 +12,7 @@ from datetime import datetime
 
 import cv2
 
-from nmd3.tasks.base import BaseTask, TaskResult
+from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.clan")
 
@@ -48,9 +48,13 @@ class ClanDailyTask(BaseTask):
 
     def _is_clan_hall(self, img) -> bool:
         """True ONLY when in Clan Left or Right Hall (where top-left (88,62) is Exit-to-Home, NOT a sub-screen back arrow!).
-        Explicitly excludes Clan sub-screens (家族首领/家族祈福/深渊冒险/备战副本) and tolerates dark-UI OCR typos.
+        Explicitly excludes Clan sub-screens (家族首领/家族祈福/深渊冒险/备战副本) via tight header+footer+progress ROIs.
         """
-        txt = self.nav.vision.read_text_concat(img)
+        txt = read_zones_safe(
+            self.nav.vision,
+            img,
+            ((60, 10, 560, 140), (140, 400, 860, 560), (40, 555, 1265, 718)),
+        )
         if any(
             sub in txt
             for sub in (
@@ -133,7 +137,8 @@ class ClanDailyTask(BaseTask):
             img = self.nav.capture()
             if self._dismiss_stray_profile(img):
                 continue
-            if self.nav.vision.has_text(img, ["家族祈福", "今日已祈福", "祈福"]):
+            pray_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 520, 125), (140, 565, 480, 710)))
+            if any(k in pray_txt for k in ("家族祈福", "今日已祈福", "祈福")):
                 entered = True
                 break
         if not entered or img is None:
@@ -194,7 +199,8 @@ class ClanDailyTask(BaseTask):
             img = self.nav.capture()
             if self._dismiss_stray_profile(img):
                 continue
-            if self.nav.vision.has_text(img, ["家族首领", "本周已完成首领击杀", "首领击杀", "切换"]):
+            boss_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 520, 125), (150, 470, 860, 680)))
+            if any(k in boss_txt for k in ("家族首领", "本周已完成首领击杀", "首领击杀", "切换")):
                 entered = True
                 break
         if not entered or img is None:
@@ -238,7 +244,8 @@ class ClanDailyTask(BaseTask):
             img = self.nav.capture()
             if self._dismiss_stray_profile(img):
                 continue
-            if self.nav.vision.has_text(img, ["深渊冒险", "深渊挑战", "当前备战祝福", "深渊卡牌", "深渊积分"]):
+            abyss_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 560, 125), (180, 480, 1100, 660)))
+            if any(k in abyss_txt for k in ("深渊冒险", "深渊挑战", "当前备战祝福", "深渊卡牌", "深渊积分")):
                 in_abyss = True
                 break
         if not in_abyss or img is None:
@@ -250,7 +257,8 @@ class ClanDailyTask(BaseTask):
             if not self.nav.tap_text("备战副本", roi=(240, 500, 580, 635), wait=1.6, img=img):
                 self.nav.tap(410, 560, wait=1.6)
             img = self.nav.capture()
-            if self.nav.vision.has_text(img, ["全族进度", "个人累计进度", "备战排行"]):
+            prep_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 560, 125), (140, 390, 520, 490)))
+            if any(k in prep_txt for k in ("全族进度", "个人累计进度", "备战排行", "备战副本")):
                 in_prep = True
                 break
         if not in_prep:
@@ -351,7 +359,7 @@ class ClanDailyTask(BaseTask):
         fought = 0
         while _time.time() - t0 < room_timeout:
             r_img = self.nav.capture(check_drift=False)
-            r_txt = self.nav.vision.read_text_concat(r_img)
+            r_txt = read_zones_safe(self.nav.vision, r_img, ((20, 10, 520, 125), (20, 520, 1265, 718)))
             if leave_if_leader and any(k in r_txt for k in ("开始挑战", "开始战斗", "踢出")):
                 logger.info("[深渊挑战] 检测到成为队长，按防卡房策略退出房间...")
                 self.nav.tap_text(["离开队伍", "退出队伍"], roi=(20, 0, 420, 715), wait=1.0, img=r_img)

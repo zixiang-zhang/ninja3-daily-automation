@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from nmd3.core.vision import imread_unicode, imwrite_unicode
-from nmd3.tasks.base import BaseTask, TaskResult
+from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.cabin_patrol")
 
@@ -218,7 +218,8 @@ class NinjaCabinTrainingTask(BaseTask):
             return TaskResult(self.display_name, "ok", "修炼进行中，已保护取消")
 
         # Record exact claimed fragment name from 恭喜获得 popup BEFORE dismissing!
-        if any(k in self.nav.vision.read_text_concat(pop) for k in ("恭喜获得", "获得奖励", "确定")):
+        rew_txt = read_zones_safe(self.nav.vision, pop, ((340, 25, 940, 195), (360, 560, 920, 715)))
+        if any(k in rew_txt for k in ("恭喜获得", "获得奖励", "确定")):
             claimed_frag = True
             claimed_frag_name = self.parse_claimed_fragment_name(pop, self.nav.vision)
             if claimed_frag_name:
@@ -280,7 +281,7 @@ class NinjaCabinTrainingTask(BaseTask):
                 self.nav.tap(tap_start_xy[0], tap_start_xy[1], wait=1.4, jitter=6)
                 # Inspect BEFORE global popup handler swallows '饭团不足' so we report the exact reason cleanly!
                 check_pop = self.nav.capture(handle_interrupts=False, check_drift=False)
-                check_txt = self.nav.vision.read_text_concat(check_pop)
+                check_txt = self.nav.vision.read_text_concat(check_pop, roi=(260, 210, 1020, 540))
                 if any(k in check_txt for k in ("饭团不足", "购买饭团", "体力不足")):
                     logger.info("[忍者小屋] 饭团不足(需5饭团)，自动点取消跳过开启新一轮修炼（绝不花勾玉买饭团）！")
                     self.nav.tap(470, 528, wait=0.8)
@@ -347,7 +348,8 @@ class BeastPatrolTask(BaseTask):
         return False, right_btn or timer_txt
 
     def _is_patrol_select_page(self, img) -> bool:
-        return self.nav.vision.has_text(img, ["开始巡逻", "普通巡逻", "夜间巡逻", "额外食物", "通灵兽巡逻"])
+        txt = read_zones_safe(self.nav.vision, img, ((60, 15, 480, 125), (540, 160, 1265, 705)))
+        return any(k in txt for k in ("开始巡逻", "普通巡逻", "夜间巡逻", "额外食物", "通灵兽巡逻"))
 
     def run(self) -> TaskResult:
         p_cfg = self.cfg.get("daily", {}).get("beast_patrol", {})

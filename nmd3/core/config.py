@@ -34,6 +34,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "freeze_restart_seconds": 180,  # Restart if screen unchanged while running
         "max_drift_retries": 5,  # Auto-escape & resume task if page drifts away mid-task
         "speed_profile": "normal",  # "fast" (极速) / "normal" (标准流畅, 默认) / "safe" (稳健/云手机)
+        "ocr_backend": "auto",  # "auto"(优先RapidOCR离线高精度，未装回退WinRT) / "rapidocr" / "winrt"
         "action_delay_ms": 120,  # Base delay jitter for human-like pacing
     },
     "squad": {

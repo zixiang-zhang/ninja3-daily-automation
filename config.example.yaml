@@ -17,6 +17,7 @@ safety:
   freeze_restart_seconds: 180
   max_drift_retries: 5
   speed_profile: normal
+  ocr_backend: auto
   action_delay_ms: 120
 squad:
   enabled: false

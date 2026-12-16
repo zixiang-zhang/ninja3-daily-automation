@@ -103,14 +103,42 @@ def test_templates_exist():
 
 
 def test_win_ocr_accuracy():
-    if sys.platform != "win32":
-        print("SKIP test_win_ocr_accuracy (Windows WinRT OCR only)")
-        return
     v = VisionEngine(BASE_DIR / "assets" / "templates")
+    v2 = VisionEngine(BASE_DIR / "assets" / "templates")
+    # Process-wide OCR singleton reuse: two VisionEngine instances share the exact same backend!
+    assert v._get_ocr_backend() is v2._get_ocr_backend(), "Expected shared OCR backend singleton reuse!"
+    assert v.active_ocr_name in ("rapidocr", "winrt")
+
     img = imread_unicode(BASE_DIR / "assets" / "templates" / "btn_reject.png")
     assert img is not None
     txt = v.read_text_concat(img)
-    assert "拒绝" in txt, f"Expected 拒绝 in {txt!r}"
+    assert "拒绝" in txt, f"Expected 拒绝 in {txt!r} (backend={v.active_ocr_name})"
+
+    # Verify multi-ROI helper returns exact concatenated text without full-screen scan
+    h, w = img.shape[:2]
+    z_txt = v.read_text_zones(img, [(0, 0, w, h)])
+    assert "拒绝" in z_txt
+
+    # Verify fail-closed OCR guard: when backend marks last_failed=True, has_paid_currency -> True & not cached!
+    class _FailBackend:
+        backend_name = "mock_fail"
+        last_failed = True
+
+        def recognize(self, bgr_img):
+            return []
+
+    v_fail = VisionEngine(BASE_DIR / "assets" / "templates")
+    v_fail._ocr_backend = _FailBackend()
+    assert v_fail.has_paid_currency(img, (0, 0, w, h), is_price_strip=False) is True
+    assert v_fail.is_safe_non_jade_roi(img, (0, 0, w, h)) is False
+    assert len(v_fail._ocr_cache) == 0, "Failed OCR must NEVER be cached!"
+
+    # Also verify explicit WinRT fallback mode on Windows
+    if sys.platform == "win32":
+        v_win = VisionEngine(BASE_DIR / "assets" / "templates", ocr_backend="winrt")
+        assert v_win.active_ocr_name == "winrt"
+        txt_win = v_win.read_text_concat(img)
+        assert "拒绝" in txt_win, f"WinRT fallback failed: {txt_win!r}"
 
 
 def test_all_tasks_instantiable():
@@ -1205,6 +1233,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 app.vars["duel.arena.run_until_weekly_done"].set(False)
                 app.vars["duel.arena.max_weekly_runs"].set(15)
                 app.vars["safety.speed_profile_label"].set("极速(高配电脑)")
+                app.vars["safety.ocr_backend_label"].set("RapidOCR(高精度)")
                 app.vars["daily.mail_claim"].set(False)
                 # Ablate all 6 rich seasonal rotating activity panels & verify round-trip save/reload!
                 app.vars["region.seasonal_configs.镜界百器.enabled"].set(True)
@@ -1262,6 +1291,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert reloaded["duel"]["arena"]["run_until_weekly_done"] is False
                 assert reloaded["duel"]["arena"]["max_weekly_runs"] == 15
                 assert reloaded["safety"]["speed_profile"] == "fast"
+                assert reloaded["safety"]["ocr_backend"] == "rapidocr"
                 assert reloaded["daily"]["mail_claim"] is False
                 assert reloaded["region"]["max_runs"] == 0
                 assert reloaded["ui"]["theme"] == "雪月青岚"

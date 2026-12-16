@@ -11,7 +11,7 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
-from nmd3.tasks.base import BaseTask, TaskResult
+from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.assembly")
 
@@ -275,12 +275,17 @@ class BountyDailyTask(BaseTask):
         )
 
     def _is_in_bounty_team_room(self, img) -> bool:
-        txt = self.nav.vision.read_text_concat(img)
+        txt = read_zones_safe(self.nav.vision, img, ((40, 10, 560, 145), (20, 535, 1265, 718)))
         if any(k in txt for k in ("快捷加入", "创建队伍", "当前没有队伍", "我的召令悬赏")):
             return False
-        return any(k in txt for k in ("离开队伍", "取消准备", "开始挑战", "开始战斗", "等待房主", "等待队长", "房间号", "踢出", "邀请好友", "世界招募")) or (
+        if any(k in txt for k in ("离开队伍", "取消准备", "开始挑战", "开始战斗", "等待房主", "等待队长", "房间号", "踢出", "邀请好友", "世界招募")) or (
             "准备" in txt
-        )
+        ):
+            return True
+        mid_txt = self.nav.vision.read_text_concat(img, roi=(360, 280, 920, 450))
+        if "当前没有队伍" in mid_txt:
+            return False
+        return any(k in mid_txt for k in ("等待房主", "等待队长", "房间号"))
 
     @staticmethod
     def _find_green_ready_button(img: np.ndarray) -> Optional[Tuple[int, int]]:
@@ -437,7 +442,7 @@ class BountyDailyTask(BaseTask):
         while time.time() - start_wait < wait_team_sec:
             if img is None:
                 img = self._fast_cap()
-            txt = self.nav.vision.read_text_concat(img)
+            txt = read_zones_safe(self.nav.vision, img, ((40, 10, 560, 145), (20, 535, 1265, 718)))
 
             # Kicked back / room disbanded -> back on the bounty board
             if any(k in txt for k in ("快捷加入", "创建队伍", "当前没有队伍", "我的召令悬赏")) or self._is_call_scroll_fast(img):
@@ -581,8 +586,11 @@ class BountyDailyTask(BaseTask):
 
             img = self.nav.capture()
             # Make sure we are on the 每日悬赏 scroll board
-            if not self.nav.vision.has_text(img, ["快捷加入", "创建队伍", "今日奖励剩余次数"]):
-                if self.nav.vision.has_text(img, ["每日悬赏", "召令悬赏"]):
+            board_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 620, 185), (40, 560, 1265, 718)))
+            if not any(k in board_txt for k in ("快捷加入", "创建队伍", "今日奖励剩余次数")):
+                if any(k in board_txt for k in ("每日悬赏", "召令悬赏")) or self.nav.vision.has_text(
+                    img, ["每日悬赏", "召令悬赏"], roi=(160, 160, 1120, 580)
+                ):
                     self.nav.tap(360, 400, wait=3.2)
                     img = self.nav.capture()
                 else:
@@ -640,8 +648,8 @@ class BountyDailyTask(BaseTask):
                 for _clr in range(6):
                     self.nav.sleep(0.9)
                     after_img = self.nav.capture(check_drift=False)
-                    after_txt = self.nav.vision.read_text_concat(after_img)
-                    if self.nav.vision.has_text(after_img, ["快捷加入", "创建队伍", "今日奖励剩余次数"]):
+                    after_txt = read_zones_safe(self.nav.vision, after_img, ((60, 15, 1040, 195), (40, 560, 1265, 718)))
+                    if any(k in after_txt for k in ("快捷加入", "创建队伍", "今日奖励剩余次数")):
                         break
                     if any(k in after_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续")):
                         self.nav.tap(640, 665, wait=0.8)
@@ -705,10 +713,12 @@ class BountyDailyTask(BaseTask):
         return s_on, ss_on
 
     def _is_on_call_bounty_scroll(self, img: np.ndarray) -> bool:
-        """Robust check that we are inside the unrolled 召令悬赏 scroll (template first, OCR fallback)."""
+        """Robust check that we are inside the unrolled 召令悬赏 scroll (template first, tight ROI OCR fallback)."""
         if self._is_call_scroll_fast(img):
             return True
-        txt = self.nav.vision.read_text_concat(img)
+        txt = read_zones_safe(
+            self.nav.vision, img, ((40, 10, 620, 185), (360, 290, 920, 450), (880, 600, 1270, 718))
+        )
         return any(k in txt for k in ("我的召令", "当前没有队伍", "剩余奖励次数"))
 
     def _clear_call_settlement(self) -> None:
@@ -718,7 +728,7 @@ class BountyDailyTask(BaseTask):
             c_img = self.nav.capture(check_drift=False)
             if self._is_on_call_bounty_scroll(c_img):
                 return
-            c_txt = self.nav.vision.read_text_concat(c_img)
+            c_txt = read_zones_safe(self.nav.vision, c_img, ((240, 20, 1040, 195), (120, 560, 1265, 718)))
             if any(k in c_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续")):
                 self.nav.tap(640, 665, wait=0.7)
                 continue
@@ -1241,7 +1251,7 @@ class BountyDailyTask(BaseTask):
                     after_img = self.nav.capture(check_drift=False)
                     if self._is_daily_board(after_img):
                         break
-                    after_txt = self.nav.vision.read_text_concat(after_img)
+                    after_txt = read_zones_safe(self.nav.vision, after_img, ((240, 20, 1040, 195), (120, 560, 1265, 718)))
                     if any(k in after_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续")):
                         self.nav.tap(640, 665, wait=0.7)
                         continue
@@ -1256,7 +1266,7 @@ class BountyDailyTask(BaseTask):
         self._wait_call_scroll_unrolled(timeout=6.0)
         self.nav.tap(1116, 668, wait=1.5)  # 我的召令悬赏
         img = self.nav.capture()
-        txt = self.nav.vision.read_text_concat(img)
+        txt = self.nav.vision.read_text_concat(img, roi=(240, 220, 1040, 560))
         if "还未获得" in txt or "没有" in txt:
             self.nav.tap(60, 52, wait=1.3)
             return "背包无自持普通S悬赏"
@@ -1266,7 +1276,7 @@ class BountyDailyTask(BaseTask):
         cleared = 0
         for _ in range(3):
             cur = self.nav.capture()
-            if "还未获得" in self.nav.vision.read_text_concat(cur):
+            if "还未获得" in self.nav.vision.read_text_concat(cur, roi=(240, 220, 1040, 560)):
                 break
             # Look for '创建队伍' / '发起悬赏' / '使用' on an S scroll card
             btn = self.nav.vision.find_text(cur, ["创建队伍", "发起悬赏", "悬赏", "开启"], roi=(150, 220, 1180, 620))
@@ -1502,7 +1512,8 @@ class WorkshopDailyTask(BaseTask):
             self.nav.tap(410, 400, wait=2.2)
 
         inner = self.nav.capture()
-        if not self.nav.vision.has_text(inner, ["地图作品", "工坊挑战", "工坊赏金", "随机匹配"]):
+        ws_txt = read_zones_safe(self.nav.vision, inner, ((40, 10, 1240, 250), (60, 560, 1245, 718)))
+        if not any(k in ws_txt for k in ("地图作品", "工坊挑战", "工坊赏金", "随机匹配")):
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "error", "未能进入创意工坊页面")
 
@@ -1570,7 +1581,8 @@ class SnowRealmEventTask(BaseTask):
 
         self.nav.tap(375, 400, wait=2.2)
         sr_img = self.nav.capture()
-        if not self.nav.vision.has_text(sr_img, ["活动剩余", "任务", "商店", "排行榜"]):
+        sr_txt = read_zones_safe(self.nav.vision, sr_img, ((40, 10, 1245, 200), (40, 560, 1245, 718)))
+        if not any(k in sr_txt for k in ("活动剩余", "任务", "商店", "排行榜")):
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "error", "未能进入雪落忍界界面")
 

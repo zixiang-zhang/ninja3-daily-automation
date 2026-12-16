@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from nmd3.tasks.base import BaseTask, TaskResult
+from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.duel")
 
@@ -641,7 +641,8 @@ class ArenaDailyTask(BaseTask):
         # Tap 竞技商店 at (1216, 58) and verify 猫猫抽奖 opened
         self.nav.tap(1216, 58, wait=1.8)
         img = self.nav.capture()
-        if not self.nav.vision.has_text(img, ["猫猫抽奖", "抽1次", "竞技场商店"]):
+        shop_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 560, 125), (860, 260, 1200, 365)))
+        if not any(k in shop_txt for k in ("猫猫抽奖", "抽1次", "竞技场商店")):
             self.nav.tap(1216, 58, wait=1.8)
             img = self.nav.capture()
 
@@ -771,7 +772,8 @@ class ArenaDailyTask(BaseTask):
                 nav.tap(1085, 635, wait=1.8)
 
         prep = nav.capture()
-        if not nav.vision.has_text(prep, ["开始游戏", "开始游", "备战道具", "饭团选择", "随机祝福"]):
+        prep_right_roi = (740, 95, 1265, 710)
+        if not nav.vision.has_text(prep, ["开始游戏", "开始游", "备战道具", "饭团选择", "随机祝福"], roi=prep_right_roi):
             return "not_started"
 
         # Fast pre-check: if top-right 饭团 counter explicitly reads 0, exit Prep cleanly right away (0 Jade risk!)
@@ -807,7 +809,7 @@ class ArenaDailyTask(BaseTask):
                     prep = nav.capture()
 
         start_btn = nav.vision.find_text(prep, ["开始游戏", "开始游", "出发", "开始"], roi=(820, 560, 1245, 705))
-        if not (start_btn or nav.vision.has_text(prep, ["备战道具", "饭团选择"])):
+        if not (start_btn or nav.vision.has_text(prep, ["备战道具", "饭团选择"], roi=prep_right_roi)):
             return "not_started"
 
         sx, sy = (start_btn.cx, start_btn.cy) if start_btn else (995, 628)
@@ -819,7 +821,7 @@ class ArenaDailyTask(BaseTask):
 
         nav.tap(sx, sy, wait=2.2)
         after_start = nav.adb.screencap_fast()
-        after_s_txt = nav.vision.read_text_concat(after_start)
+        after_s_txt = nav.vision.read_text_concat(after_start, roi=(260, 210, 1020, 540))
         if any(k in after_s_txt for k in ("饭团不足", "购买饭团", "体力不足", "门票不足", "勾玉购买", "是否消耗")):
             logger.warning("[安全保护] 竞技场饭团不足，取消购买并退出备战页（稍后饭团恢复再来续跑）！")
             if not nav.tap_text(["取消", "关闭"], roi=(320, 440, 660, 620), wait=0.9, img=after_start, check_drift=False):
@@ -844,7 +846,7 @@ class ArenaDailyTask(BaseTask):
             if nav.detect_page(back_img) == "arena":
                 nav.dismiss_reward_popups(2)
                 break
-            b_txt = nav.vision.read_text_concat(back_img)
+            b_txt = read_zones_safe(nav.vision, back_img, ((260, 20, 1020, 195), (120, 540, 1265, 718)))
             if "载入中" in b_txt:
                 nav.sleep(0.8)
                 continue

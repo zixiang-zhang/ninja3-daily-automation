@@ -1733,6 +1733,25 @@ class Nmd3AssistantGUI(tk.Tk):
         tk.Label(spd_row, text="拟人延迟(ms):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
         self._make_spin(spd_row, self._get_int_var("safety.action_delay_ms", int(saf.get("action_delay_ms", 120))), 50, 800, 20, 5).pack(side="left")
 
+        ocr_row = tk.Frame(c1.body, bg=t["surface"])
+        ocr_row.pack(fill="x", pady=(0, 6))
+        tk.Label(ocr_row, text="🔎 OCR 识别引擎:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9, "bold")).pack(side="left", padx=(6, 6))
+        ocr_rev = {"auto": "自动(优先RapidOCR)", "rapidocr": "RapidOCR(高精度)", "winrt": "WinRT(系统原生)"}
+        ocr_cur = ocr_rev.get(str(saf.get("ocr_backend", "auto")).lower(), "自动(优先RapidOCR)")
+        self._make_combo(
+            ocr_row,
+            self._get_str_var("safety.ocr_backend_label", ocr_cur),
+            ["自动(优先RapidOCR)", "RapidOCR(高精度)", "WinRT(系统原生)"],
+            width=18,
+        ).pack(side="left", padx=(0, 10))
+        tk.Label(
+            ocr_row,
+            text="按 ROI 区域紧裁剪识别，全局复用单例，准确率优先",
+            bg=t["surface"],
+            fg=t["text_muted"],
+            font=(FONT_FAMILY, 8),
+        ).pack(side="left")
+
         num_row = tk.Frame(c1.body, bg=t["surface"])
         num_row.pack(fill="x")
         tk.Label(num_row, text="24h巡检间隔(分):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(6, 4))
@@ -2055,6 +2074,10 @@ class Nmd3AssistantGUI(tk.Tk):
             if k == "safety.speed_profile_label":
                 spd_map = {"极速(高配电脑)": "fast", "标准(推荐·流畅)": "normal", "稳健(低配/云机)": "safe"}
                 self.cfg["safety"]["speed_profile"] = spd_map.get(str(var.get()), "normal")
+                continue
+            if k == "safety.ocr_backend_label":
+                ocr_map = {"自动(优先RapidOCR)": "auto", "RapidOCR(高精度)": "rapidocr", "WinRT(系统原生)": "winrt"}
+                self.cfg["safety"]["ocr_backend"] = ocr_map.get(str(var.get()), "auto")
                 continue
             if k == "daily.redeem_codes":
                 raw = str(var.get()).strip()

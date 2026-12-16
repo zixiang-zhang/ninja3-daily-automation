@@ -1,4 +1,4 @@
-"""Computer vision, Windows Native Chinese OCR (WinRT), and safety guards."""
+"""Computer vision, RapidOCR (PP-OCRv4 ONNX) primary + Windows WinRT fallback OCR, and safety guards."""
 
 from __future__ import annotations
 
@@ -114,10 +114,13 @@ def normalize_game_text(text: str) -> str:
         ("元素睡", "元素锤"),
         ("咸时", "戌时"),
         ("颌取", "领取"),
+        ("倾取", "领取"),
         ("已颌", "已领"),
         ("己领取", "已领取"),
         ("己完成", "已完成"),
         ("己购买", "已购买"),
+        ("周常挑线", "周常挑战"),
+        ("神秘育店", "神秘商店"),
         ("竞忮砀", "竞技场"),
         ("竟忮砀", "竞技场"),
         ("竞忮", "竞技"),
@@ -137,8 +140,99 @@ def normalize_game_text(text: str) -> str:
     return out
 
 
+class RapidOcrBackend:
+    """High-accuracy offline Chinese OCR backend powered by RapidOCR (PP-OCRv4 ONNX).
+    Accuracy-first configuration: keeps native resolution (no downscaling), enables dilation,
+    disables unnecessary 180-deg text angle classifier, and pads tiny tight ROIs to protect edge glyphs.
+    """
+
+    backend_name = "rapidocr"
+
+    def __init__(self):
+        self._engine = None
+        self._lock = threading.Lock()
+        self.last_failed = False
+
+    @staticmethod
+    def is_available() -> bool:
+        try:
+            import rapidocr_onnxruntime  # noqa: F401
+            return True
+        except Exception:
+            return False
+
+    def _ensure_started(self) -> None:
+        if self._engine is not None:
+            return
+        from rapidocr_onnxruntime import RapidOCR
+
+        logger.info("启动高精度离线中文 OCR 引擎 (RapidOCR PP-OCRv4 ONNX，实例复用)...")
+        self._engine = RapidOCR(
+            intra_op_num_threads=4,
+            inter_op_num_threads=1,
+            det_limit_side_len=1280,
+            det_limit_type="max",
+            det_use_dilation=True,
+            det_unclip_ratio=1.7,
+            use_cls=False,
+            text_score=0.45,
+        )
+        logger.info("RapidOCR 离线 OCR 引擎就绪。")
+
+    def recognize(self, bgr_img: np.ndarray) -> List[TextBox]:
+        with self._lock:
+            self.last_failed = False
+            try:
+                self._ensure_started()
+            except Exception:
+                self.last_failed = True
+                raise
+            if bgr_img is None or bgr_img.size == 0:
+                return []
+            h, w = bgr_img.shape[:2]
+            pad = 0
+            work = bgr_img
+            # Pad tight single-line / small ROIs so DBNet never clips characters touching the ROI edge
+            if min(h, w) < 48:
+                pad = 8
+                work = cv2.copyMakeBorder(bgr_img, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+
+            try:
+                raw_result, _ = self._engine(work, use_det=True, use_cls=False, use_rec=True)
+            except Exception as e:
+                logger.warning("[OCR] RapidOCR 识别异常: %s", e)
+                self.last_failed = True
+                return []
+
+            boxes: List[TextBox] = []
+            for item in raw_result or []:
+                if not item or len(item) < 3:
+                    continue
+                quad, raw_txt, score = item[0], item[1], item[2]
+                txt = normalize_game_text(str(raw_txt or "").strip())
+                if not txt:
+                    continue
+                xs = [float(pt[0]) for pt in quad]
+                ys = [float(pt[1]) for pt in quad]
+                x1 = max(0, min(w - 1, int(round(min(xs) - pad))))
+                y1 = max(0, min(h - 1, int(round(min(ys) - pad))))
+                x2 = max(x1 + 1, min(w, int(round(max(xs) - pad))))
+                y2 = max(y1 + 1, min(h, int(round(max(ys) - pad))))
+                try:
+                    sc = float(score)
+                except (TypeError, ValueError):
+                    sc = 0.90
+                boxes.append(TextBox(text=txt, score=sc, x1=x1, y1=y1, x2=x2, y2=y2))
+            return boxes
+
+    def close(self) -> None:
+        pass
+
+
 class WinOcrBackend:
-    """Persistent Windows WinRT zh-Hans-CN OCR worker (~60-120ms per frame, 100% offline)."""
+    """Persistent Windows WinRT zh-Hans-CN OCR worker (automatic fallback when RapidOCR is absent)."""
+
+    backend_name = "winrt"
 
     def __init__(self):
         self._worker_script = Path(__file__).resolve().parent / "win_ocr_worker.ps1"
@@ -296,24 +390,60 @@ class WinOcrBackend:
                 pass
 
 
-class VisionEngine:
-    """Hybrid OpenCV + fast WinRT OCR engine tailored for 1280x720 NMD3."""
+_SHARED_BACKEND_LOCK = threading.Lock()
+_SHARED_RAPID_BACKEND: Optional[RapidOcrBackend] = None
+_SHARED_WIN_BACKEND: Optional[WinOcrBackend] = None
 
-    def __init__(self, templates_dir: str | Path | None = None):
+
+def _get_shared_ocr_backend(preference: str = "auto"):
+    """Return process-wide shared OCR backend singleton (avoids reloading ONNX models or spawning extra workers)."""
+    global _SHARED_RAPID_BACKEND, _SHARED_WIN_BACKEND
+    pref = str(preference or "auto").strip().lower()
+    with _SHARED_BACKEND_LOCK:
+        if pref != "winrt":
+            if _SHARED_RAPID_BACKEND is not None:
+                return _SHARED_RAPID_BACKEND
+            if RapidOcrBackend.is_available():
+                _SHARED_RAPID_BACKEND = RapidOcrBackend()
+                return _SHARED_RAPID_BACKEND
+            if pref == "rapidocr":
+                logger.warning("[OCR] 未安装 rapidocr-onnxruntime，自动回退至 Windows 原生 WinRT OCR。")
+        if _SHARED_WIN_BACKEND is None:
+            _SHARED_WIN_BACKEND = WinOcrBackend()
+        return _SHARED_WIN_BACKEND
+
+
+class VisionEngine:
+    """Hybrid OpenCV + shared RapidOCR (PP-OCRv4 ONNX) / WinRT fallback engine tailored for 1280x720 NMD3."""
+
+    def __init__(self, templates_dir: str | Path | None = None, ocr_backend: str = "auto"):
         self.templates_dir = Path(templates_dir) if templates_dir else None
+        self.ocr_backend_pref = str(ocr_backend or "auto").strip().lower()
         self._template_cache: dict[str, np.ndarray] = {}
-        self._win_ocr: Optional[WinOcrBackend] = None
+        self._ocr_backend = None
         self._ocr_cache: "OrderedDict[Tuple[Tuple[int, ...], bytes, Optional[ROI]], List[TextBox]]" = OrderedDict()
-        self._ocr_cache_max: int = 12
+        self._ocr_cache_max: int = 24
         self.last_ocr_failed: bool = False
 
-    def _get_win_ocr(self) -> WinOcrBackend:
-        if self._win_ocr is None:
-            self._win_ocr = WinOcrBackend()
-        return self._win_ocr
+    def _get_ocr_backend(self):
+        if self._ocr_backend is None:
+            self._ocr_backend = _get_shared_ocr_backend(self.ocr_backend_pref)
+        return self._ocr_backend
+
+    def _get_win_ocr(self):
+        """Backward-compatible alias returning the active shared OCR backend."""
+        return self._get_ocr_backend()
+
+    @property
+    def active_ocr_name(self) -> str:
+        return str(getattr(self._get_ocr_backend(), "backend_name", "unknown"))
+
+    def close(self) -> None:
+        """Clear per-engine caches (shared process-wide OCR singletons stay reusable across runs)."""
+        self._ocr_cache.clear()
 
     def ocr(self, img: np.ndarray, roi: Optional[ROI] = None, min_score: float = 0.45) -> List[TextBox]:
-        """Run fast OCR on full image or ROI; coordinates returned in canonical 1280x720 space."""
+        """Run OCR on a tight ROI (or full image when roi=None); coordinates returned in canonical 1280x720 space."""
         sub, ox, oy = crop(img, roi)
         # Step-2 sampling: step-8 missed small changes (price digits, popup
         # buttons) and served stale OCR for a changed screen.
@@ -325,7 +455,7 @@ class VisionEngine:
             self.last_ocr_failed = False
             return [b for b in cached if b.score >= min_score]
 
-        backend = self._get_win_ocr()
+        backend = self._get_ocr_backend()
         raw_boxes = backend.recognize(sub)
         self.last_ocr_failed = bool(getattr(backend, "last_failed", False))
         boxes = [
@@ -337,6 +467,22 @@ class VisionEngine:
             if len(self._ocr_cache) > self._ocr_cache_max:
                 self._ocr_cache.popitem(last=False)
         return [b for b in boxes if b.score >= min_score]
+
+    def ocr_multi_roi(self, img: np.ndarray, rois: Sequence[ROI], min_score: float = 0.45) -> List[TextBox]:
+        """Scan multiple tight UI ROIs instead of full-screen OCR, reusing per-ROI LRU cache entries."""
+        out: List[TextBox] = []
+        any_failed = False
+        for r in rois:
+            out.extend(self.ocr(img, roi=r, min_score=min_score))
+            if self.last_ocr_failed:
+                any_failed = True
+        self.last_ocr_failed = any_failed
+        return out
+
+    def read_text_zones(self, img: np.ndarray, rois: Sequence[ROI], min_score: float = 0.45) -> str:
+        """Read concatenated text across multiple tight UI ROIs without scanning dense irrelevant regions."""
+        boxes = self.ocr_multi_roi(img, rois, min_score=min_score)
+        return " ".join(b.text for b in boxes)
 
     def find_text(
         self,
@@ -404,7 +550,7 @@ class VisionEngine:
         cv2.putText(canvas, "COUNT:", (18, 70), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (0, 0, 0), 3, cv2.LINE_AA)
         canvas[28:72, 180 : 180 + new_w] = inv_r
         cv2.putText(canvas, "END", (180 + new_w + 28, 70), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (0, 0, 0), 3, cv2.LINE_AA)
-        txt = " ".join(b.text for b in self._get_win_ocr().recognize(canvas))
+        txt = " ".join(b.text for b in self._get_ocr_backend().recognize(canvas))
         m = re.search(r"COUNT\s*[:：]?\s*(\d+)", txt, flags=re.IGNORECASE)
         if not m:
             m = re.search(r"(\d+)", txt)
@@ -460,7 +606,7 @@ class VisionEngine:
                 else:
                     big = cv2.resize(sub, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
                     padded = cv2.copyMakeBorder(big, 24, 24, 36, 36, cv2.BORDER_CONSTANT, value=(20, 20, 20))
-                txt = " ".join(b.text for b in self._get_win_ocr().recognize(padded))
+                txt = " ".join(b.text for b in self._get_ocr_backend().recognize(padded))
                 m = re.search(r"(\d+(?:\.\d+)?万?)", txt)
                 if m:
                     val = m.group(1)

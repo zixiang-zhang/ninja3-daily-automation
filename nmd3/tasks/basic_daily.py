@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from nmd3.core.gift_codes import GiftCodeLedger, classify_redeem_toast, collect_candidate_codes
-from nmd3.tasks.base import BaseTask, TaskResult
+from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.basic")
 
@@ -67,7 +67,8 @@ class MailClaimTask(BaseTask):
             return TaskResult(self.display_name, "error", "无法打开邮件界面")
 
         img = self.nav.capture()
-        if not self.nav.vision.has_text(img, ["邮件", "一键领取", "删除已读"]):
+        mail_txt = read_zones_safe(self.nav.vision, img, ((140, 50, 560, 155), (160, 575, 680, 685)))
+        if not any(k in mail_txt for k in ("邮件", "一键领取", "删除已读")):
             return TaskResult(self.display_name, "error", "未检测到邮件弹窗")
 
         self.nav.human_pause(0.4, 0.75)
@@ -296,11 +297,11 @@ class RankPrestigeTask(BaseTask):
         img = self.nav.capture()
         # IMPORTANT: If a rank reward/daily quest is ready, tapping 绝忍 may open 下一忍阶 directly!
         # NEVER blindly tap (1150, 685) if already on 下一忍阶 (that hits a Main Quest '点击前往' button!).
-        if self.nav.vision.has_text(img, ["忍阶宝箱", "每日任务", "主线任务", "当前忍阶"]):
+        if self.nav.vision.has_text(img, ["忍阶宝箱", "每日任务", "主线任务", "当前忍阶"], roi=(40, 55, 1265, 320)):
             return True
         if self.nav.tap_text("下一忍阶", roi=(980, 640, 1275, 718), wait=1.4, img=img):
             chk = self.nav.capture()
-            return self.nav.vision.has_text(chk, ["忍阶宝箱", "每日任务", "主线任务", "当前忍阶"])
+            return self.nav.vision.has_text(chk, ["忍阶宝箱", "每日任务", "主线任务", "当前忍阶"], roi=(40, 55, 1265, 320))
         return False
 
     def _read_active_daily_quests(self, img) -> List[Tuple[str, str, Tuple[int, int]]]:
@@ -368,8 +369,9 @@ class RankPrestigeTask(BaseTask):
         self.nav.tap(tap_xy[0], tap_xy[1], wait=2.2, check_drift=False)
         self.nav.dismiss_reward_popups(2)
         img = self.nav.capture(check_drift=False)
-        already_prep = self.nav.vision.has_text(img, ["备战道具", "饭团选择", "开始游戏"]) and not self.nav.vision.has_text(
-            img, ["经典模式", "疾风模式", "组别榜"]
+        right_panel_txt = self.nav.vision.read_text_concat(img, roi=(740, 95, 1265, 710))
+        already_prep = any(k in right_panel_txt for k in ("备战道具", "饭团选择", "开始游戏")) and not any(
+            k in right_panel_txt for k in ("经典模式", "疾风模式", "周常挑战")
         )
         return ArenaDailyTask.run_single_arena_match(
             self.nav,
@@ -396,12 +398,13 @@ class RankPrestigeTask(BaseTask):
         done = 0
         for r in range(max(1, min(remaining, 3))):
             img = self.nav.capture(check_drift=False)
-            if "下次开启时间" in self.nav.vision.read_text_concat(img):
+            if "下次开启时间" in self.nav.vision.read_text_concat(img, roi=(540, 535, 1020, 708)):
                 return done, "3V3当前未开放"
             # STRICTLY tap '匹配模式' (775, 492) — NEVER touch '排位模式' on the right!
             m_btn = self.nav.vision.find_text(img, ["匹配模式", "开始匹配", "快速匹配"], roi=(560, 420, 960, 580))
             if not m_btn:
-                if self.nav.vision.has_text(img, ["3V3决斗场", "排位模式", "卡包商店"]):
+                v3_txt = read_zones_safe(self.nav.vision, img, ((40, 15, 520, 125), (520, 400, 1245, 610)))
+                if any(k in v3_txt for k in ("3V3决斗场", "排位模式", "卡包商店")):
                     self.nav.tap(775, 492, wait=2.0)
                 else:
                     break
@@ -555,7 +558,7 @@ class BattlePassTask(BaseTask):
         # Step 0: Dismiss first-of-day '进阶黄金战令 / ¥45 购买' promo overlay safely (NEVER touch ¥45 at 640,625!)
         for attempt in range(2):
             pre_bp = self.nav.capture()
-            pre_txt = self.nav.vision.read_text_concat(pre_bp)
+            pre_txt = read_zones_safe(self.nav.vision, pre_bp, ((260, 60, 1020, 260), (400, 535, 880, 695)))
             if any(k in pre_txt for k in ("进阶黄金战令", "迸阶黄金战令", "达成30级", "大奖预览", "大奖顶鉴", "45购买", "¥45", "超值返利", "解锁更多")):
                 logger.info("[战令] 检测到「进阶黄金战令」推广弹窗，安全点击外部区域关闭（绝不触碰¥45按钮）...")
                 self.nav.tap(180, 42 if attempt == 0 else 670, wait=0.8)
@@ -725,7 +728,9 @@ class LimitedEventTask(BaseTask):
                 # Never click inside cumulative recharge page if want_cum is OFF!
                 if not want_cum and "累计充值" in self.nav.vision.read_text_concat(cur, roi=(250, 90, 1180, 700)):
                     break
-                boxes = self.nav.vision.find_all_text(cur, ["免费领取", "点击领取", "一键领取", "领取", "签到"])
+                boxes = self.nav.vision.find_all_text(
+                    cur, ["免费领取", "点击领取", "一键领取", "领取", "签到"], roi=(190, 90, 1265, 705)
+                )
                 clicked = False
                 for b in boxes:
                     if any(bad in b.text for bad in ("已领取", "已签到", "购买", "充值", "累充", "首充", "龙玉", "勾玉", "解锁", "前往", "¥", "￥")):

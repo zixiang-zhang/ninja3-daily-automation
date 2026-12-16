@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import cv2
 import numpy as np
 
-from nmd3.tasks.base import BaseTask, CombatAdapter, TaskResult
+from nmd3.tasks.base import BaseTask, CombatAdapter, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.region")
 
@@ -360,7 +360,7 @@ def claim_clan_red_envelope(nav, cx: int, cy: int, label: str = "家族红包") 
     nav.tap(safe_x, safe_y, wait=0.95, jitter=6)
 
     pop = nav.adb.screencap()
-    pop_txt = re.sub(r"\s+", "", nav.vision.read_text_concat(pop))
+    pop_txt = re.sub(r"\s+", "", nav.vision.read_text_concat(pop, roi=(240, 90, 1040, 640)))
 
     # Ironclad guard: NEVER interact with the 发红包 send modal!
     if any(k in pop_txt for k in ("发红包", "红包数量", "当前拥有")):
@@ -390,7 +390,7 @@ def claim_clan_red_envelope(nav, cx: int, cy: int, label: str = "家族红包") 
                 claimed_ok, parsed_desc = parsed2
                 note = f"成功领取{parsed_desc}" if claimed_ok else parsed_desc
             else:
-                pop_txt = re.sub(r"\s+", "", nav.vision.read_text_concat(pop))
+                pop_txt = re.sub(r"\s+", "", nav.vision.read_text_concat(pop, roi=(240, 90, 1040, 640)))
                 if any(k in pop_txt for k in ("手慢了", "已领完", "已被领完", "已领取", "已过期", "忍阶不足")):
                     note = f"{label}已领完或条件不符"
                 elif any(k in pop_txt for k in ("恭喜获得", "手气", "抢到了", "获得忍币", "获得勾玉", "领取成功")):
@@ -406,7 +406,7 @@ def claim_clan_red_envelope(nav, cx: int, cy: int, label: str = "家族红包") 
     # Cleanly dismiss the centered red-envelope result popup back to 聊天 -> 家族
     for _ in range(3):
         cur = nav.adb.screencap()
-        cur_txt = re.sub(r"\s+", "", nav.vision.read_text_concat(cur))
+        cur_txt = re.sub(r"\s+", "", nav.vision.read_text_concat(cur, roi=(240, 90, 1040, 640)))
         if any(k in cur_txt for k in ("发红包", "红包数量", "当前拥有")):
             nav.tap(640, 42, wait=0.6)
             continue
@@ -937,7 +937,7 @@ class RegionHangupTask(BaseTask):
         # Quick check right after clicking the recruitment card (toast or room screen)
         self.nav.sleep(1.0)
         img = self.nav.adb.screencap_fast()
-        full_txt = self.nav.vision.read_text_concat(img)
+        full_txt = self.nav.vision.read_text_concat(img, roi=(220, 160, 1060, 520))
 
         if any(
             k in full_txt
@@ -970,7 +970,7 @@ class RegionHangupTask(BaseTask):
             self.nav.check_control()
             cur = self.nav.adb.screencap_fast()
             page = self.nav.detect_page(cur)
-            txt = self.nav.vision.read_text_concat(cur)
+            txt = read_zones_safe(self.nav.vision, cur, ((20, 10, 560, 145), (20, 520, 1265, 718)))
 
             if page == "home" or page == "chat":
                 return "full_or_closed", "队伍已解散或返回主界面"

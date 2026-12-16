@@ -9,7 +9,7 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
-from nmd3.tasks.base import BaseTask, TaskResult
+from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.village_trial")
 
@@ -170,7 +170,8 @@ class VillageTrialTask(BaseTask):
             self.nav.tap(765, 400, wait=1.6)
 
         img = self.nav.capture()
-        if not self.nav.vision.has_text(img, ["忍村试炼", "关卡列表", "战斗部署", "剩余挑战"]):
+        vt_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 520, 125), (40, 560, 1245, 712)))
+        if not any(k in vt_txt for k in ("忍村试炼", "关卡列表", "战斗部署", "剩余挑战")):
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "error", "未能进入忍村试炼界面")
 
@@ -260,7 +261,7 @@ class VillageTrialTask(BaseTask):
                         )
                         self.nav.tap(sweep_xy[0], sweep_xy[1], wait=1.3)
                         after_tap = self.nav.adb.screencap()
-                        after_txt = self.nav.vision.read_text_concat(after_tap)
+                        after_txt = self.nav.vision.read_text_concat(after_tap, roi=(260, 210, 1020, 540))
 
                         # CRITICAL JADE SAFETY GUARD: if rice balls insufficient popup appears, CANCEL immediately!
                         if any(k in after_txt for k in ("饭团不足", "购买饭团", "体力不足")) or self.nav.vision.has_jade_icon(
@@ -305,7 +306,8 @@ class VillageTrialTask(BaseTask):
                                 rem_after,
                                 stagnant_tries,
                             )
-                            if self.nav.vision.has_text(sel_img, ["恭喜获得", "点击", "确定", "奖励"]):
+                            rew_chk = read_zones_safe(self.nav.vision, sel_img, ((340, 25, 940, 195), (360, 560, 920, 715)))
+                            if any(k in rew_chk for k in ("恭喜获得", "点击", "确定", "奖励")):
                                 self.nav.tap(640, 645, wait=0.8)
                                 sel_img = self.nav.capture()
                             if stagnant_tries >= 2:

@@ -105,7 +105,10 @@ class DailyRunner:
         self.log_dir = self.base_dir / cfg.get("logging", {}).get("log_dir", "logs")
         self.history = HistoryStore(self.log_dir)
         self.adb = AdbClient(cfg.get("emulator", {}), cfg.get("safety", {}))
-        self.vision = VisionEngine(self.templates_dir)
+        self.vision = VisionEngine(
+            self.templates_dir,
+            ocr_backend=str(cfg.get("safety", {}).get("ocr_backend", "auto")),
+        )
         self.nav = GameNavigator(
             self.adb,
             self.vision,

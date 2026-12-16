@@ -14,7 +14,7 @@ if not defined PY_CMD (
     pause
     exit /b 1
 )
-echo 正在通过国内镜像安装轻量依赖 (仅 ~50MB，无需下载大模型)...
+echo 正在通过国内镜像安装轻量依赖 (约 75MB，含离线高精度 RapidOCR 引擎，无需下载大模型)...
 %PY_CMD% -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 if errorlevel 1 (
     echo.
