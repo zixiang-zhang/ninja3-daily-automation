@@ -59,7 +59,6 @@ daily:
   daily_silver_key_policy: free_4000_8000
   mystery_shop:
     enabled: true
-    free_refresh: true
     jade_refresh_count: 0
     max_buy_per_slot: 0
     buy_items:

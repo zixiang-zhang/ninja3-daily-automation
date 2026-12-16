@@ -2369,7 +2369,7 @@ def test_bounty_combat_settlement_200blood_refresh_cap_and_log_fixes():
     # 7. Mystery Shop Jade refresh cap: target=2 means stop at 剩余 8 次!
     assert MysteryShopTask.parse_refresh_remaining("20刷新 剩余10次") == 10
     assert MysteryShopTask.parse_refresh_remaining("20 刷新 剩余 9 次") == 9
-    assert MysteryShopTask.parse_refresh_remaining("免费刷新") is None
+    assert MysteryShopTask.parse_refresh_remaining("距离自动刷新") is None
 
     class _MSRefreshVision:
         def __init__(self, start_rem: int):
@@ -2442,6 +2442,183 @@ def test_bounty_combat_settlement_200blood_refresh_cap_and_log_fixes():
     assert GameNavigator(adb=None, vision=_SealPopVision(), cfg=DEFAULT_CONFIG).detect_page(teal_sky) == "reward_modal"
 
 
+def test_silver_key_drain_arena_rank_bar_quiz_chests_and_no_free_refresh():
+    """Verify:
+    1) Mystery Shop no longer exposes non-existent free_refresh toggle & tolerates legacy config.yaml with free_refresh.
+    2) White Silver Armory drains held silver keys (10-pull when >=10, 1-pull when 1..9) before 4000/8000 Ninbi draws,
+       while free_only leaves silver keys untouched and non-silver banners (金钥宝库) are fail-closed blocked!
+    3) Arena daily rank reward bright orange bar ('当前排名奖励 现在点击领取!') is detected at ANY row even when OCR
+       garbles '现在点击领取!' and rejects countdown/claimed bars.
+    4) Boss Lady Quiz detects ONLY glowing weekly cumulative chests (halo_px) and claims them even when answered==0!
+    """
+    import copy
+    import tempfile
+    import numpy as np
+    import yaml
+    from nmd3.core.config import DEFAULT_CONFIG, load_config
+    from nmd3.tasks.shop_summon import SummonFreeTask
+    from nmd3.tasks.duel_arena import ArenaDailyTask
+
+    # 1. Mystery Shop free_refresh removed from defaults, yet legacy YAML with free_refresh still loads cleanly
+    assert "free_refresh" not in DEFAULT_CONFIG["daily"]["mystery_shop"]
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "legacy.yaml"
+        p.write_text(yaml.safe_dump({"daily": {"mystery_shop": {"free_refresh": True, "jade_refresh_count": 2}}}), encoding="utf-8")
+        loaded = load_config(p)
+        assert loaded["daily"]["mystery_shop"]["jade_refresh_count"] == 2
+
+    # 2. Silver Armory silver-key draining + 10-pull + 4000/8000 Ninbi + free_only & gold-banner fail-closed guards
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    class _SilverVision:
+        def __init__(self, banner_txt: str, start_free: bool, start_keys: int, start_ninbi_stage: int = 0):
+            self.banner_txt = banner_txt
+            self.has_free = start_free
+            self.keys = start_keys
+            self.ninbi_stage = start_ninbi_stage  # 0->4000, 1->8000, 2->16000
+
+        def has_paid_currency(self, img, roi=None, is_price_strip=False):
+            return False
+
+        def has_text(self, img, kws, roi=None):
+            # Used by _dismiss_summon_result to verify back on summon screen
+            return True
+
+        def read_text_concat(self, img, roi=None):
+            if roi == (520, 60, 1275, 580):
+                return self.banner_txt
+            if roi == (605, 610, 945, 702):
+                if self.has_free:
+                    return "每日首次免费 召唤一次"
+                if self.keys > 0:
+                    return f"乎{self.keys}/1召唤一次"
+                prices = ["4000 召唤一次", "8000 召唤一次", "16000 召唤一次"]
+                return prices[min(self.ninbi_stage, len(prices) - 1)]
+            if roi == (955, 610, 1265, 702):
+                if self.keys >= 10:
+                    return f"{self.keys}/10召唤十次"
+                return "40000 召唤十次"
+            return ""
+
+    class _SilverNav:
+        def __init__(self, vision: _SilverVision):
+            self.vision = vision
+            self.taps = []
+
+        def capture(self, check_drift=True):
+            return blank
+
+        def tap(self, x, y, wait=0.0, check_drift=True):
+            self.taps.append((x, y))
+            v = self.vision
+            if x == 1110 and y == 655 and v.keys >= 10:
+                v.keys -= 10
+            elif x == 775 and y == 655:
+                if v.has_free:
+                    v.has_free = False
+                elif v.keys > 0:
+                    v.keys -= 1
+                else:
+                    v.ninbi_stage += 1
+
+        def tap_text(self, kws, roi=None, wait=0.0, img=None, check_drift=True):
+            return False
+
+    # Case 2a: free_4000_8000 with 12 silver keys -> free, 10-pull(12->2), 1-pull(2->1), 1-pull(1->0), 4000, 8000, stops at 16000!
+    cfg_full = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_full["daily"]["daily_silver_key_policy"] = "free_4000_8000"
+    v_full = _SilverVision("白银武库 每次召唤必得 送铁锤", start_free=True, start_keys=12)
+    nav_full = _SilverNav(v_full)
+    done_full = SummonFreeTask(nav_full, cfg_full)._try_silver_daily_draws(initial_img=blank)
+    assert done_full == ["白银免费抽", "清银钥匙×12", "白银4000忍币抽", "白银8000忍币抽"], f"Unexpected silver draws: {done_full}"
+    assert v_full.keys == 0 and v_full.ninbi_stage == 2
+    assert (1110, 655) in nav_full.taps, "Expected 10-pull tap when holding >=10 silver keys!"
+
+    # Case 2b: free_only MUST draw free ONLY and NEVER spend silver keys!
+    cfg_free = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_free["daily"]["daily_silver_key_policy"] = "free_only"
+    v_free = _SilverVision("白银武库 送铁锤", start_free=True, start_keys=3)
+    done_free = SummonFreeTask(_SilverNav(v_free), cfg_free)._try_silver_daily_draws(initial_img=blank)
+    assert done_free == ["白银免费抽"] and v_free.keys == 3, f"free_only touched keys: {done_free}, keys={v_free.keys}"
+
+    # Case 2c: Fail-closed banner guard: NEVER touch keys if accidentally on 金钥宝库!
+    v_gold = _SilverVision("金钥宝库 咒印炼化 送水锤", start_free=False, start_keys=5)
+    done_gold = SummonFreeTask(_SilverNav(v_gold), cfg_full)._try_silver_daily_draws(initial_img=blank)
+    assert done_gold == [] and v_gold.keys == 5, f"Fail-closed gold-key guard failed: {done_gold}, keys={v_gold.keys}"
+
+    # 3. Arena daily rank reward orange bar detection (any row, OCR-garble-proof, rejects countdown/claimed)
+    class _BarVision:
+        def __init__(self, band_txt: str):
+            self.band_txt = band_txt
+
+        def read_text_concat(self, img, roi=None):
+            return self.band_txt
+
+        def find_all_text(self, img, kws, roi=None):
+            return []
+
+    # Paint bright orange bar at TOP row (y=230..282, x=145..875) — outside old y=390..480!
+    arena_img = np.full((720, 1280, 3), (120, 100, 80), dtype=np.uint8)
+    arena_img[230:282, 145:875] = (30, 168, 245)  # BGR orange-gold (HSV H≈19, S≈224, V≈245)
+    xy_top = ArenaDailyTask.find_daily_rank_reward_bar(arena_img, _BarVision("当前排名奖励 以生点击葫脚"))
+    assert xy_top is not None and 240 <= xy_top[1] <= 270, f"Failed to detect top orange bar: {xy_top}"
+    # Countdown / claimed text MUST reject
+    assert ArenaDailyTask.find_daily_rank_reward_bar(arena_img, _BarVision("当前排名奖励 距离领取还有 5小时10分")) is None
+    assert ArenaDailyTask.find_daily_rank_reward_bar(arena_img, _BarVision("当前排名奖励 已领取")) is None
+    # Non-orange screen MUST return None
+    plain_arena = np.full((720, 1280, 3), (130, 110, 90), dtype=np.uint8)
+    assert ArenaDailyTask.find_daily_rank_reward_bar(plain_arena, _BarVision("当前排名奖励")) is None
+
+    # 4. Boss Lady Quiz glowing chest detection & claiming even when answered==0
+    quiz_img = np.full((720, 1280, 3), (60, 75, 95), dtype=np.uint8)
+    # Paint bright golden-white aura on Chest #2 ONLY (x=945..1075, y=555..655)
+    quiz_img[555:655, 945:1075] = (140, 235, 255)  # BGR warm golden glow (HSV H≈26, S≈115, V≈255)
+    glowing = ArenaDailyTask.find_glowing_quiz_chests(quiz_img)
+    assert len(glowing) == 1 and glowing[0][0] == 2, f"Expected only chest #2 glowing, got {glowing}"
+
+    class _QuizChestVision:
+        def has_text(self, img, kws, roi=None):
+            return True
+
+        def read_text_concat(self, img, roi=None):
+            return "今天的问题已经全部答完了，记得明天再来哦！"
+
+        def find_text(self, img, kws, roi=None):
+            return None
+
+    class _QuizChestNav:
+        def __init__(self, img_glow, img_clear):
+            self.vision = _QuizChestVision()
+            self.img_glow = img_glow
+            self.img_clear = img_clear
+            self.claimed = False
+            self.taps = []
+
+        def tap(self, x, y, wait=0.0, check_drift=True):
+            self.taps.append((x, y))
+            if 950 <= x <= 1070 and 590 <= y <= 670:
+                self.claimed = True
+
+        def capture(self, check_drift=True):
+            return self.img_clear if self.claimed else self.img_glow
+
+        def dismiss_reward_popups(self, n=2):
+            pass
+
+        def detect_page(self, img):
+            return "arena"
+
+        def wait_stable(self, timeout=2.0, interval=0.3):
+            return self.img_clear
+
+    clear_quiz_img = np.full((720, 1280, 3), (60, 75, 95), dtype=np.uint8)
+    q_nav = _QuizChestNav(quiz_img, clear_quiz_img)
+    q_msg, q_ok = ArenaDailyTask(q_nav, DEFAULT_CONFIG)._do_boss_lady_quiz()
+    assert q_ok is True and q_nav.claimed is True and "领累计宝箱x1" in q_msg, f"Quiz chest claim failed: {(q_msg, q_ok, q_nav.taps)}"
+    # Verify it NEVER tapped already-opened Chest #1 (x≈839) or locked Chest #3 (x≈1187)!
+    assert not any(800 <= tx <= 880 and 600 <= ty <= 670 for tx, ty in q_nav.taps), f"Should NOT tap non-glowing chest #1: {q_nav.taps}"
+
+
 if __name__ == "__main__":
     test_config_merge()
     test_mystery_shop_matcher()
@@ -2460,4 +2637,5 @@ if __name__ == "__main__":
     test_safety_regressions()
     test_gui_stop_completion_state()
     test_bounty_combat_settlement_200blood_refresh_cap_and_log_fixes()
+    test_silver_key_drain_arena_rank_bar_quiz_chests_and_no_free_refresh()
     print("ALL OFFLINE UNIT & ABLATION TESTS PASSED!")

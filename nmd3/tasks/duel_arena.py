@@ -29,6 +29,12 @@ class ArenaDailyTask(BaseTask):
 
     # Right-side 周常挑战 3 rows on Arena main screen (calibrated on exp_hub2_arena_inner.png)
     WEEKLY_ROW_BANDS = [(170, 260), (265, 355), (360, 450)]
+    # Bottom-right 3 weekly cumulative chests in 老板娘问答: (slot_idx, halo_roi_above_bar, tap_xy)
+    QUIZ_CHEST_SLOTS: List[Tuple[int, Tuple[int, int, int, int], Tuple[int, int]]] = [
+        (1, (760, 550, 920, 662), (839, 642)),
+        (2, (930, 550, 1095, 662), (1011, 642)),
+        (3, (1110, 550, 1265, 662), (1187, 642)),
+    ]
 
     # Exact verified 1280x720 regions for Boss Lady Quiz (老板娘问答)
     QUIZ_BUBBLE_ROI = (395, 85, 1245, 305)
@@ -349,6 +355,87 @@ class ArenaDailyTask(BaseTask):
             opts.append((txt, tap_xy))
         return opts
 
+    @classmethod
+    def find_glowing_quiz_chests(cls, img: np.ndarray) -> List[Tuple[int, int, int]]:
+        """Detect which of the 3 weekly cumulative quiz chests are glowing golden-white (ready to claim).
+        Measured on real 1280x720 screenshot: glowing chest halo_px=6237 / bright_gold=4605 vs open=6/8 & locked=131/157.
+        Returns [(slot_idx, tap_x, tap_y), ...].
+        """
+        ready: List[Tuple[int, int, int]] = []
+        if img is None or img.size == 0:
+            return ready
+        for slot_idx, (x1, y1, x2, y2), (tx, ty) in cls.QUIZ_CHEST_SLOTS:
+            patch = img[y1:y2, x1:x2]
+            if patch.size == 0:
+                continue
+            hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+            halo_px = int(
+                np.count_nonzero(
+                    (hsv[:, :, 2] >= 230)
+                    & ((hsv[:, :, 1] <= 120) | ((hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 38)))
+                )
+            )
+            top_hsv = hsv[: min(80, hsv.shape[0]), :]
+            bright_gold_px = int(
+                np.count_nonzero(
+                    (top_hsv[:, :, 2] >= 220) & (top_hsv[:, :, 0] >= 10) & (top_hsv[:, :, 0] <= 40)
+                )
+            )
+            if halo_px >= 1200 and bright_gold_px >= 600:
+                ready.append((slot_idx, tx, ty))
+        return ready
+
+    @classmethod
+    def find_daily_rank_reward_bar(cls, img: np.ndarray, vision) -> Optional[Tuple[int, int]]:
+        """Locate the claimable bright orange-gold '当前排名奖励 [宝箱] 现在点击领取!' bar anywhere in the Arena leaderboard.
+        Uses HSV orange-bar detection first (immune to WinRT OCR garbling white-on-orange '现在点击领取!' -> '以生点击葫脚',
+        and works at ANY leaderboard rank row y=190..640!), with full-board OCR fallback.
+        """
+        if img is not None and img.size > 0:
+            board = img[190:640, 145:875]
+            if board.size > 0:
+                hsv = cv2.cvtColor(board, cv2.COLOR_BGR2HSV)
+                orange = (
+                    (hsv[:, :, 0] >= 12)
+                    & (hsv[:, :, 0] <= 28)
+                    & (hsv[:, :, 1] >= 150)
+                    & (hsv[:, :, 2] >= 180)
+                )
+                row_frac = orange.mean(axis=1)
+                # Find contiguous orange horizontal bands (>= 22px tall, >= 45% wide)
+                best_run: Optional[Tuple[int, int]] = None
+                run_start: Optional[int] = None
+                for ry, frac in enumerate(row_frac):
+                    if frac >= 0.45:
+                        if run_start is None:
+                            run_start = ry
+                    else:
+                        if run_start is not None:
+                            if (ry - run_start) >= 22 and (best_run is None or (ry - run_start) > (best_run[1] - best_run[0])):
+                                best_run = (run_start, ry - 1)
+                            run_start = None
+                if run_start is not None:
+                    ry = len(row_frac)
+                    if (ry - run_start) >= 22 and (best_run is None or (ry - run_start) > (best_run[1] - best_run[0])):
+                        best_run = (run_start, ry - 1)
+
+                if best_run is not None:
+                    y1 = 190 + best_run[0]
+                    y2 = 190 + best_run[1]
+                    band_txt = vision.read_text_concat(
+                        img, roi=(145, max(180, y1 - 4), 875, min(650, y2 + 4))
+                    )
+                    if not any(bad in band_txt for bad in ("小时", "分钟", "已领取", "己领取")):
+                        if any(ok in band_txt for ok in ("排名奖励", "当前排名", "领取", "点击", "结算")) or not band_txt.strip():
+                            return (510, (y1 + y2) // 2)
+
+        # Fallback: full-leaderboard OCR search (excluding claimed / countdown text)
+        boxes = vision.find_all_text(img, ["现在点击领取", "点击领取", "领取", "结算"], roi=(145, 190, 880, 645))
+        for b in boxes:
+            if not any(bad in b.text for bad in ("已领取", "己领取", "距离", "小时", "分钟")):
+                return (b.cx, b.cy)
+        return None
+
     def _is_quiz_done_screen(self, img, bubble_txt: str) -> bool:
         if any(k in bubble_txt for k in self.QUIZ_DONE_KEYWORDS):
             return True
@@ -491,12 +578,42 @@ class ArenaDailyTask(BaseTask):
             if verified_done:
                 break
 
-        # Claim the 3 weekly cumulative chests along the bottom (x=830, 1005, 1188, y=635) after quiz finishes
-        # Skip tapping 3 already-claimed chests when answered==0 and no red notification badge appears on the chest bar!
-        if answered > 0 or self.nav.vision.has_red_dot(img, (760, 575, 1255, 705), min_pixels=25):
-            for cx in (830, 1005, 1188):
-                self.nav.tap(cx, 635, wait=0.7)
-                self.nav.dismiss_reward_popups(2)
+        # Claim glowing weekly cumulative chests along the bottom (works whether answered > 0 OR answered == 0!).
+        # NEVER blindly tap already-opened or locked chests — their preview tooltip swallows the next chest's tap!
+        chests_claimed = 0
+        chest_img = self.nav.capture(check_drift=False)
+        failed_slots: set[int] = set()
+        for _ in range(6):
+            glowing = [c for c in self.find_glowing_quiz_chests(chest_img) if c[0] not in failed_slots]
+            if not glowing:
+                break
+            slot_idx, cx, cy = glowing[0]
+            claimed_this = False
+            for _try in range(2):
+                logger.info("[老板娘问答] 检测到本周累计答题宝箱 #%d 发光可领 (%d, %d)，点击领取...", slot_idx, cx, cy)
+                self.nav.tap(cx, cy, wait=1.0, check_drift=False)
+                pop = self.nav.capture(check_drift=False)
+                claim_btn = self.nav.vision.find_text(pop, ["领取奖励", "领取"], roi=(320, 360, 960, 680))
+                if claim_btn and not any(bad in claim_btn.text for bad in ("已领取", "己领取")):
+                    self.nav.tap(claim_btn.cx, claim_btn.cy, wait=0.9, check_drift=False)
+                self.nav.dismiss_reward_popups(3)
+                chest_img = self.nav.capture(check_drift=False)
+                if not any(c[0] == slot_idx for c in self.find_glowing_quiz_chests(chest_img)):
+                    claimed_this = True
+                    chests_claimed += 1
+                    logger.info("[老板娘问答] ✓ 本周累计答题宝箱 #%d 领取并核验成功！", slot_idx)
+                    break
+                # Dismiss any stray tooltip cleanly on upper-dark background, then recheck before retrying
+                self.nav.tap(500, 110, wait=0.6, check_drift=False)
+                chest_img = self.nav.capture(check_drift=False)
+                if not any(c[0] == slot_idx for c in self.find_glowing_quiz_chests(chest_img)):
+                    claimed_this = True
+                    chests_claimed += 1
+                    logger.info("[老板娘问答] ✓ 本周累计答题宝箱 #%d 领取并核验成功！", slot_idx)
+                    break
+            if not claimed_this:
+                logger.warning("[老板娘问答] 宝箱 #%d 点击2次后仍发光，跳过避免死循环。", slot_idx)
+                failed_slots.add(slot_idx)
 
         # Back to Arena main screen and STRICTLY verify we exited 老板娘问答 (1st tap may close chest tooltip!)
         exited_to_arena = False
@@ -512,12 +629,13 @@ class ArenaDailyTask(BaseTask):
             self.nav.wait_stable(timeout=2.0, interval=0.30)
 
         learn_note = f"，自学习沉淀{learned_new}题" if learned_new > 0 else ""
+        chest_note = f"，领累计宝箱x{chests_claimed}" if chests_claimed > 0 else ""
         if verified_done:
             if answered > 0:
                 tot = f"/{total_expected}" if total_expected else ""
-                return f"问答已全部答完并核验(本次答{answered}{tot}题{learn_note})", True
-            return "今日问答已核验全部答完", True
-        return f"问答未核验全部答完(本次仅答{answered}题{learn_note})", False
+                return f"问答已全部答完并核验(本次答{answered}{tot}题{learn_note}{chest_note})", True
+            return f"今日问答已核验全部答完{chest_note}", True
+        return f"问答未核验全部答完(本次仅答{answered}题{learn_note}{chest_note})", False
 
     def _do_cat_lottery(self, draws: int, claim_chests: bool) -> str:
         # Tap 竞技商店 at (1216, 58) and verify 猫猫抽奖 opened
@@ -770,13 +888,27 @@ class ArenaDailyTask(BaseTask):
         has_unverified = False
         img = self.nav.capture()
 
-        # 1. Claim daily rank reward bar if claimable
+        # 1. Claim daily rank reward bar ('当前排名奖励 [宝箱] 现在点击领取!') anywhere in the leaderboard
         if a_cfg.get("claim_daily_rank_reward", True):
-            if self.nav.tap_text(["领取", "结算"], roi=(150, 390, 880, 480), wait=1.1, img=img):
-                self.nav.dismiss_reward_popups(2)
-                logger.info("[竞技场一站式] ① 排行榜每日奖励：已领取！")
-                details.append("已领排行榜奖励")
-                img = self.nav.capture()
+            rank_xy = self.find_daily_rank_reward_bar(img, self.nav.vision)
+            if rank_xy is not None:
+                claimed_rank = False
+                for _attempt in range(2):
+                    logger.info("[竞技场一站式] ① 检测到橙色「当前排名奖励」可领取 (%d, %d)，点击领取...", rank_xy[0], rank_xy[1])
+                    self.nav.tap(rank_xy[0], rank_xy[1], wait=1.2)
+                    self.nav.dismiss_reward_popups(3)
+                    img = self.nav.capture()
+                    next_xy = self.find_daily_rank_reward_bar(img, self.nav.vision)
+                    if next_xy is None:
+                        claimed_rank = True
+                        break
+                    rank_xy = next_xy
+                if claimed_rank:
+                    logger.info("[竞技场一站式] ① 排行榜每日奖励：已领取并核验！")
+                    details.append("已领排行榜奖励")
+                else:
+                    logger.warning("[竞技场一站式] ① 排行榜每日奖励：点击后橙色领奖条仍在，请留意。")
+                    details.append("已尝试领排行榜奖励")
             else:
                 logger.info("[竞技场一站式] ① 排行榜每日奖励：暂无待领奖励，跳过。")
 

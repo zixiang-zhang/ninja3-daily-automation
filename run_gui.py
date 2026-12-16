@@ -1326,9 +1326,6 @@ class Nmd3AssistantGUI(tk.Tk):
             ["默认全买", "最多1个", "最多2个", "最多3个"],
             width=9,
         ).pack(side="left", padx=(0, 14))
-        c2.register_toggle(
-            CircleToggle(top_ms, "免费刷新", self._get_bool_var("daily.mystery_shop.free_refresh", ms["free_refresh"]), self.icons, t)
-        ).pack(side="left")
 
         buy_items = ms.get("buy_items", {})
         jade_buy_items = ms.get("jade_buy_items", {})
@@ -1409,7 +1406,7 @@ class Nmd3AssistantGUI(tk.Tk):
             t,
             master_var=v_sum,
             on_master_toggle=_toggle_sum,
-            tooltip="单次进入主界面「召唤」后仅执行勾选的「咒印免费炼化」「白银武库银钥匙」「返场十日签到」，不进入缘结神宫。",
+            tooltip="单次进入主界面「召唤」后仅执行勾选的「咒印免费炼化」「白银武库银钥匙」「返场十日签到」，不进入缘结神宫；选「免费|4000」或「免费|4000|8000」时会先抽干白银武库自存银钥匙(≥10自动十连)再抽忍币。",
         )
         c3.pack(fill="x", pady=(0, 10))
 
@@ -1429,6 +1426,10 @@ class Nmd3AssistantGUI(tk.Tk):
         g3 = self._make_grid(c3.body, 2, t["surface"])
         self._add_circle(g3, c3, "daily.summon_free_seal_refine", "咒印免费炼化 (金钥宝库)", d.get("summon_free_seal_refine", True), 0, 0)
         self._add_circle(g3, c3, "daily.summon_10day_signin", "十日签到 (仅返场活动时勾选)", d["summon_10day_signin"], 0, 1)
+        self._make_note(
+            c3.body,
+            "说明：白银武库需抽干银钥匙才会出现 4000/8000 忍币按钮；选「免费|4000」或「免费|4000|8000」时会自动清完银钥匙（≥10把走十连）再抽忍币，选「仅免费」则不动银钥匙。",
+        ).pack(fill="x", padx=6, pady=(6, 0))
 
     # ==================== VIEW 4: 悬赏竞技 (Bounty + Arena/3V3 + Clan/Abyss + Weekend/Workshop) ====================
 

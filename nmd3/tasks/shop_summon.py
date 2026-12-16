@@ -313,9 +313,8 @@ class MysteryShopTask(BaseTask):
         allow_jade_any = has_any_jade_item or has_any_jade_frag
         jade_refreshes_target = max(0, min(5, int(ms_cfg.get("jade_refresh_count", 0))))
         jade_refreshes_done = 0
-        free_refreshed = False
 
-        for _round in range(2 + jade_refreshes_target):
+        for _round in range(1 + jade_refreshes_target):
             img = chk if (_round == 0 and chk is not None) else self.nav.capture()
             for idx, (card_roi, title_roi, count_roi, price_roi) in enumerate(self.SLOTS):
                 # 0. Ultra-fast <1ms pixel guards BEFORE any OCR:
@@ -458,17 +457,11 @@ class MysteryShopTask(BaseTask):
                 if slot_bought > 1:
                     logger.info("[神秘商店] 商品「%s」已连续购入 %d 次。", title_txt, slot_bought)
 
-            # Check FREE refresh first, then optional opt-in 勾玉 refresh (respects daily cap 10 -> target remaining = 10 - N!)
+            # Optional opt-in 勾玉 refresh ONLY (Mystery Shop has no free refresh; respects daily cap 10 -> target remaining = 10 - N!)
             # Widen y2 to 645 so '剩余 10 次' below the refresh lantern is NEVER clipped!
-            refresh_roi = (1010, 490, 1265, 645)
-            ref_txt = self.nav.vision.read_text_concat(img, roi=refresh_roi)
-            has_jade_ref = self.nav.vision.has_jade_icon(img, refresh_roi, min_pixels=60)
-            if not free_refreshed and ms_cfg.get("free_refresh", True) and "免费" in ref_txt and not has_jade_ref:
-                logger.info("[神秘商店] 检测到免费刷新，刷新商店再扫一次...")
-                self.nav.tap(1135, 540, wait=1.3)
-                free_refreshed = True
-                continue
             if jade_refreshes_target > 0 and jade_refreshes_done < jade_refreshes_target:
+                refresh_roi = (1010, 490, 1265, 645)
+                ref_txt = self.nav.vision.read_text_concat(img, roi=refresh_roi)
                 rem_paid = self.parse_refresh_remaining(ref_txt)
                 min_remaining = max(0, self.DAILY_JADE_REFRESH_CAP - jade_refreshes_target)
                 if rem_paid is not None and rem_paid <= min_remaining:
@@ -799,19 +792,35 @@ class SummonFreeTask(BaseTask):
                 break
         return claimed
 
-    def _dismiss_summon_result(self) -> None:
-        """Dismiss summon animation & result screen safely (NEVER touches top-right + recharge icons!)."""
-        for _ in range(6):
+    def _dismiss_summon_result(self) -> bool:
+        """Dismiss summon animation & result screen safely (NEVER touches top-right + recharge icons or 再抽!).
+        Returns False if a paid/shortage confirmation modal was intercepted and cancelled.
+        """
+        for _ in range(8):
             # Drawn weapon/seal cards display 攻击力/主武器 stats — inspect with check_drift=False to avoid false ninja_gear drift!
             cur = self.nav.capture(check_drift=False)
             # Back on summon main screen?
             if self.nav.vision.has_text(cur, ["白银武库", "金钥宝库"], roi=(780, 80, 1265, 300)):
                 if self.nav.vision.has_text(cur, ["召唤一次", "召唤十次", "下次免费"], roi=(560, 550, 1265, 715)):
-                    break
-            if self.nav.tap_text(["确定", "确认", "跳过", "继续", "返回"], roi=(100, 480, 1080, 715), wait=1.1, img=cur, check_drift=False):
+                    return True
+            # Fail-closed guard: if a purchase / shortage popup appeared, cancel immediately and abort loop!
+            modal_txt = self.nav.vision.read_text_concat(cur, roi=(240, 140, 1040, 620))
+            if any(k in modal_txt for k in ("勾玉", "不足", "龙玉", "充值", "是否消耗", "是否购买")) and not any(
+                k in modal_txt for k in ("恭喜获得", "获得奖励")
+            ):
+                logger.warning("[安全拦截] 召唤过程中检测到消耗/不足弹窗(%s)，取消并停止！", modal_txt[:40])
+                if not self.nav.tap_text(["取消", "关闭"], roi=(260, 420, 720, 660), wait=0.9, img=cur, check_drift=False):
+                    self.nav.tap(470, 528, wait=0.9, check_drift=False)
+                return False
+            # Optional 10-pull animation top-right '跳过' button (strictly text match, never taps '+'!)
+            if self.nav.tap_text("跳过", roi=(1020, 15, 1265, 115), wait=1.0, img=cur, check_drift=False):
+                continue
+            # Restrict '确定'/'确认' to left/center bottom (x<=700) so right-side '再抽一次/十次' is NEVER touched!
+            if self.nav.tap_text(["确定", "确认", "跳过", "继续", "返回"], roi=(100, 480, 700, 715), wait=1.1, img=cur, check_drift=False):
                 continue
             # Safe empty bottom-left-center tap (x=420 avoids BOTH 召唤一次[605..945] and top-right '+'!)
             self.nav.tap(420, 660, wait=1.0, check_drift=False)
+        return True
 
     def _try_free_seal_refine(self, initial_img=None) -> bool:
         """Open 咒印炼化 from 金钥宝库 and perform daily 免费 炼化1次 ONLY (strictly blocks 勾玉!)."""
@@ -861,39 +870,121 @@ class SummonFreeTask(BaseTask):
                 break
         return refined
 
-    def _try_silver_daily_draws(self, initial_img=None) -> List[str]:
-        """Perform daily 白银武库 draws according to policy: free_only / free_4000 / free_4000_8000."""
-        policy = str(self.cfg.get("daily", {}).get("daily_silver_key_policy", "free_4000_8000"))
-        done: List[str] = []
-        btn_roi = (605, 610, 945, 702)
+    @staticmethod
+    def is_verified_silver_armory_screen(img, vision) -> bool:
+        """Fail-closed check confirming the active banner is strictly 白银武库 (NEVER 金钥宝库 or 缘结神宫!)."""
+        panel_txt = vision.read_text_concat(img, roi=(520, 60, 1275, 580))
+        if any(bad in panel_txt for bad in ("金钥宝库", "金钥匙", "咒印炼化", "缘结神宫", "结神符", "SSR", "绝品")):
+            return False
+        return any(ok in panel_txt for ok in ("白银武库", "送铁锤"))
 
-        for i in range(3):
+    def _try_silver_daily_draws(self, initial_img=None) -> List[str]:
+        """Perform daily 白银武库 draws according to policy: free_only / free_4000 / free_4000_8000.
+        In-game rule: 4000/8000 Ninbi draw buttons ONLY appear after all held 银钥匙 (N/1) are drawn to 0!
+        - free_only: draw daily free ONLY; never spend silver keys or Ninbi.
+        - free_4000 / free_4000_8000: draw daily free, then drain 白银武库 silver keys (10-pull when >=10,
+          single-pull when 1..9, strictly verified on 白银武库 so 金钥匙/结神符 can NEVER be touched),
+          then draw 4000 (and 8000) Ninbi draws!
+        """
+        policy = str(self.cfg.get("daily", {}).get("daily_silver_key_policy", "free_4000_8000"))
+        want_ninbi = policy in ("free_4000", "free_4000_8000")
+        done: List[str] = []
+        silver_keys_spent = 0
+        btn_roi = (605, 610, 945, 702)
+        btn10_roi = (955, 610, 1265, 702)
+        last_key_count: Optional[int] = None
+        stagnant_key_iters = 0
+
+        for i in range(40):
             img = initial_img if (i == 0 and initial_img is not None) else self.nav.capture()
             btn_txt = self.nav.vision.read_text_concat(img, roi=btn_roi)
-            # Hard safety: never consume saved silver keys (X/1), jade, longyu, or RMB
-            if "/" in btn_txt:
-                logger.info("[召唤] 白银武库 当前显示银钥匙(%s)，按安全策略不消耗自存银钥匙，停止。", btn_txt)
-                break
-            if self.nav.vision.has_paid_currency(img, btn_roi, is_price_strip=False):
-                logger.info("[召唤] 白银武库 今日免费/忍币次数已用完 (按钮文字=%s)，停止。", btn_txt)
+
+            # Hard safety: never touch jade, longyu, RMB, gold keys, or amulets
+            if self.nav.vision.has_paid_currency(img, btn_roi, is_price_strip=False) or any(
+                bad in btn_txt for bad in ("勾玉", "金钥匙", "结神符", "¥", "￥")
+            ):
+                logger.info("[召唤] 白银武库 检测到付费/高价值货币标识 (按钮文字=%s)，停止。", btn_txt)
                 break
 
+            # 1. Daily free draw (always allowed for all policies; strictly exclude countdown '下次免费：XX小时XX分'!)
+            if "免费" in btn_txt and not any(k in btn_txt for k in ("下次", "下免", "小时", "分钟", "/", "4000", "8000")):
+                logger.info("[召唤] 白银武库 执行「白银免费抽」 (按钮文字=%s)...", btn_txt)
+                self.nav.tap(775, 655, wait=3.2)
+                if not self._dismiss_summon_result():
+                    break
+                done.append("白银免费抽")
+                continue
+
+            # 2. Silver keys holding ('N/1 召唤一次', e.g. '乎1/1召唤一次'):
+            #    Game hides 4000/8000 Ninbi draws until ALL silver keys are spent!
+            m_key = re.search(r"(\d+)\s*/\s*1(?!\d)", btn_txt)
+            if "/" in btn_txt:
+                if not want_ninbi:
+                    logger.info("[召唤] 白银武库 策略为「仅免费」，当前显示银钥匙(%s)，不消耗银钥匙并停止。", btn_txt)
+                    break
+                have_keys = int(m_key.group(1)) if m_key else 0
+                if have_keys <= 0:
+                    logger.info("[召唤] 白银武库 银钥匙数量为0或不可读(%s)，安全停止。", btn_txt)
+                    break
+                if not self.is_verified_silver_armory_screen(img, self.nav.vision):
+                    logger.warning("[安全拦截] 未确认停留在「白银武库」页签，拒绝点击钥匙按钮(%s)！", btn_txt)
+                    break
+                if last_key_count is not None and have_keys >= last_key_count:
+                    stagnant_key_iters += 1
+                    if stagnant_key_iters >= 2:
+                        logger.warning("[召唤] 白银武库 银钥匙数量连续未减少(%d)，安全停止防死循环。", have_keys)
+                        break
+                else:
+                    stagnant_key_iters = 0
+                last_key_count = have_keys
+
+                # Use 10-pull when holding >=10 silver keys AND right button explicitly confirms M/10 (M>=10, non-paid)
+                use_ten = False
+                if have_keys >= 10:
+                    btn10_txt = self.nav.vision.read_text_concat(img, roi=btn10_roi)
+                    m10 = re.search(r"(\d+)\s*/\s*10(?!\d)", btn10_txt)
+                    if (
+                        m10
+                        and int(m10.group(1)) >= 10
+                        and not self.nav.vision.has_paid_currency(img, btn10_roi, is_price_strip=False)
+                        and not any(bad in btn10_txt for bad in ("4000", "8000", "勾玉", "金钥匙", "结神符", "¥", "￥"))
+                    ):
+                        use_ten = True
+
+                if use_ten:
+                    logger.info("[召唤] 白银武库 持有银钥匙 %d 把(≥10)，先执行「银钥匙十连」以解锁忍币抽...", have_keys)
+                    self.nav.tap(1110, 655, wait=3.5)
+                    if not self._dismiss_summon_result():
+                        break
+                    silver_keys_spent += 10
+                else:
+                    logger.info("[召唤] 白银武库 持有银钥匙 %d 把 (%s)，先抽干银钥匙以解锁忍币抽...", have_keys, btn_txt)
+                    self.nav.tap(775, 655, wait=3.2)
+                    if not self._dismiss_summon_result():
+                        break
+                    silver_keys_spent += 1
+                continue
+
+            # 3. Ninbi draws (strict boundary match so '40000' never matches '4000'!)
             label = ""
-            if "免费" in btn_txt:
-                label = "白银免费抽"
-            elif "4000" in btn_txt and policy in ("free_4000", "free_4000_8000"):
+            if re.search(r"(?<!\d)4000(?!\d)", btn_txt) and policy in ("free_4000", "free_4000_8000"):
                 label = "白银4000忍币抽"
-            elif "8000" in btn_txt and policy == "free_4000_8000":
+            elif re.search(r"(?<!\d)8000(?!\d)", btn_txt) and policy == "free_4000_8000":
                 label = "白银8000忍币抽"
             else:
-                logger.info("[召唤] 白银武库 当前按钮(%s)不在策略(%s)范围内，跳过。", btn_txt, policy)
+                logger.info("[召唤] 白银武库 当前按钮(%s)不在策略(%s)范围内，停止。", btn_txt, policy)
                 break
 
             logger.info("[召唤] 白银武库 执行「%s」 (按钮文字=%s)...", label, btn_txt)
             self.nav.tap(775, 655, wait=3.2)
-            self._dismiss_summon_result()
+            if not self._dismiss_summon_result():
+                break
             done.append(label)
 
+        if silver_keys_spent > 0:
+            # Place silver-key summary right after free draw (or first) for clean readable logs
+            insert_pos = 1 if (done and done[0] == "白银免费抽") else 0
+            done.insert(insert_pos, f"清银钥匙×{silver_keys_spent}")
         return done
 
     def _select_banner(self, tap_xy: Tuple[int, int], verify_keywords: List[str], verify_roi: Tuple[int, int, int, int]):
@@ -1060,7 +1151,7 @@ class ShopAllInOneTask(BaseTask):
     2. 限购商店 → 每周特惠「每周免费福利」(1万忍币袋，严格0勾玉/0龙玉/0真钱!)
     3. 限购商店 → 悬赏商店 忍币购买 C/D 悬赏奖册
     4. 限购商店 → 宝物养成 追梦 2000神龙之血换随机SS未鉴定图卷 (optional, normal 1x / 神龙 2x)
-    5. 神秘商店 → 免费/勾玉刷新 + 11类道具逐件忍币/勾玉扫货 + 26位主力忍者勾玉碎片
+    5. 神秘商店 → 勾玉刷新(按需) + 11类道具逐件忍币/勾玉扫货 + 26位主力忍者勾玉碎片
     """
 
     task_id = "shop_all"

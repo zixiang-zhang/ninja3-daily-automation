@@ -75,15 +75,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "maotai_daily_gift": False,  # 限时活动·猫太酬宾礼(主界面左侧招财猫独立入口，非商店常驻；默认关，勾选即用龙玉买，仍严防¥真钱直充)
         "cum_recharge_daily": True,  # 累充每日奖励(免费领取)
         # Summon & Shop
-        "summon_free_silver": True,  # 白银武库每日免费+忍币抽 (免费|4000|8000)
+        "summon_free_silver": True,  # 白银武库每日免费+清银钥匙+忍币抽 (免费|4000|8000)
         "summon_free_shrine": False,  # (已停用) 缘结神宫无需进入，仅保留兼容旧配置
         "summon_free_seal_refine": True,  # 金钥宝库 → 咒印炼化每日免费1次 (严格跳过60勾玉)
         "summon_10day_signin": False,  # 返场活动十日签到 (仅返场活动开启时按需勾选，未勾不执行)
-        "daily_silver_key_policy": "free_4000_8000",  # "free_only", "free_4000", "free_4000_8000"
+        "daily_silver_key_policy": "free_4000_8000",  # "free_only"(仅免费不动钥匙), "free_4000"(清钥匙+4000), "free_4000_8000"(清钥匙+4000+8000)
         "mystery_shop": {
             "enabled": True,
-            "free_refresh": True,
-            "jade_refresh_count": 0,  # 0 = 仅免费刷新; 1~5 = 勾玉刷新次数 (设>0即直接生效)
+            "jade_refresh_count": 0,  # 0 = 不勾玉刷新; 1~5 = 每日勾玉刷新上限 (对应 剩余10次 -> 剩余10-N次)
             "max_buy_per_slot": 0,  # 0 = 默认全买(如3/3买满3个); >0 = 单格最多购买个数
             # 忍币 / 饭团购买开关（第一区11项为忍币价开关，第二区5项为饭团价开关）
             "buy_items": {
