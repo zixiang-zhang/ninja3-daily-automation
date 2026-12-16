@@ -830,9 +830,10 @@ class ArenaDailyTask(BaseTask):
             return "no_ticket"
 
         nav.sleep(1.5)
+        # max_seconds=0: Arena runs MUST finish naturally on character death/settlement (pause-quitting forfeits the run!)
         settled = combat.run_until_settled(
             mode=str(a_cfg.get("combat_mode", "auto")),
-            max_seconds=360,
+            max_seconds=0,
             allow_free_relay=bool(a_cfg.get("free_relay", True)),
             allow_paid_relay=bool(a_cfg.get("allow_paid_relay", False)),
             relay_slot=int(a_cfg.get("relay_slot", 1)),

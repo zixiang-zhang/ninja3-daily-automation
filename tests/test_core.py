@@ -2855,6 +2855,74 @@ def test_combat_escape_rank_offpage_and_repeat_signin_fixes():
     s_res = s_task.run()
     assert s_res.status == "ok" and "今日已签到" in s_res.summary and "15" in s_res.summary, f"Unexpected sign-in result: {s_res}"
 
+    # 4. Arena run_until_settled(max_seconds=0): NEVER times out or taps Pause (1242,34); finishes ONLY on death/settlement!
+    from nmd3.tasks.base import CombatAdapter
+
+    class _EndlessArenaAdb:
+        def __init__(self):
+            self.step = 0
+            self.taps = []
+
+        def screencap_fast(self):
+            self.step += 1
+            return _make_combat_frame(self.step * 31) if self.step <= 3 else plain_frame
+
+        def screencap(self):
+            return plain_frame
+
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            self.taps.append((x, y))
+
+    class _EndlessArenaVision:
+        def __init__(self, adb):
+            self.adb = adb
+
+        def read_text_concat(self, img, roi=None):
+            return "本局获得宝箱 确定" if self.adb.step > 3 else ""
+
+        def read_text_zones(self, img, rois):
+            return self.read_text_concat(img)
+
+        def match_template(self, img, name, roi=None, threshold=0.75):
+            return None
+
+    class _EndlessArenaNav:
+        def __init__(self):
+            self.adb = _EndlessArenaAdb()
+            self.vision = _EndlessArenaVision(self.adb)
+            self._expected_pages = {"arena"}
+            self.taps = []
+
+        def check_control(self):
+            pass
+
+        def sleep(self, s):
+            pass
+
+        def clear_expected_pages(self):
+            pass
+
+        def set_expected_pages(self, p):
+            pass
+
+        def save_shot(self, img, name):
+            pass
+
+        def detect_page(self, img):
+            return "arena" if self.adb.step >= 6 else "unknown"
+
+        def tap(self, x, y, wait=0.0, check_drift=True):
+            self.taps.append((x, y))
+            self.adb.step += 1
+
+        def tap_text(self, kws, roi=None, wait=0.0, img=None, check_drift=True):
+            self.adb.step += 1
+            return True
+
+    ea_nav = _EndlessArenaNav()
+    assert CombatAdapter(ea_nav).run_until_settled(mode="auto", max_seconds=0, is_arena=True, label="测试竞技场") is True
+    assert (1242, 34) not in ea_nav.taps and (1242, 34) not in ea_nav.adb.taps, "Unlimited Arena MUST NEVER pause-quit!"
+
 
 if __name__ == "__main__":
     test_config_merge()

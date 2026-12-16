@@ -73,7 +73,7 @@ class CombatAdapter:
         ("流派/秘卷", ACTIVE_SKILL_XY),
     )
 
-    LOBBY_PAGES = ("home", "bounty", "arena", "duel", "mode_3v3", "assembly", "clan", "clan_prep", "clan_boss")
+    LOBBY_PAGES = ("home", "bounty", "arena", "duel", "mode_3v3", "assembly", "clan", "clan_prep", "clan_boss", "rank", "workshop", "chat")
 
     # Precomputed 8-octant outer-ring masks (35 <= r <= 48) + inner disc (r <= 28) — 55/55 (100%) accuracy
     # across dark night, snow, bamboo forest, blue sky clouds, orange temple wall, cherry blossoms & monochrome Ult!
@@ -625,9 +625,13 @@ class CombatAdapter:
         is_arena: bool = False,
         priority_ult: bool = False,
     ) -> bool:
-        """Run active auto-combat (or idle) until settlement/result screen appears, then exit cleanly."""
+        """Run active auto-combat (or idle) until settlement/result screen appears, then exit cleanly.
+        When max_seconds <= 0 (e.g. Arena endless runner), NEVER timeout or pause-forfeit mid-run —
+        keeps running until the character naturally dies and reaches Relay/Settlement (or Stop is pressed)!
+        """
         effective_mode = mode if mode in ("auto", "idle") else "auto"
-        logger.info("[%s] 已进入战斗 (模式=%s, 竞技场=%s, 最长等待=%ds)...", label, effective_mode, is_arena, max_seconds)
+        limit_desc = "不限时(直至角色阵亡正常结算)" if max_seconds <= 0 else f"{max_seconds}s"
+        logger.info("[%s] 已进入战斗 (模式=%s, 竞技场=%s, 时长=%s)...", label, effective_mode, is_arena, limit_desc)
         start = time.time()
         tick = 0
         dragon_tick = 0
@@ -639,7 +643,7 @@ class CombatAdapter:
         last_slot_tap: Dict[str, float] = {}
         ocr_interval = 1.1 if is_arena else 1.6
 
-        while time.time() - start < max_seconds:
+        while max_seconds <= 0 or (time.time() - start < max_seconds):
             self.nav.check_control()
             img = self.nav.adb.screencap_fast()
             now = time.time()
