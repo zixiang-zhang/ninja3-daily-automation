@@ -166,6 +166,21 @@ class MysteryShopTask(BaseTask):
                 )
             )
 
+    # Mystery Shop daily paid (Jade) refresh limit in-game ('剩余 10 次')
+    DAILY_JADE_REFRESH_CAP: int = 10
+
+    @staticmethod
+    def parse_refresh_remaining(txt: str) -> Optional[int]:
+        """Parse remaining paid refresh count (e.g. '20刷新 剩余10次' -> 10)."""
+        if not txt:
+            return None
+        m = re.search(r"剩余[^\d]*(\d+)", txt)
+        if m:
+            val = int(m.group(1))
+            if 0 <= val <= 20:
+                return val
+        return None
+
     def is_enabled(self) -> bool:
         ms = self.cfg.get("daily", {}).get("mystery_shop", {})
         if not bool(ms.get("enabled", True)):
@@ -443,8 +458,9 @@ class MysteryShopTask(BaseTask):
                 if slot_bought > 1:
                     logger.info("[神秘商店] 商品「%s」已连续购入 %d 次。", title_txt, slot_bought)
 
-            # Check FREE refresh first, then optional opt-in 勾玉 refresh (directly follows jade_refresh_count > 0!)
-            refresh_roi = (1010, 490, 1265, 620)
+            # Check FREE refresh first, then optional opt-in 勾玉 refresh (respects daily cap 10 -> target remaining = 10 - N!)
+            # Widen y2 to 645 so '剩余 10 次' below the refresh lantern is NEVER clipped!
+            refresh_roi = (1010, 490, 1265, 645)
             ref_txt = self.nav.vision.read_text_concat(img, roi=refresh_roi)
             has_jade_ref = self.nav.vision.has_jade_icon(img, refresh_roi, min_pixels=60)
             if not free_refreshed and ms_cfg.get("free_refresh", True) and "免费" in ref_txt and not has_jade_ref:
@@ -452,8 +468,25 @@ class MysteryShopTask(BaseTask):
                 self.nav.tap(1135, 540, wait=1.3)
                 free_refreshed = True
                 continue
-            if jade_refreshes_done < jade_refreshes_target:
-                logger.info("[神秘商店] 按用户配置执行第 %d/%d 次勾玉刷新...", jade_refreshes_done + 1, jade_refreshes_target)
+            if jade_refreshes_target > 0 and jade_refreshes_done < jade_refreshes_target:
+                rem_paid = self.parse_refresh_remaining(ref_txt)
+                min_remaining = max(0, self.DAILY_JADE_REFRESH_CAP - jade_refreshes_target)
+                if rem_paid is not None and rem_paid <= min_remaining:
+                    logger.info(
+                        "[神秘商店] 今日勾玉刷新已达目标上限 (当前剩余 %d 次 <= 目标剩余 %d 次，上限 %d 次)，停止刷新！",
+                        rem_paid,
+                        min_remaining,
+                        jade_refreshes_target,
+                    )
+                    break
+                used_today = (self.DAILY_JADE_REFRESH_CAP - rem_paid) if rem_paid is not None else jade_refreshes_done
+                logger.info(
+                    "[神秘商店] 按用户配置执行勾玉刷新 (今日第 %d/%d 次，当前剩余=%s -> 目标剩余=%d)...",
+                    used_today + 1,
+                    jade_refreshes_target,
+                    rem_paid if rem_paid is not None else "未知",
+                    min_remaining,
+                )
                 self.nav.tap(1135, 540, wait=1.1)
                 c_pop = self.nav.capture()
                 pop_txt = self.nav.vision.read_text_concat(c_pop, roi=(320, 180, 960, 620))
@@ -706,13 +739,25 @@ class SummonFreeTask(BaseTask):
         )
 
     def _claim_10day_signin(self) -> int:
-        img = self.nav.capture()
-        btn = self.nav.vision.find_text(img, ["十日签到", "签到"], roi=(180, 600, 350, 715))
+        # Clean ROI (215, 600, 340, 715) sits cleanly right of the divider separating '兑换商店' and '十日签到'
+        # so OCR never merges them into '兑商店十日签到' (which shifted cx onto the divider line!).
+        # Retry once after 0.6s in case the Summon entry banner is still finishing its fade-in animation.
+        btn = None
+        for attempt in range(2):
+            img = self.nav.capture()
+            btn = self.nav.vision.find_text(img, ["十日签到", "签到"], roi=(215, 600, 340, 715))
+            if not btn:
+                btn = self.nav.vision.find_text(img, ["十日签到"], roi=(130, 600, 340, 715))
+            if btn:
+                break
+            if attempt == 0:
+                self.nav.sleep(0.6)
         if not btn:
             return 0
-        self.nav.tap(btn.cx, btn.cy, wait=1.2)
+        tap_x = max(264, btn.cx) if getattr(btn, "x1", 215) < 210 else btn.cx
+        self.nav.tap(tap_x, 652, wait=1.25)
         pop = self.nav.capture()
-        if not self.nav.vision.has_text(pop, ["签到", "连续登录", "限定十抽"], roi=(120, 20, 900, 250)):
+        if not self.nav.vision.has_text(pop, ["签到", "连续登录", "限定十抽", "十日"], roi=(100, 20, 1050, 300)):
             return 0
 
         # 5x2 card grid (verified against x06_10day.png)
@@ -757,15 +802,16 @@ class SummonFreeTask(BaseTask):
     def _dismiss_summon_result(self) -> None:
         """Dismiss summon animation & result screen safely (NEVER touches top-right + recharge icons!)."""
         for _ in range(6):
-            cur = self.nav.capture()
+            # Drawn weapon/seal cards display 攻击力/主武器 stats — inspect with check_drift=False to avoid false ninja_gear drift!
+            cur = self.nav.capture(check_drift=False)
             # Back on summon main screen?
             if self.nav.vision.has_text(cur, ["白银武库", "金钥宝库"], roi=(780, 80, 1265, 300)):
                 if self.nav.vision.has_text(cur, ["召唤一次", "召唤十次", "下次免费"], roi=(560, 550, 1265, 715)):
                     break
-            if self.nav.tap_text(["确定", "确认", "跳过", "继续", "返回"], roi=(360, 480, 1080, 715), wait=1.1, img=cur):
+            if self.nav.tap_text(["确定", "确认", "跳过", "继续", "返回"], roi=(100, 480, 1080, 715), wait=1.1, img=cur, check_drift=False):
                 continue
             # Safe empty bottom-left-center tap (x=420 avoids BOTH 召唤一次[605..945] and top-right '+'!)
-            self.nav.tap(420, 660, wait=1.0)
+            self.nav.tap(420, 660, wait=1.0, check_drift=False)
 
     def _try_free_seal_refine(self, initial_img=None) -> bool:
         """Open 咒印炼化 from 金钥宝库 and perform daily 免费 炼化1次 ONLY (strictly blocks 勾玉!)."""
@@ -785,28 +831,28 @@ class SummonFreeTask(BaseTask):
         if "免费" in btn_txt and not self.nav.vision.has_paid_currency(cur, btn_roi, is_price_strip=False):
             logger.info("[咒印炼化] 检测到每日免费炼化 (%s)，执行免费炼化1次...", btn_txt)
             self.nav.tap(435, 635, wait=3.2)
-            # Dismiss reward popup safely without touching 炼化10次 / 再炼化 or top-right '+'
+            # Dismiss reward popup with check_drift=False so refined seal stats (攻击力/得分加成) NEVER trigger false ninja_gear drift!
             for _ in range(5):
-                r_img = self.nav.capture()
+                r_img = self.nav.capture(check_drift=False)
                 if self.nav.vision.has_text(r_img, ["本周勾玉炼化", "炼化10次"], roi=(700, 100, 1265, 700)):
                     # Verify no confirm overlay (left or center) still sitting on screen
                     if not self.nav.vision.match_template(r_img, "btn_confirm_yellow", roi=(120, 560, 780, 712), threshold=0.80):
                         break
-                if self.nav.tap_text(["确定", "确认", "跳过", "继续"], roi=(100, 500, 780, 712), wait=1.1, img=r_img):
+                if self.nav.tap_text(["确定", "确认", "跳过", "继续"], roi=(100, 500, 780, 712), wait=1.1, img=r_img, check_drift=False):
                     continue
-                self.nav.tap(160, 640, wait=1.0)
+                self.nav.tap(160, 640, wait=1.0, check_drift=False)
             refined = True
         else:
             logger.info("[咒印炼化] 今日免费炼化已用完或需勾玉 (按钮文字=%s)，安全跳过。", btn_txt)
 
         # Return to 金钥宝库 via top-left circular back arrow (60, 52) and STRICTLY VERIFY we exited 咒印炼化!
         for _ in range(4):
-            self.nav.tap(60, 52, wait=1.2)
-            chk = self.nav.capture()
+            self.nav.tap(60, 52, wait=1.2, check_drift=False)
+            chk = self.nav.capture(check_drift=False)
             chk_txt = self.nav.vision.read_text_concat(chk)
             if any(k in chk_txt for k in ("再炼化", "再抽一", "再抽十")):
-                if not self.nav.tap_text(["确定", "确认"], roi=(100, 500, 620, 718), wait=1.0, img=chk):
-                    self.nav.tap(330, 650, wait=1.0)
+                if not self.nav.tap_text(["确定", "确认"], roi=(100, 500, 620, 718), wait=1.0, img=chk, check_drift=False):
+                    self.nav.tap(330, 650, wait=1.0, check_drift=False)
                 continue
             # Confirmed back on main Summon screen when banner/shop icons appear and 炼化10次 is gone
             if not any(k in chk_txt for k in ("炼化10次", "本周勾玉炼化", "炼化1次")) and any(
@@ -824,8 +870,11 @@ class SummonFreeTask(BaseTask):
         for i in range(3):
             img = initial_img if (i == 0 and initial_img is not None) else self.nav.capture()
             btn_txt = self.nav.vision.read_text_concat(img, roi=btn_roi)
-            # Hard safety: never touch keys (X/1), jade, longyu, or RMB
-            if "/" in btn_txt or self.nav.vision.has_paid_currency(img, btn_roi, is_price_strip=False):
+            # Hard safety: never consume saved silver keys (X/1), jade, longyu, or RMB
+            if "/" in btn_txt:
+                logger.info("[召唤] 白银武库 当前显示银钥匙(%s)，按安全策略不消耗自存银钥匙，停止。", btn_txt)
+                break
+            if self.nav.vision.has_paid_currency(img, btn_roi, is_price_strip=False):
                 logger.info("[召唤] 白银武库 今日免费/忍币次数已用完 (按钮文字=%s)，停止。", btn_txt)
                 break
 

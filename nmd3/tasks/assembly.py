@@ -230,12 +230,18 @@ class BountyDailyTask(BaseTask):
         # never guess on a spend button.
         claimed = 0
         for _ in range(4):
-            box = self.nav.vision.find_text(pop, ["领取奖励", "领取"], roi=(760, 215, 1040, 520))
-            if box and "已领取" not in box.text and "已完成" not in box.text and "直接完成" not in box.text:
-                if self.nav.vision.has_paid_currency(pop, (box.x1 - 90, box.y1 - 25, box.x2 + 60, box.y2 + 25)):
+            boxes = self.nav.vision.find_all_text(pop, ["领取奖励", "领取"], roi=(760, 215, 1040, 520))
+            target_box = None
+            for b in boxes:
+                if any(done_k in b.text for done_k in ("已领取", "己领取", "已完成", "己完成", "已领", "直接完成")):
+                    continue
+                if self.nav.vision.has_paid_currency(pop, (b.x1 - 90, b.y1 - 25, b.x2 + 60, b.y2 + 25)):
                     logger.warning("[200龙血] 领取按钮旁检测到付费货币，跳过。")
-                    break
-                self.nav.tap(box.cx, box.cy, wait=1.1)
+                    continue
+                target_box = b
+                break
+            if target_box:
+                self.nav.tap(target_box.cx, target_box.cy, wait=1.1)
                 self.nav.dismiss_reward_popups(2)
                 claimed += 1
                 pop = self.nav.capture()
@@ -243,7 +249,7 @@ class BountyDailyTask(BaseTask):
                 break
 
         right_txt = self.nav.vision.read_text_concat(pop, roi=(760, 215, 1040, 520))
-        done_count = right_txt.count("已领取") + right_txt.count("已完成")
+        done_count = right_txt.count("已领取") + right_txt.count("己领取") + right_txt.count("已完成") + right_txt.count("己完成")
         # Close modal via X at (1020, 158)
         self.nav.tap(1020, 158, wait=0.9)
 
@@ -447,10 +453,13 @@ class BountyDailyTask(BaseTask):
                 img = None
                 continue
             if not in_room and self.nav.detect_page(img) not in ("bounty", "assembly", "home"):
-                # Confirm on a second frame so a transient toast/overlay never triggers combat taps in the room
+                # Confirm on a second frame so a transient toast/kick-back-to-bounty never triggers false combat start!
                 self.nav.sleep(0.35)
                 img2 = self._fast_cap()
-                if not (self._is_in_bounty_team_room(img2) or self._find_green_ready_button(img2) is not None):
+                if (
+                    not (self._is_in_bounty_team_room(img2) or self._find_green_ready_button(img2) is not None)
+                    and self.nav.detect_page(img2) not in ("bounty", "assembly", "home")
+                ):
                     logger.info("[%s] 检测到悬赏战斗开始！", label)
                     b_cfg_now = self.cfg.get("assembly", {}).get("bounty", {})
                     eff_relay = int(b_cfg_now.get("relay_slot", relay_slot))
@@ -1570,14 +1579,20 @@ class SnowRealmEventTask(BaseTask):
         claimed = 0
         for _ in range(5):
             cur = self.nav.capture()
-            box = self.nav.vision.find_text(cur, ["一键领取", "领取"], roi=(200, 140, 1180, 660))
-            if box and "已领取" not in box.text and not self.nav.vision.has_paid_currency(
-                cur, (max(0, box.x1 - 40), max(0, box.y1 - 20), min(1280, box.x2 + 40), min(720, box.y2 + 20))
-            ):
-                self.nav.tap(box.cx, box.cy, wait=1.0)
-                self.nav.dismiss_reward_popups(2)
-                claimed += 1
-            else:
+            boxes = self.nav.vision.find_all_text(cur, ["一键领取", "领取"], roi=(200, 140, 1180, 660))
+            tapped = False
+            for box in boxes:
+                if any(done_k in box.text for done_k in ("已领取", "己领取", "已完成", "前往")):
+                    continue
+                if not self.nav.vision.has_paid_currency(
+                    cur, (max(0, box.x1 - 40), max(0, box.y1 - 20), min(1280, box.x2 + 40), min(720, box.y2 + 20))
+                ):
+                    self.nav.tap(box.cx, box.cy, wait=1.0)
+                    self.nav.dismiss_reward_popups(2)
+                    claimed += 1
+                    tapped = True
+                    break
+            if not tapped:
                 break
 
         # Close 任务 modal cleanly via top-right X (1190, 108) before returning to Assembly or Home

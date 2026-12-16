@@ -210,7 +210,9 @@ class GameNavigator:
             and any(k in txt for k in ("最高分", "经典模式", "疾风模式", "确定", "伤害排行", "每日悬赏", "召令悬赏"))
         ):
             return "combat_settle"
-        if any(k in txt for k in ("再抽一", "再抽十", "再抽", "再炼化")):
+        if any(k in txt for k in ("再抽一", "再抽十", "再抽", "再炼化", "再炼")) or (
+            "恭喜获得" in txt and "确定" in txt
+        ):
             return "reward_modal"
         if ("外观券" in txt and "龙玉" in txt) or any(k in txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉", "一大串龙玉")):
             return "recharge_popup"
@@ -344,6 +346,7 @@ class GameNavigator:
             return "arena"
         if (
             "购买" not in txt
+            and not any(s in txt for s in ("恭喜获得", "再炼", "再抽", "咒印炼化", "勾玉炼化"))
             and any(
                 k in txt
                 for k in (
@@ -885,6 +888,14 @@ class GameNavigator:
                 # 忍阶 back arrow (60, 52) overlaps Home's 绝忍 icon (55, 65) — use unscaled 1.45s wait so Home fully settles!
                 self.tap(60, 52, wait=1.45, humanize=False)
                 last_tapped_top_left = True
+                continue
+            if page == "battlepass":
+                # Dismiss '进阶黄金战令 / ¥45购买' promo overlay via safe outer-left margin (180, 670) BEFORE tapping back!
+                if any(k in full_txt for k in ("进阶黄金战令", "达成30级", "大奖预览", "45购买", "¥45", "解锁更多")):
+                    self.tap(180, 670, wait=0.8)
+                else:
+                    self.tap(55, 52, wait=1.35)
+                    last_tapped_top_left = True
                 continue
             if page == "cabin":
                 if "小屋商店" in full_txt and "主题" in full_txt:

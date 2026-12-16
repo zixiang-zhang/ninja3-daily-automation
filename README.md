@@ -132,7 +132,7 @@ nmd3_auto/
 │   └── templates/                # OpenCV 核心界面/按钮/货币模板
 ├── nmd3/
 │   ├── core/                     # ADB 后台直控、视觉/WinRT OCR、页面导航与防漂移、配置、兑换码、历史台账、调度器
-│   ├── tasks/                    # 24 个自动化任务模块与战斗适配器
+│   ├── tasks/                    # 23 个自动化任务模块与战斗适配器
 │   └── gui_widgets.py            # 唯美水墨自定义控件库
 └── tests/
     └── test_core.py              # 离线单元测试 & 全模块开关消融测试套件

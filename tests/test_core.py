@@ -2167,6 +2167,281 @@ def test_safety_regressions():
     assert done == 3
 
 
+def test_gui_stop_completion_state():
+    from run_gui import Nmd3AssistantGUI
+
+    class _FakeControl:
+        def __init__(self):
+            self.values = {}
+
+        def set_state(self, value):
+            self.values["state"] = value
+
+        def set_text(self, value):
+            self.values["text"] = value
+
+        def configure(self, **kwargs):
+            self.values.update(kwargs)
+
+    gui = Nmd3AssistantGUI.__new__(Nmd3AssistantGUI)
+    gui._run_lock = None
+    gui.btn_start_once = _FakeControl()
+    gui.btn_start_daemon = _FakeControl()
+    gui.btn_pause = _FakeControl()
+    gui.btn_stop = _FakeControl()
+    gui._quick_buttons = []
+    gui.theme = {"warn": "orange"}
+    gui.lbl_conn_badge = _FakeControl()
+    banners = []
+    toasts = []
+    gui._apply_quick_banner = lambda *args: banners.append(args)
+    gui._show_completion_toast = lambda *args: toasts.append(args)
+
+    gui._on_worker_finished(run_cancelled=True)
+
+    assert gui.lbl_conn_badge.values["text"] == "⏹ 已停止"
+    assert banners[0][0:2] == ("partial", "⏹ 本轮日常已停止")
+    assert toasts[0][0:2] == ("partial", "⏹ 本轮日常已停止")
+
+
+def test_bounty_combat_settlement_200blood_refresh_cap_and_log_fixes():
+    """Regression suite for real-log + screenshot bug fixes:
+    1. Bounty opening teal sky must NOT trigger has_boss_hp_bar, and ninja holds flat (0 jumps) until Boss appears.
+    2. Top-left (63,67) Ult orb detected & fired immediately on Boss exposure in Bounty (never 0 damage!).
+    3. Bounty settlement ('分享和收藏' + centered '确定' at 648,678) clicks center '确定' instead of Arena right (1065,658).
+    4. 200 Dragon Blood modal skips Row 1 '己领取/已领取' and claims Row 2 '领取奖励' via find_all_text!
+    5. Mystery Shop Jade refresh obeys daily cap 10 ('剩余 10 次'): target=2 with manual 1 refresh (剩余9次) refreshes ONLY ONCE -> 剩余8次!
+    6. RankPrestigeTask runs BEFORE VillageTrialTask & OCR normalizes 竞忮场酷1次 -> 竞技场跑酷1次!
+    7. Summon seal-refine reward modal never triggers false ninja_gear drift!
+    """
+    import copy
+    import cv2
+    import numpy as np
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.core.runner import TASK_CLASSES
+    from nmd3.core.vision import TextBox, normalize_game_text
+    from nmd3.tasks.assembly import BountyDailyTask
+    from nmd3.tasks.base import CombatAdapter
+    from nmd3.tasks.shop_summon import MysteryShopTask
+
+    # 1. OCR normalizations from live logs & screenshots
+    assert normalize_game_text("己领取 己完成 竞忮场酷1次 迸阶黄金战令 大奖顶鉴") == "已领取 已完成 竞技场跑酷1次 进阶黄金战令 大奖预览"
+
+    # 2. Task execution order: RankPrestigeTask MUST run before VillageTrialTask drains rice balls to 0!
+    ids = [cls.task_id for cls in TASK_CLASSES]
+    assert ids.index("arena_daily") < ids.index("rank_prestige_claim") < ids.index("village_trial")
+
+    # 3. has_boss_hp_bar: rejects teal/cyan sky (H=93) AND uniform sky, accepts crisp red/orange/green/purple Boss HP bar!
+    teal_sky = np.full((720, 1280, 3), (170, 175, 25), dtype=np.uint8)  # BGR teal ~H=90, S=218, V=175
+    assert CombatAdapter.has_boss_hp_bar(teal_sky) is False
+
+    boss_frame = teal_sky.copy()
+    boss_frame[55:90, 440:830] = (15, 15, 15)     # Dark HP bar casing
+    boss_frame[63:83, 450:820] = (20, 30, 235)    # Bright red Boss HP strip
+    assert CombatAdapter.has_boss_hp_bar(boss_frame) is True
+
+    # 4. Bounty opening runway: ZERO jumps/flips before boss_exposed (< 18s), then immediate top-left Ult tap when Boss appears!
+    class _SpyAdb:
+        def __init__(self):
+            self.taps = []
+
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            self.taps.append((x, y))
+
+    class _SpyNav:
+        def __init__(self):
+            self.adb = _SpyAdb()
+
+    # Build frame with a top-left Ult orb (dark circle + bright fire center at (63,67)) and NO mid-left orb
+    bounty_hud = teal_sky.copy()
+    cv2.circle(bounty_hud, (63, 67), 56, (10, 10, 10), -1)
+    cv2.circle(bounty_hud, (63, 67), 42, (20, 140, 250), -1)
+    spy_nav = _SpyNav()
+    ca = CombatAdapter(spy_nav)
+
+    # Before Boss appears (hud_elapsed=7.0s, boss_exposed=False): MUST NOT jump or tap anything!
+    ca._perform_auto_combat_tick(
+        bounty_hud, tick=0, label="悬赏开局", boss_exposed=False, hud_elapsed=7.0,
+        ult_burst_until=0.0, last_slot_tap={}, is_arena=False,
+    )
+    assert spy_nav.adb.taps == []
+
+    # The instant Boss appears (boss_exposed=True): MUST tap top-left Ultimate orb (63, 67)!
+    slots_map = {}
+    ca._perform_auto_combat_tick(
+        bounty_hud, tick=0, label="S悬赏", boss_exposed=True, hud_elapsed=8.0,
+        ult_burst_until=0.0, last_slot_tap=slots_map, is_arena=False,
+    )
+    assert CombatAdapter.ULTIMATE_TOP_XY in spy_nav.adb.taps, f"Expected top-left Ult tap (63,67), got {spy_nav.adb.taps}"
+
+    # 5. Bounty settlement exit: clicks centered '确定' (648, 678), NEVER Arena bottom-right (1065, 658)!
+    class _SettleVision:
+        def __init__(self, nav_ref):
+            self.nav_ref = nav_ref
+
+        def read_text_concat(self, img, roi=None):
+            return "每日悬赏 快捷加入" if self.nav_ref.step >= 1 else "A级每日悬赏 分享和收藏 300000 确定"
+
+        def match_template(self, img, name, roi=None, threshold=0.75):
+            return None
+
+    class _SettleAdb:
+        def screencap(self):
+            return teal_sky
+
+    class _SettleNav:
+        def __init__(self):
+            self.step = 0
+            self.vision = _SettleVision(self)
+            self.adb = _SettleAdb()
+            self._expected_pages = {"assembly", "bounty"}
+            self.taps = []
+
+        def save_shot(self, img, prefix):
+            pass
+
+        def clear_expected_pages(self):
+            self._expected_pages = None
+
+        def set_expected_pages(self, p):
+            self._expected_pages = set(p)
+
+        def sleep(self, s):
+            pass
+
+        def detect_page(self, img):
+            return "bounty" if self.step >= 1 else "combat_settle"
+
+        def tap_text(self, kws, roi=None, wait=0.0, img=None, check_drift=True):
+            if roi and roi[0] <= 648 <= roi[2]:
+                self.taps.append((648, 678))
+                self.step += 1
+                return True
+            return False
+
+        def tap(self, x, y, wait=0.0, check_drift=True):
+            self.taps.append((x, y))
+            self.step += 1
+
+    s_nav = _SettleNav()
+    assert CombatAdapter(s_nav)._clear_settlement_screens("每日悬赏(A)", teal_sky, save_settlement=False) is True
+    assert s_nav.taps == [(648, 678)], f"Expected single center tap (648,678), got {s_nav.taps}"
+
+    # 6. 200 Dragon Blood modal: Row 1 '己领取' MUST NOT block Row 2 '领取奖励'!
+    class _Blood200Vision:
+        def __init__(self):
+            self.row2_claimed = False
+
+        def has_text(self, img, kws, roi=None):
+            return True
+
+        def find_all_text(self, img, kws, roi=None):
+            if self.row2_claimed:
+                return [TextBox("已领取", 0.95, 845, 260, 910, 290), TextBox("已领取", 0.95, 845, 370, 910, 400)]
+            return [TextBox("己领取", 0.95, 845, 260, 910, 290), TextBox("领取奖励", 0.95, 860, 368, 955, 400)]
+
+        def read_text_concat(self, img, roi=None):
+            return "已领取 已领取" if self.row2_claimed else "己领取 领取奖励"
+
+        def has_paid_currency(self, img, roi=None, is_price_strip=False):
+            return False
+
+    class _Blood200Nav:
+        def __init__(self):
+            self.vision = _Blood200Vision()
+            self.taps = []
+
+        def tap(self, x, y, wait=0.0):
+            self.taps.append((x, y))
+            if 850 <= x <= 960 and 360 <= y <= 410:
+                self.vision.row2_claimed = True
+
+        def capture(self):
+            return teal_sky
+
+        def dismiss_reward_popups(self, n=2):
+            pass
+
+    b200_nav = _Blood200Nav()
+    ok200, msg200 = BountyDailyTask(b200_nav, DEFAULT_CONFIG)._claim_200_dragon_blood((150, 668))
+    assert ok200 is True and "领取1项(已领2/2)" in msg200, f"Row 2 200-blood claim failed: {(ok200, msg200)}"
+
+    # 7. Mystery Shop Jade refresh cap: target=2 means stop at 剩余 8 次!
+    assert MysteryShopTask.parse_refresh_remaining("20刷新 剩余10次") == 10
+    assert MysteryShopTask.parse_refresh_remaining("20 刷新 剩余 9 次") == 9
+    assert MysteryShopTask.parse_refresh_remaining("免费刷新") is None
+
+    class _MSRefreshVision:
+        def __init__(self, start_rem: int):
+            self.rem = start_rem
+
+        def has_text(self, img, kws, roi=None):
+            return True
+
+        def has_longyu_icon(self, img, roi=None, check_gold_pixels=False):
+            return False
+
+        def has_jade_icon(self, img, roi=None, min_pixels=60):
+            return roi is not None and roi[0] >= 1000
+
+        def mean_brightness(self, img, roi=None):
+            return 100.0
+
+        def read_text_concat(self, img, roi=None):
+            if roi and roi[0] >= 1000:
+                return f"20刷新 剩余{self.rem}次"
+            return "神秘商店 距离自动刷新"
+
+    class _MSRefreshNav:
+        def __init__(self, start_rem: int):
+            self.vision = _MSRefreshVision(start_rem)
+            self._last_img = teal_sky
+            self.refresh_clicks = 0
+
+        def detect_page(self, img):
+            return "shop"
+
+        def set_expected_pages(self, p):
+            pass
+
+        def capture(self, check_drift=True):
+            return teal_sky
+
+        def tap(self, x, y, wait=0.0, check_drift=True):
+            if x == 1135 and y == 540:
+                self.refresh_clicks += 1
+                self.vision.rem -= 1
+
+        def tap_text(self, kws, roi=None, wait=0.0, img=None):
+            return True
+
+        def return_home(self):
+            return True
+
+    ms_cfg = copy.deepcopy(DEFAULT_CONFIG)
+    ms_cfg["daily"]["mystery_shop"]["jade_refresh_count"] = 2
+    nav_rem9 = _MSRefreshNav(start_rem=9)
+    MysteryShopTask(nav_rem9, ms_cfg)._run_core(return_home_at_end=False)
+    assert nav_rem9.refresh_clicks == 1 and nav_rem9.vision.rem == 8, f"Expected 1 refresh (9->8), got clicks={nav_rem9.refresh_clicks}, rem={nav_rem9.vision.rem}"
+
+    nav_rem8 = _MSRefreshNav(start_rem=8)
+    MysteryShopTask(nav_rem8, ms_cfg)._run_core(return_home_at_end=False)
+    assert nav_rem8.refresh_clicks == 0 and nav_rem8.vision.rem == 8, f"Expected 0 refreshes when already at 8, got {nav_rem8.refresh_clicks}"
+
+    # 8. Summon seal-refine reward popup (contains '恭喜获得' + '确定' + '攻击力') MUST be reward_modal, NOT ninja_gear!
+    class _SealPopVision:
+        def match_template(self, img, name, roi=None, threshold=0.8):
+            return None
+
+        def ocr(self, img, roi=None):
+            return [TextBox("恭喜获得 咒印 攻击力+35 确定 再炼化", 0.95, 300, 300, 900, 650)]
+
+        def read_text_concat(self, img, roi=None):
+            return "恭喜获得 咒印 攻击力+35 确定 再炼化"
+
+    assert GameNavigator(adb=None, vision=_SealPopVision(), cfg=DEFAULT_CONFIG).detect_page(teal_sky) == "reward_modal"
+
+
 if __name__ == "__main__":
     test_config_merge()
     test_mystery_shop_matcher()
@@ -2183,4 +2458,6 @@ if __name__ == "__main__":
     test_subcontrols_daemon_and_gui_roundtrip_ablation()
     test_shop_limit_dragon_blood_and_maotai()
     test_safety_regressions()
+    test_gui_stop_completion_state()
+    test_bounty_combat_settlement_200blood_refresh_cap_and_log_fixes()
     print("ALL OFFLINE UNIT & ABLATION TESTS PASSED!")

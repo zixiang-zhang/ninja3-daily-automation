@@ -330,9 +330,13 @@ class RankPrestigeTask(BaseTask):
         claimed = 0
         for _ in range(6):
             cur = self.nav.capture()
-            box = self.nav.vision.find_text(cur, ["领取", "点击领取"], roi=(1050, 240, 1275, 690))
-            if box and "已领取" not in box.text and "已完成" not in box.text:
-                self.nav.tap(box.cx, box.cy, wait=1.0)
+            boxes = self.nav.vision.find_all_text(cur, ["领取", "点击领取"], roi=(1050, 240, 1275, 690))
+            target_box = next(
+                (b for b in boxes if not any(bad in b.text for bad in ("已领取", "己领取", "已完成", "己完成", "前往"))),
+                None,
+            )
+            if target_box:
+                self.nav.tap(target_box.cx, target_box.cy, wait=1.0)
                 self.nav.dismiss_reward_popups(2)
                 claimed += 1
             else:
@@ -448,7 +452,7 @@ class RankPrestigeTask(BaseTask):
                             # User explicitly requested NOT automating 3V3 matches for now
                             details.append("跳过3V3每日任务(暂不自动打3V3)")
                         continue
-                    is_arena_quest = any(k in q_txt for k in ("竞技场", "跑酷", "经典模式", "疾风模式"))
+                    is_arena_quest = any(k in q_txt for k in ("竞技场", "竞技", "跑酷", "场酷", "酷1次", "酷2次", "酷3次", "经典模式", "疾风模式"))
                     if is_arena_quest and arena_runs_done < max_arena_runs and not rice_ball_shortage:
                         res_arena = self._do_arena_run_from_rank(tap_xy, q_txt)
                         if res_arena == "ok":
@@ -552,7 +556,7 @@ class BattlePassTask(BaseTask):
         for attempt in range(2):
             pre_bp = self.nav.capture()
             pre_txt = self.nav.vision.read_text_concat(pre_bp)
-            if any(k in pre_txt for k in ("进阶黄金战令", "达成30级", "大奖预览", "45购买", "¥45", "超值返利")):
+            if any(k in pre_txt for k in ("进阶黄金战令", "迸阶黄金战令", "达成30级", "大奖预览", "大奖顶鉴", "45购买", "¥45", "超值返利", "解锁更多")):
                 logger.info("[战令] 检测到「进阶黄金战令」推广弹窗，安全点击外部区域关闭（绝不触碰¥45按钮）...")
                 self.nav.tap(180, 42 if attempt == 0 else 670, wait=0.8)
                 continue
@@ -575,10 +579,14 @@ class BattlePassTask(BaseTask):
         m_prog = re.search(r"(\d+)", progress_txt)
         prog_val = int(m_prog.group(1)) if m_prog else 999
 
-        # Claim any individual daily trial tasks showing '领取' (if present above progress bar)
-        for _ in range(3):
-            d_box = self.nav.vision.find_text(img, ["点击领取", "领取"], roi=(320, 150, 1250, 555))
-            if d_box and not any(bad in d_box.text for bad in ("已领取", "前往")):
+        # Claim any individual daily trial tasks showing '领取' (skip already-claimed rows using find_all_text!)
+        for _ in range(4):
+            d_boxes = self.nav.vision.find_all_text(img, ["点击领取", "领取"], roi=(320, 150, 1250, 555))
+            d_box = next(
+                (b for b in d_boxes if not any(bad in b.text for bad in ("已领取", "己领取", "已完成", "前往"))),
+                None,
+            )
+            if d_box:
                 self.nav.tap(d_box.cx, d_box.cy, wait=0.8)
                 self.nav.dismiss_reward_popups(2)
                 img = self.nav.capture()

@@ -43,7 +43,8 @@ class CombatAdapter:
     """
 
     # Canonical 1280x720 combat button coordinates (live-verified on Arena + Bounty frames)
-    ULTIMATE_XY = (76, 330)
+    ULTIMATE_TOP_XY = (63, 67)   # Bounty / top-left HUD Ultimate orb (live-verified on Bounty screenshot!)
+    ULTIMATE_XY = (76, 330)      # Arena / mid-left HUD Ultimate orb
     ULT_SUB_ORBS = ((185, 250), (205, 405))
     FLIP_XY = (190, 622)
     PRIMARY_WEAPON_XY = (380, 622)
@@ -81,17 +82,18 @@ class CombatAdapter:
         return octs, (rr >= 36.0) & (rr <= 46.0), (rr <= 28.0)
 
     @staticmethod
-    def _build_ult_sectors():
-        uy, ux = np.ogrid[-62:62, -62:62]
+    def _build_ult_sectors(half: int = 62, r_lo: float = 44.0, r_hi: float = 58.0):
+        uy, ux = np.ogrid[-half:half, -half:half]
         ur = np.sqrt(ux * ux + uy * uy)
         ua = (np.degrees(np.arctan2(uy, ux)) + 360.0) % 360.0
         return tuple(
-            (ur >= 44.0) & (ur <= 58.0) & (ua >= i * 30.0) & (ua < (i + 1) * 30.0)
+            (ur >= r_lo) & (ur <= r_hi) & (ua >= i * 30.0) & (ua < (i + 1) * 30.0)
             for i in range(12)
         )
 
     _OCT_MASKS, _RING_ALL, _INNER_DISC = _build_skill_masks.__func__()
-    _ULT_SECTORS = _build_ult_sectors.__func__()
+    _ULT_SECTORS = _build_ult_sectors.__func__(62, 44.0, 58.0)
+    _ULT_TOP_SECTORS = _build_ult_sectors.__func__(62, 45.0, 59.0)
 
     def __init__(self, nav: GameNavigator):
         self.nav = nav
@@ -133,21 +135,40 @@ class CombatAdapter:
 
     @staticmethod
     def has_boss_hp_bar(img: np.ndarray) -> bool:
-        """Detect exposed top-center BOSS HP bar (x=440..830, y=60..86) in <0.3ms.
-        Calibrated on exp_hud_live1/2/3.png: boss vulnerable = 4424..4465 px; boss intro/dead = 0 px!
+        """Detect exposed top-center BOSS HP bar (x=440..830, y=60..86) in <0.4ms.
+        Filters out teal/cyan/blue map skies (H in [78..126]) and verifies vertical contrast against
+        the sky strip immediately below (y=102..128) so vivid Bounty skies NEVER false-trigger on frame 0!
         """
         bar = img[60:86, 440:830]
         if bar.size == 0:
             return False
         hsv = cv2.cvtColor(bar, cv2.COLOR_BGR2HSV)
-        bar_px = int(np.count_nonzero((hsv[:, :, 1] >= 130) & (hsv[:, :, 2] >= 140)))
-        return bar_px >= 500
+        # Valid Boss HP bar hues: Red/Orange/Yellow (0..42), Lime/Green (43..76), Purple/Magenta/Red (127..179).
+        # Explicitly exclude teal/cyan/blue skies (77..126) which falsely triggered on Bounty opening runway!
+        hue_ok = (hsv[:, :, 0] <= 76) | (hsv[:, :, 0] >= 127)
+        bar_px = int(np.count_nonzero(hue_ok & (hsv[:, :, 1] >= 140) & (hsv[:, :, 2] >= 145)))
+        if bar_px < 550:
+            return False
+        # Reject uniform warm/green sky covering BOTH the HP bar band AND the open sky right below it (y=102..128)
+        below = img[102:128, 440:830]
+        if below.size > 0:
+            bhsv = cv2.cvtColor(below, cv2.COLOR_BGR2HSV)
+            bhue_ok = (bhsv[:, :, 0] <= 76) | (bhsv[:, :, 0] >= 127)
+            below_px = int(np.count_nonzero(bhue_ok & (bhsv[:, :, 1] >= 140) & (bhsv[:, :, 2] >= 145)))
+            if below_px > 0 and bar_px < int(below_px * 1.45):
+                # Allow if crisp dark HP casing outline exists directly above or below the bar (y=54..61 or y=84..91)
+                edge_top = cv2.cvtColor(img[54:61, 440:830], cv2.COLOR_BGR2GRAY)
+                edge_bot = cv2.cvtColor(img[84:91, 440:830], cv2.COLOR_BGR2GRAY)
+                dark_edge = int(np.count_nonzero(edge_top <= 65)) + int(np.count_nonzero(edge_bot <= 65))
+                if dark_edge < 600:
+                    return False
+        return True
 
     @classmethod
     def is_dragon_ride(cls, img: np.ndarray) -> bool:
         """Detect Opening Sprint / Summoned Dragon invincible flight phase in <0.3ms.
-        During dragon ride, the fire/Ult orb moves to top-left (55, 58) (d_fire ~2090 vs 0 normally)
-        and bottom Flip/Jump buttons are absent!
+        During dragon ride in Arena, the fire orb sits at top-left (55, 58) while bottom Flip/Jump buttons
+        AND the Bounty top-right team damage scoreboard are absent!
         """
         patch = img[6:110, 3:107]
         if patch.size == 0:
@@ -161,22 +182,76 @@ class CombatAdapter:
         fhsv = cv2.cvtColor(flip, cv2.COLOR_BGR2HSV)
         fw = int(np.count_nonzero((fhsv[:, :, 2] >= 215) & (fhsv[:, :, 1] <= 45)))
         fd = int(np.count_nonzero(fhsv[:, :, 2] <= 90))
-        return not (fw >= 750 and fd >= 3500)
+        if fw >= 750 and fd >= 3500:
+            return False
+        # Also confirm bottom-right Jump button is NOT present
+        jump = img[577:667, 1045:1135]
+        jhsv = cv2.cvtColor(jump, cv2.COLOR_BGR2HSV)
+        jw = int(np.count_nonzero((jhsv[:, :, 2] >= 215) & (jhsv[:, :, 1] <= 45)))
+        jd = int(np.count_nonzero(jhsv[:, :, 2] <= 90))
+        return not (jw >= 650 and jd >= 3500)
+
+    @classmethod
+    def _has_top_left_ult_orb(cls, img: np.ndarray) -> bool:
+        """True if this combat HUD renders the circular Ultimate orb at top-left (63, 67) (standard Bounty HUD!)."""
+        h, w = img.shape[:2]
+        if h < 140 or w < 140:
+            return False
+        sub = cv2.cvtColor(img[5:129, 1:125], cv2.COLOR_BGR2HSV)
+        # Top-left Ult orb has a bold black circular casing (~4000+ dark ring/border px) + vivid inner skill icon
+        vivid = int(np.count_nonzero((sub[:, :, 1] >= 110) & (sub[:, :, 2] >= 120)))
+        dark_ring = int(np.count_nonzero(sub[:, :, 2] <= 55))
+        return vivid >= 1200 and dark_ring >= 1800
+
+    @classmethod
+    def _check_ult_ring_at(
+        cls,
+        img: np.ndarray,
+        cx: int,
+        cy: int,
+        sectors: Tuple[np.ndarray, ...],
+        allow_full_gold: bool = False,
+    ) -> bool:
+        """Check 100%-ready outer ring around an Ultimate orb center (cx, cy)."""
+        h, w = img.shape[:2]
+        half = 62
+        if cy - half < 0 or cy + half > h or cx - half < 0 or cx + half > w:
+            return False
+        up = cv2.cvtColor(img[cy - half : cy + half, cx - half : cx + half], cv2.COLOR_BGR2HSV)
+        w_mask = (up[:, :, 2] >= 220) & (up[:, :, 1] <= 55)
+        y_mask = (up[:, :, 0] >= 15) & (up[:, :, 0] <= 40) & (up[:, :, 1] >= 130) & (up[:, :, 2] >= 200)
+        w_sec = sum(1 for m in sectors if int(np.count_nonzero(m & w_mask)) >= 12)
+        y_sec = sum(1 for m in sectors if int(np.count_nonzero(m & y_mask)) >= 12)
+        if w_sec >= 8 and y_sec <= 3:
+            return True
+        # In Bounty, some skins/elements keep a full 360-degree (12/12) glowing gold/white ring when 100% charged
+        # (whereas 85% charged in live screenshot only hits <=10/12 yellow sectors!)
+        if allow_full_gold and (w_sec + y_sec) >= 12 and (w_sec >= 6 or y_sec >= 12):
+            return True
+        return False
+
+    @classmethod
+    def detect_ultimate_ready_xy(cls, img: np.ndarray, is_bounty: bool = False) -> Tuple[int, int] | None:
+        """Return exact (cx, cy) of a 100%-ready Ultimate orb, supporting BOTH:
+        - Top-left Bounty HUD orb at (63, 67)
+        - Mid-left Arena HUD orb at (76, 330)
+        """
+        if is_bounty:
+            if cls._check_ult_ring_at(img, cls.ULTIMATE_TOP_XY[0], cls.ULTIMATE_TOP_XY[1], cls._ULT_TOP_SECTORS, allow_full_gold=True):
+                return cls.ULTIMATE_TOP_XY
+            if cls._check_ult_ring_at(img, cls.ULTIMATE_XY[0], cls.ULTIMATE_XY[1], cls._ULT_SECTORS, allow_full_gold=True):
+                return cls.ULTIMATE_XY
+            return None
+        if cls._check_ult_ring_at(img, cls.ULTIMATE_XY[0], cls.ULTIMATE_XY[1], cls._ULT_SECTORS, allow_full_gold=False):
+            return cls.ULTIMATE_XY
+        if cls._check_ult_ring_at(img, cls.ULTIMATE_TOP_XY[0], cls.ULTIMATE_TOP_XY[1], cls._ULT_TOP_SECTORS, allow_full_gold=False):
+            return cls.ULTIMATE_TOP_XY
+        return None
 
     @classmethod
     def is_ultimate_ready(cls, img: np.ndarray) -> bool:
-        """Detect TRUE 100% charged Ultimate orb at (76, 330) via its solid white outer ring (>=8/12 sectors,
-        <=3 yellow charging sectors). Prevents false-triggering on 60%~90% partially-charged yellow rings!
-        """
-        h, w = img.shape[:2]
-        if h < 400 or w < 150:
-            return False
-        up = cv2.cvtColor(img[268:392, 14:138], cv2.COLOR_BGR2HSV)
-        w_mask = (up[:, :, 2] >= 220) & (up[:, :, 1] <= 55)
-        y_mask = (up[:, :, 0] >= 15) & (up[:, :, 0] <= 40) & (up[:, :, 1] >= 130) & (up[:, :, 2] >= 200)
-        w_sec = sum(1 for m in cls._ULT_SECTORS if int(np.count_nonzero(m & w_mask)) >= 12)
-        y_sec = sum(1 for m in cls._ULT_SECTORS if int(np.count_nonzero(m & y_mask)) >= 12)
-        return w_sec >= 8 and y_sec <= 3
+        """Detect TRUE 100% charged Ultimate orb at (76, 330) OR top-left (63, 67)."""
+        return cls.detect_ultimate_ready_xy(img, is_bounty=False) is not None
 
     @classmethod
     def _is_ultimate_bright(cls, img: np.ndarray) -> bool:
@@ -294,21 +369,20 @@ class CombatAdapter:
         last_any_weapon_ts: float = 0.0,
     ) -> Tuple[float, float, float]:
         """Execute 1 low-latency combat cycle tailored for Bounty (Boss burst) OR Arena (survival/weekly farming):
-        - Bounty (`is_arena=False`): hold flat on opening coin runway until Boss HP bar or >=5.5s, then fire
-          忍宗 Ult + multi-stage sub-orbs + all ready weapons immediately!
+        - Bounty (`is_arena=False`):
+          1. STRICTLY hold flat (ZERO jump, ZERO flip!) on the opening 2-row Ninbi runway until Boss HP bar
+             appears (or >=18s fallback) so the ninja eats ALL opening coins and enters Boss with 100% Ultimate!
+          2. The instant Boss appears, IMMEDIATELY fire Ultimate at the real orb position (top-left (63,67) OR
+             mid-left (76,330)) + proactive Boss-entry Ult probe every ~0.9s + all ready weapons for maximum MVP DPS!
         - Arena (`is_arena=True`):
-          1. Smart Ult timing: fire immediately if `priority_ult` (忍术 weekly task), Boss exposed, low HP (<35%),
-             or Ult sitting 100% full >=10s (prevents energy overflow while maximizing safety/score!).
-          2. Multi-stage Ult pulse: tap main Ult (76,330) + glowing sub-orbs (185,250)/(205,405) during burst!
-          3. Staggered Weapon release (2.0s gap outside Boss): extends invincibility & barrage-clearing energy gain!
-          4. Pure fixed-frequency Jump rhythm (zero blind pit-flips in Arena — live-verified 3,059m / 3.55M SS!).
+          1. Smart Ult timing & skill conservation + pure fixed-frequency Jump rhythm.
         Returns updated `(ult_burst_until, ult_ready_since, last_any_weapon_ts)`.
         """
         now = time.time()
 
-        # 0. Bounty opening coin runway BEFORE boss HP bar appears (e.g. 忍宗 opening run):
-        #    DO NOT jump or flip! Let the ninja run flat on the track to collect the full opening row of coins/energy!
-        if not is_arena and not (boss_exposed or hud_elapsed >= 5.5):
+        # 0. Bounty opening coin runway BEFORE Boss HP bar appears:
+        #    NEVER jump or flip! Running flat collects BOTH opening rows of Ninbi so Ultimate energy hits 100%!
+        if not is_arena and not (boss_exposed or hud_elapsed >= 18.0):
             return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
         # 1. Pre-scan ready skill slots & front-corridor danger (used by Arena skill conservation!)
@@ -320,8 +394,12 @@ class CombatAdapter:
         low_hp = self.is_player_hp_low(img) if is_arena else False
         danger_ahead = self.has_danger_ahead(img) if is_arena else False
 
-        # 2. Ultimate readiness & smart conservation/firing trigger
-        ult_ready = self.is_ultimate_ready(img)
+        # 2. Ultimate readiness & smart conservation/firing trigger (supports BOTH top-left (63,67) & mid-left (76,330)!)
+        ult_xy = self.detect_ultimate_ready_xy(img, is_bounty=(not is_arena))
+        ult_ready = ult_xy is not None
+        active_ult_xy = ult_xy or (
+            self.ULTIMATE_TOP_XY if (not is_arena and self._has_top_left_ult_orb(img)) else self.ULTIMATE_XY
+        )
         if ult_ready:
             if ult_ready_since == 0.0:
                 ult_ready_since = now
@@ -345,30 +423,50 @@ class CombatAdapter:
 
             if should_fire_ult:
                 if now >= ult_burst_until:
-                    logger.info("[%s] %s忍术大招就绪，立即开大并进入分段忍术连点！", label, ult_reason)
+                    logger.info(
+                        "[%s] %s忍术大招就绪(%d,%d)，立即开大并进入分段忍术连点！",
+                        label,
+                        ult_reason,
+                        active_ult_xy[0],
+                        active_ult_xy[1],
+                    )
                     ult_burst_until = now + 8.5
-                self.nav.adb.tap(self.ULTIMATE_XY[0], self.ULTIMATE_XY[1], jitter=4, delay_after=0.05)
+                self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.05)
                 sub_hits = self.detect_ult_sub_orbs(img)
                 if sub_hits:
                     sx_u, sy_u = sub_hits[tick % len(sub_hits)]
                     self.nav.adb.tap(sx_u, sy_u, jitter=5, delay_after=0.04)
                 else:
-                    self.nav.adb.tap(self.ULTIMATE_XY[0], self.ULTIMATE_XY[1], jitter=4, delay_after=0.04)
+                    self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.04)
+                last_slot_tap["__ult_probe__"] = now
         else:
             ult_ready_since = 0.0
             if now < ult_burst_until:
-                # Active multi-stage Ult window: tap glowing sub-orbs (白虎/朱雀) or main Ult orb!
+                # Active multi-stage Ult window: tap glowing sub-orbs (白虎/朱雀) or active Ult orb!
                 sub_hits = self.detect_ult_sub_orbs(img)
                 if sub_hits:
                     sx_u, sy_u = sub_hits[tick % len(sub_hits)]
                     self.nav.adb.tap(sx_u, sy_u, jitter=5, delay_after=0.05)
                 else:
-                    self.nav.adb.tap(self.ULTIMATE_XY[0], self.ULTIMATE_XY[1], jitter=4, delay_after=0.05)
+                    self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.05)
+            elif not is_arena and (boss_exposed or hud_elapsed >= 18.0):
+                # Foolproof Bounty Boss DPS safeguard: even if a character/element uses a non-white full-Ult ring
+                # (e.g. gold/blue/purple/red glow), probe-tap the real Ult orb every 0.9s once Boss is exposed!
+                # Tapping a non-full Ult orb is a safe no-op; tapping a full orb fires Ult IMMEDIATELY for MVP!
+                if (now - last_slot_tap.get("__ult_probe__", 0.0)) >= 0.9:
+                    if last_slot_tap.get("__ult_probe__", 0.0) == 0.0:
+                        logger.info(
+                            "[%s] Boss战已触发，立即尝试释放忍术大招(%d,%d)抢伤害/MVP！",
+                            label,
+                            active_ult_xy[0],
+                            active_ult_xy[1],
+                        )
+                    self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.04)
+                    last_slot_tap["__ult_probe__"] = now
 
         # 3. Weapon / Beast / Charge Skill firing:
         #    - Arena: STRICTLY conserve skills to survive farther! NEVER dump weapons during active Ult;
-        #      fire AT MOST 1 skill at a time with spaced pacing (5.5s Boss chain / 4.5s danger or low-HP wipe /
-        #      12s proactive sweep ONLY while keeping >=1 reserve skill or Ult in hand!).
+        #      fire AT MOST 1 skill at a time with spaced pacing.
         #    - Bounty: burst all ready weapons immediately once Boss HP bar is exposed.
         in_ult_window = now < ult_burst_until
         if is_arena:
@@ -400,9 +498,9 @@ class CombatAdapter:
                 last_slot_tap[name] = ts
                 last_any_weapon_ts = ts
 
-        # 3. Movement rhythm:
+        # 4. Movement rhythm:
         #    - Arena: pure fixed-frequency Jump (alternating double-jump / single-jump, ZERO blind downward pit-flips!)
-        #    - Bounty: jump + occasional flip dodge once Boss is active
+        #    - Bounty: gentle dodge once Boss is active (avoid excessive jumps while Ult/weapons are hitting Boss)
         if is_arena:
             if tick % 2 == 0:
                 self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.13)
@@ -412,11 +510,8 @@ class CombatAdapter:
         else:
             if tick % 6 == 5:
                 self.nav.adb.tap(self.FLIP_XY[0], self.FLIP_XY[1], jitter=6, delay_after=0.04)
-            elif tick % 2 == 0:
-                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.10)
-                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.03)
-            else:
-                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.03)
+            elif tick % 3 == 0:
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
 
         return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
@@ -453,10 +548,22 @@ class CombatAdapter:
                         self.nav.tap(640, 595, wait=1.2, check_drift=False)
                     continue
 
-                # Arena final score screen ('经典模式 / 最高分 / 分享和收藏' -> bottom-right '确定' at 1065, 658)
+                # Final settlement screen ('分享和收藏'):
+                # - Bounty / team settlement has centered yellow '确定' at (648, 678)!
+                # - Arena score screen ('最高分' / '经典模式' / '疾风模式' / '距离') has right '确定' at (1065, 658)!
+                # Search the FULL bottom bar (420..1255) first so BOTH Bounty & Arena exit immediately on attempt 1!
                 if "分享和收藏" in s_txt or ("最高分" in s_txt and ("距离" in s_txt or "忍币" in s_txt)):
-                    if not self.nav.tap_text(["确定", "确认"], roi=(860, 580, 1255, 718), wait=1.3, img=s_img, check_drift=False):
+                    if self.nav.tap_text(["确定", "确认"], roi=(420, 580, 1255, 718), wait=1.3, img=s_img, check_drift=False):
+                        continue
+                    is_arena_score = any(k in s_txt for k in ("最高分", "经典模式", "疾风模式", "距离"))
+                    if is_arena_score:
                         self.nav.tap(1065, 658, wait=1.3, check_drift=False)
+                    else:
+                        m_btn = self.nav.vision.match_template(s_img, "btn_confirm_yellow", roi=(460, 620, 840, 718), threshold=0.75)
+                        if m_btn:
+                            self.nav.tap(m_btn[0], m_btn[1], wait=1.3, check_drift=False)
+                        else:
+                            self.nav.tap(648, 678, wait=1.3, check_drift=False)
                     continue
 
                 # Failure screen ('失败不消耗饭团 / 返回 / 再来一次' -> STRICTLY tap LEFT '返回', NEVER '再来一次'!)
@@ -518,7 +625,8 @@ class CombatAdapter:
             img = self.nav.adb.screencap_fast()
             now = time.time()
 
-            dragon_active = self.is_dragon_ride(img)
+            # Only detect Dragon Ride in Arena (Bounty permanently displays a flaming Ult orb at top-left (63,67)!)
+            dragon_active = self.is_dragon_ride(img) if is_arena else False
             hud_active = dragon_active or self._looks_like_active_combat_hud(img)
             boss_exposed = False if dragon_active else self.has_boss_hp_bar(img)
             if hud_active and hud_first_seen_ts == 0.0:

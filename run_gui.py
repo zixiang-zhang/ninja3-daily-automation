@@ -39,6 +39,7 @@ from nmd3.core.config import (
 )
 from nmd3.core.history import HistoryStore
 from nmd3.core.instance_lock import AlreadyRunningError, InstanceLock
+from nmd3.core.navigator import StopRequested
 from nmd3.core.runner import TASK_CLASSES, DailyRunner
 from nmd3.gui_widgets import (
     FONT_FAMILY,
@@ -2472,6 +2473,7 @@ class Nmd3AssistantGUI(tk.Tk):
         def _worker():
             run_results = []
             run_error = ""
+            run_cancelled = False
             try:
                 runner = DailyRunner(
                     run_cfg,
@@ -2489,11 +2491,20 @@ class Nmd3AssistantGUI(tk.Tk):
                         only_task_ids=only_task_ids,
                         mode_label="快捷单跑" if only_task_ids else None,
                     )
+                run_cancelled = self.stop_event.is_set()
+            except StopRequested:
+                run_cancelled = True
+                logging.getLogger("nmd3.gui").info("任务已按用户请求停止。")
             except Exception as e:
                 run_error = str(e)
                 logging.getLogger("nmd3.gui").exception("执行异常: %s", e)
             finally:
-                self.after(0, lambda res=run_results, tids=only_task_ids, err=run_error: self._on_worker_finished(res, tids, err))
+                self.after(
+                    0,
+                    lambda res=run_results, tids=only_task_ids, err=run_error, cancelled=run_cancelled: self._on_worker_finished(
+                        res, tids, err, cancelled
+                    ),
+                )
 
         self.worker_thread = threading.Thread(target=_worker, daemon=True)
         self.worker_thread.start()
@@ -2503,6 +2514,7 @@ class Nmd3AssistantGUI(tk.Tk):
         run_results: Optional[list] = None,
         only_task_ids: Optional[List[str]] = None,
         run_error: str = "",
+        run_cancelled: bool = False,
     ) -> None:
         if self._run_lock is not None:
             self._run_lock.release()
@@ -2519,6 +2531,13 @@ class Nmd3AssistantGUI(tk.Tk):
             self.lbl_conn_badge.configure(text="✕ 执行异常", fg=self.theme["danger"])
             self._apply_quick_banner("error", "✕ 执行出现异常", run_error[:180])
             self._show_completion_toast("error", "✕ 执行异常", run_error[:180])
+            return
+
+        if run_cancelled:
+            detail = "任务已按请求停止；如有已完成模块，可在「战果历史」中查看。"
+            self.lbl_conn_badge.configure(text="⏹ 已停止", fg=self.theme["warn"])
+            self._apply_quick_banner("partial", "⏹ 本轮日常已停止", detail)
+            self._show_completion_toast("partial", "⏹ 本轮日常已停止", detail)
             return
 
         if run_results:

@@ -47,8 +47,8 @@ logger = logging.getLogger("nmd3.runner")
 # 1. Rice-ball Earners: Mail / Sign-in / Friends(+15) / Shop(1 visit) / Maotai / Summon(1 visit) / Limited Events / Redeem ->
 # 2. Cabin & Patrol / Clan(1 visit) ->
 # 3. Duel Hub (1 seamless visit with FULL rice balls: Arena weekly clearing -> 3V3 rewards!) ->
-# 4. Assembly Hub (1 seamless visit: Bounty -> Village Trial -> Workshop -> Snow Realm -> Weekend!) ->
-# 5. Rank Daily Quests & Prestige (finishes any remaining Arena quest & claims chest) -> Battle Pass (1 visit: Daily+Monthly+Rewards!) ->
+# 4. Rank Daily Quests & Prestige (BEFORE Village Trial drains rice balls to 0 so 竞技场跑酷 daily quest always runs!) ->
+# 5. Assembly Hub (1 seamless visit: Bounty -> Village Trial -> Workshop -> Snow Realm -> Weekend!) -> Battle Pass (1 visit!) ->
 # 6. Chat Hub (1 seamless visit: Private Pouches & Clan Envelopes -> Region Hangup!) -> Tail SS+ Camp!
 TASK_CLASSES: List[Type[BaseTask]] = [
     MailClaimTask,
@@ -64,12 +64,12 @@ TASK_CLASSES: List[Type[BaseTask]] = [
     ClanDailyTask,
     ArenaDailyTask,
     Mode3v3Task,
+    RankPrestigeTask,
     BountyDailyTask,
     VillageTrialTask,
     WorkshopDailyTask,
     SnowRealmEventTask,
     WeekendEventTask,
-    RankPrestigeTask,
     BattlePassTask,
     RedDotSweepTask,
     RegionHangupTask,

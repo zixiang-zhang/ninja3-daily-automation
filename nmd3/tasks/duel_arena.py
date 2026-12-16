@@ -608,8 +608,12 @@ class ArenaDailyTask(BaseTask):
                 continue
             if done_cnt >= 3:
                 break
-            box = self.nav.vision.find_text(cur, ["领取"], roi=(1100, 165, 1270, 465))
-            if box and "已领取" not in box.text and "已完成" not in box.text:
+            boxes = self.nav.vision.find_all_text(cur, ["领取"], roi=(1100, 165, 1270, 465))
+            box = next(
+                (b for b in boxes if not any(bad in b.text for bad in ("已领取", "己领取", "已完成", "前往"))),
+                None,
+            )
+            if box:
                 self.nav.tap(box.cx, box.cy, wait=1.0)
                 self.nav.dismiss_reward_popups(2)
                 claimed += 1
