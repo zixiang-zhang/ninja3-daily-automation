@@ -2924,6 +2924,334 @@ def test_combat_escape_rank_offpage_and_repeat_signin_fixes():
     assert (1242, 34) not in ea_nav.taps and (1242, 34) not in ea_nav.adb.taps, "Unlimited Arena MUST NEVER pause-quit!"
 
 
+def test_bp_exit_rank_green_return_claim_and_home_gate():
+    """Regressions from 2026-12-16 16:17-16:24 live run log:
+    1) return_home() exits Battle Pass 试炼奖励 (containing permanent bottom-left '大奖预览') via (55, 52)
+       in 1 tap and NEVER loops (180, 670); stagnation breaker overrides stuck page handlers and stops
+       probing as soon as Home is reached (never bouncing onto Home Settings at (1235, 45)).
+    2) BattlePassTask NEVER clicks dimmed '一键领取' when red_badge=False, and DOES click when a red badge exists.
+    3) RankPrestigeTask.find_green_completed_quest_rows() ignores yellow cards + left green progress bars,
+       detects bright-green completed cards in the right column even when OCR misses text, and claims them
+       immediately on first entry without leaving/re-entering Rank.
+    4) RankPrestigeTask records non-Arena daily quests (e.g. '完成1次悬赏令') into nav._pending_rank_quests,
+       and DailyRunner automatically runs claim_only_return_pass() after Bounty finishes to claim & upgrade status.
+    5) BaseTask.execute() post-module Home gate catches off-Home exit and downgrades [ok] -> [partial];
+       DailyRunner cascade circuit breaker stops remaining modules cleanly when stuck off-Home.
+    """
+    import copy
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    import nmd3.core.runner as runner_mod
+    from nmd3.core.config import DEFAULT_CONFIG
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.core.vision import TextBox
+    from nmd3.tasks.base import BaseTask, TaskResult
+    from nmd3.tasks.basic_daily import BattlePassTask, RankPrestigeTask
+
+    plain = np.full((720, 1280, 3), 40, dtype=np.uint8)
+
+    # 1. Battle Pass return_home() MUST exit via (55, 52) even with '大奖预览' on screen
+    class _BpExitAdb:
+        def __init__(self, trap_mode: bool = False):
+            self.state = "battlepass"
+            self.trap_mode = trap_mode
+            self.taps = []
+            self.action_delay_ms = 0
+
+        def is_game_foreground(self):
+            return True
+
+        def screencap(self):
+            return plain
+
+        def screencap_fast(self):
+            return plain
+
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            self.taps.append((x, y))
+            if not self.trap_mode and x == 55 and y == 52:
+                self.state = "home"
+            elif self.trap_mode and x == 60 and y == 52:
+                self.state = "home"
+
+        def keyevent(self, code):
+            pass
+
+    class _BpExitVision:
+        def __init__(self, adb, text="试炼奖励 大奖预览 一键领取 进阶战令"):
+            self.adb = adb
+            self.text = text
+
+        def match_template(self, img, name, roi=None, threshold=0.8):
+            if self.adb.state == "home" and name in ("home_shop", "home_summon", "home_mail"):
+                return (600, 650, 0.95)
+            return None
+
+        def mean_brightness(self, img, roi=None):
+            return 120.0
+
+        def screen_diff(self, a, b, roi=None):
+            return 0.0
+
+        def ocr(self, img, roi=None, min_score=0.45):
+            if self.adb.state == "battlepass":
+                return [TextBox(self.text, 0.95, 100, 80, 900, 640)]
+            return []
+
+        def read_text_concat(self, img, roi=None):
+            return self.text if self.adb.state == "battlepass" else ""
+
+        def read_text_zones(self, img, rois, min_score=0.45):
+            return self.read_text_concat(img)
+
+        def find_text(self, img, kws, roi=None, exact=False, min_score=0.45):
+            return None
+
+    bp_adb = _BpExitAdb(trap_mode=False)
+    bp_nav = GameNavigator(adb=bp_adb, vision=_BpExitVision(bp_adb), cfg=DEFAULT_CONFIG)
+    bp_nav.sleep = lambda s: None
+    assert bp_nav.return_home(max_steps=6) is True
+    assert bp_adb.taps == [(55, 52)], f"Battle Pass must exit in 1 tap at (55,52), got {bp_adb.taps}"
+
+    # 1b. Stagnation breaker overrides a stuck per-page handler (e.g. persistent promo modal) AND stops once Home!
+    stuck_adb = _BpExitAdb(trap_mode=True)
+    stuck_nav = GameNavigator(
+        adb=stuck_adb,
+        vision=_BpExitVision(stuck_adb, text="试炼奖励 进阶黄金战令 ¥45 购买"),
+        cfg=DEFAULT_CONFIG,
+    )
+    stuck_nav.sleep = lambda s: None
+    assert stuck_nav.return_home(max_steps=6) is True
+    assert (60, 52) in stuck_adb.taps, f"Stagnation breaker must fire (60,52), got {stuck_adb.taps}"
+    assert (1235, 45) not in stuck_adb.taps, f"Must NOT tap Home Settings (1235,45) after reaching Home: {stuck_adb.taps}"
+
+    # 2. BattlePassTask MUST NOT tap dimmed '一键领取' when has_red_dot is False; MUST tap when red badge exists
+    class _BpTaskVision:
+        def __init__(self, has_dot: bool):
+            self.has_dot = has_dot
+
+        def read_text_concat(self, img, roi=None):
+            if roi == (330, 580, 520, 695):
+                return "今日试炼进度 65"
+            return "试炼奖励 大奖预览 一键领取 进阶战令"
+
+        def read_text_zones(self, img, rois):
+            return "试炼奖励 大奖预览"
+
+        def has_text(self, img, kws, roi=None):
+            return True
+
+        def find_all_text(self, img, kws, roi=None):
+            return []
+
+        def find_text(self, img, kws, roi=None):
+            if "一键领取" in kws:
+                return TextBox("一键领取", 0.99, 595, 640, 690, 674)
+            return None
+
+        def has_red_dot(self, img, roi=None, min_pixels=25):
+            return self.has_dot
+
+    class _BpTaskNav:
+        def __init__(self, has_dot: bool):
+            self.vision = _BpTaskVision(has_dot)
+            self.taps = []
+
+        def goto_home_entry(self, entry, wait=1.0, expected_pages=None):
+            return True
+
+        def capture(self, handle_interrupts=True, check_drift=True):
+            return plain
+
+        def tap(self, x, y, wait=0.0, check_drift=True):
+            self.taps.append((x, y))
+
+        def dismiss_reward_popups(self, n=2):
+            pass
+
+        def return_home(self):
+            return True
+
+    # 2a. Dimmed 一键领取 (no red badge) -> skip cleanly
+    bp_nav_no_dot = _BpTaskNav(has_dot=False)
+    bp_task_no_dot = BattlePassTask(bp_nav_no_dot, DEFAULT_CONFIG)
+    bp_task_no_dot._is_bp_chest_claimed = lambda img, cx: True
+    bp_res_no = bp_task_no_dot.run()
+    assert bp_res_no.status == "ok"
+    assert "已一键领取试炼奖励" not in bp_res_no.summary, f"False claim logged: {bp_res_no.summary}"
+    assert "今日试炼进度: 今日试炼进度" not in bp_res_no.summary, f"Duplicate prefix: {bp_res_no.summary}"
+    assert not any(590 <= x <= 700 and 635 <= y <= 680 for x, y in bp_nav_no_dot.taps), f"Tapped dimmed button: {bp_nav_no_dot.taps}"
+
+    # 2b. Red badge present -> tap 一键领取
+    bp_nav_dot = _BpTaskNav(has_dot=True)
+    bp_task_dot = BattlePassTask(bp_nav_dot, DEFAULT_CONFIG)
+    bp_task_dot._is_bp_chest_claimed = lambda img, cx: True
+    bp_res_yes = bp_task_dot.run()
+    assert bp_res_yes.status == "ok" and "已一键领取试炼奖励" in bp_res_yes.summary
+    assert any(590 <= x <= 700 and 635 <= y <= 680 for x, y in bp_nav_dot.taps)
+
+    # 3. RankPrestigeTask.find_green_completed_quest_rows() + immediate first-entry claim (zero re-entry!)
+    rank_img = np.full((720, 1280, 3), (60, 40, 25), dtype=np.uint8)
+    # Uncompleted yellow main card (BGR yellow = (110, 220, 250)) + green progress bar ONLY on left x=630..1000
+    rank_img[360:435, 620:1225] = (110, 220, 250)
+    rank_img[415:428, 630:980] = (50, 230, 120)
+    # Uncompleted blue daily card (BGR blue = (230, 160, 70))
+    rank_img[444:518, 620:1225] = (230, 160, 70)
+    assert RankPrestigeTask.find_green_completed_quest_rows(rank_img) == [], "Yellow/blue cards must NOT trigger green detector!"
+
+    # Paint a bright-green completed quest card at y=276..352 (BGR green = (70, 225, 110)) with dark text line across middle
+    rank_img[276:352, 620:1225] = (70, 225, 110)
+    rank_img[308:316, 1080:1215] = (25, 45, 25)  # simulated text line inside card
+    green_ys = RankPrestigeTask.find_green_completed_quest_rows(rank_img)
+    assert len(green_ys) == 1 and 305 <= green_ys[0] <= 322, f"Expected 1 green card near y=314, got {green_ys}"
+
+    class _GreenFirstEntryVision:
+        def __init__(self):
+            self.claimed_green = False
+
+        def find_all_text(self, img, kws, roi=None):
+            # Simulate RapidOCR dropping low-contrast text on the green card!
+            return []
+
+        def read_text_concat(self, img, roi=None):
+            if roi == (1050, 185, 1245, 232):
+                return "1435/1450"
+            if roi == (600, 215, 1245, 560):
+                return "每日任务已完成" if self.claimed_green else "每日任务"
+            return ""
+
+        def has_red_dot(self, img, roi=None):
+            return False
+
+        def find_text(self, img, kws, roi=None):
+            return None
+
+    class _GreenFirstEntryNav:
+        def __init__(self):
+            self.vision = _GreenFirstEntryVision()
+            self.taps = []
+            self.open_count = 0
+
+        def capture(self, check_drift=True):
+            return plain if self.vision.claimed_green else rank_img
+
+        def tap(self, x, y, wait=0.0, check_drift=True):
+            self.taps.append((x, y))
+            if 1070 <= x <= 1230 and 276 <= y <= 352:
+                self.vision.claimed_green = True
+
+        def dismiss_reward_popups(self, n=2):
+            pass
+
+        def return_home(self):
+            return True
+
+    g_nav = _GreenFirstEntryNav()
+    g_task = RankPrestigeTask(g_nav, DEFAULT_CONFIG)
+    def _count_open():
+        g_nav.open_count += 1
+        return True
+    g_task._open_next_rank_page = _count_open
+    g_res = g_task.run()
+    assert g_res.status == "ok" and "领取忍阶声望/宝箱 1 项" in g_res.summary, f"Expected green card claimed on 1st entry: {g_res}"
+    assert g_nav.open_count == 1, f"Must NOT exit & re-enter Rank when claiming in-place! open_count={g_nav.open_count}"
+
+    # 4. DailyRunner automatic return-to-Rank claim pass + BaseTask.execute() Home gate + cascade circuit breaker
+    state = {"bounty_done": False, "return_claim_called": False}
+
+    class _MockRankRecordTask(RankPrestigeTask):
+        def is_enabled(self) -> bool:
+            return True
+
+        def run(self) -> TaskResult:
+            setattr(self.nav, "_pending_rank_quests", ["完成1次悬赏令"])
+            return TaskResult(self.display_name, "partial", "剩余未完每日任务(已登记后续回领): 完成1次悬赏令")
+
+    class _MockBountyCompleter(BaseTask):
+        task_id = "bounty_daily"
+        display_name = "模拟悬赏"
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def run(self) -> TaskResult:
+            state["bounty_done"] = True
+            return TaskResult(self.display_name, "ok", "悬赏完成")
+
+    orig_classes = list(runner_mod.TASK_CLASSES)
+    orig_return_pass = RankPrestigeTask.claim_only_return_pass
+    try:
+        def _mock_return_pass(self):
+            assert state["bounty_done"] is True, "Return-claim must run AFTER Bounty!"
+            state["return_claim_called"] = True
+            setattr(self.nav, "_pending_rank_quests", [])
+            return 1, []
+
+        RankPrestigeTask.claim_only_return_pass = _mock_return_pass
+        runner_mod.TASK_CLASSES[:] = [_MockRankRecordTask, _MockBountyCompleter]
+        with tempfile.TemporaryDirectory() as td:
+            r_cfg = copy.deepcopy(DEFAULT_CONFIG)
+            r_cfg["logging"]["log_dir"] = td
+            dr = runner_mod.DailyRunner(r_cfg, Path(td))
+            dr.prepare = lambda: None
+            dr.adb.close_shell = lambda: None
+            dr.nav.return_home = lambda max_steps=10: True
+            dr.nav.capture = lambda **kw: plain
+            dr.nav.is_home = lambda _im=None: True
+            dr.vision.read_home_resources = lambda _im: {}
+            res_list = dr.run_once(mode_label="忍阶回领测试")
+            assert state["return_claim_called"] is True, "DailyRunner must auto-run Rank return-claim pass!"
+            assert res_list[0].status == "ok" and "后续回领忍阶声望/宝箱 1 项" in res_list[0].summary, f"Rank result not upgraded: {res_list[0]}"
+
+        # 5. BaseTask.execute() post-module Home gate + DailyRunner cascade circuit breaker
+        ran_after_stuck = []
+
+        class _MockStuckTask(BaseTask):
+            task_id = "mock_stuck"
+            display_name = "模拟卡死模块"
+
+            def is_enabled(self) -> bool:
+                return True
+
+            def run(self) -> TaskResult:
+                # Falsely claims 'ok' while still trapped off-Home!
+                return TaskResult(self.display_name, "ok", "已点击领取")
+
+        class _MockNextTask(BaseTask):
+            task_id = "mock_next"
+            display_name = "模拟后续模块"
+
+            def is_enabled(self) -> bool:
+                return True
+
+            def run(self) -> TaskResult:
+                ran_after_stuck.append(True)
+                return TaskResult(self.display_name, "ok", "不应执行")
+
+        runner_mod.TASK_CLASSES[:] = [_MockStuckTask, _MockNextTask]
+        with tempfile.TemporaryDirectory() as td2:
+            r_cfg2 = copy.deepcopy(DEFAULT_CONFIG)
+            r_cfg2["logging"]["log_dir"] = td2
+            dr2 = runner_mod.DailyRunner(r_cfg2, Path(td2))
+            dr2.prepare = lambda: None
+            dr2.adb.close_shell = lambda: None
+            dr2.adb.ensure_connected = lambda: None
+            dr2.adb.is_game_foreground = lambda: True
+            dr2.nav.return_home = lambda max_steps=10: False  # Trapped off-Home!
+            dr2.nav.capture = lambda **kw: plain
+            dr2.nav.is_home = lambda _im=None: False
+            dr2.vision.read_home_resources = lambda _im: {}
+            res_list2 = dr2.run_once(mode_label="卡死熔断测试")
+            assert len(res_list2) == 1, f"Circuit breaker must stop before launching next module! got {res_list2}"
+            assert res_list2[0].status == "partial", f"Post-module gate must downgrade stuck [ok] -> [partial]: {res_list2[0]}"
+            assert "收尾未能返回主界面" in res_list2[0].summary
+            assert ran_after_stuck == [], "Subsequent module MUST NOT run when previous module failed to exit back to Home!"
+    finally:
+        runner_mod.TASK_CLASSES[:] = orig_classes
+        RankPrestigeTask.claim_only_return_pass = orig_return_pass
+
+
 if __name__ == "__main__":
     test_config_merge()
     test_mystery_shop_matcher()
@@ -2944,4 +3272,5 @@ if __name__ == "__main__":
     test_bounty_combat_settlement_200blood_refresh_cap_and_log_fixes()
     test_silver_key_drain_arena_rank_bar_quiz_chests_and_no_free_refresh()
     test_combat_escape_rank_offpage_and_repeat_signin_fixes()
+    test_bp_exit_rank_green_return_claim_and_home_gate()
     print("ALL OFFLINE UNIT & ABLATION TESTS PASSED!")

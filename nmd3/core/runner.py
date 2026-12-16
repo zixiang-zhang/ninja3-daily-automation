@@ -204,6 +204,8 @@ class DailyRunner:
         started_at = datetime.now()
         self.prepare()
         setattr(self.nav, "_cd_books_verified_in_run", False)
+        setattr(self.nav, "_pending_rank_quests", [])
+        setattr(self.nav, "_last_task_ended_home", True)
         res_before = self._safe_read_resources()
         results: List[TaskResult] = []
         stopped = False
@@ -234,9 +236,63 @@ class DailyRunner:
             task_instances = [cls(self.nav, self.cfg) for cls in ordered_classes]
             force_single = target_set is not None and len(ordered_classes) == 1
             deferred_rice_ball: List[tuple[int, Type[BaseTask]]] = []
+            rank_res_idx: Optional[int] = None
+            rank_ran_after_count = 0
+            rank_return_claimed = False
+            cascade_aborted = False
+
+            def _maybe_run_rank_return_claim(stage_label: str) -> None:
+                nonlocal rank_return_claimed
+                pending_q = list(getattr(self.nav, "_pending_rank_quests", None) or [])
+                if force_single or rank_res_idx is None or rank_ran_after_count <= 0 or not pending_q:
+                    return
+                logger.info(
+                    "[忍阶回领] %s，自动回到忍阶核验并领取已完成绿色任务与忍阶宝箱 (原登记: %s)...",
+                    stage_label,
+                    "、".join(pending_q),
+                )
+                self._notify(RankPrestigeTask.task_id, "running", "后续日常完成，正在回忍阶补领奖励...")
+                try:
+                    t_ret = time.time()
+                    ret_claimed, rem_after = RankPrestigeTask(self.nav, self.cfg).claim_only_return_pass()
+                    ret_dur = round(time.time() - t_ret, 1)
+                except (StopRequested, KickedOfflineError):
+                    raise
+                except Exception as exc:
+                    logger.warning("[忍阶回领] 回忍阶补领异常已跳过: %s", exc)
+                    self.nav.return_home(max_steps=8)
+                    return
+                rank_return_claimed = True
+                prev_r = results[rank_res_idx]
+                prev_r.duration_sec = round(prev_r.duration_sec + ret_dur, 1)
+                add_notes: List[str] = []
+                if ret_claimed > 0:
+                    add_notes.append(f"后续回领忍阶声望/宝箱 {ret_claimed} 项")
+                if not rem_after or all("3V3" in q.upper() for q in rem_after):
+                    prev_r.status = "ok"
+                    add_notes.append("回领核验忍阶每日任务已全部完成")
+                elif ret_claimed > 0:
+                    add_notes.append(f"回领后仍剩: {'、'.join(rem_after)}")
+                if add_notes:
+                    prev_r.details.extend(add_notes)
+                    prev_r.summary = f"{prev_r.summary}；{'；'.join(add_notes)}" if prev_r.summary else "；".join(add_notes)
+                self._notify(RankPrestigeTask.task_id, prev_r.status, prev_r.summary)
+                logger.info(
+                    "[忍阶回领] 完成 (%.1fs)：补领 %d 项，状态=%s",
+                    ret_dur,
+                    ret_claimed,
+                    prev_r.status,
+                )
+
+            tail_task_ids = {"red_dot_sweep", "region_hangup", "call_bounty_camp"}
 
             for idx, (cls, task) in enumerate(zip(ordered_classes, task_instances)):
                 self.nav.check_control()
+                # Before entering Chat / Region / Infinite SS+ Camp, circle back to 忍阶 to claim any daily quests
+                # completed by Bounty / Village Trial / Workshop / Weekend / Battle Pass!
+                if not rank_return_claimed and cls.task_id in tail_task_ids:
+                    _maybe_run_rank_return_claim("悬赏/试炼/战令等日常模块已执行完毕")
+
                 # Seamless single-entry hub handoff: if the next enabled task shares the exact same hub_key
                 # (e.g. 集会所 / 决斗场 / 聊天) and doesn't need a Home-screen squad switch, keep the hub open!
                 task.stay_in_hub = False
@@ -255,14 +311,22 @@ class DailyRunner:
                     raise
                 except Exception as exc:
                     logger.exception("[全局容错] 模块 %s 出现未捕获异常，强制跳出并继续执行下一模块: %s", cls.task_id, exc)
+                    home_ok = False
                     try:
-                        self.nav.return_home(max_steps=10)
+                        home_ok = bool(self.nav.return_home(max_steps=10))
                     except Exception:
                         pass
+                    setattr(self.nav, "_last_task_ended_home", home_ok)
                     res = TaskResult(task.display_name, "error", f"未捕获异常已安全跳出: {exc}")
                 res_idx = len(results)
                 results.append(res)
                 self._notify(cls.task_id, res.status, res.summary)
+
+                if cls.task_id == RankPrestigeTask.task_id and res.status != "skipped":
+                    rank_res_idx = res_idx
+                elif rank_res_idx is not None and res.status != "skipped" and cls.task_id not in tail_task_ids:
+                    rank_ran_after_count += 1
+
                 if res.needs_rice_ball_retry and not force_single:
                     logger.info(
                         "[饭团调度] 模块「%s」因饭团不足暂退，先继续执行其余任务，稍后检测饭团恢复再来续跑！",
@@ -270,10 +334,57 @@ class DailyRunner:
                     )
                     deferred_rice_ball.append((res_idx, cls))
 
+                # Pre-next-module Home integrity & cascade circuit breaker:
+                # If the just-finished module failed to exit back to Home (and wasn't staying cleanly in a hub),
+                # NEVER blindly launch subsequent modules into cascaded '无法返回主界面' errors!
+                remaining_enabled = [t.display_name for t in task_instances[idx + 1 :] if t.is_enabled()]
+                stuck_off_home = (not (task.stay_in_hub and res.status != "error")) and (
+                    (not getattr(self.nav, "_last_task_ended_home", True))
+                    or any(k in res.summary for k in ("收尾未能返回主界面", "未能退出战令回主界面", "无法返回主界面"))
+                )
+                if stuck_off_home and remaining_enabled:
+                    logger.warning(
+                        "[主界面门禁] 上一模块「%s」未正确返回主界面，先执行强制恢复再决定是否继续后续模块...",
+                        task.display_name,
+                    )
+                    recovered = False
+                    try:
+                        if getattr(self.nav, "adb", None) is not None and hasattr(self.nav.adb, "ensure_connected"):
+                            self.nav.adb.ensure_connected()
+                            if (
+                                self.cfg.get("safety", {}).get("crash_auto_restart", True)
+                                and hasattr(self.nav.adb, "is_game_foreground")
+                                and not self.nav.adb.is_game_foreground()
+                            ):
+                                logger.warning("[主界面门禁] 检测到游戏不在前台，尝试拉起游戏恢复...")
+                                self.nav.adb.launch_game()
+                                self.nav.sleep(4.0)
+                        recovered = bool(self.nav.return_home(max_steps=12))
+                    except (StopRequested, KickedOfflineError):
+                        raise
+                    except Exception as rec_exc:
+                        logger.warning("[主界面门禁] 强制恢复异常: %s", rec_exc)
+                    if recovered:
+                        setattr(self.nav, "_last_task_ended_home", True)
+                        logger.info("[主界面门禁] ✓ 已强制退回主界面，安全继续执行下一模块。")
+                    else:
+                        cascade_aborted = True
+                        logger.error(
+                            "[熔断保护] 上一模块「%s」未正确结束且无法自动返回主界面，已停止继续检测后续 %d 个模块（%s），避免连锁报错！",
+                            task.display_name,
+                            len(remaining_enabled),
+                            "、".join(remaining_enabled[:5]),
+                        )
+                        break
+
+            # If Chat/Region/SS+ tail tasks were all disabled (or absent in only_task_ids), still run Rank return-claim!
+            if not cascade_aborted and not rank_return_claimed:
+                _maybe_run_rank_return_claim("其余日常模块已执行完毕")
+
             # Automatic rice-ball recovery retry pass: after all other tasks (which may collect rice balls from
             # mail / friends / shop / battlepass / events or let natural regeneration tick!) finish, re-check Home
             # rice balls and circle back to finish any deferred Arena / Rank-Arena tasks!
-            if deferred_rice_ball:
+            if deferred_rice_ball and not cascade_aborted:
                 for retry_round in range(2):
                     if not deferred_rice_ball:
                         break
@@ -316,6 +427,8 @@ class DailyRunner:
                         if retry_res.needs_rice_ball_retry:
                             still_deferred.append((res_idx, cls))
                     deferred_rice_ball = still_deferred
+                if getattr(self.nav, "_pending_rank_quests", None):
+                    _maybe_run_rank_return_claim("饭团恢复续跑完毕")
         except (StopRequested, KickedOfflineError):
             stopped = True
             raise

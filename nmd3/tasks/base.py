@@ -835,6 +835,37 @@ class BaseTask(ABC):
             self.nav.clear_expected_pages()
             try:
                 res = self.run()
+                # Strict post-module Home exit gate: unless intentionally staying inside a shared hub
+                # (assembly / duel / chat) after a non-error result, verify we actually returned to Home!
+                # Prevents a stuck module (e.g. Battle Pass / Rank / Modal) from falsely reporting [OK]
+                # and causing cascaded '无法返回主界面' errors in subsequent modules.
+                need_home_gate = res.status != "skipped" and (not self.stay_in_hub or res.status == "error")
+                if need_home_gate and hasattr(self.nav, "is_home") and getattr(self.nav, "adb", None) is not None:
+                    self.nav.clear_expected_pages()
+                    chk_img = None
+                    if (
+                        getattr(self.nav, "_last_img", None) is not None
+                        and (time.time() - float(getattr(self.nav, "_last_capture_ts", 0.0))) < 0.8
+                    ):
+                        chk_img = self.nav._last_img
+                    elif hasattr(self.nav, "capture"):
+                        chk_img = self.nav.capture(handle_interrupts=False, check_drift=False)
+                    already_home = bool(self.nav.is_home(chk_img)) if chk_img is not None else bool(self.nav.is_home())
+                    if already_home:
+                        setattr(self.nav, "_last_task_ended_home", True)
+                    else:
+                        logger.warning("[模块收尾核验] 模块「%s」结束后尚未回到主界面，执行强制归位...", self.display_name)
+                        home_ok = bool(self.nav.return_home(max_steps=10))
+                        setattr(self.nav, "_last_task_ended_home", home_ok)
+                        if not home_ok:
+                            logger.error("[模块收尾失败] 模块「%s」未能退出回主界面，标记未完整收尾！", self.display_name)
+                            if res.status == "ok":
+                                res.status = "partial"
+                            if not any(k in res.summary for k in ("未能返回主界面", "未能退出", "无法返回主界面")):
+                                res.details.append("收尾未能返回主界面")
+                                res.summary = f"{res.summary}；收尾未能返回主界面" if res.summary else "收尾未能返回主界面"
+                else:
+                    setattr(self.nav, "_last_task_ended_home", True)
                 res.duration_sec = round(time.time() - t0, 1)
                 notes = []
                 if drift_count > 0:
@@ -867,10 +898,12 @@ class BaseTask(ABC):
                     self.nav.return_home(max_steps=14)
                     continue
                 logger.error("[页面纠偏失败] 模块「%s」连续偏离 %d 次，跳出本模块并退回主界面继续后续任务。", self.display_name, max_drift_retries)
+                home_ok = False
                 try:
-                    self.nav.return_home(max_steps=14)
+                    home_ok = bool(self.nav.return_home(max_steps=14))
                 except Exception:
                     pass
+                setattr(self.nav, "_last_task_ended_home", home_ok)
                 return TaskResult(
                     name=self.display_name,
                     status="error",
@@ -890,6 +923,7 @@ class BaseTask(ABC):
                 except Exception:
                     pass
                 # Self-heal: reconnect/re-foreground if needed, escape any stuck screen back to Home, and retry!
+                home_ok = False
                 try:
                     if self.nav.adb is not None:
                         self.nav.adb.ensure_connected()
@@ -897,11 +931,12 @@ class BaseTask(ABC):
                             logger.warning("[异常自愈] 检测到游戏不在前台，尝试拉起游戏后恢复...")
                             self.nav.adb.launch_game()
                             self.nav.sleep(4.0)
-                    self.nav.return_home(max_steps=14)
+                    home_ok = bool(self.nav.return_home(max_steps=14))
                 except (StopRequested, KickedOfflineError):
                     raise
                 except Exception:
                     pass
+                setattr(self.nav, "_last_task_ended_home", home_ok)
                 if error_count <= max_error_retries:
                     logger.warning(
                         "[异常自愈 %d/%d] 已退回主界面，正在重新开始「%s」...",

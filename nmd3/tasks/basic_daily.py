@@ -325,16 +325,76 @@ class RankPrestigeTask(BaseTask):
             return False
         img = self.nav.capture()
         # IMPORTANT: If a rank reward/daily quest is ready, tapping 绝忍 may open 下一忍阶 directly!
-        # NEVER blindly tap (1150, 685) if already on 下一忍阶 (that hits a Main Quest '点击前往' button!).
-        if self.nav.vision.has_text(img, ["忍阶宝箱", "每日任务", "主线任务", "当前忍阶"], roi=(40, 55, 1265, 320)):
+        # Strictly match right-panel quest headers ('忍阶宝箱 / 每日任务 / 主线任务') in (580,100,1265,340)
+        # so '当前忍阶' overview screen NEVER fools this check, and NEVER tap (1150, 685) when already on 下一忍阶!
+        header_roi = (580, 100, 1265, 340)
+        if self.nav.vision.has_text(img, ["忍阶宝箱", "每日任务", "主线任务"], roi=header_roi):
+            if hasattr(self.nav, "sleep"):
+                self.nav.sleep(0.35)
             return True
         if self.nav.tap_text("下一忍阶", roi=(980, 640, 1275, 718), wait=1.4, img=img):
-            chk = self.nav.capture()
-            return self.nav.vision.has_text(chk, ["忍阶宝箱", "每日任务", "主线任务", "当前忍阶"], roi=(40, 55, 1265, 320))
+            for wait_try in range(2):
+                chk = self.nav.capture()
+                if self.nav.vision.has_text(chk, ["忍阶宝箱", "每日任务", "主线任务"], roi=header_roi):
+                    if hasattr(self.nav, "sleep"):
+                        self.nav.sleep(0.35)
+                    return True
+                if wait_try == 0 and hasattr(self.nav, "sleep"):
+                    self.nav.sleep(0.6)
         return False
 
+    @classmethod
+    def find_green_completed_quest_rows(cls, img: np.ndarray) -> List[int]:
+        """Detect bright-green completed quest cards (BOTH 每日任务 & 主线任务) in the right button column
+        (x=1075..1225, y=255..675) in <0.5ms.
+        Verified on live cur_screen.png: uncompleted yellow/blue cards have 0.0000 green pixels in this column
+        (their thin progress bar stays left of x=1040), whereas completed cards turn solid bright green across
+        the entire card including the right column — catching completed quests immediately on first entry even
+        when OCR misses low-contrast button text or text reads '已完成' / '点击完成'!
+        """
+        if img is None or img.size == 0 or img.shape[0] < 675 or img.shape[1] < 1225:
+            return []
+        col = img[255:675, 1075:1225]
+        hsv = cv2.cvtColor(col, cv2.COLOR_BGR2HSV)
+        green_mask = (
+            (hsv[:, :, 0] >= 34)
+            & (hsv[:, :, 0] <= 86)
+            & (hsv[:, :, 1] >= 65)
+            & (hsv[:, :, 2] >= 115)
+        )
+        row_frac = green_mask.mean(axis=1)
+        runs: List[Tuple[int, int]] = []
+        in_band = False
+        band_start = 0
+        for y_off, frac in enumerate(row_frac):
+            if frac >= 0.28:
+                if not in_band:
+                    in_band = True
+                    band_start = y_off
+            else:
+                if in_band:
+                    runs.append((band_start, y_off))
+                    in_band = False
+        if in_band:
+            runs.append((band_start, len(row_frac)))
+        if not runs:
+            return []
+        # Merge thin text-line dips (<=14px) inside a single 75px quest card
+        merged: List[Tuple[int, int]] = [runs[0]]
+        for s, e in runs[1:]:
+            ps, pe = merged[-1]
+            if s - pe <= 14:
+                merged[-1] = (ps, e)
+            else:
+                merged.append((s, e))
+        ys: List[int] = []
+        for s, e in merged:
+            if (e - s) >= 28 and float(green_mask[s:e, :].mean()) >= 0.38:
+                ys.append(255 + (s + e) // 2)
+        return ys
+
     def _read_active_daily_quests(self, img) -> List[Tuple[str, str, Tuple[int, int]]]:
-        """Parse blue 每日任务 cards strictly ABOVE '主线任务' in 下一忍阶 page.
+        """Parse 每日任务 cards strictly ABOVE '主线任务' in 下一忍阶 page.
         Returns list of (quest_text, button_text, tap_xy).
         """
         full_panel = self.nav.vision.read_text_concat(img, roi=(600, 215, 1245, 560))
@@ -345,7 +405,7 @@ class RankPrestigeTask(BaseTask):
         main_y = main_box.y1 if main_box else 460
 
         quests: List[Tuple[str, str, Tuple[int, int]]] = []
-        # Each blue daily quest bar is ~80px tall starting at y=276
+        # Each daily quest bar is ~76px tall (84px stride) starting at y=276
         for slot_y1 in (276, 360, 444):
             slot_y2 = slot_y1 + 80
             if slot_y1 + 25 >= main_y:
@@ -358,27 +418,63 @@ class RankPrestigeTask(BaseTask):
 
     def _claim_all_ready_on_rank_page(self) -> int:
         claimed = 0
-        for _ in range(6):
+        last_green_y: Optional[int] = None
+        same_green_hits = 0
+        for _ in range(10):
             cur = self.nav.capture()
-            boxes = self.nav.vision.find_all_text(cur, ["领取", "点击领取"], roi=(1050, 240, 1275, 690))
+            # 1. Primary: HSV bright-green completed quest cards (BOTH 每日任务 & 主线任务)
+            green_ys = self.find_green_completed_quest_rows(cur)
+            if green_ys:
+                gy = green_ys[0]
+                if last_green_y is not None and abs(gy - last_green_y) <= 18:
+                    same_green_hits += 1
+                    if same_green_hits >= 2:
+                        logger.warning("[忍阶] 同一绿色任务卡 (1150, %d) 连续点击未消失，停止重复点击。", gy)
+                        break
+                else:
+                    last_green_y = gy
+                    same_green_hits = 0
+                logger.info("[忍阶] 检测到绿色已完成任务卡 (1150, %d)，立即点击领取声望！", gy)
+                self.nav.tap(1150, gy, wait=1.0)
+                self.nav.dismiss_reward_popups(2)
+                claimed += 1
+                continue
+
+            # 2. Fallback: OCR '点击领取 / 领取 / 点击完成' in right button column
+            boxes = self.nav.vision.find_all_text(cur, ["点击领取", "领取", "点击完成"], roi=(1050, 240, 1275, 690))
             target_box = next(
-                (b for b in boxes if not any(bad in b.text for bad in ("已领取", "己领取", "已完成", "己完成", "前往"))),
+                (b for b in boxes if not any(bad in b.text for bad in ("已领取", "己领取", "前往"))),
                 None,
             )
             if target_box:
+                logger.info(
+                    "[忍阶] 检测到可领取任务按钮「%s」(%d, %d)，点击领取声望...",
+                    target_box.text,
+                    target_box.cx,
+                    target_box.cy,
+                )
                 self.nav.tap(target_box.cx, target_box.cy, wait=1.0)
                 self.nav.dismiss_reward_popups(2)
                 claimed += 1
+                last_green_y = None
+                same_green_hits = 0
             else:
                 break
 
-        # Check 忍阶宝箱 at (1156, 136) for red dot OR full progress (e.g. 1450/1450)
-        cur = self.nav.capture()
-        prog_txt = self.nav.vision.read_text_concat(cur, roi=(1050, 185, 1245, 232))
-        m = re.search(r"(\d+)\s*/\s*(\d+)", prog_txt)
-        chest_full = bool(m and int(m.group(1)) >= int(m.group(2)) > 0)
-        if chest_full or self.nav.vision.has_red_dot(cur, (1080, 75, 1245, 200)):
-            logger.info("[忍阶] 检测到忍阶宝箱可领取 (%s)，点击开启...", prog_txt)
+        # 3. Check 忍阶宝箱 at (1156, 136) up to 3 times (claiming quests above may fill 1+ chests!)
+        prev_prog: Optional[str] = None
+        for chest_try in range(3):
+            cur = self.nav.capture()
+            prog_txt = self.nav.vision.read_text_concat(cur, roi=(1050, 185, 1245, 232))
+            m = re.search(r"(\d+)\s*/\s*(\d+)", prog_txt)
+            chest_full = bool(m and int(m.group(1)) >= int(m.group(2)) > 0)
+            has_chest_dot = self.nav.vision.has_red_dot(cur, (1080, 75, 1245, 200))
+            if not (chest_full or has_chest_dot):
+                break
+            if chest_try > 0 and prev_prog == prog_txt and not has_chest_dot:
+                break
+            prev_prog = prog_txt
+            logger.info("[忍阶] 检测到忍阶宝箱可领取 (%s, red_dot=%s)，点击开启...", prog_txt, has_chest_dot)
             self.nav.tap(1156, 136, wait=1.3)
             self.nav.dismiss_reward_popups(3)
             claimed += 1
@@ -451,7 +547,25 @@ class RankPrestigeTask(BaseTask):
             done += 1
         return done, f"已参与3V3匹配 {done}场"
 
+    def claim_only_return_pass(self) -> Tuple[int, List[str]]:
+        """Lightweight post-daily return visit to 忍阶「下一忍阶」:
+        claims any daily/main quest cards that turned green during subsequent modules (Bounty/VillageTrial/Workshop/etc.)
+        plus any newly filled 忍阶宝箱, then updates `_pending_rank_quests` and returns Home cleanly.
+        """
+        if not self._open_next_rank_page():
+            self.nav.return_home()
+            return 0, list(getattr(self.nav, "_pending_rank_quests", []))
+        claimed = self._claim_all_ready_on_rank_page()
+        final_img = self.nav.capture(check_drift=False)
+        remaining_quests = self._read_active_daily_quests(final_img)
+        rem_names = [q for q, _, _ in remaining_quests]
+        pending_non_3v3 = [q for q in rem_names if "3V3" not in q.upper()]
+        setattr(self.nav, "_pending_rank_quests", pending_non_3v3)
+        self.nav.return_home()
+        return claimed, rem_names
+
     def run(self) -> TaskResult:
+        setattr(self.nav, "_pending_rank_quests", [])
         if not self._open_next_rank_page():
             self.nav.return_home()
             return TaskResult(self.display_name, "error", "无法打开忍阶「下一忍阶」界面")
@@ -463,6 +577,7 @@ class RankPrestigeTask(BaseTask):
         arena_runs_done = 0
         rice_ball_shortage = False
         on_rank_page = True
+        logged_initial_quests = False
         if auto_do:
             max_arena_runs = 6
             noted_3v3 = False
@@ -471,13 +586,22 @@ class RankPrestigeTask(BaseTask):
                 quests = self._read_active_daily_quests(cur)
                 if not quests:
                     break
-                did_any = False
+                if not logged_initial_quests:
+                    logged_initial_quests = True
+                    logger.info(
+                        "[忍阶每日任务] 记录今日未完成每日任务 (%d项): %s",
+                        len(quests),
+                        "、".join(q for q, _, _ in quests),
+                    )
+                claimed_in_place = False
+                navigated_away = False
                 for q_txt, btn_txt, tap_xy in quests:
-                    if "领取" in btn_txt:
+                    if any(k in btn_txt for k in ("领取", "完成")) and not any(bad in btn_txt for bad in ("已领取", "己领取", "前往")):
+                        logger.info("[忍阶每日任务] 任务「%s」可直接领取 (%s)，原地点击领取！", q_txt, btn_txt)
                         self.nav.tap(tap_xy[0], tap_xy[1], wait=1.0)
                         self.nav.dismiss_reward_popups(2)
                         claimed += 1
-                        did_any = True
+                        claimed_in_place = True
                         break
                     if "3V3" in q_txt.upper():
                         if not noted_3v3:
@@ -488,22 +612,24 @@ class RankPrestigeTask(BaseTask):
                     is_arena_quest = any(k in q_txt for k in ("竞技场", "竞技", "跑酷", "场酷", "酷1次", "酷2次", "酷3次", "经典模式", "疾风模式"))
                     if is_arena_quest and arena_runs_done < max_arena_runs and not rice_ball_shortage:
                         res_arena = self._do_arena_run_from_rank(tap_xy, q_txt)
+                        navigated_away = True
                         if res_arena == "ok":
                             arena_runs_done += 1
-                            did_any = True
                         elif res_arena == "no_ticket":
                             rice_ball_shortage = True
                             details.append("忍阶竞技场任务因饭团不足暂退，待饭团恢复再来续跑")
-                            did_any = True
                         elif res_arena == "timeout":
                             details.append("忍阶竞技场跑图超时已安全退出")
                             arena_runs_done = max_arena_runs
-                            did_any = True
                         else:
                             # Could not start Arena run -> don't spin infinitely
                             arena_runs_done = max_arena_runs
                         break
-                if not did_any:
+                if claimed_in_place:
+                    # Stay right on 下一忍阶 (NEVER exit & re-enter Home!) and sweep any newly green cards / chests!
+                    claimed += self._claim_all_ready_on_rank_page()
+                    continue
+                if not navigated_away:
                     break
                 # Re-open 下一忍阶 to claim newly completed prestige rewards & check if multi-run Arena quest is finished!
                 if not self._open_next_rank_page():
@@ -543,7 +669,14 @@ class RankPrestigeTask(BaseTask):
         if all("3V3" in q.upper() for q in rem_names):
             details.append("其余忍阶每日任务与宝箱均已完成(已按安全策略跳过3V3)")
             return TaskResult(self.display_name, "ok", "；".join(details), details=details)
-        details.append(f"剩余未完每日任务: {'、'.join(rem_names)}")
+        pending_non_3v3 = [q for q in rem_names if "3V3" not in q.upper()]
+        setattr(self.nav, "_pending_rank_quests", pending_non_3v3)
+        logger.info(
+            "[忍阶每日任务] 已登记 %d 项待后续模块完成后自动回忍阶领取: %s",
+            len(pending_non_3v3),
+            "、".join(pending_non_3v3),
+        )
+        details.append(f"剩余未完每日任务(已登记后续回领): {'、'.join(rem_names)}")
         return TaskResult(
             self.display_name,
             "partial",
@@ -585,7 +718,7 @@ class BattlePassTask(BaseTask):
             boxes = self.nav.vision.find_all_text(cur, ["一键领取", "点击领取", "领取"], roi=(300, 140, 1255, 690))
             hit = False
             for b in boxes:
-                if any(bad in b.text for bad in ("已领取", "前往", "解锁", "购买", "进阶")):
+                if any(bad in b.text for bad in ("已领取", "己领取", "已完成", "前往", "解锁", "购买", "进阶")):
                     continue
                 b_roi = (max(0, b.x1 - 45), max(0, b.y1 - 18), min(1280, b.x2 + 45), min(720, b.y2 + 18))
                 if not self.nav.vision.is_safe_non_jade_roi(cur, b_roi, strict_no_jade=True):
@@ -604,10 +737,11 @@ class BattlePassTask(BaseTask):
             return TaskResult(self.display_name, "error", "无法打开战令界面")
 
         # Step 0: Dismiss first-of-day '进阶黄金战令 / ¥45 购买' promo overlay safely (NEVER touch ¥45 at 640,625!)
+        # NOTE: '大奖预览' permanently sits at bottom-left of normal 试炼奖励 page — NEVER match it as a promo popup!
         for attempt in range(2):
             pre_bp = self.nav.capture()
             pre_txt = read_zones_safe(self.nav.vision, pre_bp, ((260, 60, 1020, 260), (400, 535, 880, 695)))
-            if any(k in pre_txt for k in ("进阶黄金战令", "迸阶黄金战令", "达成30级", "大奖预览", "大奖顶鉴", "45购买", "¥45", "超值返利", "解锁更多")):
+            if any(k in pre_txt for k in ("进阶黄金战令", "迸阶黄金战令", "达成30级", "45购买", "¥45", "超值返利", "解锁更多")):
                 logger.info("[战令] 检测到「进阶黄金战令」推广弹窗，安全点击外部区域关闭（绝不触碰¥45按钮）...")
                 self.nav.tap(180, 42 if attempt == 0 else 670, wait=0.8)
                 continue
@@ -626,7 +760,7 @@ class BattlePassTask(BaseTask):
         if not progress_txt:
             self.nav.return_home()
             return TaskResult(self.display_name, "error", "未能打开战令「每日试炼」页，拒绝假成功")
-        details.append(f"今日试炼进度: {progress_txt}")
+        details.append(progress_txt if "进度" in progress_txt else f"今日试炼进度: {progress_txt}")
         m_prog = re.search(r"(\d+)", progress_txt)
         prog_val = int(m_prog.group(1)) if m_prog else 999
 
@@ -668,7 +802,7 @@ class BattlePassTask(BaseTask):
         else:
             logger.info("[战令一站式] ② 月度试炼：暂无待领项目，跳过。")
 
-        # Step 3: 试炼奖励 (695, 92) — one-click claim all unlocked Battle Pass tier rewards in the SAME visit!
+        # Step 3: 试炼奖励 (695, 92) — one-click claim unlocked Battle Pass tier rewards ONLY when red badge exists!
         if self.cfg.get("daily", {}).get("battlepass_mode", "all") == "all":
             for _ in range(2):
                 self.nav.tap(695, 92, wait=0.95)
@@ -676,16 +810,34 @@ class BattlePassTask(BaseTask):
                 if self.nav.vision.has_text(img, ["一键领取", "进阶战令", "获取经验"], roi=(450, 150, 1180, 718)):
                     break
             # Strictly x < 815 — NEVER touches yellow '进阶战令' (x=840..1030)!
+            # NOTE: On normal 试炼奖励 (bp_02_rewards.png), '一键领取' text ALWAYS renders even when nothing is
+            # claimable (dimmed blue, red_badge=False). Require red dot on button OR 试炼奖励 tab before tapping!
             claim_box = self.nav.vision.find_text(img, ["一键领取", "领取"], roi=(480, 600, 815, 718))
-            has_badge = self.nav.vision.has_red_dot(img, (655, 605, 775, 680), min_pixels=25)
-            if (claim_box and "已领取" not in claim_box.text and "进阶" not in claim_box.text) or has_badge:
-                tx, ty = (claim_box.cx, claim_box.cy) if claim_box else (642, 656)
-                logger.info("[战令] 检测到「试炼奖励」可一键领取 (%d, %d, red_badge=%s)，点击领取...", tx, ty, has_badge)
+            has_btn_badge = self.nav.vision.has_red_dot(img, (665, 608, 765, 675), min_pixels=25)
+            has_tab_badge = self.nav.vision.has_red_dot(img, (720, 58, 800, 112), min_pixels=20)
+            if has_btn_badge or has_tab_badge:
+                tx, ty = (
+                    (claim_box.cx, claim_box.cy)
+                    if (claim_box and "已领取" not in claim_box.text and "进阶" not in claim_box.text)
+                    else (642, 656)
+                )
+                logger.info(
+                    "[战令] 检测到「试炼奖励」可一键领取 (%d, %d, btn_dot=%s, tab_dot=%s)，点击领取...",
+                    tx,
+                    ty,
+                    has_btn_badge,
+                    has_tab_badge,
+                )
                 self.nav.tap(tx, ty, wait=1.2)
                 self.nav.dismiss_reward_popups(3)
                 details.append("已一键领取试炼奖励")
+            else:
+                logger.info("[战令一站式] ③ 试炼奖励：当前无可领等级奖励(无红点)，跳过。")
 
-        self.nav.return_home()
+        home_ok = self.nav.return_home()
+        if not home_ok:
+            details.append("未能退出战令回主界面")
+            return TaskResult(self.display_name, "partial", "；".join(details), details=details)
         return TaskResult(self.display_name, "ok", "；".join(details), details=details)
 
 

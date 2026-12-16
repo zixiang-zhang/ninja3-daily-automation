@@ -924,6 +924,53 @@ class GameNavigator:
                 self.tap_text(["确定", "确认"], roi=(620, 440, 960, 620), wait=1.0, img=img)
                 continue
 
+            # Stagnation breaker MUST run BEFORE per-page handlers so NO single page branch
+            # (e.g. battlepass/shop/summon/chat) can EVER trap return_home() in an infinite loop!
+            if effective_stuck >= 2:
+                logger.info(
+                    "[回主界面] 检测到画面停滞(page=%s, stuck=%d, streak=%d)，尝试多位置关闭...",
+                    page,
+                    stuck_count,
+                    same_page_streak,
+                )
+                if effective_stuck == 2:
+                    for px, py, pw in ((60, 52, 0.8), (35, 360, 0.5), (1170, 92, 0.5), (1235, 45, 0.5)):
+                        self.tap(px, py, wait=pw, check_drift=False)
+                        if self.is_home():
+                            return True
+                elif effective_stuck == 3:
+                    if page == "unknown":
+                        # Try Pause icon (1242, 34) in case an animated combat/minigame screen missed HUD detection
+                        self.tap(1242, 34, wait=0.8, check_drift=False)
+                    else:
+                        for px, py, pw in ((55, 52, 0.8), (88, 62, 0.8), (640, 675, 0.6)):
+                            self.tap(px, py, wait=pw, check_drift=False)
+                            if self.is_home():
+                                return True
+                elif effective_stuck == 4:
+                    for px, py, pw in ((1038, 655, 0.6), (330, 650, 0.6)):
+                        self.tap(px, py, wait=pw, check_drift=False)
+                        if self.is_home():
+                            return True
+                elif effective_stuck == 5:
+                    # Dismiss unknown centered/bottom overlays (red envelope modal, task modal ×, cabin dispatch bar)
+                    for px, py, pw in ((200, 360, 0.5), (640, 40, 0.5), (1190, 108, 0.5)):
+                        self.tap(px, py, wait=pw, check_drift=False)
+                        if self.is_home():
+                            return True
+                elif effective_stuck == 6:
+                    # Single controlled Android BACK to break out of unknown modals/combat (next loop cancels any SDK exit dialog!)
+                    self.adb.keyevent(4)
+                    self.sleep(0.9)
+                else:
+                    # Alternate top-left back & Android BACK on persistent stalls
+                    if effective_stuck % 2 == 1:
+                        self.adb.keyevent(4)
+                        self.sleep(0.9)
+                    else:
+                        self.tap(60, 52, wait=1.0, check_drift=False)
+                continue
+
             # Page-specific exact exit actions
             if page == "combat_confirm_exit":
                 if not self.looks_like_purchase_dialog(full_txt):
@@ -1021,8 +1068,9 @@ class GameNavigator:
                 last_tapped_top_left = True
                 continue
             if page == "battlepass":
-                # Dismiss '进阶黄金战令 / ¥45购买' promo overlay via safe outer-left margin (180, 670) BEFORE tapping back!
-                if any(k in full_txt for k in ("进阶黄金战令", "达成30级", "大奖预览", "45购买", "¥45", "解锁更多")):
+                # NOTE: '大奖预览' permanently sits at bottom-left of normal 试炼奖励 page — NEVER treat it as a promo popup!
+                # Only dismiss genuine '进阶黄金战令 / ¥45购买' promo overlay; otherwise tap top-left back arrow (55, 52).
+                if any(k in full_txt for k in ("进阶黄金战令", "迸阶黄金战令", "达成30级", "45购买", "¥45", "超值返利", "解锁更多")):
                     self.tap(180, 670, wait=0.8)
                 else:
                     self.tap(55, 52, wait=1.35)
@@ -1061,43 +1109,6 @@ class GameNavigator:
                 continue
             if page == "bounty" and "与好友组队完成" in full_txt:
                 self.tap(1020, 158, wait=0.8)
-                continue
-
-            # Stagnation breaker: activates on BOTH static screens (stuck_count) AND 60fps animated screens (same_page_streak)!
-            if effective_stuck >= 2:
-                logger.info("[回主界面] 检测到画面停滞(page=%s, stuck=%d, streak=%d)，尝试多位置关闭...", page, stuck_count, same_page_streak)
-                if effective_stuck == 2:
-                    self.tap(60, 52, wait=0.6)
-                    self.tap(35, 360, wait=0.5)
-                    self.tap(1170, 92, wait=0.5)
-                    self.tap(1235, 45, wait=0.5)
-                elif effective_stuck == 3:
-                    if page == "unknown":
-                        # Try Pause icon (1242, 34) in case an animated combat/minigame screen missed HUD detection
-                        self.tap(1242, 34, wait=0.8, check_drift=False)
-                    else:
-                        self.tap(38, 48, wait=0.6)
-                        self.tap(88, 62, wait=0.8)
-                        self.tap(640, 675, wait=0.6)
-                elif effective_stuck == 4:
-                    self.tap(1038, 655, wait=0.6, check_drift=False)
-                    self.tap(330, 650, wait=0.6, check_drift=False)
-                elif effective_stuck == 5:
-                    # Dismiss unknown centered/bottom overlays (red envelope modal, task modal ×, cabin dispatch bar)
-                    self.tap(200, 360, wait=0.5, check_drift=False)
-                    self.tap(640, 40, wait=0.5, check_drift=False)
-                    self.tap(1190, 108, wait=0.5, check_drift=False)
-                elif effective_stuck == 6:
-                    # Single controlled Android BACK to break out of unknown modals/combat (next loop cancels any SDK exit dialog!)
-                    self.adb.keyevent(4)
-                    self.sleep(0.9)
-                else:
-                    # Alternate top-left back & Android BACK on persistent unknown stalls
-                    if page == "unknown" and effective_stuck % 2 == 1:
-                        self.adb.keyevent(4)
-                        self.sleep(0.9)
-                    else:
-                        self.tap(60, 52, wait=1.0, check_drift=False)
                 continue
 
             # Default: standard top-left circular back arrow (60, 52) — keep wait >=1.3s and flag last_tapped_top_left
