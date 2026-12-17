@@ -235,6 +235,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "mode_3v3": {
             "enabled": False,
             "claim_rewards_only": True,  # 仅领限定活动奖励 / 赛季充电站奖励
+            "device_profile": "高配电脑",  # 跑图设备档位
+            "card_group": "卡组4",  # 3V3战斗卡组
+            "task_count": "5",  # 每日任务数量
+            "time_limit": "90分钟",  # 任务限时
+            "claim_limited": True,  # 限定活动奖励领取
+            "claim_charging": True,  # 赛季充电站奖励领取
             "auto_match_enabled": False,  # 自动打匹配模式(绝不排位)直到每日任务全满
             "max_matches": 8,  # 单次最多打几场(防死循环)
         },

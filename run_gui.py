@@ -1650,66 +1650,68 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g_a2, c2, "duel.arena.free_relay", "每日免费接力", a.get("free_relay", True), 1, 1)
         self._add_circle(g_a2, c2, "duel.arena.allow_paid_relay", "允许勾玉接力(勾选生效)", a.get("allow_paid_relay", False), 1, 2)
 
-        # 3. 3V3 奖励巡检
-        v_3v3 = self._get_bool_var("duel.mode_3v3.enabled", m3["enabled"])
-        c3 = SectionCard(
-            page,
-            "3V3 一站式 (领奖/宝箱/跑法/自动匹配打满每日任务)",
-            self.icons,
-            t,
-            master_var=v_3v3,
-            tooltip="领取限定活动/赛季宝箱；可录制自己的跑法按地图自动切换回放，Boss段自动战斗；可选自动打匹配模式直到每日任务全满，并记录信誉情况。绝不打排位。",
-        )
-        c3.pack(fill="x", pady=(0, 10))
-        c3.register_toggle(
-            CircleToggle(c3.body, "仅领取 3V3 限定活动 / 赛季充电站奖励", self._get_bool_var("duel.mode_3v3.claim_rewards_only", m3.get("claim_rewards_only", True)), self.icons, t)
-        ).pack(anchor="w", padx=8, pady=(0, 4))
-        self._make_note(
-            c3.body,
-            "⚠ 风险提示：忍3对3V3检测较严，自动匹配有消极比赛扣信誉分风险；本模块只打匹配模式、绝不排位，信誉记录会报出消极判定。",
-            danger=True,
-        ).pack(fill="x", padx=8)
-
-        # 跑法录制与选择 (并入3V3模块; 每个人录自己的跑法, 自己选; 模板: 无伤/一速/金币)
+        # 3. 3V3 滑步匹配 (版式参考同类脚本: 设备/卡组/任务数量/限时 + 领奖勾选
+        #    + 风险与携带要求; 额外功能: 自己录跑法/自动识别地图/信誉记录)
         from nmd3.core.route import ensure_templates, list_routes
 
         ensure_templates(BASE_DIR)
+        v_3v3 = self._get_bool_var("duel.mode_3v3.enabled", m3["enabled"])
+        c3 = SectionCard(
+            page,
+            "3V3 滑步匹配 (有风险，只打匹配模式，绝不排位)",
+            self.icons,
+            t,
+            master_var=v_3v3,
+            tooltip="自动识别地图切换跑法(默认跑法/自己录的优先)，固定地图段回放、Boss段自动战斗，循环到每日任务全满；顺手领限定宝箱并记录今日信誉情况。",
+        )
+        c3.pack(fill="x", pady=(0, 10))
         c_route = c3
-        DashedDivider(c3.body, t, "跑法录制与选择 (自己录, 自己选)")
+
+        def _labeled(parent, label, widget, padx=(8, 4)):
+            tk.Label(parent, text=label, bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=padx)
+            widget.pack(side="left", padx=(0, 16))
+            return widget
+
+        sr1 = tk.Frame(c3.body, bg=t["surface"]); sr1.pack(fill="x", pady=(2, 2))
+        _labeled(sr1, "跑图设备:", self._make_combo(sr1, self._get_str_var("duel.mode_3v3.device_profile", str(m3.get("device_profile", "高配电脑"))), ["高配电脑", "中配电脑", "低配电脑"], width=10))
+        _labeled(sr1, "卡组选择:", self._make_combo(sr1, self._get_str_var("duel.mode_3v3.card_group", str(m3.get("card_group", "卡组4"))), [f"卡组{i}" for i in range(1, 8)], width=8))
+        sr2 = tk.Frame(c3.body, bg=t["surface"]); sr2.pack(fill="x", pady=(2, 2))
+        _labeled(sr2, "任务数量:", self._make_combo(sr2, self._get_str_var("duel.mode_3v3.task_count", str(m3.get("task_count", "5"))), ["3", "4", "5"], width=6))
+        _labeled(sr2, "任务限时:", self._make_combo(sr2, self._get_str_var("duel.mode_3v3.time_limit", str(m3.get("time_limit", "90分钟"))), ["30分钟", "60分钟", "90分钟", "不限时"], width=8))
+        sr3 = tk.Frame(c3.body, bg=t["surface"]); sr3.pack(fill="x", pady=(2, 2))
+        c3.register_toggle(CircleToggle(sr3, "限定活动奖励领取", self._get_bool_var("duel.mode_3v3.claim_limited", m3.get("claim_limited", True)), self.icons, t)).pack(side="left", padx=(8, 24))
+        c3.register_toggle(CircleToggle(sr3, "赛季充电站奖励领取", self._get_bool_var("duel.mode_3v3.claim_charging", m3.get("claim_charging", True)), self.icons, t)).pack(side="left")
+        sr4 = tk.Frame(c3.body, bg=t["surface"]); sr4.pack(fill="x", pady=(2, 2))
+        c3.register_toggle(CircleToggle(sr4, "自动匹配打满每日任务(含领赛季宝箱+信誉记录)", self._get_bool_var("duel.mode_3v3.auto_match_enabled", m3.get("auto_match_enabled", False)), self.icons, t)).pack(side="left", padx=(8, 16))
+        _labeled(sr4, "单次上限(场):", self._make_spin(sr4, self._get_int_var("duel.mode_3v3.max_matches", int(m3.get("max_matches", 8))), 1, 20, 1, 4), padx=(0, 4))
+
+        DashedDivider(c3.body, t, "跑法 (自动识别地图，自己录的优先于默认跑法)")
         route_files = ["不使用跑法", "自动识别地图"] + [p.name for p in list_routes("3v3", BASE_DIR)]
-        cur_route = str(self.cfg.get("duel", {}).get("route_3v3", "") or "不使用跑法")
+        cur_route = str(self.cfg.get("duel", {}).get("route_3v3", "") or "自动识别地图")
         if cur_route not in route_files:
-            cur_route = "不使用跑法"
-        rr1 = tk.Frame(c_route.body, bg=t["surface"])
-        rr1.pack(fill="x", pady=(2, 2))
-        tk.Label(rr1, text="当前跑法:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 4))
-        self._route_combo = self._make_combo(rr1, self._get_str_var("duel.route_3v3", cur_route), route_files, width=26)
-        self._route_combo.pack(side="left", padx=(0, 8))
+            cur_route = "自动识别地图"
+        rr1 = tk.Frame(c3.body, bg=t["surface"]); rr1.pack(fill="x", pady=(2, 2))
+        self._route_combo = _labeled(rr1, "当前跑法:", self._make_combo(rr1, self._get_str_var("duel.route_3v3", cur_route), route_files, width=26))
         tk.Button(rr1, text="刷新列表", font=(FONT_FAMILY, 9), command=self._route_refresh).pack(side="left")
-        rr2 = tk.Frame(c_route.body, bg=t["surface"])
-        rr2.pack(fill="x", pady=(2, 2))
-        tk.Label(rr2, text="地图:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 4))
+        rr2 = tk.Frame(c3.body, bg=t["surface"]); rr2.pack(fill="x", pady=(2, 2))
         self._route_map_var = tk.StringVar(value="鸦之巢")
-        self._make_combo(rr2, self._route_map_var, ["鸦之巢", "赤焰地", "铸兵场", "通用"], width=8).pack(side="left", padx=(0, 8))
-        tk.Label(rr2, text="风格:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        _labeled(rr2, "地图:", self._make_combo(rr2, self._route_map_var, ["鸦之巢", "赤焰地", "铸兵场", "通用"], width=8))
         self._route_style_var = tk.StringVar(value="无伤跑法")
-        self._make_combo(rr2, self._route_style_var, ["无伤跑法", "一速跑法", "金币跑法", "自定义"], width=10).pack(side="left", padx=(0, 8))
-        tk.Label(rr2, text="名字:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        _labeled(rr2, "风格:", self._make_combo(rr2, self._route_style_var, ["无伤跑法", "一速跑法", "金币跑法", "自定义"], width=10))
         self._route_name_var = tk.StringVar(value="我的跑法")
-        self._make_entry(rr2, self._route_name_var, width=14).pack(side="left", padx=(0, 8))
+        _labeled(rr2, "名字:", self._make_entry(rr2, self._route_name_var, width=12))
         self._route_rec_btn = tk.Button(rr2, text="开始录制", font=(FONT_FAMILY, 9), command=self._route_record_start)
         self._route_rec_btn.pack(side="left", padx=(0, 6))
         self._route_stop_btn = tk.Button(rr2, text="停止并保存", font=(FONT_FAMILY, 9), state="disabled", command=self._route_record_stop)
         self._route_stop_btn.pack(side="left")
-        rr3 = tk.Frame(c_route.body, bg=t["surface"])
-        rr3.pack(fill="x", pady=(2, 2))
-        c_route.register_toggle(
-            CircleToggle(rr3, "自动匹配打满每日任务(只打匹配模式, 绝不排位; 含领赛季宝箱+信誉记录)", self._get_bool_var("duel.mode_3v3.auto_match_enabled", m3.get("auto_match_enabled", False)), self.icons, t)
-        ).pack(side="left", padx=(8, 10))
-        tk.Label(rr3, text="单次上限(场):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-        self._make_spin(rr3, self._get_int_var("duel.mode_3v3.max_matches", int(m3.get("max_matches", 8))), 1, 20, 1, 4).pack(side="left")
-        self._route_status = tk.Label(c_route.body, text="录制方法: 进一局3V3, 战斗画面出现的那一刻点「开始录制」, 手动跑完前段地图后点「停止并保存」。录制与回放请用同一套忍者/武器。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
+        self._route_status = tk.Label(c3.body, text="录制方法: 进一局3V3, 战斗画面出现的那一刻点「开始录制」, 手动跑完前段地图后点「停止并保存」。录制与回放请用同一套忍者/武器/卡组。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
         self._route_status.pack(fill="x", padx=8, pady=(2, 4))
+
+        self._make_note(c3.body, "⚠ 如果账号曾被邮件警告/禁赛过，禁止使用3V3自动匹配，否则处罚会加重。", danger=True).pack(fill="x", padx=8)
+        self._make_note(c3.body, "⚠ 忍3对3V3匹配检测较严，可能出现消极比赛警告/禁赛，后果自负；本模块只打匹配模式，绝不排位。", danger=True).pack(fill="x", padx=8)
+        self._make_note(c3.body, "只能在当前雷电模拟器和手机本体登录，禁止其他模拟器/云机登录，否则可能直接警告/禁赛。", danger=True).pack(fill="x", padx=8)
+        self._make_note(c3.body, "一速跑法对电脑性能要求高(建议16G内存+独显)；困难鸦之巢传送门加速效果随机，偶尔跑图错位属正常。").pack(fill="x", padx=8)
+        self._make_note(c3.body, "需要携带的宝物: 煌昼、忍宗。禁止携带的卡牌: 力量代价、能量代价、两败、破斧、贪婪之壶、诅咒盾、奔袭、疾风步、通灵号角、断波锁澜。禁止使用的忍者: 隼白、二段跳+飘的忍者。").pack(fill="x", padx=8, pady=(0, 4))
 
         # 4. 家族一站式
         v_c = self._get_bool_var("clan.enabled", c["enabled"])
