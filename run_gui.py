@@ -495,10 +495,10 @@ class Nmd3AssistantGUI(tk.Tk):
                     _time.sleep(wait)
                 if a.kind == "swipe" and a.x2 is not None:
                     cmd = [adb, "-s", serial, "shell", "input", "swipe",
-                           str(int(a.x)), str(int(a.y)), str(int(a.x2)), str(int(a.y2)), str(int(a.duration_ms or 200))]
+                           str(int(a.x)), str(int(a.y)), str(int(a.x2)), str(int(a.y2)), str(int(a.dur_ms or 200))]
                 else:
                     # Press with duration: instant taps are often ignored by the game.
-                    dur = int(a.duration_ms or 120)
+                    dur = int(a.dur_ms or 120)
                     cmd = [adb, "-s", serial, "shell", "input", "swipe",
                            str(int(a.x)), str(int(a.y)), str(int(a.x)), str(int(a.y)), str(max(dur, 80))]
                 _sp.run(cmd, capture_output=True, timeout=5, creationflags=hide)
