@@ -289,10 +289,10 @@ class Nmd3AssistantGUI(tk.Tk):
             map_name=self._route_map_var.get().strip(), difficulty=self._route_diff_var.get(), owner="custom",
             recorded_at=_dt.now().strftime("%Y-%m-%d %H:%M"), is_template=False, actions=actions,
         )
-        out = routes_dir(BASE_DIR) / f"3v3_{name}.json"
+        out = routes_dir(BASE_DIR) / f"3v3_{route.difficulty}_{route.map_name}_{name}.json"
         route.save(out)
-        self.vars["duel.route_3v3"].set(out.name)
-        self._route_status.config(text=f"已保存跑法「{name}」({len(actions)} 个动作) 并设为当前跑法, 点右上角「保存」生效。")
+        self._route_status.config(
+            text=f"✅ 已保存跑法「{name}」: {route.difficulty}-{route.map_name}, {len(actions)} 个动作, 时长 {route.duration:.1f} 秒。文件 routes/{out.name}, 自动识别到这张图就会用。")
 
     def _setup_logging(self) -> None:
         self.log_dir.mkdir(parents=True, exist_ok=True)
