@@ -208,8 +208,8 @@ class Nmd3AssistantGUI(tk.Tk):
         if not serial:
             for cand in ("127.0.0.1:5557", "127.0.0.1:5555", "127.0.0.1:16384", "emulator-5554"):
                 try:
-                    _sp.run([adb, "connect", cand], capture_output=True, timeout=4)
-                    out = _sp.run([adb, "-s", cand, "get-state"], capture_output=True, timeout=4, text=True).stdout
+                    _sp.run([adb, "connect", cand], capture_output=True, timeout=4, creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
+                    out = _sp.run([adb, "-s", cand, "get-state"], capture_output=True, timeout=4, text=True, creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0)).stdout
                 except Exception:
                     out = ""
                 if "device" in out:
@@ -238,7 +238,8 @@ class Nmd3AssistantGUI(tk.Tk):
                     return
                 try:
                     raw = _sp.run([adb, "-s", serial, "exec-out", "screencap", "-p"],
-                                  capture_output=True, timeout=5).stdout
+                                  capture_output=True, timeout=5,
+                                  creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0)).stdout
                     img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
                 except Exception:
                     img = None
@@ -252,7 +253,8 @@ class Nmd3AssistantGUI(tk.Tk):
                     while self._route_recorder is not None:
                         try:
                             raw = _sp.run([adb, "-s", serial, "exec-out", "screencap", "-p"],
-                                          capture_output=True, timeout=5).stdout
+                                          capture_output=True, timeout=5,
+                                          creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0)).stdout
                             frame = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
                         except Exception:
                             frame = None

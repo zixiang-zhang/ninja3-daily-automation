@@ -172,7 +172,9 @@ class RouteRecorder:
 
     def start(self) -> None:
         cmd = [self.adb_path, "-s", self.serial, "shell", "getevent", "-lt"]
-        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self._proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
         self._thread.start()
 
