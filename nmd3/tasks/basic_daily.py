@@ -540,7 +540,17 @@ class RankPrestigeTask(BaseTask):
                     break
                 self.nav.sleep(0.8)
             style = {"无伤": "no_damage", "一速": "speed", "金币": "coins"}.get(str(self.cfg.get("duel", {}).get("route_3v3_style", "") or ""), str(self.cfg.get("duel", {}).get("route_3v3_style", "") or ""))
-            resolved = resolve_route("3v3", map_name, style, difficulty=difficulty)
+            _per_map = (self.cfg.get("duel", {}).get("route_map_styles", {}) or {}).get(f"{difficulty}-{map_name}", "默认跑法")
+
+            _owner_pref = "default" if _per_map == "默认跑法" else ""
+
+            _style_cn = {"无伤": "no_damage", "一速": "speed", "金币": "coins", "自定义": "custom"}
+
+            if _per_map in _style_cn:
+
+                style = _style_cn[_per_map]
+
+            resolved = resolve_route("3v3", map_name, style, difficulty=difficulty, owner_pref=_owner_pref)
             if resolved is None:
                 logger.warning("[跑法] 地图「%s」暂无可用跑法（默认/自录都没有），改用纯自动战斗。", map_name or "未识别")
                 return

@@ -322,7 +322,7 @@ def detect_map_name(text: str, known=None) -> str:
 
 
 def resolve_route(mode: str, map_name: str, style: str = "",
-                  root: Optional[Path] = None, difficulty: str = "") -> Optional[Path]:
+                  root: Optional[Path] = None, difficulty: str = "", owner_pref: str = "") -> Optional[Path]:
     """Choose the route file for a recognised map.
 
     Priority: user's own recording for this map+style > user's own for this
@@ -340,6 +340,8 @@ def resolve_route(mode: str, map_name: str, style: str = "",
         if difficulty and r.difficulty and r.difficulty != difficulty:
             continue
         score = 0
+        if owner_pref and r.owner == owner_pref:
+            score += 16
         if r.owner == "custom":
             score += 8
         if difficulty and r.difficulty == difficulty:

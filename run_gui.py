@@ -1720,6 +1720,25 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_rec_btn.pack(side="left", padx=(0, 6))
         self._route_stop_btn = tk.Button(rr2, text="停止并保存", font=(FONT_FAMILY, 9), state="disabled", command=self._route_record_stop)
         self._route_stop_btn.pack(side="left")
+        # Per-map style table: pick a style per map; unpicked maps use the
+        # author's bundled default route for that difficulty+map.
+        self._route_map_rows = tk.Frame(c3.body, bg=t["surface"])
+        self._route_map_rows.pack(fill="x", pady=(2, 2))
+
+        def _rebuild_map_rows(*_args):
+            for w in self._route_map_rows.winfo_children():
+                w.destroy()
+            diff = self._route_diff_var.get()
+            saved = self.cfg.get("duel", {}).get("route_map_styles", {}) or {}
+            tk.Label(self._route_map_rows, text=f"{diff} 每张地图用哪种跑法(不选=作者默认跑法):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(anchor="w", padx=8)
+            for map_name in MAPS_BY_DIFFICULTY.get(diff, ()):
+                row = tk.Frame(self._route_map_rows, bg=t["surface"]); row.pack(fill="x", pady=1)
+                key = f"duel.route_map_styles.{diff}-{map_name}"
+                cur = str(saved.get(f"{diff}-{map_name}", "默认跑法") or "默认跑法")
+                _labeled(row, f"{map_name}:", self._make_combo(row, self._get_str_var(key, cur), ["默认跑法", "无伤", "一速", "金币", "自定义"], width=10))
+
+        _rebuild_map_rows()
+        diff_combo.bind("<<ComboboxSelected>>", lambda e: (_cascade_maps(), _rebuild_map_rows()))
         self._make_note(c3.body, "地图池随赛季轮换: 每赛季需更新难度-地图对应表(代码 nmd3/core/route.py 的 MAPS_BY_DIFFICULTY)，旧赛季跑法不会误用到新地图。").pack(fill="x", padx=8)
         self._route_status = tk.Label(c3.body, text="录制方法: 进一局3V3, 战斗画面出现的那一刻点「开始录制」, 手动跑完前段地图后点「停止并保存」。录制与回放请用同一套忍者/武器/卡组。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
         self._route_status.pack(fill="x", padx=8, pady=(2, 4))
