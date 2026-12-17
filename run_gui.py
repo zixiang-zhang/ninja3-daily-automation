@@ -443,23 +443,26 @@ class Nmd3AssistantGUI(tk.Tk):
                                 capture_output=True, timeout=5, creationflags=hide)
                         self._route_log("决斗场左滑找训练场")
                         _time.sleep(1.0)
-                elif step == -2:
-                    if any("3V3决斗场" in t or "排位模式" in t for t in texts):
-                        step = -3
-                    elif _tap_text("决斗场", exact=True):
-                        _time.sleep(1.5)
-                        step = -3
                 elif step == -1:
-                    # back to home: home cues or tap back arrow top-left
-                    if any("集会所" in t for t in texts) and any("决斗场" in t for t in texts):
-                        step = -2
-                    elif any("进入战场" in t or "选择战场" in t for t in texts):
+                    if any("进入战场" in t or "选择战场" in t for t in texts):
                         step = 0
                     else:
-                        _sp.run([adb, "-s", serial, "shell", "input", "tap", "60", "60"],
-                                capture_output=True, timeout=5, creationflags=hide)
-                        self._route_log("点返回箭头回主界面")
-                        _time.sleep(1.0)
+                        # Proven navigation: return home + enter duel hub.
+                        from nmd3.core.adb_client import AdbClient
+                        from nmd3.core.navigator import Navigator
+
+                        self._route_log("导航: 回主界面并进入决斗场")
+                        _adb = AdbClient(self.cfg.get("emulator", {}), self.cfg.get("safety", {}))
+                        _adb.connect()
+                        _nav = Navigator(_adb, vision, self.cfg,
+                                         on_screenshot=lambda im: self.after(0, lambda i=im: self._update_preview(i)))
+                        _nav.return_home()
+                        if _nav.enter_or_reuse_hub("duel", wait=1.5):
+                            self._route_log("已进入决斗场")
+                            step = -3
+                        else:
+                            self._route_log("进入决斗场失败，重试")
+                            _time.sleep(1.0)
                 elif step == 0:
                     if any("选择战场" in t for t in texts):
                         step = 1
