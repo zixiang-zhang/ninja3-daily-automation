@@ -1315,7 +1315,7 @@ class Mode3v3Task(BaseTask):
                 if map_name or self.combat._looks_like_active_combat_hud(frame):
                     break
                 self.nav.sleep(0.8)
-            resolved = resolve_route("3v3", map_name, str(self.cfg.get("duel", {}).get("route_3v3_style", "") or ""), difficulty=difficulty)
+            resolved = resolve_route("3v3", map_name, {"无伤": "no_damage", "一速": "speed", "金币": "coins"}.get(str(self.cfg.get("duel", {}).get("route_3v3_style", "") or ""), str(self.cfg.get("duel", {}).get("route_3v3_style", "") or "")), difficulty=difficulty)
             if resolved is None:
                 logger.warning("[跑法] 地图「%s」暂无可用跑法，纯自动战斗。", map_name or "未识别")
                 return

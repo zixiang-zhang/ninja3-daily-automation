@@ -539,7 +539,7 @@ class RankPrestigeTask(BaseTask):
                 if self.combat._looks_like_active_combat_hud(frame):
                     break
                 self.nav.sleep(0.8)
-            style = str(self.cfg.get("duel", {}).get("route_3v3_style", "") or "")
+            style = {"无伤": "no_damage", "一速": "speed", "金币": "coins"}.get(str(self.cfg.get("duel", {}).get("route_3v3_style", "") or ""), str(self.cfg.get("duel", {}).get("route_3v3_style", "") or ""))
             resolved = resolve_route("3v3", map_name, style, difficulty=difficulty)
             if resolved is None:
                 logger.warning("[跑法] 地图「%s」暂无可用跑法（默认/自录都没有），改用纯自动战斗。", map_name or "未识别")

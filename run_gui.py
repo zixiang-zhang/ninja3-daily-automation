@@ -1694,7 +1694,9 @@ class Nmd3AssistantGUI(tk.Tk):
         rr1 = tk.Frame(c3.body, bg=t["surface"]); rr1.pack(fill="x", pady=(2, 2))
         self._route_combo = _labeled(rr1, "当前跑法:", self._make_combo(rr1, self._get_str_var("duel.route_3v3", cur_route), route_files, width=26))
         tk.Button(rr1, text="刷新列表", font=(FONT_FAMILY, 9), command=self._route_refresh).pack(side="left", padx=(0, 16))
-        _labeled(rr1, "偏好风格:", self._make_combo(rr1, self._get_str_var("duel.route_3v3_style", str(self.cfg.get("duel", {}).get("route_3v3_style", "no_damage") or "no_damage")), ["no_damage", "speed", "coins"], width=10))
+        _style_cn = {"no_damage": "无伤", "speed": "一速", "coins": "金币"}
+        _cur_style = _style_cn.get(str(self.cfg.get("duel", {}).get("route_3v3_style", "无伤") or "无伤"), "无伤")
+        _labeled(rr1, "偏好风格:", self._make_combo(rr1, self._get_str_var("duel.route_3v3_style", _cur_style), ["无伤", "一速", "金币"], width=8))
         rr2 = tk.Frame(c3.body, bg=t["surface"]); rr2.pack(fill="x", pady=(2, 2))
         from nmd3.core.route import MAPS_BY_DIFFICULTY
 
