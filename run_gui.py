@@ -1807,11 +1807,24 @@ class Nmd3AssistantGUI(tk.Tk):
                 self._route_map_var.set(maps[0])
             saved = self.cfg.get("duel", {}).get("route_map_styles", {}) or {}
             tk.Label(self._route_map_rows, text=f"{diff} 每张地图用哪种跑法(不选=作者默认跑法):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(anchor="w", padx=8)
+            from nmd3.core.route import Route as _Route, list_routes as _list_routes
+
+            saved_routes = {}
+            for _p in _list_routes("3v3", BASE_DIR):
+                try:
+                    _r = _Route.load(_p)
+                except Exception:
+                    continue
+                if not _r.is_template and _r.difficulty == diff:
+                    saved_routes.setdefault(_r.map_name, []).append(_r.name)
             for map_name in maps:
                 row = tk.Frame(self._route_map_rows, bg=t["surface"]); row.pack(fill="x", pady=1)
                 key = f"duel.route_map_styles.{diff}-{map_name}"
                 cur = str(saved.get(f"{diff}-{map_name}", "默认跑法") or "默认跑法")
-                _labeled(row, f"{map_name}:", self._make_combo(row, self._get_str_var(key, cur), ["默认跑法", "无伤", "一速", "金币", "自定义"], width=10))
+                options = ["默认跑法"] + saved_routes.get(map_name, [])
+                if cur not in options:
+                    cur = "默认跑法"
+                _labeled(row, f"{map_name}:", self._make_combo(row, self._get_str_var(key, cur), options, width=16))
 
         _rebuild_map_rows()
         diff_combo.bind("<<ComboboxSelected>>", _rebuild_map_rows)

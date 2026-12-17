@@ -543,6 +543,17 @@ class RankPrestigeTask(BaseTask):
             _per_map = (self.cfg.get("duel", {}).get("route_map_styles", {}) or {}).get(f"{difficulty}-{map_name}", "默认跑法")
 
             _owner_pref = "default" if _per_map == "默认跑法" else ""
+            _named_route = None
+            if _per_map not in ("默认跑法", "无伤", "一速", "金币", "自定义"):
+                from nmd3.core.route import Route as _R, list_routes as _lr
+                for _p in _lr("3v3"):
+                    try:
+                        _r = _R.load(_p)
+                    except Exception:
+                        continue
+                    if _r.name == _per_map and _r.difficulty == difficulty and _r.map_name == map_name:
+                        _named_route = _p
+                        break
 
             _style_cn = {"无伤": "no_damage", "一速": "speed", "金币": "coins", "自定义": "custom"}
 
@@ -550,7 +561,7 @@ class RankPrestigeTask(BaseTask):
 
                 style = _style_cn[_per_map]
 
-            resolved = resolve_route("3v3", map_name, style, difficulty=difficulty, owner_pref=_owner_pref)
+            resolved = _named_route or resolve_route("3v3", map_name, style, difficulty=difficulty, owner_pref=_owner_pref)
             if resolved is None:
                 logger.warning("[跑法] 地图「%s」暂无可用跑法（默认/自录都没有），改用纯自动战斗。", map_name or "未识别")
                 return
