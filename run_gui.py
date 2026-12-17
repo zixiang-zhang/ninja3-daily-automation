@@ -196,17 +196,48 @@ class Nmd3AssistantGUI(tk.Tk):
             text=f"已导入并转换成跑法「{route.name}」({len(route.actions)} 个动作, {route.difficulty}-{route.map_name}), 自动识别地图时即可使用。")
 
     def _route_record_start(self) -> None:
+        """Arm the recorder; t=0 is auto-aligned to the first combat-HUD
+        frame detected via screenshots, so the user never has to time it."""
         import shutil as _sh
+        import subprocess as _sp
+        import threading as _th
 
         from nmd3.core.route import RouteRecorder
 
         serial = str(self.cfg.get("adb", {}).get("serial", "") or "127.0.0.1:5557")
-        self._route_recorder = RouteRecorder(_sh.which("adb") or "adb", serial)
+        adb = _sh.which("adb") or "adb"
+        self._route_recorder = RouteRecorder(adb, serial)
         self._route_recorder.start()
-        self._route_recorder.mark_start()
         self._route_rec_btn.config(state="disabled")
         self._route_stop_btn.config(state="normal")
-        self._route_status.config(text="录制中... 手动跑完前段地图后点「停止并保存」。")
+        self._route_status.config(text="待命: 进对局后脚本会自动检测战斗画面并开始计时，你只管手动跑。")
+
+        def _wait_hud():
+            import cv2
+            import numpy as np
+
+            from nmd3.tasks.base import CombatAdapter
+
+            for _ in range(240):  # up to ~2min of matching/loading
+                if self._route_recorder is None:
+                    return
+                try:
+                    raw = _sp.run([adb, "-s", serial, "exec-out", "screencap", "-p"],
+                                  capture_output=True, timeout=5).stdout
+                    img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+                except Exception:
+                    img = None
+                if img is not None and CombatAdapter._looks_like_active_combat_hud(img):
+                    if self._route_recorder is not None:
+                        self._route_recorder.mark_start()
+                    self.after(0, lambda: self._route_status.config(
+                        text="已检测到战斗画面，录制中... 跑完前段地图后点「停止并保存」。"))
+                    return
+                _th.Event().wait(0.5)
+            self.after(0, lambda: self._route_status.config(
+                text="超时未检测到战斗画面，请确认已进对局后重新录制。"))
+
+        _th.Thread(target=_wait_hud, daemon=True).start()
 
     def _route_record_stop(self) -> None:
         from datetime import datetime as _dt
