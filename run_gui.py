@@ -1584,7 +1584,7 @@ class Nmd3AssistantGUI(tk.Tk):
         tk.Label(m_row, text="难度模式:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 4))
         self._make_combo(m_row, self._get_str_var("duel.arena.difficulty", a.get("difficulty", "经典模式")), ["经典模式", "疾风模式"], width=9).pack(side="left", padx=(0, 12))
         c2.register_toggle(
-            CircleToggle(m_row, "猫猫抽奖(默认关)", self._get_bool_var("duel.arena.cat_lottery_enabled", a["cat_lottery_enabled"]), self.icons, t)
+            CircleToggle(m_row, "猫猫抽奖抽完竞技币(默认关)", self._get_bool_var("duel.arena.cat_lottery_enabled", a["cat_lottery_enabled"]), self.icons, t)
         ).pack(side="left", padx=(0, 10))
         c2.register_toggle(
             CircleToggle(m_row, "猫猫领累计箱", self._get_bool_var("duel.arena.cat_lottery_claim_chests", a["cat_lottery_claim_chests"]), self.icons, t)

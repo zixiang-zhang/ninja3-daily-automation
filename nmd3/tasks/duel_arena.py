@@ -703,39 +703,73 @@ class ArenaDailyTask(BaseTask):
         return f"问答未核验全部答完(本次仅答{answered}题{learn_note}{chest_note})", False
 
     def _do_cat_lottery(self, draws: int, claim_chests: bool) -> str:
-        # Tap 竞技商店 at (1216, 58) and verify 猫猫抽奖 opened
-        self.nav.tap(1216, 58, wait=1.8)
+        """竞技场商店猫猫抽奖: 200币抽1次 (verified layout 2026-12-17:
+        blue 200抽1次 button ~(1026,322), coin balance bottom-right,
+        一键领取 cumulative chests ~(1180,575)). Only runs when the user
+        explicitly checks 猫猫抽奖 in the GUI (default off, spends arena coins).
+        Each draw is verified by the coin balance dropping by 200."""
+        self.nav.tap(1216, 58, wait=1.8)  # 竞技商店 entry in arena lobby
         img = self.nav.capture()
-        shop_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 560, 125), (860, 260, 1200, 365)))
+        shop_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 560, 125), (860, 160, 1200, 365)))
         if not any(k in shop_txt for k in ("猫猫抽奖", "抽1次", "竞技场商店")):
             self.nav.tap(1216, 58, wait=1.8)
             img = self.nav.capture()
+            shop_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 560, 125), (860, 160, 1200, 365)))
+            if not any(k in shop_txt for k in ("猫猫抽奖", "抽1次", "竞技场商店")):
+                logger.warning("[猫猫抽奖] 未能进入竞技场商店，跳过。")
+                return "猫猫抽奖未能进入竞技场商店(未核验)"
 
-        # Read Arena coin count bottom-right (1020, 650, 1220, 715)
-        coin_txt = self.nav.vision.read_text_concat(img, roi=(1000, 650, 1220, 718))
-        m = re.search(r"(\d+)", coin_txt)
-        coins = int(m.group(1)) if m else 0
+        def read_coins(frame) -> int:
+            txt = self.nav.vision.read_text_concat(frame, roi=(1000, 650, 1220, 718))
+            m = re.search(r"(\d+)", txt)
+            return int(m.group(1)) if m else -1
 
+        coins = read_coins(img)
         done = 0
-        for _ in range(max(0, draws)):
+        # Spend ALL arena coins (user choice 2026-12-17): prefer the
+        # 1000-coin 抽5次 button, fall back to 200-coin 抽1次 for the rest.
+        # Every draw is verified by the balance dropping; no drop = stop.
+        for _ in range(60):
             if coins < 200:
+                if coins >= 0:
+                    logger.info("[猫猫抽奖] 竞技币已抽完（剩余%d，不足200）。", coins)
                 break
-            # Tap 200 抽1次 at (1026, 308)
-            btn_roi = (880, 270, 1175, 355)
-            if not self.nav.vision.has_jade_icon(img, btn_roi, min_pixels=60):
-                self.nav.tap(1026, 308, wait=2.2)
-                self.nav.dismiss_reward_popups(3)
-                done += 1
-                coins -= 200
-                img = self.nav.capture()
+            if coins >= 1000:
+                btn = self.nav.vision.find_text(img, ["抽5次"], roi=(860, 360, 1200, 470))
+                tap_xy = (btn.cx, btn.cy) if btn else (1026, 412)
+                cost, label = 1000, "抽5次"
+            else:
+                btn = self.nav.vision.find_text(img, ["抽1次"], roi=(860, 270, 1200, 365))
+                tap_xy = (btn.cx, btn.cy) if btn else (1026, 322)
+                cost, label = 200, "抽1次"
+            before = coins
+            self.nav.tap(tap_xy[0], tap_xy[1], wait=2.2)
+            self.nav.dismiss_reward_popups(3)
+            img = self.nav.capture()
+            coins = read_coins(img)
+            if coins >= 0 and coins <= before - cost:
+                done += 5 if cost == 1000 else 1
+                logger.info("[猫猫抽奖] %s完成，竞技币 %d -> %d（累计抽%d次）。", label, before, coins, done)
+            elif coins == before:
+                logger.warning("[猫猫抽奖] 点击%s后竞技币未减少（%d），停止以免误点。", label, coins)
+                break
+            else:
+                logger.warning("[猫猫抽奖] 币读数异常 %d -> %d，停止抽奖。", before, coins)
+                break
 
+        chest_msg = ""
         if claim_chests:
-            # Tap 一键领取 at (1185, 574)
-            self.nav.tap(1185, 574, wait=1.0)
-            self.nav.dismiss_reward_popups(2)
+            img = self.nav.capture()
+            claim_btn = self.nav.vision.find_text(img, ["一键领取"], roi=(1050, 520, 1270, 640))
+            if claim_btn:
+                self.nav.tap(claim_btn.cx, claim_btn.cy, wait=1.2)
+                self.nav.dismiss_reward_popups(2)
+                chest_msg = "；已点累计箱一键领取"
+            else:
+                chest_msg = "；累计箱无可领"
 
         self.nav.tap(60, 52, wait=1.2)
-        return f"猫猫抽奖{done}次(剩余币~{coins})"
+        return f"猫猫抽奖共{done}次，竞技币已抽完(剩余{coins if coins >= 0 else '?'}){chest_msg}"
 
     @classmethod
     def inspect_weekly_challenges(cls, img: np.ndarray, vision) -> Tuple[int, List[int], List[str]]:
@@ -1010,6 +1044,9 @@ class ArenaDailyTask(BaseTask):
                 has_unverified = True
 
         # 4. Cat Lottery (DEFAULT OFF — never spend Arena coins unless explicitly enabled!)
+        if not a_cfg.get("cat_lottery_enabled", False):
+            logger.info("[竞技场一站式] ④ 竞技商店猫猫抽奖：未勾选，跳过（勾选后每次抽%d次）。",
+                        int(a_cfg.get("cat_lottery_draws", 1)))
         if a_cfg.get("cat_lottery_enabled", False):
             logger.info("[竞技场一站式] ④ 竞技商店猫猫抽奖：开始执行...")
             details.append(
