@@ -1170,32 +1170,175 @@ class ArenaDailyTask(BaseTask):
 
 
 class Mode3v3Task(BaseTask):
+    """3V3: claim rewards/season chests, optionally auto-match (匹配模式 only,
+    NEVER 排位) replaying the selected route on the fixed map + auto-combat
+    at the boss, looping until the 每日任务 panel is fully complete:
+    参加3场 / 击杀4个boss / 收集3000金鱼币 / BOSS伤害60万 / 组队参加1场."""
+
     task_id = "mode_3v3"
     display_name = "3V3奖励领取"
     hub_key = "duel"
 
+    # (keyword in task row, target) from the 每日任务 panel (2026-12-17 screenshot)
+    DAILY_TARGETS = (
+        ("参加3场", 3), ("击杀", 4), ("金鱼币", 3000), ("伤害", 600000), ("组队参加", 1),
+    )
+
     def is_enabled(self) -> bool:
         m3 = self.cfg.get("duel", {}).get("mode_3v3", {})
-        return bool(m3.get("enabled", False) and m3.get("claim_rewards_only", True))
+        return bool(m3.get("enabled", False))
 
-    def run(self) -> TaskResult:
-        if not self.nav.enter_or_reuse_hub("duel", wait=1.5, expected_pages={"duel", "mode_3v3"}):
-            return TaskResult(self.display_name, "error", "无法进入决斗场")
+    @classmethod
+    def parse_daily_progress(cls, text: str) -> dict:
+        """Parse 'x/y' progress per daily-task keyword from panel OCR text."""
+        out = {}
+        flat = (text or "").replace(" ", "")
+        for kw, target in cls.DAILY_TARGETS:
+            idx = flat.find(kw)
+            if idx < 0:
+                continue
+            # Denominator must equal the known target: OCR rows run together
+            # ("0/3" + next row "3v3..." reads as 0/33), so anchor on target.
+            m = re.search(r"(\d+)/" + str(target), flat[idx:idx + 80])
+            if m:
+                out[kw] = (int(m.group(1)), target)
+        return out
 
-        img = self.nav.capture()
-        if "下次开启时间" in self.nav.vision.read_text_concat(img, roi=(640, 580, 935, 695)):
-            self.nav.return_home()
-            return TaskResult(self.display_name, "ok", "3V3当前未开放(11:00~23:00)，跳过")
+    @classmethod
+    def daily_complete(cls, progress: dict) -> bool:
+        if len(progress) < len(cls.DAILY_TARGETS):
+            return False
+        return all(cur >= tgt for cur, tgt in progress.values())
 
-        self.nav.tap(770, 400, wait=2.0)
+    def _claim_rewards_and_chests(self) -> int:
+        """Claim 活动奖励/赛季宝箱 rows that show 领取 (free chests only)."""
         claimed = 0
-        for _ in range(3):
-            cur = self.nav.capture()
-            if self.nav.tap_text(["领取", "一键领取", "充电站"], roi=(50, 100, 1230, 680), wait=1.2, img=cur):
+        for _ in range(6):
+            cur = self.nav.capture(check_drift=False)
+            if self.nav.tap_text(["一键领取", "领取"], roi=(50, 100, 1230, 680), wait=1.2, img=cur):
                 self.nav.dismiss_reward_popups(2)
                 claimed += 1
             else:
                 break
+        return claimed
 
+    def _read_daily_progress(self) -> dict:
+        img = self.nav.capture(check_drift=False)
+        if self.nav.tap_text(["每日任务"], roi=(0, 0, 1280, 720), wait=1.2, img=img):
+            panel = self.nav.capture(check_drift=False)
+            progress = self.parse_daily_progress(self.nav.vision.read_text_concat(panel))
+            self.nav.tap(1245, 35, wait=0.8, check_drift=False)  # panel X
+            return progress
+        return {}
+
+    def _play_one_match(self) -> bool:
+        """Enter 匹配模式 (never 排位), replay route, auto-combat boss."""
+        img = self.nav.capture(check_drift=False)
+        m_btn = self.nav.vision.find_text(img, ["匹配模式", "开始匹配", "快速匹配"], roi=(400, 350, 1000, 640))
+        if m_btn:
+            self.nav.tap(m_btn.cx, m_btn.cy, wait=2.0)
+        else:
+            return False
+        for _ in range(15):
+            chk = self.nav.capture(check_drift=False)
+            if self.nav.tap_text(["单人匹配", "开始匹配", "确认", "接受", "准备"], roi=(380, 420, 1220, 715), wait=1.5, img=chk):
+                continue
+            if self.nav.detect_page(chk) not in ("duel", "mode_3v3", "home"):
+                break
+            self.nav.sleep(2.0)
+        self._replay_route_if_selected()
+        return self.combat.run_until_settled(mode="auto", max_seconds=300, label="3V3匹配")
+
+    def _replay_route_if_selected(self) -> None:
+        route_name = str(self.cfg.get("duel", {}).get("route_3v3", "") or "").strip()
+        if route_name in ("", "不使用跑法"):
+            return
+        from nmd3.core.route import Route, RoutePlayer, detect_map_name, resolve_route, routes_dir
+
+        if route_name == "自动识别地图":
+            map_name = ""
+            for _ in range(40):
+                frame = self.nav.capture(check_drift=False)
+                map_name = detect_map_name(self.nav.vision.read_text_concat(frame))
+                if map_name or self.combat._looks_like_active_combat_hud(frame):
+                    break
+                self.nav.sleep(0.8)
+            resolved = resolve_route("3v3", map_name, str(self.cfg.get("duel", {}).get("route_3v3_style", "") or ""))
+            if resolved is None:
+                logger.warning("[跑法] 地图「%s」暂无可用跑法，纯自动战斗。", map_name or "未识别")
+                return
+            logger.info("[跑法] 识别到地图「%s」，选用 %s。", map_name or "通用", resolved.name)
+            route_name = resolved.name
+        path = routes_dir() / route_name
+        if not path.exists():
+            logger.warning("[跑法] 路线不存在：%s，纯自动战斗。", route_name)
+            return
+        try:
+            route = Route.load(path)
+        except Exception as exc:
+            logger.warning("[跑法] 路线读取失败（%s），纯自动战斗。", exc)
+            return
+        if route.is_template:
+            logger.warning("[跑法] 「%s」还是模板未录制，纯自动战斗。", route.name)
+            return
+        import time as _time
+
+        deadline = _time.time() + 30
+        while _time.time() < deadline:
+            if self.combat._looks_like_active_combat_hud(self.nav.adb.screencap_fast()):
+                break
+            self.nav.sleep(0.5)
+        else:
+            return
+
+        def should_stop() -> str:
+            frame = self.nav.adb.screencap_fast()
+            if route.stop_on_boss and self.combat.has_boss_hp_bar(frame):
+                return "boss"
+            if not self.combat._looks_like_active_combat_hud(frame):
+                return "settlement"
+            return ""
+
+        RoutePlayer(
+            route,
+            tap=lambda x, y: self.nav.adb.tap(x, y, jitter=2, delay_after=0.0),
+            swipe=lambda x, y, x2, y2, d: self.nav.adb.swipe(x, y, x2, y2, duration_ms=d),
+            should_stop=should_stop,
+        ).play()
+
+    def run(self) -> TaskResult:
+        m3 = self.cfg.get("duel", {}).get("mode_3v3", {})
+        if not self.nav.enter_or_reuse_hub("duel", wait=1.5, expected_pages={"duel", "mode_3v3"}):
+            return TaskResult(self.display_name, "error", "无法进入决斗场")
+        img = self.nav.capture()
+        if "下次开启时间" in self.nav.vision.read_text_concat(img, roi=(640, 580, 935, 695)):
+            self.nav.return_home()
+            return TaskResult(self.display_name, "ok", "3V3当前未开放(11:00~23:00)，跳过")
+        self.nav.tap(770, 400, wait=2.0)  # into 3V3决斗场 / 活动页
+        claimed = self._claim_rewards_and_chests()
+
+        if not m3.get("auto_match_enabled", False):
+            self.nav.return_home()
+            return TaskResult(self.display_name, "ok", f"3V3奖励/宝箱领取 {claimed} 项（未开启自动匹配）")
+
+        max_matches = int(m3.get("max_matches", 8))
+        played = 0
+        while played < max_matches:
+            progress = self._read_daily_progress()
+            if progress:
+                logger.info("[3V3每日] 当前进度 %s", progress)
+                if self.daily_complete(progress):
+                    break
+            if not self._play_one_match():
+                logger.warning("[3V3每日] 未能进入匹配模式，停止循环。")
+                break
+            played += 1
+            claimed += self._claim_rewards_and_chests()
+        progress = self._read_daily_progress()
+        done = self.daily_complete(progress)
         self.nav.return_home()
-        return TaskResult(self.display_name, "ok", f"3V3奖励检查完毕，领取 {claimed} 项")
+        status = "ok" if done else "partial"
+        return TaskResult(
+            self.display_name, status,
+            f"3V3打了{played}场，领奖/宝箱{claimed}项，每日任务{'已全部完成' if done else '未全满 ' + str(progress)}",
+        )

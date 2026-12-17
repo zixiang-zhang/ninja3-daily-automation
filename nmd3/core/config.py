@@ -235,6 +235,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "mode_3v3": {
             "enabled": False,
             "claim_rewards_only": True,  # 仅领限定活动奖励 / 赛季充电站奖励
+            "auto_match_enabled": False,  # 自动打匹配模式(绝不排位)直到每日任务全满
+            "max_matches": 8,  # 单次最多打几场(防死循环)
         },
     },
     "clan": {
