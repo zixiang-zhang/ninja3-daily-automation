@@ -373,7 +373,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
             # Full auto flow: 顶部箭头开详情 -> 选难度/地图 -> 确定 ->
             # 进入战场 -> 常规/第二部分 -> 完成 -> 等战斗画面.
-            from nmd3.core.vision import Vision as _Vision
+            from nmd3.core.vision import VisionEngine as _Vision
 
             vision = _Vision()
             step = -1
