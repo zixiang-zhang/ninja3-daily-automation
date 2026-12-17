@@ -1692,7 +1692,8 @@ class Nmd3AssistantGUI(tk.Tk):
             cur_route = "自动识别地图"
         rr1 = tk.Frame(c3.body, bg=t["surface"]); rr1.pack(fill="x", pady=(2, 2))
         self._route_combo = _labeled(rr1, "当前跑法:", self._make_combo(rr1, self._get_str_var("duel.route_3v3", cur_route), route_files, width=26))
-        tk.Button(rr1, text="刷新列表", font=(FONT_FAMILY, 9), command=self._route_refresh).pack(side="left")
+        tk.Button(rr1, text="刷新列表", font=(FONT_FAMILY, 9), command=self._route_refresh).pack(side="left", padx=(0, 16))
+        _labeled(rr1, "偏好风格:", self._make_combo(rr1, self._get_str_var("duel.route_3v3_style", str(self.cfg.get("duel", {}).get("route_3v3_style", "no_damage") or "no_damage")), ["no_damage", "speed", "coins"], width=10))
         rr2 = tk.Frame(c3.body, bg=t["surface"]); rr2.pack(fill="x", pady=(2, 2))
         self._route_map_var = tk.StringVar(value="鸦之巢")
         _labeled(rr2, "地图:", self._make_combo(rr2, self._route_map_var, ["鸦之巢", "赤焰地", "铸兵场", "通用"], width=8))
