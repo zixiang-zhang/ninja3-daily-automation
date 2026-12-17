@@ -384,8 +384,26 @@ class ClanDailyTask(BaseTask):
         if want_pray or want_boss or want_prep:
             if want_prep or want_boss:
                 self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("clan_prep_slot", 0)))
-            if not self.nav.goto_home_entry("clan", wait=3.0, expected_pages={"clan", "clan_pray", "clan_boss", "clan_prep", "profile"}):
-                return TaskResult(self.display_name, "error", "无法进入家族大厅")
+            entered_clan = False
+            for _attempt in range(2):
+                if not self.nav.goto_home_entry("clan", wait=3.0, expected_pages={"clan", "clan_pray", "clan_boss", "clan_prep", "profile"}):
+                    continue
+                # Verify we really are in the clan hall before touching anything:
+                # an "unknown" landing used to be accepted blindly and the next
+                # capture then drifted (2026-12-17: read as summon, looped 5x).
+                _img = self.nav.capture(check_drift=False)
+                _page = self.nav.detect_page(_img)
+                if _page in ("clan", "clan_pray", "clan_boss", "clan_prep", "profile") or self._is_clan_hall(_img):
+                    entered_clan = True
+                    break
+                logger.warning("[家族一站式] 入口落点核验失败（实际页面=%s），回主界面重试进入家族...", _page)
+                try:
+                    self.nav.save_shot(_img, "clan_entry_miss", subfolder="errors")
+                except Exception:
+                    pass
+                self.nav.return_home()
+            if not entered_clan:
+                return TaskResult(self.display_name, "error", "无法进入家族大厅（入口落点核验失败）")
             logger.info("[家族一站式] 已进入家族大厅，依次扫描：①家族祈福 → ②家族首领 → ③备战副本 → ④家族战...")
 
             # 1. Clan Pray (left table wheel)

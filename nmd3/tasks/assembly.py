@@ -89,22 +89,60 @@ class BountyDailyTask(BaseTask):
             return [raw_mode]
         return ["A"] if bool(b_cfg.get("helper_enabled", False)) else []
 
+    def _open_invite_drawer(self, room_img) -> bool:
+        """Tap an empty slot '点击邀请好友' (mid-screen cards, y~395) to open the
+        right-hand invite drawer (好友 / 邀请族员 / 聊天 tabs)."""
+        if self.nav.tap_text(["点击邀请好友", "邀请好友"], roi=(200, 300, 960, 500), wait=1.0, img=room_img, check_drift=False):
+            return True
+        self.nav.tap(387, 395, wait=1.0, check_drift=False)
+        img = self.nav.capture(check_drift=False)
+        return self.nav.vision.has_text(img, ["邀请族员", "发送消息"], roi=(800, 40, 1270, 700))
+
+    def _close_invite_drawer(self) -> None:
+        # Tap empty dark area left of the drawer (never a teammate card / leader).
+        self.nav.tap(700, 90, wait=0.7, check_drift=False)
+
+    def _recruit_in_room(self, room_img, invite_clan: bool = True) -> None:
+        """Recruit teammates from inside a self-created room, using the verified
+        drawer flow (2026-12-17): 聊天 tab -> 发送消息 posts the bounty card to
+        组队频道; 邀请族员 tab -> tap 邀请 buttons. There is NO 世界招募 button
+        in this room layout."""
+        if not self._open_invite_drawer(room_img):
+            logger.warning("[招募] 未能打开邀请抽屉，跳过招募。")
+            return
+        # 1) Chat shout to 组队频道 (main way strangers join)
+        img = self.nav.capture(check_drift=False)
+        if self.nav.tap_text("聊天", roi=(800, 40, 1270, 150), wait=0.8, img=img, check_drift=False):
+            img = self.nav.capture(check_drift=False)
+            if self.nav.tap_text("发送消息", roi=(800, 520, 1270, 700), wait=1.0, img=img, check_drift=False):
+                logger.info("[招募] 已发送组队频道招募消息。")
+            else:
+                logger.warning("[招募] 聊天页签未找到「发送消息」按钮。")
+        # 2) Invite clan members
+        if invite_clan:
+            img = self.nav.capture(check_drift=False)
+            # Drawer may have closed after sending; reopen if needed.
+            if not self.nav.vision.has_text(img, ["邀请族员"], roi=(800, 40, 1270, 150)):
+                if not self._open_invite_drawer(img):
+                    return
+                img = self.nav.capture(check_drift=False)
+            if self.nav.tap_text("邀请族员", roi=(800, 40, 1270, 150), wait=0.8, img=img, check_drift=False):
+                img = self.nav.capture(check_drift=False)
+                invited = 0
+                for ib in self.nav.vision.find_all_text(img, ["邀请"], roi=(1000, 140, 1270, 670)):
+                    if "已邀请" in ib.text or "战斗" in ib.text:
+                        continue
+                    self.nav.tap(ib.cx, ib.cy, wait=0.35, check_drift=False)
+                    invited += 1
+                    if invited >= 4:
+                        break
+                if invited:
+                    logger.info("[招募] 已邀请 %d 名族员。", invited)
+        self._close_invite_drawer()
+
     def _invite_clan_and_friends_in_room(self, room_img: np.ndarray) -> None:
-        """Inside a self-created bounty team room, invite clanmates & friends (for 200 Dragon Blood task) + world call."""
-        # Try clicking in-room 邀请 / 好友 / 家族 invite button first
-        if self.nav.tap_text(["邀请", "邀请好友", "邀请族员"], roi=(80, 480, 960, 718), wait=1.0, img=room_img, check_drift=False):
-            inv_img = self.nav.capture(check_drift=False)
-            for tab_kw in ("家族", "好友"):
-                self.nav.tap_text(tab_kw, roi=(200, 90, 980, 220), wait=0.6, img=inv_img, check_drift=False)
-                inv_img = self.nav.capture(check_drift=False)
-                inv_btns = self.nav.vision.find_all_text(inv_img, ["邀请", "一键邀请"], roi=(680, 180, 1120, 620))
-                for ib in inv_btns[:3]:
-                    if "已邀请" not in ib.text:
-                        self.nav.tap(ib.cx, ib.cy, wait=0.35, check_drift=False)
-            # Close invite popup safely
-            self.nav.tap(1120, 120, wait=0.6, check_drift=False)
-            room_img = self.nav.capture(check_drift=False)
-        self.nav.tap_text(["世界招募", "招募"], roi=(100, 520, 900, 715), wait=0.8, img=room_img, check_drift=False)
+        """Inside a self-created bounty team room, recruit via chat shout + clan invites."""
+        self._recruit_in_room(room_img, invite_clan=True)
 
     @staticmethod
     def parse_call_counts(txt: str) -> Tuple[Optional[int], Optional[int]]:
@@ -1261,39 +1299,111 @@ class BountyDailyTask(BaseTask):
         return helped
 
     def _clear_own_s_bounty(self, b_cfg: dict) -> str:
-        """Optional: open 召令悬赏 -> 我的召令悬赏 (1116, 668), if player owns S bounty scroll(s), open room & fight!"""
+        """Clear own S bounty scroll(s): 召令悬赏 -> 我的召令悬赏 -> card page ->
+        blue '寻找队伍' (bottom-right) -> leader room -> recruit (chat shout to
+        组队频道 + clan invites) -> start once >=3 players -> fight.
+        Verified layout 2026-12-17 (咒·弑神 S card, 队伍至少需要三人)."""
         self.nav.tap(920, 400, wait=0.4)
         self._wait_call_scroll_unrolled(timeout=6.0)
         self.nav.tap(1116, 668, wait=1.5)  # 我的召令悬赏
         img = self.nav.capture()
-        txt = self.nav.vision.read_text_concat(img, roi=(240, 220, 1040, 560))
-        if "还未获得" in txt or "没有" in txt:
+        txt = self.nav.vision.read_text_concat(img, roi=(60, 60, 1240, 700))
+        has_card = any(k in txt for k in ("S级悬赏令", "寻找队伍", "随机获得"))
+        if not has_card and any(k in txt for k in ("还未获得", "没有悬赏", "暂无")):
             self.nav.tap(60, 52, wait=1.3)
             return "背包无自持普通S悬赏"
+        if not has_card:
+            logger.warning("[自持S] 我的召令悬赏页未识别到S卡片，文本片段: %s", txt[:80])
+            self.nav.tap(60, 52, wait=1.3)
+            return "自持S悬赏页未识别(未核验)"
 
         combat_mode = str(b_cfg.get("combat_mode", "auto"))
         relay_slot = int(b_cfg.get("relay_slot", 1))
+        wait_team_sec = max(60, int(b_cfg.get("own_s_wait_team_sec", 240)))
         cleared = 0
-        for _ in range(3):
+        last_note = ""
+        for _round in range(3):
             cur = self.nav.capture()
-            if "还未获得" in self.nav.vision.read_text_concat(cur, roi=(240, 220, 1040, 560)):
+            cur_txt = self.nav.vision.read_text_concat(cur, roi=(60, 60, 1240, 700))
+            if "寻找队伍" not in cur_txt:
+                if any(k in cur_txt for k in ("还未获得", "没有悬赏", "暂无")):
+                    break
+                logger.warning("[自持S] 未找到「寻找队伍」按钮，文本片段: %s", cur_txt[:80])
+                last_note = "未找到寻找队伍按钮(未核验)"
                 break
-            # Look for '创建队伍' / '发起悬赏' / '使用' on an S scroll card
-            btn = self.nav.vision.find_text(cur, ["创建队伍", "发起悬赏", "悬赏", "开启"], roi=(150, 220, 1180, 620))
-            if not btn:
-                break
-            self.nav.tap(btn.cx, btn.cy, wait=1.6)
+            if not self.nav.tap_text("寻找队伍", roi=(900, 580, 1270, 718), wait=1.8, img=cur):
+                self.nav.tap(1125, 668, wait=1.8)
             room = self.nav.capture()
-            if self._is_in_bounty_team_room(room):
-                # Click 世界招募 if present to fill teammates quickly!
-                self.nav.tap_text(["世界招募", "招募", "邀请"], roi=(100, 520, 900, 715), wait=1.0, img=room)
-                if self._wait_and_fight_in_team_room(combat_mode, "清理自持S悬赏", wait_team_sec=60, relay_slot=relay_slot):
-                    cleared += 1
-                    self._clear_call_settlement()
-                    continue
+            if not (self._is_in_bounty_team_room(room)
+                    or self.nav.vision.has_text(room, ["点击邀请好友", "至少需要", "队长"], roi=(40, 40, 1270, 718))):
+                logger.warning("[自持S] 点击寻找队伍后未进入组队房间。")
+                last_note = "未能进入自持S组队房间(未核验)"
+                break
+            logger.info("[自持S] 已创建房间（队长），开始招募队友（至少3人开战）...")
+            self._reset_room_ready_state()
+            self._recruit_in_room(room, invite_clan=True)
+            fought = self._wait_leader_room_and_fight(combat_mode, wait_team_sec, relay_slot)
+            if fought:
+                cleared += 1
+                self._clear_call_settlement()
+                # Back on 我的召令悬赏 card page (or call board); loop re-checks.
+                back = self.nav.capture(check_drift=False)
+                if self._is_call_scroll_fast(back):
+                    self.nav.tap(1116, 668, wait=1.5)
+                continue
+            last_note = f"自持S悬赏招募{wait_team_sec}秒未满3人，已退出房间(悬赏令未消耗)"
             break
-        self.nav.tap(60, 52, wait=1.3)
-        return f"清理自持S悬赏 {cleared} 场" if cleared else "已检查自持S悬赏"
+        # Leave card page back to call board / hall cleanly
+        cur = self.nav.capture(check_drift=False)
+        if self.nav.vision.has_text(cur, ["寻找队伍", "S级悬赏令"], roi=(60, 60, 1270, 718)):
+            self.nav.tap(60, 52, wait=1.3)
+        if cleared:
+            return f"清理自持S悬赏 {cleared} 场"
+        return last_note or "背包无自持普通S悬赏"
+
+    def _wait_leader_room_and_fight(self, combat_mode: str, wait_team_sec: int, relay_slot: int) -> bool:
+        """As room leader: wait for >=3 players, re-shout periodically, tap
+        开始挑战 when it appears, then fight. Leaves the room on timeout."""
+        start = time.time()
+        last_shout = time.time()
+        while time.time() - start < wait_team_sec:
+            img = self._fast_cap()
+            txt = read_zones_safe(self.nav.vision, img, ((40, 10, 760, 145), (20, 300, 1270, 718)))
+            # Combat already started (leader pressed start / auto-start)
+            if not any(k in txt for k in ("点击邀请好友", "至少需要", "开始挑战", "开始战斗", "队长")) \
+                    and self.nav.detect_page(img) not in ("bounty", "assembly", "home", "unknown"):
+                logger.info("[自持S] 检测到悬赏战斗开始！")
+                self.combat.run_until_settled(
+                    mode=combat_mode, max_seconds=180,
+                    allow_free_relay=(relay_slot > 0), relay_slot=max(1, relay_slot),
+                    label="清理自持S悬赏",
+                )
+                return True
+            # Start button appears once the team is big enough
+            btn = self.nav.vision.find_text(img, ["开始挑战", "开始战斗"], roi=(700, 520, 1270, 718))
+            if btn:
+                logger.info("[自持S] 队伍已满员条件，点击「%s」开战...", btn.text)
+                self.nav.tap(btn.cx, btn.cy, wait=2.0, check_drift=False)
+                self.nav.sleep(1.0)
+                continue
+            # Room disbanded / kicked back to board
+            if self._is_call_scroll_fast(img) or "寻找队伍" in txt:
+                logger.warning("[自持S] 房间已解散或回到召令列表。")
+                return False
+            # Re-shout every ~45s while still short of players
+            if time.time() - last_shout >= 45:
+                empty = len(self.nav.vision.find_all_text(img, ["点击邀请好友"], roi=(200, 300, 1270, 500)))
+                logger.info("[自持S] 仍在招募（空位≈%d），再次发送组队频道招募...", empty)
+                self._recruit_in_room(img, invite_clan=False)
+                last_shout = time.time()
+            self.nav.sleep(1.2)
+        logger.warning("[自持S] 招募超时 (%ds)，退出房间。", wait_team_sec)
+        img = self.nav.capture(check_drift=False)
+        self.nav.tap(60, 52, wait=1.0, check_drift=False)
+        confirm = self.nav.capture(check_drift=False)
+        if self.nav.vision.has_text(confirm, ["离开队伍", "确定退出", "解散", "确定"], roi=(320, 220, 960, 620)):
+            self.nav.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1020, 640), wait=1.0, img=confirm, check_drift=False)
+        return False
 
     def run(self) -> TaskResult:
         b_cfg = self.cfg.get("assembly", {}).get("bounty", {})
@@ -1407,7 +1517,10 @@ class BountyDailyTask(BaseTask):
 
         # Step 4.5: Optional clear own S bounty scrolls in 我的召令悬赏
         if b_cfg.get("clear_own_s_bounty", False):
-            details.append(self._clear_own_s_bounty(b_cfg))
+            own_msg = self._clear_own_s_bounty(b_cfg)
+            details.append(own_msg)
+            if any(k in own_msg for k in ("未核验", "未满3人", "未能")):
+                has_unverified = True
 
         self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
         status = "partial" if has_unverified else "ok"

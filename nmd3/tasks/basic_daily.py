@@ -852,30 +852,52 @@ class LimitedEventTask(BaseTask):
         d = self.cfg.get("daily", {})
         return bool(d.get("limited_event_claim", True) or d.get("cum_recharge_daily", True))
 
+    @staticmethod
+    def _is_cum_recharge_page(page_txt: str) -> bool:
+        """Cumulative-recharge page cues, space-insensitive.
+
+        OCR frequently splits '累计充值:6' into separate boxes, and
+        read_text_concat joins boxes with spaces, so a literal '累计充值'
+        substring check silently failed on the 修罗之剑 page (2026-12-17:
+        entered the page, claimed nothing, reported 领取 0 项).
+        """
+        t = re.sub(r"\s+", "", page_txt or "")
+        if "累计充值" in t or ("累计" in t and "充值" in t):
+            return True
+        # 修罗之剑-style layout: claimable banner + 立即充值 + ¥ milestones
+        return "立即充值" in t and ("可领取" in t or "修罗之剑" in t)
+
     def _try_claim_cum_recharge_daily(self, cur) -> tuple[bool, str]:
-        """On a Cumulative Recharge tab ('累计充值'), safely claim ONLY the top-center free daily '可领取' button
-        at (745, 222) — NEVER touches '立即充值' or any ¥ milestone cards! (Verified on exp_d5_xiuluo.png)."""
+        """On a Cumulative Recharge tab, safely claim ONLY the top-center free
+        '可领取' banner at (745, 240) — NEVER touches '立即充值' or any ¥
+        milestone cards! (Verified layout: exp_d5_xiuluo.png + 2026-12-17 shot:
+        banner center ~(745,240), red dot at its top-right ~(820,225).)"""
         page_txt = self.nav.vision.read_text_concat(cur, roi=(250, 90, 1180, 700))
-        if "累计充值" not in page_txt:
+        if not self._is_cum_recharge_page(page_txt):
             return False, ""
-        # Wide clean ROI (560, 165, 900, 285) reads '可领取' cleanly; corner dot sits at (805..842, 188..224)
-        btn_roi = (560, 165, 900, 285)
-        dot_roi = (805, 188, 842, 224)
-        btn_txt = self.nav.vision.read_text_concat(cur, roi=btn_roi)
-        has_dot = self.nav.vision.has_red_dot(cur, dot_roi, min_pixels=25)
-        if ("已领取" in btn_txt) and not has_dot:
-            return True, "累充每日免费奖励今日已领取"
-        if ("可领取" in btn_txt or "免费领取" in btn_txt or "领取" in btn_txt or has_dot) and "立即充值" not in btn_txt:
+        btn_roi = (560, 165, 900, 300)
+        dot_roi = (790, 185, 855, 250)
+        for attempt in range(2):
+            frame = cur if attempt == 0 else self.nav.capture()
+            btn_txt = re.sub(r"\s+", "", self.nav.vision.read_text_concat(frame, roi=btn_roi))
+            has_dot = self.nav.vision.has_red_dot(frame, dot_roi, min_pixels=25)
+            if "已领取" in btn_txt and not has_dot:
+                return True, "累充每日免费奖励今日已领取"
+            if not (("可领取" in btn_txt or "免费领取" in btn_txt or "领取" in btn_txt or has_dot)
+                    and "立即充值" not in btn_txt):
+                return True, "累充页今日无可领免费奖励"
             logger.info("[累充每日] 检测到累计充值页免费「可领取」按钮 (txt=%s, red_dot=%s)，安全领取...", btn_txt, has_dot)
-            self.nav.tap(745, 222, wait=1.3)
+            box = self.nav.vision.find_text(frame, ["可领取", "免费领取", "领取"], roi=btn_roi)
+            tap_xy = (box.cx, box.cy) if box else (745, 240)
+            self.nav.tap(tap_xy[0], tap_xy[1], wait=1.3)
             self.nav.dismiss_reward_popups(3)
             after = self.nav.capture()
-            after_txt = self.nav.vision.read_text_concat(after, roi=btn_roi)
+            after_txt = re.sub(r"\s+", "", self.nav.vision.read_text_concat(after, roi=btn_roi))
             after_dot = self.nav.vision.has_red_dot(after, dot_roi, min_pixels=25)
             if "已领取" in after_txt or not after_dot:
                 return True, "已领取累充每日免费奖励(已核验)"
-            return True, "已点击累充每日免费奖励"
-        return True, "累充页今日无可领免费奖励"
+            logger.warning("[累充每日] 点击后「可领取」红点仍在，重试一次...")
+        return True, "累充每日免费奖励点击后仍显示可领取(未核验)"
 
     def run(self) -> TaskResult:
         d = self.cfg.get("daily", {})
@@ -897,9 +919,20 @@ class LimitedEventTask(BaseTask):
         details: List[str] = []
         claimed_limited = 0
         cum_checked = False
+        cum_unverified = False
+
+        # Step 0: The hub often opens directly on the cum-recharge tab
+        # (修罗之剑) — try claiming here BEFORE touring sidebar slots, which
+        # can navigate away and never come back to the claimable page.
+        if want_cum:
+            is_cum_tab, cum_msg = self._try_claim_cum_recharge_daily(img)
+            if is_cum_tab:
+                cum_checked = True
+                cum_unverified = "未核验" in cum_msg
+                details.append(cum_msg)
 
         # Step 1: Check left sidebar tabs for 累充每日免费奖励 (when enabled!) and safe free event tabs
-        if want_cum:
+        if want_cum and not cum_checked:
             # First prioritize sidebar tabs carrying a white-ringed red dot, then scan remaining non-shop slots
             slot_order: List[int] = []
             for sy in self.SIDEBAR_SLOT_YS:
@@ -918,15 +951,27 @@ class LimitedEventTask(BaseTask):
                 is_cum_tab, cum_msg = self._try_claim_cum_recharge_daily(cur)
                 if is_cum_tab:
                     cum_checked = True
+                    cum_unverified = "未核验" in cum_msg
                     details.append(cum_msg)
                     break
+            if not cum_checked:
+                logger.warning("[累充每日] 侧栏巡检未识别到累计充值页（want_cum=%s），请核对活动页截图/OCR。", want_cum)
 
         # Step 2: General safe free claim scan on top limited-event screen (only when limited_event_claim=True!)
         if want_limited:
             for _ in range(4):
                 cur = self.nav.capture()
-                # Never click inside cumulative recharge page if want_cum is OFF!
-                if not want_cum and "累计充值" in self.nav.vision.read_text_concat(cur, roi=(250, 90, 1180, 700)):
+                _cur_txt = self.nav.vision.read_text_concat(cur, roi=(250, 90, 1180, 700))
+                if self._is_cum_recharge_page(_cur_txt):
+                    # Never click inside cumulative recharge page if want_cum is OFF!
+                    if not want_cum:
+                        break
+                    if not cum_checked:
+                        is_cum_tab, cum_msg = self._try_claim_cum_recharge_daily(cur)
+                        if is_cum_tab:
+                            cum_checked = True
+                            cum_unverified = "未核验" in cum_msg
+                            details.append(cum_msg)
                     break
                 boxes = self.nav.vision.find_all_text(
                     cur, ["免费领取", "点击领取", "一键领取", "领取", "签到"], roi=(190, 90, 1265, 705)
@@ -950,7 +995,8 @@ class LimitedEventTask(BaseTask):
             details.append("当前活动未检测到累充免费栏，已安全跳过")
 
         self.nav.return_home()
-        return TaskResult(self.display_name, "ok", "；".join(details) if details else "限时活动巡检完成", details=details)
+        status = "partial" if cum_unverified else "ok"
+        return TaskResult(self.display_name, status, "；".join(details) if details else "限时活动巡检完成", details=details)
 
 
 class RedeemCodeTask(BaseTask):

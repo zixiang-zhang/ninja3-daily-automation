@@ -159,21 +159,52 @@ class VillageTrialTask(BaseTask):
         if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "village_trial"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
-        # Swipe left on Assembly hall to reveal 忍村试炼 only if not already on page 2
-        asm_img = self.nav.capture()
-        if not self.nav.vision.has_text(asm_img, ["忍村试炼"], roi=(480, 100, 1050, 620)):
-            self.nav.swipe(1100, 360, 300, 360, ms=400, wait=0.9)
-            img = self.nav.capture()
-        else:
-            img = asm_img
-        if not self.nav.tap_text("忍村试炼", roi=(480, 100, 1050, 620), wait=1.6, img=img):
-            self.nav.tap(765, 400, wait=1.6)
-
-        img = self.nav.capture()
-        vt_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 520, 125), (40, 560, 1245, 712)))
-        if not any(k in vt_txt for k in ("忍村试炼", "关卡列表", "战斗部署", "剩余挑战")):
+        # Enter 忍村试炼 with retries: Assembly page 2 right card (765,400),
+        # 创意工坊 is the left card (410,400). A single swipe+blind-tap used to
+        # fail outright (2026-12-17) with no record of where it landed.
+        img = None
+        entered = False
+        for attempt in range(3):
+            asm_img = self.nav.capture(check_drift=False)
+            page = self.nav.detect_page(asm_img)
+            if page == "village_trial":
+                img, entered = asm_img, True
+                break
+            if page != "assembly":
+                logger.warning("[忍村试炼] 第%d次尝试时不在集会所（实际=%s），退回重试...", attempt + 1, page)
+                self.nav.tap(60, 52, wait=1.2, check_drift=False)
+                continue
+            box = self.nav.vision.find_text(asm_img, "忍村试炼", roi=(200, 100, 1200, 620))
+            workshop_visible = self.nav.vision.has_text(asm_img, ["创意工坊"], roi=(200, 100, 700, 620))
+            if box is not None:
+                # Tap card body slightly below its label so the tap registers
+                # on the card, not on the label strip at its edge.
+                self.nav.tap(box.cx, min(600, box.cy + 70), wait=1.8, check_drift=False)
+            elif workshop_visible:
+                # Page 2 confirmed by 创意工坊; 忍村试炼 label OCR missed -> right card.
+                self.nav.tap(765, 400, wait=1.8, check_drift=False)
+            else:
+                # Still on page 1 -> swipe left to page 2, then loop to re-locate.
+                self.nav.swipe(1100, 360, 300, 360, ms=400, wait=0.9)
+                continue
+            img = self.nav.capture(check_drift=False)
+            vt_txt = read_zones_safe(
+                self.nav.vision, img, ((60, 10, 700, 140), (40, 200, 1245, 500), (40, 560, 1245, 712))
+            )
+            if self.nav.detect_page(img) == "village_trial" or any(
+                k in vt_txt for k in ("忍村试炼", "关卡列表", "战斗部署", "剩余挑战")
+            ):
+                entered = True
+                break
+            logger.warning(
+                "[忍村试炼] 第%d次点击未进入试炼（实际页面=%s），退回集会所重试...",
+                attempt + 1, self.nav.detect_page(img),
+            )
+            self.nav.tap(60, 52, wait=1.2, check_drift=False)
+        if not entered or img is None:
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
-            return TaskResult(self.display_name, "error", "未能进入忍村试炼界面")
+            return TaskResult(self.display_name, "error", "未能进入忍村试炼界面（3次尝试均未落点）")
+        self.nav.set_expected_pages({"assembly", "village_trial"})
 
         rice = self._read_rice_balls(img)
         logger.info("[忍村试炼] 已进入试炼大厅，扫描当前饭团=%s，目标资源队列=%s...", rice if rice is not None else "?", priority)

@@ -3425,3 +3425,63 @@ if __name__ == "__main__":
     test_bp_exit_rank_green_return_claim_and_home_gate()
     test_pouch_no_clickthrough_to_send_and_cabin_no_rank_bounce()
     print("ALL OFFLINE UNIT & ABLATION TESTS PASSED!")
+
+
+def test_2026_12_17_log_regressions():
+    """Regressions from the 2026-12-17 full-daily log + screenshots."""
+    from nmd3.tasks.basic_daily import LimitedEventTask
+    from nmd3.tasks.duel_arena import ArenaDailyTask
+    from nmd3.core.config import DEFAULT_CONFIG
+    import copy as _copy
+
+    # 1) Cum-recharge page detection is space-insensitive (修罗之剑 page:
+    #    entered, claimed nothing, reported 领取 0 项).
+    assert LimitedEventTask._is_cum_recharge_page("活动期间 累计 充值 达到一定额度 可领取 累计充值:6 立即充值")
+    assert LimitedEventTask._is_cum_recharge_page("修罗之剑 可领取 立即充值 ¥6 ¥30")
+    assert not LimitedEventTask._is_cum_recharge_page("雪临特惠 限时礼包 立即购买")
+
+    # 2) Quiz: same-template questions about a different character must NOT
+    #    inherit the bank answer (雷兽·阿力专属 != 苍牙专属=天狗之牙;
+    #    SSR武器咒印 != 宝物4个). With no learned record they must fall
+    #    through to exploration/elimination, never 题库命中 on the wrong entry.
+    t = ArenaDailyTask(None, _copy.deepcopy(DEFAULT_CONFIG))
+    t._learned_entries = []
+    idx, tag = t._pick_quiz_answer_ex(
+        "以下哪个宝物的套装效果是雷兽·阿力专属的？", ["A.苍之神铃", "B.玉狐折扇", "C.天狗之牙"])
+    assert not (tag == "题库命中" and idx == 2), (idx, tag)
+    idx, tag = t._pick_quiz_answer_ex(
+        "一把SSR武器最多装备几个咒印?", ["A.3个", "B.4个", "C.5个"])
+    assert not (tag == "题库命中" and idx == 1), (idx, tag)
+    # The genuine bank entries still hit.
+    idx, tag = t._pick_quiz_answer_ex(
+        "以下哪个宝物的套装效果是苍牙专属的？", ["A.苍之神铃", "B.玉狐折扇", "C.天狗之牙"])
+    assert (idx, tag) == (2, "题库命中"), (idx, tag)
+
+    # 3) Gift codes: BWIKI network failure fails fast (one request, not three).
+    from nmd3.core import gift_codes as _gc
+    calls = {"n": 0}
+    def _boom(url, timeout=6.0):
+        calls["n"] += 1
+        raise _gc.urllib.error.URLError("handshake timed out")
+    orig = _gc._http_get_text
+    _gc._http_get_text = _boom
+    try:
+        assert _gc.fetch_bwiki_gift_codes(timeout=6.0) == []
+    finally:
+        _gc._http_get_text = orig
+    assert calls["n"] == 1, calls
+
+    # 4) Quiz feedback: wrong pick = red filled bar + green FRAME on correct
+    #    option; the frame alone must be detected so the correct answer is
+    #    learned, not just the elimination.
+    import numpy as _np
+    img = _np.full((720, 1280, 3), (240, 235, 220), dtype=_np.uint8)
+    # option B (index1) filled red (BGR)
+    img[418:482, 640:1180] = (40, 40, 220)
+    # option C (index2) green frame only, 4px border (BGR green)
+    img[500:504, 640:1180] = (40, 200, 40)
+    img[560:564, 640:1180] = (40, 200, 40)
+    img[500:564, 640:644] = (40, 200, 40)
+    img[500:564, 1176:1180] = (40, 200, 40)
+    g_idx, r_idx = ArenaDailyTask._detect_feedback_colors(img, num_opts=3)
+    assert (g_idx, r_idx) == (2, 1), (g_idx, r_idx, ArenaDailyTask._feedback_color_counts(img, 3))

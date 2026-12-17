@@ -44,10 +44,12 @@ class ArenaDailyTask(BaseTask):
         (600, 490, 1220, 572, (910, 532)),  # Option C
     ]
     # Tight inner fill rectangles for option color feedback (green ✓ = ~30,000 px, unselected beige = 0 px)
+    # Widened beyond the option card so the green FRAME drawn around the
+    # correct option after a wrong pick is inside the measured band.
     QUIZ_COLOR_BANDS: List[Tuple[int, int, int, int]] = [
-        (640, 336, 1180, 400),
-        (640, 418, 1180, 482),
-        (640, 500, 1180, 564),
+        (600, 328, 1220, 408),
+        (600, 410, 1220, 490),
+        (600, 492, 1220, 572),
     ]
     QUIZ_DONE_KEYWORDS = (
         "全部答完了",
@@ -129,7 +131,10 @@ class ArenaDailyTask(BaseTask):
 
     def _find_learned_record(self, q_norm: str) -> Optional[Dict]:
         best_rec: Optional[Dict] = None
-        best_sim = 0.72
+        # 0.85, not 0.72: template questions differing only in the named
+        # character (雷兽·阿力专属 vs 苍牙专属) score ~0.85 against each other
+        # and must never inherit each other's answer (2026-12-17 quiz).
+        best_sim = 0.85
         for rec in self._learned_entries:
             rec_q = self._normalize_quiz_question(str(rec.get("q", "")))
             sim = self._text_similarity(q_norm, rec_q)
@@ -201,38 +206,52 @@ class ArenaDailyTask(BaseTask):
         return changed
 
     @classmethod
-    def _detect_feedback_colors(cls, img: np.ndarray, num_opts: int = 3) -> Tuple[Optional[int], Optional[int]]:
-        """Detect which option bar (0/1/2) turned bright GREEN (✓ correct) or RED (✗ wrong) after tapping.
-        Measured on real 1280x720 screenshot: green correct bar = ~30,355 px, unselected beige = 0 px.
-        Returns (green_idx, red_idx).
-        """
-        green_idx: Optional[int] = None
-        green_best = 3500
-        red_idx: Optional[int] = None
-        red_best = 3500
-
-        for idx, (x1, y1, x2, y2) in enumerate(cls.QUIZ_COLOR_BANDS[:num_opts]):
+    def _feedback_color_counts(cls, img: np.ndarray, num_opts: int = 3) -> List[Tuple[int, int]]:
+        """Per-option (green_px, red_px) in the feedback bands."""
+        counts: List[Tuple[int, int]] = []
+        for x1, y1, x2, y2 in cls.QUIZ_COLOR_BANDS[:num_opts]:
             patch = img[y1:y2, x1:x2]
             if patch.size == 0:
+                counts.append((0, 0))
                 continue
             hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-            g_px = int(
-                np.count_nonzero(
-                    (hsv[:, :, 0] >= 30) & (hsv[:, :, 0] <= 82) & (hsv[:, :, 1] >= 70) & (hsv[:, :, 2] >= 120)
-                )
-            )
-            r_px = int(
-                np.count_nonzero(
-                    ((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 165)) & (hsv[:, :, 1] >= 80) & (hsv[:, :, 2] >= 120)
-                )
-            )
+            g_px = int(np.count_nonzero(
+                (hsv[:, :, 0] >= 25) & (hsv[:, :, 0] <= 90)
+                & (hsv[:, :, 1] >= 50) & (hsv[:, :, 2] >= 90)
+            ))
+            r_px = int(np.count_nonzero(
+                ((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 165))
+                & (hsv[:, :, 1] >= 80) & (hsv[:, :, 2] >= 120)
+            ))
+            counts.append((g_px, r_px))
+        return counts
+
+    @classmethod
+    def _detect_feedback_colors(cls, img: np.ndarray, num_opts: int = 3) -> Tuple[Optional[int], Optional[int]]:
+        """Detect which option turned GREEN (correct) or RED (wrong) after tapping.
+
+        Correct pick: the whole bar fills green (~30k px). WRONG pick: our bar
+        fills red and the correct option only gets a green FRAME (far fewer
+        green px) — the old 3500px green threshold missed that frame, so
+        wrong answers were only recorded as eliminations and the correct
+        answer was never learned (2026-12-17 quiz log). Green threshold is
+        therefore low (400px) and the argmax band must clearly beat the rest.
+        """
+        counts = cls._feedback_color_counts(img, num_opts)
+        green_idx: Optional[int] = None
+        green_best = 400
+        red_idx: Optional[int] = None
+        red_best = 1500
+        for idx, (g_px, r_px) in enumerate(counts):
             if g_px > green_best:
                 green_best = g_px
                 green_idx = idx
             if r_px > red_best:
                 red_best = r_px
                 red_idx = idx
-
+        # A band cannot be both: filled red bar may contain green-ish noise.
+        if green_idx is not None and green_idx == red_idx:
+            green_idx = None
         return green_idx, red_idx
 
     def is_enabled(self) -> bool:
@@ -282,15 +301,18 @@ class ArenaDailyTask(BaseTask):
             kw_score = 0.0
             if q_kws and q_kws[0] in q_clean:
                 q_hits = sum(1 for kw in q_kws if kw in q_clean)
-                if len(q_kws) == 1 or q_hits >= 2:
-                    q_ratio = q_hits / len(q_kws)
-                    full_bonus = 40.0 if q_hits == len(q_kws) else 0.0
-                    kw_score = full_bonus + q_ratio * 30.0 + q_hits * 10.0
+                # ALL keywords must hit: partial hits let '宝物+苍牙专属' answer
+                # a 雷兽·阿力 question and '最多装备几个宝物' answer an SSR咒印
+                # question (2026-12-17: 2 wrong answers tagged 题库命中).
+                if q_hits == len(q_kws):
+                    kw_score = 40.0 + 30.0 + q_hits * 10.0
 
-            if exact_sim < 0.70 and kw_score <= 0.0:
+            # exact_q similarity alone needs >=0.88 for the same reason:
+            # same-template questions about different characters sit ~0.80-0.87.
+            if exact_sim < 0.88 and kw_score <= 0.0:
                 continue
 
-            q_base = (exact_sim * 120.0 if exact_sim >= 0.70 else 0.0) + kw_score
+            q_base = (exact_sim * 120.0 if exact_sim >= 0.88 else 0.0) + kw_score
 
             for idx, opt in enumerate(options):
                 opt_clean = self._normalize_quiz_option(opt)
@@ -536,12 +558,39 @@ class ArenaDailyTask(BaseTask):
             if q_num is not None:
                 last_q_num = q_num
 
-            # SELF-LEARNING FEEDBACK CAPTURE: inspect which option turned GREEN ✓ or RED ✗
+            # SELF-LEARNING FEEDBACK CAPTURE: inspect which option turned GREEN ✓ or RED ✗.
+            # Poll a few frames: the green frame around the correct option can
+            # appear a beat after our red bar. Merge green/red across frames so
+            # a wrong pick still records the CORRECT answer, not just elimination.
             try:
-                fb_img = self.nav.adb.screencap()
-                g_idx, r_idx = self._detect_feedback_colors(fb_img, num_opts=len(opts))
+                g_idx = r_idx = None
+                fb_counts = None
+                for _fb in range(3):
+                    fb_img = self.nav.adb.screencap()
+                    fb_counts = self._feedback_color_counts(fb_img, num_opts=len(opts))
+                    _g, _r = self._detect_feedback_colors(fb_img, num_opts=len(opts))
+                    if _g is not None:
+                        g_idx = _g
+                    if _r is not None:
+                        r_idx = _r
+                    if g_idx is not None:
+                        break
+                    self.nav.sleep(0.45)
+                if r_idx is not None and g_idx is None:
+                    logger.info("[老板娘自学习] 答错但未检出绿色框，各选项绿/红像素=%s", fb_counts)
                 correct_txt = opt_texts[g_idx] if (g_idx is not None and g_idx < len(opt_texts)) else None
                 wrong_txt = opt_texts[r_idx] if (r_idx is not None and r_idx < len(opt_texts)) else None
+                # Inference: with 3 options, if this wrong pick plus previously
+                # learned wrong options eliminate 2, the remaining one IS correct.
+                if correct_txt is None and wrong_txt:
+                    rec = self._find_learned_record(self._normalize_quiz_question(bubble_txt))
+                    known_wrong = {self._normalize_quiz_option(w) for w in (rec or {}).get("wrong", [])}
+                    known_wrong.add(self._normalize_quiz_option(wrong_txt))
+                    remaining = [t for t in opt_texts
+                                 if t and self._normalize_quiz_option(t) not in known_wrong]
+                    if len(remaining) == 1:
+                        correct_txt = remaining[0]
+                        logger.info("[老板娘自学习] 排除法推理正确答案: 「%s」", self._normalize_quiz_option(correct_txt))
                 if correct_txt or wrong_txt:
                     if self._record_quiz_learning(bubble_txt, correct_opt=correct_txt, wrong_opt=wrong_txt):
                         learned_new += 1

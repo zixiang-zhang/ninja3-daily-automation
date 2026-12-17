@@ -828,6 +828,8 @@ class BaseTask(ABC):
         if not self.idempotent:
             max_error_retries = 0
         drift_count = 0
+        drift_same_page_streak = 0
+        drift_last_actual = ""
         error_count = 0
         logger.info("========== 开始执行模块: %s ==========", self.display_name)
 
@@ -887,6 +889,31 @@ class BaseTask(ABC):
             except PageDriftError as drift:
                 self.nav.clear_expected_pages()
                 drift_count += 1
+                # Deterministic misclassification (same wrong page every retry, e.g.
+                # clan hall read as "summon") will never heal by re-entering: break
+                # after 3 identical drifts instead of burning all 5 retries.
+                if drift.actual == drift_last_actual:
+                    drift_same_page_streak += 1
+                else:
+                    drift_last_actual = drift.actual
+                    drift_same_page_streak = 1
+                if drift_same_page_streak >= 3:
+                    logger.error(
+                        "[页面纠偏熔断] 模块「%s」连续 %d 次偏离到同一页面 %s，判定为确定性误判/入口失效，提前跳出本模块。",
+                        self.display_name, drift_same_page_streak, drift.actual,
+                    )
+                    home_ok = False
+                    try:
+                        home_ok = bool(self.nav.return_home(max_steps=14))
+                    except Exception:
+                        pass
+                    setattr(self.nav, "_last_task_ended_home", home_ok)
+                    return TaskResult(
+                        name=self.display_name,
+                        status="error",
+                        summary=f"连续偏离到同一页面 {drift.actual}（已熔断跳出）: {drift}",
+                        duration_sec=round(time.time() - t0, 1),
+                    )
                 if drift_count <= max_drift_retries:
                     logger.warning(
                         "[页面纠偏 %d/%d] %s -> 正在自动退回主界面并重新进入「%s」断点续做...",

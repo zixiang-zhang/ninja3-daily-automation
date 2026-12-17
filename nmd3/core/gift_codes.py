@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -132,7 +133,7 @@ def parse_bwiki_usable_html(html: str, source: str = "bwiki_html") -> List[GiftC
 
 
 def fetch_bwiki_gift_codes(
-    timeout: float = 12.0,
+    timeout: float = 6.0,
     grace_hours: int = 24,
     now_ts: Optional[float] = None,
 ) -> List[GiftCodeEntry]:
@@ -165,6 +166,12 @@ def fetch_bwiki_gift_codes(
                     merged.append(entry)
         except Exception as e:
             logger.warning("[兑换码] BWIKI ask 接口拉取失败: %s", e)
+            # Same host: a connect/TLS timeout will repeat for the 2nd query
+            # and the HTML fallback (2026-12-17: 3x ~15s = 47s wasted).
+            # Fail fast and let the local ledger / permanent codes carry on.
+            if isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError)):
+                logger.warning("[兑换码] BWIKI 网络不可达，跳过其余 BWIKI 请求（本地台账去重继续）。")
+                return merged
 
     # Fallback to rendered HTML `可用` tab only if `action=ask` failed completely
     if not ask_succeeded:

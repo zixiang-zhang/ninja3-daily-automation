@@ -300,16 +300,18 @@ class GameNavigator:
                 "距离奖杯结算" in bot_bar and any(k in bot_bar for k in ("经典模式", "疾风模式"))
             ):
                 return "arena"
-            # Summon screens (bottom 召唤一次/召唤十次/每日首次免费/炼化1次/炼化10次)
-            if any(k in bot_bar for k in ("召唤一次", "召唤十次", "每日首次免费", "炼化1次", "炼化10次")):
-                return "summon"
-            # Clan sub-screen titles
+            # Clan sub-screen titles FIRST: clan screens mention 召唤 (summoning the clan
+            # boss / pray rewards), so the summon bottom-bar cue below must never win here
+            # (2026-12-17 log: clan hall repeatedly misread as "summon", 5 drift retries).
             if "家族首领" in top_left:
                 return "clan_boss"
             if any(k in top_left for k in ("深渊冒险", "备战副")):
                 return "clan_prep"
             if "家族祈福" in top_left:
                 return "clan_pray"
+            # Summon screens (bottom 召唤一次/召唤十次/每日首次免费/炼化1次/炼化10次)
+            if any(k in bot_bar for k in ("召唤一次", "召唤十次", "每日首次免费", "炼化1次", "炼化10次")):
+                return "summon"
             # Patrol / Assembly / Workshop / Village Trial / Arena Shop / Squad titles
             if "通灵兽巡逻" in top_left:
                 return "patrol"
@@ -442,6 +444,19 @@ class GameNavigator:
         ):
             return "bounty"
 
+        # Clan BEFORE Shop/Summon: clan hall/boss/pray screens contain 召唤/金钥匙 wording
+        # that otherwise misclassifies as "summon" (2026-12-17 clan drift loop).
+        if any(k in txt for k in ("家族祈福", "今日已祈福")):
+            return "clan_pray"
+        if any(k in txt for k in ("家族首领", "首领击杀")):
+            return "clan_boss"
+        if any(k in txt for k in ("在线成员", "在线咸员", "家族换装", "家族荣誉", "家族荣老", "家族秧", "家族商店")) or (
+            "声望" in txt and any(k in txt for k in ("副本", "已刷新", "巳刷新", "公告"))
+        ):
+            return "clan"
+        if any(k in txt for k in ("备战副本", "深渊冒险", "全族进度", "个人累计进度")):
+            return "clan_prep"
+
         # Shop, Summon, Arena (BEFORE ninja_gear because Arena Prep displays 攻击力/得分加成 on the left!)
         if any(k in txt for k in ("神龙契约", "神秘商店", "超值特惠", "限购商店", "外观商店", "推荐商店", "距离自动刷新")):
             return "shop"
@@ -473,18 +488,6 @@ class GameNavigator:
             )
         ):
             return "ninja_gear"
-
-        # Clan & Clan Sub-screens (check Clan Hall BEFORE clan_prep because Right Hall shows a '备战副本 可挑战！' portal!)
-        if any(k in txt for k in ("家族祈福", "今日已祈福")):
-            return "clan_pray"
-        if any(k in txt for k in ("家族首领", "首领击杀")):
-            return "clan_boss"
-        if any(k in txt for k in ("在线成员", "在线咸员", "家族换装", "家族荣誉", "家族荣老", "家族秧", "家族商店")) or (
-            "声望" in txt and any(k in txt for k in ("副本", "已刷新", "巳刷新", "公告"))
-        ):
-            return "clan"
-        if any(k in txt for k in ("备战副本", "深渊冒险", "全族进度", "个人累计进度")):
-            return "clan_prep"
 
         # Assembly & Sub-screens
         if any(k in txt for k in ("悬赏奖册", "赏奖册")):
@@ -1251,6 +1254,16 @@ class GameNavigator:
             if actual == "unknown":
                 img = self.wait_stable(timeout=2.2, interval=0.30)
                 actual = self.detect_page(img)
+            if actual == "unknown" and expected_pages is not None:
+                # A slow transition can still be "unknown" here and only resolve into a
+                # WRONG known page (e.g. summon) on the next capture, which then trips
+                # the drift guard inside the task and loops the whole module. Give the
+                # page one more beat and re-classify before accepting the landing.
+                self.sleep(0.9)
+                img = self.capture(handle_interrupts=True, check_drift=False)
+                actual = self.detect_page(img)
+                if actual == "unknown":
+                    logger.warning("[入口确认] 点击 %s 后页面仍未识别，按未知页面放行（期望=%s）", entry_key, sorted(expected_pages))
             if actual != "home":
                 if expected_pages is None or actual == "unknown" or actual in expected_pages:
                     if expected_pages is not None:
