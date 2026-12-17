@@ -1654,11 +1654,11 @@ class Nmd3AssistantGUI(tk.Tk):
         v_3v3 = self._get_bool_var("duel.mode_3v3.enabled", m3["enabled"])
         c3 = SectionCard(
             page,
-            "3V3 奖励巡检 (暂不自动匹配)",
+            "3V3 一站式 (领奖/宝箱/跑法/自动匹配打满每日任务)",
             self.icons,
             t,
             master_var=v_3v3,
-            tooltip="为防止挂机跑图触发3V3消极比赛扣信誉分，目前仅安全领取限定活动与赛季充电站奖励。",
+            tooltip="领取限定活动/赛季宝箱；可录制自己的跑法按地图自动切换回放，Boss段自动战斗；可选自动打匹配模式直到每日任务全满，并记录信誉情况。绝不打排位。",
         )
         c3.pack(fill="x", pady=(0, 10))
         c3.register_toggle(
@@ -1666,22 +1666,16 @@ class Nmd3AssistantGUI(tk.Tk):
         ).pack(anchor="w", padx=8, pady=(0, 4))
         self._make_note(
             c3.body,
-            "⚠ 风险提示：忍3对3V3排位检测较严，自动打排位有扣信誉分/禁赛风险，故仅安全领奖不自动进图匹配。",
+            "⚠ 风险提示：忍3对3V3检测较严，自动匹配有消极比赛扣信誉分风险；本模块只打匹配模式、绝不排位，信誉记录会报出消极判定。",
             danger=True,
         ).pack(fill="x", padx=8)
 
-        # 3.5 跑法录制与选择 (每个人录自己的跑法, 自己选; 模板: 无伤/一速/金币)
+        # 跑法录制与选择 (并入3V3模块; 每个人录自己的跑法, 自己选; 模板: 无伤/一速/金币)
         from nmd3.core.route import ensure_templates, list_routes
 
         ensure_templates(BASE_DIR)
-        c_route = SectionCard(
-            page,
-            "3V3 跑法录制与选择 (自己录, 自己选)",
-            self.icons,
-            t,
-            tooltip="固定地图段按你录制的时间表回放, Boss段自动切技能识别打一套。每个人录自己的跑法, 互不影响。",
-        )
-        c_route.pack(fill="x", pady=(0, 10))
+        c_route = c3
+        DashedDivider(c3.body, t, "跑法录制与选择 (自己录, 自己选)")
         route_files = ["不使用跑法", "自动识别地图"] + [p.name for p in list_routes("3v3", BASE_DIR)]
         cur_route = str(self.cfg.get("duel", {}).get("route_3v3", "") or "不使用跑法")
         if cur_route not in route_files:
