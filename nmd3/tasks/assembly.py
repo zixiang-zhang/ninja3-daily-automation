@@ -1299,8 +1299,8 @@ class BountyDailyTask(BaseTask):
         return helped
 
     def _clear_own_s_bounty(self, b_cfg: dict) -> str:
-        """Clear own S bounty scroll(s): 召令悬赏 -> 我的召令悬赏 -> card page ->
-        blue '寻找队伍' (bottom-right) -> leader room -> recruit (chat shout to
+        """Clear own S bounty scroll(s): 召令悬赏 -> 我的召令悬赏 -> tap the
+        bounty CARD itself -> leader room -> recruit (chat shout to
         组队频道 + clan invites) -> start once >=3 players -> fight.
         Verified layout 2026-12-17 (咒·弑神 S card, 队伍至少需要三人)."""
         self.nav.tap(920, 400, wait=0.4)
@@ -1334,8 +1334,15 @@ class BountyDailyTask(BaseTask):
             entered_room = False
             insufficient = ""
             for attempt in range(2):
-                if not self.nav.tap_text("寻找队伍", roi=(900, 580, 1270, 718), wait=1.8, img=cur):
-                    self.nav.tap(1125, 668, wait=1.8)
+                # Enter the team by tapping the bounty CARD itself (left card
+                # ~(235,410)) — NOT the bottom-right 寻找队伍 button, which
+                # goes to the find-others'-teams board (user-verified
+                # 2026-12-17; tapping it bounced straight back to the list).
+                card_box = self.nav.vision.find_text(cur, ["S级悬赏令", "级悬赏令"], roi=(80, 160, 420, 620))
+                if card_box:
+                    self.nav.tap(card_box.cx, min(560, card_box.cy + 190), wait=1.8)
+                else:
+                    self.nav.tap(235, 410, wait=1.8)
                 # Poll up to ~6s: room load can lag, and the game may instead
                 # pop 饭团不足 (own S entry costs rice balls; 13 was not enough
                 # on 2026-12-17) — that must be reported as-is, not as a
@@ -1365,12 +1372,12 @@ class BountyDailyTask(BaseTask):
                     # 寻找队伍 tap did not create a room — most likely a
                     # transient 饭团不足 toast. Screenshot for diagnosis.
                     self.nav.save_shot(cur, "own_s_bounced_to_board", subfolder="errors")
-                    logger.warning("[自持S] 点击寻找队伍后被弹回召令悬赏列表页（疑似饭团不足提示一闪而过）。")
-                    last_note = "自持S点击寻找队伍后被弹回列表页(疑似饭团不足，未核验)"
+                    logger.warning("[自持S] 点击悬赏令卡片后被弹回召令悬赏列表页（疑似饭团不足提示一闪而过）。")
+                    last_note = "自持S点击卡片后被弹回列表页(疑似饭团不足，未核验)"
                     break
                 if "寻找队伍" not in cur_txt2:
                     break
-                logger.info("[自持S] 仍在卡片页，重试点击寻找队伍...")
+                logger.info("[自持S] 仍在卡片页，重试点击悬赏令卡片...")
             if insufficient:
                 last_note = "自持S因饭团不足未开战(悬赏令未消耗)"
                 break
@@ -1378,7 +1385,7 @@ class BountyDailyTask(BaseTask):
                 room = self.nav.capture(check_drift=False)
                 self.nav.save_shot(room, "own_s_no_room", subfolder="errors")
                 frag = self.nav.vision.read_text_concat(room, roi=(60, 60, 1240, 700))[:80]
-                logger.warning("[自持S] 点击寻找队伍后未进入组队房间，页面文本片段: %s", frag)
+                logger.warning("[自持S] 点击悬赏令卡片后未进入组队房间，页面文本片段: %s", frag)
                 last_note = "未能进入自持S组队房间(未核验)"
                 break
             logger.info("[自持S] 已创建房间（队长），开始招募队友（至少3人开战）...")
