@@ -371,7 +371,7 @@ class BeastPatrolTask(BaseTask):
 
         # 2. Tap bottom-right button (may claim finished patrol reward FIRST, then need a 2nd tap to open 巡逻 list!)
         opened_select = False
-        for tap_round in range(3):
+        for tap_round in range(5):
             cur = self.nav.capture()
             if self._is_patrol_select_page(cur):
                 opened_select = True
@@ -383,9 +383,13 @@ class BeastPatrolTask(BaseTask):
                 return TaskResult(self.display_name, "ok", "；".join(details), details=details)
 
             cur_btn = self.nav.vision.read_text_concat(cur, roi=btn_roi)
-            if any(k in cur_btn for k in ("领取", "完成", "奖励")):
+            if any(k in cur_btn for k in ("领取", "完成", "奖励")) and "已领取巡逻奖励" not in details:
                 logger.info("[通灵兽] 检测到巡逻奖励可领取 (%s)，点击领取...", cur_btn)
-                self.nav.tap(1045, 670, wait=1.5)
+                claim_box = self.nav.vision.find_text(cur, ["领取巡逻奖励", "领取奖励", "领取"], roi=btn_roi)
+                if claim_box:
+                    self.nav.tap(claim_box.cx, claim_box.cy, wait=1.5)
+                else:
+                    self.nav.tap(1045, 670, wait=1.5)
                 self.nav.dismiss_reward_popups(3)
                 details.append("已领取巡逻奖励")
                 continue

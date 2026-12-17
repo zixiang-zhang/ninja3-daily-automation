@@ -744,9 +744,22 @@ class ArenaDailyTask(BaseTask):
                 cost, label = 200, "抽1次"
             before = coins
             self.nav.tap(tap_xy[0], tap_xy[1], wait=2.2)
-            self.nav.dismiss_reward_popups(3)
+            # Draw settlement popup can appear AFTER the first dismiss pass
+            # and covers the coin balance (2026-12-17: read -1, stopped after
+            # one 抽5次). Keep closing popups until back on the shop page
+            # with a readable balance.
             img = self.nav.capture()
             coins = read_coins(img)
+            for _settle in range(6):
+                if coins >= 0 and self.nav.vision.has_text(img, ["抽5次", "抽1次"], roi=(860, 260, 1200, 480)):
+                    break
+                self.nav.dismiss_reward_popups(2)
+                if self.nav.tap_text(["确定", "确认"], roi=(100, 540, 700, 718), wait=0.9, img=img, check_drift=False):
+                    pass
+                else:
+                    self.nav.sleep(0.8)
+                img = self.nav.capture()
+                coins = read_coins(img)
             if coins >= 0 and coins <= before - cost:
                 done += 5 if cost == 1000 else 1
                 logger.info("[猫猫抽奖] %s完成，竞技币 %d -> %d（累计抽%d次）。", label, before, coins, done)
