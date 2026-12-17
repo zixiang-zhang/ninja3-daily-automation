@@ -3482,4 +3482,5 @@ def test_2026_12_17_log_regressions():
     for i in range(28):
         img[528 + i:532 + i, 688 + i:692 + i] = (40, 200, 40)
         img[556 - i:560 - i, 716 + i:720 + i] = (40, 200, 40)
+    g_idx, r_idx = ArenaDailyTask._detect_feedback_colors(img, num_opts=3)
     assert (g_idx, r_idx) == (2, 1), (g_idx, r_idx, ArenaDailyTask._feedback_color_counts(img, 3))
