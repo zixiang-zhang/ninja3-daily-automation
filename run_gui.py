@@ -1696,10 +1696,20 @@ class Nmd3AssistantGUI(tk.Tk):
         tk.Button(rr1, text="刷新列表", font=(FONT_FAMILY, 9), command=self._route_refresh).pack(side="left", padx=(0, 16))
         _labeled(rr1, "偏好风格:", self._make_combo(rr1, self._get_str_var("duel.route_3v3_style", str(self.cfg.get("duel", {}).get("route_3v3_style", "no_damage") or "no_damage")), ["no_damage", "speed", "coins"], width=10))
         rr2 = tk.Frame(c3.body, bg=t["surface"]); rr2.pack(fill="x", pady=(2, 2))
+        from nmd3.core.route import MAPS_BY_DIFFICULTY
+
         self._route_diff_var = tk.StringVar(value="危险")
-        _labeled(rr2, "难度:", self._make_combo(rr2, self._route_diff_var, ["新手", "普通", "精锐", "困难", "危险", "噩梦", "无双", "天元"], width=6))
-        self._route_map_var = tk.StringVar(value="鸦之巢")
-        _labeled(rr2, "地图:", self._make_entry(rr2, self._route_map_var, width=8))
+        diff_combo = _labeled(rr2, "难度:", self._make_combo(rr2, self._route_diff_var, list(MAPS_BY_DIFFICULTY.keys()), width=6))
+        self._route_map_var = tk.StringVar(value=MAPS_BY_DIFFICULTY["危险"][0])
+        self._route_map_combo = _labeled(rr2, "地图:", self._make_combo(rr2, self._route_map_var, list(MAPS_BY_DIFFICULTY["危险"]), width=8))
+
+        def _cascade_maps(*_args):
+            maps = list(MAPS_BY_DIFFICULTY.get(self._route_diff_var.get(), ()))
+            self._route_map_combo["values"] = maps
+            if self._route_map_var.get() not in maps and maps:
+                self._route_map_var.set(maps[0])
+
+        diff_combo.bind("<<ComboboxSelected>>", _cascade_maps)
         self._route_style_var = tk.StringVar(value="无伤跑法")
         _labeled(rr2, "风格:", self._make_combo(rr2, self._route_style_var, ["无伤跑法", "一速跑法", "金币跑法", "自定义"], width=10))
         self._route_name_var = tk.StringVar(value="我的跑法")
@@ -1708,6 +1718,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_rec_btn.pack(side="left", padx=(0, 6))
         self._route_stop_btn = tk.Button(rr2, text="停止并保存", font=(FONT_FAMILY, 9), state="disabled", command=self._route_record_stop)
         self._route_stop_btn.pack(side="left")
+        self._make_note(c3.body, "地图池随赛季轮换: 每赛季需更新难度-地图对应表(代码 nmd3/core/route.py 的 MAPS_BY_DIFFICULTY)，旧赛季跑法不会误用到新地图。").pack(fill="x", padx=8)
         self._route_status = tk.Label(c3.body, text="录制方法: 进一局3V3, 战斗画面出现的那一刻点「开始录制」, 手动跑完前段地图后点「停止并保存」。录制与回放请用同一套忍者/武器/卡组。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
         self._route_status.pack(fill="x", padx=8, pady=(2, 4))
 

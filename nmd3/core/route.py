@@ -275,7 +275,20 @@ class RoutePlayer:
 
 # ------------------------------------------------- map-aware route picking
 
-KNOWN_3V3_MAPS = ("鸦之巢", "赤焰地", "铸兵场")
+# Season-rotating map pool per difficulty (S29, verified 2026-12-17 screenshots).
+# UPDATE THIS TABLE EVERY SEASON: maps rotate, routes are keyed by
+# difficulty+map+style, so last season's routes simply stop matching.
+MAPS_BY_DIFFICULTY = {
+    "新手": ("炎之窟", "暗之狱", "鸦之巢"),
+    "普通": ("炎之窟", "暗之狱", "鸦之巢"),
+    "精锐": ("炎之窟", "暗之狱", "鸦之巢"),
+    "困难": ("炎之窟", "鸦之巢", "雾隐湖"),
+    "危险": ("鸦之巢", "赤焰地", "铸兵场"),
+    "噩梦": ("石之穴", "热带林", "海底城"),
+    "无双": ("幽冥府", "度假岛", "桃源州", "淬剑坊"),
+    "天元": ("幽冥府", "度假岛", "桃源州", "淬剑坊"),
+}
+KNOWN_3V3_MAPS = tuple(dict.fromkeys(m for maps in MAPS_BY_DIFFICULTY.values() for m in maps))
 DIFFICULTIES = ("新手", "普通", "精锐", "困难", "危险", "噩梦", "无双", "天元")
 
 
