@@ -1456,8 +1456,13 @@ class BountyDailyTask(BaseTask):
             # Re-shout every ~45s while still short of players
             if time.time() - last_shout >= 45:
                 empty = len(self.nav.vision.find_all_text(img, ["点击邀请好友"], roi=(200, 300, 1270, 500)))
-                logger.info("[自持S] 仍在招募（空位≈%d），再次发送组队频道招募...", empty)
-                self._recruit_in_room(img, invite_clan=False)
+                if empty == 0:
+                    # Room full: no empty slot to open the drawer from; just
+                    # wait for everyone to ready up and 出发 to appear.
+                    logger.info("[自持S] 房间已满员，等待全员准备...")
+                else:
+                    logger.info("[自持S] 仍在招募（空位≈%d），再次发送组队频道招募...", empty)
+                    self._recruit_in_room(img, invite_clan=False)
                 last_shout = time.time()
             self.nav.sleep(1.2)
         logger.warning("[自持S] 招募超时 (%ds)，退出房间。", wait_team_sec)
