@@ -1430,7 +1430,7 @@ class BountyDailyTask(BaseTask):
             img = self._fast_cap()
             txt = read_zones_safe(self.nav.vision, img, ((40, 10, 760, 145), (20, 300, 1270, 718)))
             # Combat already started (leader pressed start / auto-start)
-            if not any(k in txt for k in ("点击邀请好友", "至少需要", "开始挑战", "开始战斗", "队长")) \
+            if not any(k in txt for k in ("点击邀请好友", "至少需要", "开始挑战", "开始战斗", "队长", "出发", "队员未准备", "已准备")) \
                     and self.nav.detect_page(img) not in ("bounty", "assembly", "home", "unknown"):
                 logger.info("[自持S] 检测到悬赏战斗开始！")
                 self.combat.run_until_settled(
@@ -1439,13 +1439,16 @@ class BountyDailyTask(BaseTask):
                     label="清理自持S悬赏",
                 )
                 return True
-            # Start button appears once the team is big enough
-            btn = self.nav.vision.find_text(img, ["开始挑战", "开始战斗"], roi=(700, 520, 1270, 718))
-            if btn:
-                logger.info("[自持S] 队伍已满员条件，点击「%s」开战...", btn.text)
-                self.nav.tap(btn.cx, btn.cy, wait=2.0, check_drift=False)
-                self.nav.sleep(1.0)
-                continue
+            # Start button is green '出发' bottom-right, shown only when >=3
+            # players AND everyone is 已准备; otherwise it reads 队员未准备 /
+            # 队伍至少需要三人 (user screenshots 2026-12-17). Tap 出发 only.
+            if "队员未准备" not in txt and "至少需要" not in txt:
+                btn = self.nav.vision.find_text(img, ["出发", "开始挑战", "开始战斗"], roi=(880, 590, 1270, 718))
+                if btn:
+                    logger.info("[自持S] 队员已准备，点击「%s」出发开战...", btn.text)
+                    self.nav.tap(btn.cx, btn.cy, wait=2.0, check_drift=False)
+                    self.nav.sleep(1.0)
+                    continue
             # Room disbanded / kicked back to board
             if self._is_call_scroll_fast(img) or "寻找队伍" in txt:
                 logger.warning("[自持S] 房间已解散或回到召令列表。")
