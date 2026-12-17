@@ -155,6 +155,56 @@ class Nmd3AssistantGUI(tk.Tk):
             self.vars[key] = tk.StringVar(value=str(default))
         return self.vars[key]  # type: ignore[return-value]
 
+    # ---------- Route （跑法） recording ----------
+    _route_recorder = None
+
+    def _route_refresh(self) -> None:
+        from nmd3.core.route import ensure_templates, list_routes
+
+        ensure_templates(BASE_DIR)
+        files = ["不使用跑法"] + [p.name for p in list_routes("3v3", BASE_DIR)]
+        self._route_combo["values"] = files
+        self._route_status.config(text=f"已刷新: 共 {len(files) - 1} 条跑法可选。")
+
+    def _route_record_start(self) -> None:
+        import shutil as _sh
+
+        from nmd3.core.route import RouteRecorder
+
+        serial = str(self.cfg.get("adb", {}).get("serial", "") or "127.0.0.1:5557")
+        self._route_recorder = RouteRecorder(_sh.which("adb") or "adb", serial)
+        self._route_recorder.start()
+        self._route_recorder.mark_start()
+        self._route_rec_btn.config(state="disabled")
+        self._route_stop_btn.config(state="normal")
+        self._route_status.config(text="录制中... 手动跑完前段地图后点「停止并保存」。")
+
+    def _route_record_stop(self) -> None:
+        from datetime import datetime as _dt
+
+        from nmd3.core.route import Route, routes_dir
+
+        if self._route_recorder is None:
+            return
+        actions = self._route_recorder.stop()
+        self._route_recorder = None
+        self._route_rec_btn.config(state="normal")
+        self._route_stop_btn.config(state="disabled")
+        if not actions:
+            self._route_status.config(text="没有录到点击: 请确认模拟器已连接且在战斗中操作。")
+            return
+        style_map = {"无伤跑法": "no_damage", "一速跑法": "speed", "金币跑法": "coins", "自定义": "custom"}
+        name = (self._route_name_var.get() or "我的跑法").strip()
+        route = Route(
+            name=name, mode="3v3", style=style_map.get(self._route_style_var.get(), "custom"),
+            recorded_at=_dt.now().strftime("%Y-%m-%d %H:%M"), is_template=False, actions=actions,
+        )
+        out = routes_dir(BASE_DIR) / f"3v3_{name}.json"
+        route.save(out)
+        self._route_refresh()
+        self.vars["duel.route_3v3"].set(out.name)
+        self._route_status.config(text=f"已保存跑法「{name}」({len(actions)} 个动作) 并设为当前跑法, 点右上角「保存」生效。")
+
     def _setup_logging(self) -> None:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         root = logging.getLogger()
@@ -1618,6 +1668,43 @@ class Nmd3AssistantGUI(tk.Tk):
             "⚠ 风险提示：忍3对3V3排位检测较严，自动打排位有扣信誉分/禁赛风险，故仅安全领奖不自动进图匹配。",
             danger=True,
         ).pack(fill="x", padx=8)
+
+        # 3.5 跑法录制与选择 (每个人录自己的跑法, 自己选; 模板: 无伤/一速/金币)
+        from nmd3.core.route import ensure_templates, list_routes
+
+        ensure_templates(BASE_DIR)
+        c_route = SectionCard(
+            page,
+            "3V3 跑法录制与选择 (自己录, 自己选)",
+            self.icons,
+            t,
+            tooltip="固定地图段按你录制的时间表回放, Boss段自动切技能识别打一套。每个人录自己的跑法, 互不影响。",
+        )
+        c_route.pack(fill="x", pady=(0, 10))
+        route_files = ["不使用跑法"] + [p.name for p in list_routes("3v3", BASE_DIR)]
+        cur_route = str(self.cfg.get("duel", {}).get("route_3v3", "") or "不使用跑法")
+        if cur_route not in route_files:
+            cur_route = "不使用跑法"
+        rr1 = tk.Frame(c_route.body, bg=t["surface"])
+        rr1.pack(fill="x", pady=(2, 2))
+        tk.Label(rr1, text="当前跑法:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 4))
+        self._route_combo = self._make_combo(rr1, self._get_str_var("duel.route_3v3", cur_route), route_files, width=26)
+        self._route_combo.pack(side="left", padx=(0, 8))
+        tk.Button(rr1, text="刷新列表", font=(FONT_FAMILY, 9), command=self._route_refresh).pack(side="left")
+        rr2 = tk.Frame(c_route.body, bg=t["surface"])
+        rr2.pack(fill="x", pady=(2, 2))
+        tk.Label(rr2, text="录制风格:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 4))
+        self._route_style_var = tk.StringVar(value="无伤跑法")
+        self._make_combo(rr2, self._route_style_var, ["无伤跑法", "一速跑法", "金币跑法", "自定义"], width=10).pack(side="left", padx=(0, 8))
+        tk.Label(rr2, text="名字:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        self._route_name_var = tk.StringVar(value="我的跑法")
+        self._make_entry(rr2, self._route_name_var, width=14).pack(side="left", padx=(0, 8))
+        self._route_rec_btn = tk.Button(rr2, text="开始录制", font=(FONT_FAMILY, 9), command=self._route_record_start)
+        self._route_rec_btn.pack(side="left", padx=(0, 6))
+        self._route_stop_btn = tk.Button(rr2, text="停止并保存", font=(FONT_FAMILY, 9), state="disabled", command=self._route_record_stop)
+        self._route_stop_btn.pack(side="left")
+        self._route_status = tk.Label(c_route.body, text="录制方法: 进一局3V3, 战斗画面出现的那一刻点「开始录制」, 手动跑完前段地图后点「停止并保存」。录制与回放请用同一套忍者/武器。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
+        self._route_status.pack(fill="x", padx=8, pady=(2, 4))
 
         # 4. 家族一站式
         v_c = self._get_bool_var("clan.enabled", c["enabled"])

@@ -517,7 +517,7 @@ class RankPrestigeTask(BaseTask):
         No route selected / file missing / template not yet recorded over:
         skip silently and let auto-combat handle the whole match."""
         route_name = str(self.cfg.get("duel", {}).get("route_3v3", "") or "").strip()
-        if not route_name:
+        if route_name in ("", "不使用跑法"):
             return
         from nmd3.core.route import Route, RoutePlayer, routes_dir
 
