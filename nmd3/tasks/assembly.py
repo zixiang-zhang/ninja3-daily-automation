@@ -1340,25 +1340,35 @@ class BountyDailyTask(BaseTask):
                 # pop 饭团不足 (own S entry costs rice balls; 13 was not enough
                 # on 2026-12-17) — that must be reported as-is, not as a
                 # generic room-entry failure, and never auto-purchase rice.
-                for _poll in range(5):
+                for _poll in range(8):
                     room = self.nav.capture(check_drift=False)
                     if (self._is_in_bounty_team_room(room)
                             or self.nav.vision.has_text(room, ["点击邀请好友", "至少需要", "队长"], roi=(40, 40, 1270, 718))):
                         entered_room = True
                         break
-                    pop_txt = self.nav.vision.read_text_concat(room, roi=(240, 120, 1040, 640))
-                    if any(k in pop_txt for k in ("饭团不足", "体力不足", "数量不足", "补充饭团", "购买饭团")):
+                    # Fast center-toast scan: 饭团不足 toast is brief and small.
+                    pop_txt = self.nav.vision.read_text_concat(room, roi=(300, 200, 980, 560))
+                    if any(k in pop_txt for k in ("饭团不足", "体力不足", "数量不足", "补充饭团", "购买饭团", "饭团不够")):
                         insufficient = pop_txt[:60]
                         self.nav.save_shot(room, "own_s_rice_insufficient", subfolder="errors")
                         logger.warning("[自持S] 游戏提示饭团不足，未开战（弹窗文本: %s）。", insufficient)
                         self.nav.adb.keyevent(4)  # dismiss popup, never buy
                         self.nav.sleep(0.8)
                         break
-                    self.nav.sleep(1.0)
+                    self.nav.sleep(0.45)
                 if entered_room or insufficient:
                     break
                 cur = self.nav.capture(check_drift=False)
-                if "寻找队伍" not in self.nav.vision.read_text_concat(cur, roi=(60, 60, 1240, 700)):
+                cur_txt2 = self.nav.vision.read_text_concat(cur, roi=(60, 60, 1240, 700))
+                if "当前没有队伍" in cur_txt2 or "请尝试刷新" in cur_txt2:
+                    # Bounced back to the 召令悬赏 board (camp/抢 list): the
+                    # 寻找队伍 tap did not create a room — most likely a
+                    # transient 饭团不足 toast. Screenshot for diagnosis.
+                    self.nav.save_shot(cur, "own_s_bounced_to_board", subfolder="errors")
+                    logger.warning("[自持S] 点击寻找队伍后被弹回召令悬赏列表页（疑似饭团不足提示一闪而过）。")
+                    last_note = "自持S点击寻找队伍后被弹回列表页(疑似饭团不足，未核验)"
+                    break
+                if "寻找队伍" not in cur_txt2:
                     break
                 logger.info("[自持S] 仍在卡片页，重试点击寻找队伍...")
             if insufficient:

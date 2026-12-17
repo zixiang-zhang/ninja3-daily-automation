@@ -197,6 +197,9 @@ class DailySignInTask(BaseTask):
             days_after = self._read_signin_count(after_img) if self.nav.detect_page(after_img) == "activity" else -1
         if self.nav.detect_page(after_img) == "activity":
             self.nav.tap(1235, 45, wait=0.8)
+        # Always leave on Home so the runner's end-of-module check stays quiet
+        # (tap(1235,45) alone sometimes missed and forced a recovery warning).
+        self.nav.return_home()
 
         if got_reward or (days_before >= 0 and days_after > days_before):
             return TaskResult(
@@ -733,7 +736,7 @@ class BattlePassTask(BaseTask):
         return claimed
 
     def run(self) -> TaskResult:
-        if not self.nav.goto_home_entry("battlepass", wait=1.6, expected_pages={"battlepass"}):
+        if not self.nav.goto_home_entry("battlepass", wait=2.4, expected_pages={"battlepass"}):
             return TaskResult(self.display_name, "error", "无法打开战令界面")
 
         # Step 0: Dismiss first-of-day '进阶黄金战令 / ¥45 购买' promo overlay safely (NEVER touch ¥45 at 640,625!)

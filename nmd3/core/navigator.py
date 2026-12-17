@@ -313,7 +313,7 @@ class GameNavigator:
             if any(k in bot_bar for k in ("召唤一次", "召唤十次", "每日首次免费", "炼化1次", "炼化10次")):
                 return "summon"
             # Patrol / Assembly / Workshop / Village Trial / Arena Shop / Squad titles
-            if "通灵兽巡逻" in top_left:
+            if "通灵兽巡逻" in top_left or "通灵兽" in top_left or "巡逻" in top_left:
                 return "patrol"
             if "集会所" in top_left:
                 return "assembly"
@@ -409,7 +409,7 @@ class GameNavigator:
         # Cabin & Patrol
         if any(k in txt for k in ("小屋商店", "小屋图鉴", "管理家具", "家具", "随机访问", "的小屋", "选择忍者", "选樨忍者", "开始修炼")):
             return "cabin"
-        if any(k in txt for k in ("通灵兽巡逻", "领取巡逻奖励", "开始巡逻", "更换皮肤")):
+        if any(k in txt for k in ("通灵兽巡逻", "领取巡逻奖励", "开始巡逻", "更换皮肤", "后巡逻结束", "巡逻中")):
             return "patrol"
 
         # Check Bounty screens BEFORE Shop/Workshop/Duel because 我的召令悬赏 empty-state tip says
