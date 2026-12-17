@@ -343,7 +343,7 @@ class Nmd3AssistantGUI(tk.Tk):
             from nmd3.tasks.base import CombatAdapter
 
             # Auto-enter: tap 进入战场 if visible, then wait for combat HUD.
-            entered = False
+            entered = 0
             for _ in range(240):
                 try:
                     raw = _sp.run([adb, "-s", serial, "exec-out", "screencap", "-p"],
@@ -355,20 +355,27 @@ class Nmd3AssistantGUI(tk.Tk):
                     self.after(0, lambda im=img: self._update_preview(im))
                     if CombatAdapter._looks_like_active_combat_hud(img):
                         break
-                    if not entered:
+                    if entered < 2:
                         from nmd3.core.vision import Vision as _Vision
 
                         try:
-                            hits = _Vision().ocr(img, roi=(900, 580, 1280, 720))
+                            hits = _Vision().ocr(img, roi=(700, 560, 1280, 720))
                         except Exception:
                             hits = []
                         for h in hits:
-                            if "进入战场" in h.text:
+                            if entered == 0 and "进入战场" in h.text:
                                 cx, cy = (h.x1 + h.x2) // 2, (h.y1 + h.y2) // 2
                                 _sp.run([adb, "-s", serial, "shell", "input", "tap", str(cx), str(cy)],
                                         capture_output=True, timeout=5, creationflags=hide)
-                                entered = True
-                                self.after(0, lambda: self._route_status.config(text="已自动点击进入战场，等待战斗画面..."))
+                                entered = 1
+                                self.after(0, lambda: self._route_status.config(text="已自动点击进入战场..."))
+                                break
+                            if entered == 1 and h.text.strip() == "完成":
+                                cx, cy = (h.x1 + h.x2) // 2, (h.y1 + h.y2) // 2
+                                _sp.run([adb, "-s", serial, "shell", "input", "tap", str(cx), str(cy)],
+                                        capture_output=True, timeout=5, creationflags=hide)
+                                entered = 2
+                                self.after(0, lambda: self._route_status.config(text="已自动点击完成，等待战斗画面..."))
                                 break
                 _time.sleep(0.5)
             else:
