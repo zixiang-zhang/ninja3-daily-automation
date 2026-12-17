@@ -306,7 +306,17 @@ class Nmd3AssistantGUI(tk.Tk):
                 f.write(line + "\n")
         except Exception:
             pass
-        self.after(0, lambda: self._route_status.config(text=line))
+        def _show():
+            self._route_status.config(text=line)
+            try:
+                self.log_text.configure(state="normal")
+                self.log_text.insert("end", line + "\n")
+                self.log_text.see("end")
+                self.log_text.configure(state="disabled")
+            except Exception:
+                pass
+
+        self.after(0, _show)
 
     def _route_verify_refresh(self) -> None:
         from nmd3.core.route import Route, list_routes
@@ -421,13 +431,13 @@ class Nmd3AssistantGUI(tk.Tk):
                 elif step == -3:
                     if any("训练场" in t for t in texts) and any("切磋" in t for t in texts):
                         step = -4
-                    elif _tap_text("训练场"):
+                    elif _tap_text("训练场", exact=True):
                         _time.sleep(1.5)
                         step = -4
                 elif step == -2:
                     if any("3V3决斗场" in t or "排位模式" in t for t in texts):
                         step = -3
-                    elif _tap_text("决斗场"):
+                    elif _tap_text("决斗场", exact=True):
                         _time.sleep(1.5)
                         step = -3
                 elif step == -1:
