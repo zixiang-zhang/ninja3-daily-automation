@@ -1306,6 +1306,60 @@ class Mode3v3Task(BaseTask):
             should_stop=should_stop,
         ).play()
 
+    @staticmethod
+    def parse_reputation(text: str, today: str) -> dict:
+        """Parse 信誉分 panel OCR: score + today's match rows.
+
+        Rows look like: 匹配赛 12-16 17:27 +0 +105 正常比赛结算
+        消极 rows carry 消极比赛 in the reason column.
+        """
+        flat = (text or "").replace(" ", "")
+        score = None
+        m = re.search(r"信誉分[:：]?(\d+)", flat)
+        if m:
+            score = int(m.group(1))
+        rows = []
+        for m in re.finditer(r"(匹配赛|排位赛)(\d{2}-\d{2})(\d{2}:\d{2})([+-]?\d+)([+-]?\d+)(正常比赛结算|消极比赛)", flat):
+            if m.group(2) == today:
+                rows.append({
+                    "type": m.group(1), "date": m.group(2), "time": m.group(3),
+                    "score_delta": int(m.group(4)), "exp_delta": int(m.group(5)),
+                    "reason": m.group(6),
+                })
+        return {
+            "score": score,
+            "today_matches": len(rows),
+            "today_passive": sum(1 for r in rows if "消极" in r["reason"]),
+            "today_score_delta": sum(r["score_delta"] for r in rows),
+            "rows": rows,
+        }
+
+    def _record_reputation(self) -> dict:
+        """Open 信誉分 panel if reachable, parse + persist today's record."""
+        img = self.nav.capture(check_drift=False)
+        if not self.nav.tap_text(["信誉分"], roi=(0, 0, 1280, 720), wait=1.2, img=img):
+            return {}
+        panel = self.nav.capture(check_drift=False)
+        rep = self.parse_reputation(
+            self.nav.vision.read_text_concat(panel), datetime.now().strftime("%m-%d"))
+        self.nav.tap(1005, 135, wait=0.8, check_drift=False)  # panel X
+        if rep.get("score") is not None:
+            logger.info(
+                "[3V3信誉] 信誉分 %s，今日 %d 场，消极 %d 场，信誉分变化 %+d。",
+                rep["score"], rep["today_matches"], rep["today_passive"], rep["today_score_delta"])
+            try:
+                import json as _json
+                log_path = Path("logs") / "3v3_reputation.json"
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                history = []
+                if log_path.exists():
+                    history = _json.loads(log_path.read_text(encoding="utf-8"))
+                history.append({"date": datetime.now().strftime("%Y-%m-%d %H:%M"), **rep})
+                log_path.write_text(_json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception as exc:
+                logger.warning("[3V3信誉] 记录保存失败：%s", exc)
+        return rep
+
     def run(self) -> TaskResult:
         m3 = self.cfg.get("duel", {}).get("mode_3v3", {})
         if not self.nav.enter_or_reuse_hub("duel", wait=1.5, expected_pages={"duel", "mode_3v3"}):
@@ -1336,9 +1390,14 @@ class Mode3v3Task(BaseTask):
             claimed += self._claim_rewards_and_chests()
         progress = self._read_daily_progress()
         done = self.daily_complete(progress)
+        rep = self._record_reputation()
+        rep_txt = ""
+        if rep.get("score") is not None:
+            rep_txt = (f"；信誉分{rep['score']}，今日共{rep['today_matches']}场，"
+                       f"消极{rep['today_passive']}场，信誉变化{rep['today_score_delta']:+d}")
         self.nav.return_home()
         status = "ok" if done else "partial"
         return TaskResult(
             self.display_name, status,
-            f"3V3打了{played}场，领奖/宝箱{claimed}项，每日任务{'已全部完成' if done else '未全满 ' + str(progress)}",
+            f"3V3打了{played}场，领奖/宝箱{claimed}项，每日任务{'已全部完成' if done else '未全满 ' + str(progress)}{rep_txt}",
         )

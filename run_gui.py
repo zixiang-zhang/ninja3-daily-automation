@@ -1707,6 +1707,13 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_rec_btn.pack(side="left", padx=(0, 6))
         self._route_stop_btn = tk.Button(rr2, text="停止并保存", font=(FONT_FAMILY, 9), state="disabled", command=self._route_record_stop)
         self._route_stop_btn.pack(side="left")
+        rr3 = tk.Frame(c_route.body, bg=t["surface"])
+        rr3.pack(fill="x", pady=(2, 2))
+        c_route.register_toggle(
+            CircleToggle(rr3, "自动匹配打满每日任务(只打匹配模式, 绝不排位; 含领赛季宝箱+信誉记录)", self._get_bool_var("duel.mode_3v3.auto_match_enabled", m3.get("auto_match_enabled", False)), self.icons, t)
+        ).pack(side="left", padx=(8, 10))
+        tk.Label(rr3, text="单次上限(场):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        self._make_spin(rr3, self._get_int_var("duel.mode_3v3.max_matches", int(m3.get("max_matches", 8))), 1, 20, 1, 4).pack(side="left")
         self._route_status = tk.Label(c_route.body, text="录制方法: 进一局3V3, 战斗画面出现的那一刻点「开始录制」, 手动跑完前段地图后点「停止并保存」。录制与回放请用同一套忍者/武器。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
         self._route_status.pack(fill="x", padx=8, pady=(2, 4))
 
