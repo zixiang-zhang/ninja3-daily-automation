@@ -201,7 +201,9 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_rec_btn.config(state="disabled", text="连接中...")
         self._route_status.config(text="正在连接模拟器...")
         self.update_idletasks()
-        adb = _sh.which("adb") or "adb"
+        from nmd3.core.adb_client import _discover_adb_binary, _discover_ldplayer_dir
+
+        adb = _discover_adb_binary(_discover_ldplayer_dir()) or _sh.which("adb") or "adb"
         serial = str(self.cfg.get("adb", {}).get("serial", "") or "")
         if not serial:
             for cand in ("127.0.0.1:5557", "127.0.0.1:5555", "127.0.0.1:16384", "emulator-5554"):
