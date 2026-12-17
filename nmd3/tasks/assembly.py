@@ -1369,11 +1369,11 @@ class BountyDailyTask(BaseTask):
                 cur_txt2 = self.nav.vision.read_text_concat(cur, roi=(60, 60, 1240, 700))
                 if "当前没有队伍" in cur_txt2 or "请尝试刷新" in cur_txt2:
                     # Bounced back to the 召令悬赏 board (camp/抢 list): the
-                    # 寻找队伍 tap did not create a room — most likely a
-                    # transient 饭团不足 toast. Screenshot for diagnosis.
+                    # card tap did not create a room.
+                    # Screenshot for diagnosis.
                     self.nav.save_shot(cur, "own_s_bounced_to_board", subfolder="errors")
-                    logger.warning("[自持S] 点击悬赏令卡片后被弹回召令悬赏列表页（疑似饭团不足提示一闪而过）。")
-                    last_note = "自持S点击卡片后被弹回列表页(疑似饭团不足，未核验)"
+                    logger.warning("[自持S] 点击悬赏令卡片后被弹回召令悬赏列表页。")
+                    last_note = "自持S点击卡片后被弹回列表页(未核验)"
                     break
                 if "寻找队伍" not in cur_txt2:
                     break
