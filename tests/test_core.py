@@ -3498,3 +3498,9 @@ def test_2026_12_17_log_regressions():
     assert VillageTrialTask._vote_rice([1, 13]) == 13
     assert VillageTrialTask._vote_rice([5, 5, 5]) == 5
     assert VillageTrialTask._vote_rice([]) is None
+    # 7) Own-scroll safety: only ordinary S级悬赏令 may be cleared.
+    from nmd3.tasks.assembly import BountyDailyTask
+    assert BountyDailyTask._is_ordinary_s_card_text("S级悬赏令") is True
+    assert BountyDailyTask._is_ordinary_s_card_text("SS级悬赏令") is False
+    assert BountyDailyTask._is_ordinary_s_card_text("SS+级悬赏令") is False
+    assert BountyDailyTask._is_ordinary_s_card_text("A级悬赏令") is False

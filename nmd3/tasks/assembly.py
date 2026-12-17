@@ -1298,6 +1298,22 @@ class BountyDailyTask(BaseTask):
                     self.nav.tap(640, 675, wait=0.7, check_drift=False)
         return helped
 
+    @staticmethod
+    def _is_ordinary_s_card_text(text: str) -> bool:
+        """True ONLY for ordinary S级悬赏令 card titles. SS级/SS+级/A级 etc.
+        must never be touched — 'SS级悬赏令' contains 'S级悬赏令' as a
+        substring, so a naive substring search would mis-tap an SS card
+        (user rule 2026-12-17: only own ordinary S scrolls may be cleared,
+        and only when 清理自己获得的普通S悬赏 is checked)."""
+        t = "".join((text or "").split()).upper()
+        return t.startswith("S级悬赏令") and not t.startswith("SS")
+
+    def _find_ordinary_s_card(self, img):
+        for box in self.nav.vision.find_all_text(img, ["级悬赏令"], roi=(60, 140, 1240, 640)):
+            if self._is_ordinary_s_card_text(box.text):
+                return box
+        return None
+
     def _clear_own_s_bounty(self, b_cfg: dict) -> str:
         """Clear own S bounty scroll(s): 召令悬赏 -> 我的召令悬赏 -> tap the
         bounty CARD itself -> leader room -> recruit (chat shout to
@@ -1308,12 +1324,13 @@ class BountyDailyTask(BaseTask):
         self.nav.tap(1116, 668, wait=1.5)  # 我的召令悬赏
         img = self.nav.capture()
         txt = self.nav.vision.read_text_concat(img, roi=(60, 60, 1240, 700))
-        has_card = any(k in txt for k in ("S级悬赏令", "寻找队伍", "随机获得"))
-        if not has_card and any(k in txt for k in ("还未获得", "没有悬赏", "暂无")):
-            self.nav.tap(60, 52, wait=1.3)
-            return "背包无自持普通S悬赏"
-        if not has_card:
-            logger.warning("[自持S] 我的召令悬赏页未识别到S卡片，文本片段: %s", txt[:80])
+        if self._find_ordinary_s_card(img) is None:
+            # No ordinary S card: leave every other own scroll untouched.
+            if any(k in txt for k in ("级悬赏令", "还未获得", "没有悬赏", "暂无", "寻找队伍")):
+                logger.info("[自持S] 无自持普通S悬赏令（其他等级悬赏令不动）。")
+                self.nav.tap(60, 52, wait=1.3)
+                return "背包无自持普通S悬赏"
+            logger.warning("[自持S] 我的召令悬赏页未识别，文本片段: %s", txt[:80])
             self.nav.tap(60, 52, wait=1.3)
             return "自持S悬赏页未识别(未核验)"
 
@@ -1324,13 +1341,8 @@ class BountyDailyTask(BaseTask):
         last_note = ""
         for _round in range(3):
             cur = self.nav.capture()
-            cur_txt = self.nav.vision.read_text_concat(cur, roi=(60, 60, 1240, 700))
-            if "寻找队伍" not in cur_txt:
-                if any(k in cur_txt for k in ("还未获得", "没有悬赏", "暂无")):
-                    break
-                logger.warning("[自持S] 未找到「寻找队伍」按钮，文本片段: %s", cur_txt[:80])
-                last_note = "未找到寻找队伍按钮(未核验)"
-                break
+            if self._find_ordinary_s_card(cur) is None:
+                break  # no ordinary S left; other own scrolls stay untouched
             entered_room = False
             insufficient = ""
             for attempt in range(2):
@@ -1338,11 +1350,10 @@ class BountyDailyTask(BaseTask):
                 # ~(235,410)) — NOT the bottom-right 寻找队伍 button, which
                 # goes to the find-others'-teams board (user-verified
                 # 2026-12-17; tapping it bounced straight back to the list).
-                card_box = self.nav.vision.find_text(cur, ["S级悬赏令", "级悬赏令"], roi=(80, 160, 420, 620))
-                if card_box:
-                    self.nav.tap(card_box.cx, min(560, card_box.cy + 190), wait=1.8)
-                else:
-                    self.nav.tap(235, 410, wait=1.8)
+                card_box = self._find_ordinary_s_card(cur)
+                if card_box is None:
+                    break
+                self.nav.tap(card_box.cx, min(560, card_box.cy + 190), wait=1.8)
                 # Poll up to ~6s: room load can lag, and the game may instead
                 # pop 饭团不足 (own S entry costs rice balls; 13 was not enough
                 # on 2026-12-17) — that must be reported as-is, not as a
