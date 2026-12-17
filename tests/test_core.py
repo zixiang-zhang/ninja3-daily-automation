@@ -3484,3 +3484,11 @@ def test_2026_12_17_log_regressions():
         img[556 - i:560 - i, 716 + i:720 + i] = (40, 200, 40)
     g_idx, r_idx = ArenaDailyTask._detect_feedback_colors(img, num_opts=3)
     assert (g_idx, r_idx) == (2, 1), (g_idx, r_idx, ArenaDailyTask._feedback_color_counts(img, 3))
+
+    # 5) Clan prep-dungeon reward status: complete only when EVERY tier row
+    #    is 已领取 (2026-12-17 screenshots: 200/200 + 400/400 both 已领取).
+    from nmd3.tasks.clan import ClanDailyTask
+    assert ClanDailyTask._parse_prep_reward_status("奖励信息 200/200 已领取 400/400 已领取") == (2, 2, True)
+    assert ClanDailyTask._parse_prep_reward_status("奖励信息 200/200 已领取 200/400") == (2, 1, False)
+    assert ClanDailyTask._parse_prep_reward_status("奖励信息 0/200 0/400") == (2, 0, False)
+    assert ClanDailyTask._parse_prep_reward_status("") == (0, 0, False)

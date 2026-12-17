@@ -8,7 +8,9 @@ Verified against live 1280x720 Clan screenshots (e09_clan, e09h_clan_right_real,
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
+from typing import List
 
 import cv2
 
@@ -233,10 +235,35 @@ class ClanDailyTask(BaseTask):
         self._safe_back_to_clan_hall(1)
         return "家族首领已检查"
 
-    def _do_prep_dungeon(self) -> str:
-        # Step 1: Ensure we're settled in Clan Right Room, then tap blue portal / '备战副本 可挑战!' and VERIFY 深渊冒险!
+    # Bottom module cards on the 备战副本 page (2026-12-17 screenshots):
+    # 消灭蝙蝠 / 切西瓜 / 收集金币 at fixed slots; tapping a card selects it
+    # and the top panel (progress / 奖励入口 / 挑战) switches to that module.
+    PREP_MODULE_SLOTS = ((285, 620), (660, 620), (1030, 620))
+
+    @staticmethod
+    def _parse_prep_reward_status(txt: str) -> tuple[int, int, bool]:
+        """Parse 奖励信息 popup text -> (rows, claimed_rows, all_claimed).
+
+        Each reward tier row shows 'cur/target' plus 已领取 when claimed
+        (e.g. '200/200 已领取', '400/400 已领取'). A module is complete ONLY
+        when every tier row is 已领取 — personal progress alone (e.g. 400 on
+        one module) says nothing about the other modules.
+        """
+        t = re.sub(r"\s+", "", txt or "")
+        pairs = re.findall(r"(\d+)/(\d+)", t)
+        rows = len(pairs)
+        claimed = t.count("已领取")
+        return rows, claimed, rows > 0 and claimed >= rows
+
+    def _is_prep_page(self, img) -> bool:
+        txt = read_zones_safe(self.nav.vision, img, ((60, 10, 560, 125), (140, 390, 700, 500)))
+        return any(k in txt for k in ("全族进度", "个人累计进度", "备战排行", "奖励入口"))
+
+    def _enter_prep_page(self):
+        """Clan Right Room -> blue portal (深渊冒险) -> 备战副本 inner page.
+        Returns the prep-page image, or None."""
         if not self._ensure_clan_right_room():
-            return "未能切入家族右侧大厅"
+            return None
         in_abyss = False
         img = None
         for tap_xy in ((1145, 435), (1150, 228), (1135, 455)):
@@ -244,55 +271,134 @@ class ClanDailyTask(BaseTask):
             img = self.nav.capture()
             if self._dismiss_stray_profile(img):
                 continue
+            if self._is_prep_page(img):
+                return img
             abyss_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 560, 125), (180, 480, 1100, 660)))
             if any(k in abyss_txt for k in ("深渊冒险", "深渊挑战", "当前备战祝福", "深渊卡牌", "深渊积分")):
                 in_abyss = True
                 break
         if not in_abyss or img is None:
-            return "未能进入深渊冒险入口"
-
-        # Step 2: Tap 备战副本 at (410, 560) and VERIFY 备战副本 inner page opened (e09l_prep_inner.png)!
-        in_prep = False
+            return None
         for _ in range(2):
             if not self.nav.tap_text("备战副本", roi=(240, 500, 580, 635), wait=1.6, img=img):
                 self.nav.tap(410, 560, wait=1.6)
             img = self.nav.capture()
-            prep_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 560, 125), (140, 390, 520, 490)))
-            if any(k in prep_txt for k in ("全族进度", "个人累计进度", "备战排行", "备战副本")):
-                in_prep = True
-                break
-        if not in_prep:
-            self._safe_back_to_clan_hall(2)
-            return "备战副本当前未开启"
+            if self._is_prep_page(img):
+                return img
+        return None
 
-        claimed_reward = False
-        # Use white-ringed red-dot badge detector (NOT raw red pixels, because the gift box itself is bright red!)
-        if self.nav.vision.has_red_dot_badge(img, (440, 375, 585, 485), threshold=0.58):
-            self.nav.tap(515, 440, wait=1.2)
+    def _open_prep_rewards(self, img):
+        """Tap 奖励入口 (gift box ~ (475,445)) and return popup image or None."""
+        for tap_xy in ((500, 445), (475, 440), (560, 445)):
+            self.nav.tap(tap_xy[0], tap_xy[1], wait=1.2)
             pop = self.nav.capture()
-            if self.nav.tap_text(["一键领取", "领取"], roi=(300, 350, 980, 660), wait=1.0, img=pop):
-                self.nav.dismiss_reward_popups(2)
-                claimed_reward = True
-            self.nav.tap(1150, 120, wait=0.8)
-            img = self.nav.capture()
+            txt = self.nav.vision.read_text_concat(pop, roi=(260, 200, 1040, 560))
+            if "奖励信息" in txt or self._parse_prep_reward_status(txt)[0] > 0:
+                return pop, txt
+        return None, ""
 
-        # Check personal progress: only challenge if 个人累计进度 is 0 (haven't done daily prep yet!)
-        prog_txt = self.nav.vision.read_text_concat(img, roi=(145, 405, 430, 475))
-        ran = False
-        if "个人累计进度" in prog_txt and (":0" in prog_txt.replace(" ", "") or "：0" in prog_txt.replace(" ", "")):
-            btn = self.nav.vision.find_text(img, "挑战", roi=(950, 400, 1210, 485))
-            if btn:
+    def _close_prep_rewards(self) -> None:
+        # Popup X sits at ~(1015, 228) (2026-12-17 screenshot).
+        self.nav.tap(1015, 228, wait=0.8)
+
+    def _do_prep_dungeon(self) -> str:
+        """备战副本: for EACH of the 3 modules, open 奖励入口 and verify every
+        reward tier is 已领取; claim claimable tiers, otherwise tap 挑战 and
+        fight, then re-check — exit only when all 3 modules are fully claimed
+        (user-verified flow 2026-12-17)."""
+        img = self._enter_prep_page()
+        if img is None:
+            self._safe_back_to_clan_hall(2)
+            return "未能进入备战副本界面"
+
+        max_challenges_per_module = max(1, int(self.cfg.get("clan", {}).get("prep_max_challenges_per_module", 6)))
+        summaries: List[str] = []
+        all_done = True
+
+        for slot_idx, (card_x, card_y) in enumerate(self.PREP_MODULE_SLOTS):
+            module_done = False
+            challenges = 0
+            last_progress_sig = ""
+            stagnant = 0
+            for _round in range(max_challenges_per_module + 3):
+                cur = self.nav.capture(check_drift=False)
+                if not self._is_prep_page(cur):
+                    # Combat settlement may land on abyss/hall: re-enter prep page.
+                    cur = self._enter_prep_page()
+                    if cur is None:
+                        summaries.append(f"模块{slot_idx + 1}未能回到备战副本页")
+                        all_done = False
+                        break
+                # Select this module card, read its name from the top panel.
+                self.nav.tap(card_x, card_y, wait=1.0)
+                cur = self.nav.capture(check_drift=False)
+                name = self.nav.vision.read_text_concat(cur, roi=(235, 105, 450, 170)).strip() or f"模块{slot_idx + 1}"
+
+                pop, pop_txt = self._open_prep_rewards(cur)
+                if pop is None:
+                    logger.warning("[备战副本] %s 未能打开奖励入口。", name)
+                    summaries.append(f"{name}奖励入口未打开(未核验)")
+                    all_done = False
+                    break
+                rows, claimed, complete = self._parse_prep_reward_status(pop_txt)
+                logger.info("[备战副本] %s 奖励核验: %d/%d 档已领取", name, claimed, rows)
+                if complete:
+                    self._close_prep_rewards()
+                    summaries.append(f"{name}奖励全部已领取")
+                    module_done = True
+                    break
+
+                # Claim any claimable tier first (领取 button, never 已领取).
+                claim_btn = None
+                for b in self.nav.vision.find_all_text(pop, ["领取"], roi=(600, 240, 1020, 540)):
+                    if "已领取" not in b.text:
+                        claim_btn = b
+                        break
+                if claim_btn is not None:
+                    logger.info("[备战副本] %s 有可领取奖励档，点击领取...", name)
+                    self.nav.tap(claim_btn.cx, claim_btn.cy, wait=1.2)
+                    self.nav.dismiss_reward_popups(2)
+                    self._close_prep_rewards()
+                    continue
+
+                # Progress incomplete -> close popup and challenge.
+                self._close_prep_rewards()
+                if challenges >= max_challenges_per_module:
+                    summaries.append(f"{name}挑战{challenges}次后奖励仍未领满({claimed}/{rows}档)")
+                    all_done = False
+                    break
+                # Stagnation guard: same progress signature after a fight = stuck.
+                sig = re.sub(r"\s+", "", pop_txt)
+                if sig == last_progress_sig:
+                    stagnant += 1
+                    if stagnant >= 2:
+                        summaries.append(f"{name}进度无变化停止({claimed}/{rows}档已领取)")
+                        all_done = False
+                        break
+                else:
+                    stagnant = 0
+                    last_progress_sig = sig
+
+                cur = self.nav.capture(check_drift=False)
+                btn = self.nav.vision.find_text(cur, "挑战", roi=(900, 390, 1230, 500))
+                if btn is None:
+                    logger.warning("[备战副本] %s 未找到「挑战」按钮。", name)
+                    summaries.append(f"{name}未找到挑战按钮(未核验)")
+                    all_done = False
+                    break
+                challenges += 1
+                logger.info("[备战副本] %s 奖励未领满，点击挑战（第%d次）...", name, challenges)
                 self.nav.tap(btn.cx, btn.cy, wait=3.0)
-                self.combat.run_until_settled(mode="auto", max_seconds=150, label="家族备战副本")
-                ran = True
+                self.combat.run_until_settled(mode="auto", max_seconds=150, label=f"家族备战副本-{name}")
+                self.nav.dismiss_reward_popups(2)
+            if not module_done:
+                all_done = False
 
-        # Back out cleanly to Clan Right Room (2 taps max, stopping immediately when Hall detected!)
         self._safe_back_to_clan_hall(2)
-        if ran:
-            return "已完成备战副本(自动战斗)"
-        if claimed_reward:
-            return f"已领备战奖励({prog_txt})"
-        return f"备战副本已检查({prog_txt})"
+        summary = "；".join(summaries) if summaries else "备战副本已检查"
+        if all_done:
+            return f"备战副本3个模块奖励全部已领取（{summary}）"
+        return f"备战副本未全部完成（{summary}）"
 
     def _do_clan_war(self) -> str:
         # Return Home and check if 家族战 icon is visible around (140, 365)
@@ -438,7 +544,7 @@ class ClanDailyTask(BaseTask):
 
         self.nav.return_home()
         has_unverified = any(
-            any(k in d for k in ("未核验", "未能进入", "未能切入", "无法返回"))
+            any(k in d for k in ("未核验", "未能进入", "未能切入", "无法返回", "未全部完成", "未领满"))
             for d in details
         )
         status = "partial" if has_unverified else "ok"
