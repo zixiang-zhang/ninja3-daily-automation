@@ -294,6 +294,87 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_status.config(
             text=f"✅ 已保存跑法「{name}」: {route.difficulty}-{route.map_name}, {len(actions)} 个动作, 时长 {route.duration:.1f} 秒。文件 routes/{out.name}, 自动识别到这张图就会用。")
 
+    def _route_verify_refresh(self) -> None:
+        from nmd3.core.route import Route, list_routes
+
+        names = []
+        self._route_verify_files = {}
+        for path in list_routes("3v3", BASE_DIR):
+            try:
+                r = Route.load(path)
+            except Exception:
+                continue
+            if r.is_template:
+                continue
+            label = f"{r.difficulty}-{r.map_name}-{r.name} ({len(r.actions)}动作)"
+            names.append(label)
+            self._route_verify_files[label] = path
+        if hasattr(self, "_route_verify_combo"):
+            self._route_verify_combo["values"] = names
+            if names and self._route_verify_var.get() not in names:
+                self._route_verify_var.set(names[0])
+
+    def _route_verify_replay(self) -> None:
+        """Standby, wait for combat HUD in single-player training, replay."""
+        import shutil as _sh
+        import subprocess as _sp
+        import threading as _th
+        import time as _time
+
+        from nmd3.core.adb_client import _discover_adb_binary, _discover_ldplayer_dir
+        from nmd3.core.route import Route
+
+        label = self._route_verify_var.get()
+        path = getattr(self, "_route_verify_files", {}).get(label)
+        if not path:
+            self._route_status.config(text="先在「验证跑法」里选一条已保存的跑法。")
+            return
+        route = Route.load(path)
+        self._route_verify_btn.config(state="disabled", text="验证待命中...")
+        self._route_status.config(text=f"验证待命: 进单人训练选 {route.difficulty}-{route.map_name} 开打，检测到战斗画面自动回放「{route.name}」，你只管看。")
+
+        def _run():
+            adb = _discover_adb_binary(_discover_ldplayer_dir()) or _sh.which("adb") or "adb"
+            serial = str(self.cfg.get("adb", {}).get("serial", "") or "127.0.0.1:5557")
+            hide = getattr(_sp, "CREATE_NO_WINDOW", 0)
+            import cv2
+            import numpy as np
+
+            from nmd3.tasks.base import CombatAdapter
+
+            for _ in range(240):
+                try:
+                    raw = _sp.run([adb, "-s", serial, "exec-out", "screencap", "-p"],
+                                  capture_output=True, timeout=5, creationflags=hide).stdout
+                    img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+                except Exception:
+                    img = None
+                if img is not None:
+                    self.after(0, lambda im=img: self._update_preview(im))
+                    if CombatAdapter._looks_like_active_combat_hud(img):
+                        break
+                _time.sleep(0.5)
+            else:
+                self.after(0, lambda: (self._route_verify_btn.config(state="normal", text="验证回放(单人训练)"),
+                                       self._route_status.config(text="验证超时: 未检测到战斗画面。")))
+                return
+            self.after(0, lambda: self._route_status.config(text=f"回放中「{route.name}」... 看跑图对不对。"))
+            t0 = _time.time()
+            for a in route.actions:
+                wait = t0 + a.t - _time.time()
+                if wait > 0:
+                    _time.sleep(wait)
+                if a.kind == "swipe" and a.x2 is not None:
+                    cmd = [adb, "-s", serial, "shell", "input", "swipe",
+                           str(int(a.x)), str(int(a.y)), str(int(a.x2)), str(int(a.y2)), str(int(a.duration_ms or 200))]
+                else:
+                    cmd = [adb, "-s", serial, "shell", "input", "tap", str(int(a.x)), str(int(a.y))]
+                _sp.run(cmd, capture_output=True, timeout=5, creationflags=hide)
+            self.after(0, lambda: (self._route_verify_btn.config(state="normal", text="验证回放(单人训练)"),
+                                   self._route_status.config(text=f"✅ 回放完成「{route.name}」({len(route.actions)} 个动作)。跑图顺畅=可复现；撞障碍/偏了就重录。")))
+
+        _th.Thread(target=_run, daemon=True).start()
+
     def _setup_logging(self) -> None:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         root = logging.getLogger()
@@ -1774,11 +1855,17 @@ class Nmd3AssistantGUI(tk.Tk):
         c3.register_toggle(CircleToggle(sr4, "自动匹配打满每日任务(含领赛季宝箱+信誉记录)", self._get_bool_var("duel.mode_3v3.auto_match_enabled", m3.get("auto_match_enabled", False)), self.icons, t)).pack(side="left", padx=(8, 16))
         _labeled(sr4, "单次上限(场):", self._make_spin(sr4, self._get_int_var("duel.mode_3v3.max_matches", int(m3.get("max_matches", 8))), 1, 20, 1, 4), padx=(0, 4))
 
-        DashedDivider(c3.body, t, "跑法 (自动识别难度+地图，自己录的优先，不选走作者默认跑法)")
-        from nmd3.core.route import MAPS_BY_DIFFICULTY, ensure_templates
+        c_route = SectionCard(
+            page,
+            "跑法录制与验证 (独立模块，不用开3V3开关)",
+            self.icons, t,
+            tooltip="在单人训练中录制跑法并验证回放；录好的跑法供3V3自动识别地图时选用。",
+        )
+        c_route.pack(fill="x", pady=(0, 10))
+                from nmd3.core.route import MAPS_BY_DIFFICULTY, ensure_templates
 
         ensure_templates(BASE_DIR)
-        rr2 = tk.Frame(c3.body, bg=t["surface"]); rr2.pack(fill="x", pady=(2, 2))
+        rr2 = tk.Frame(c_route.body, bg=t["surface"]); rr2.pack(fill="x", pady=(2, 2))
         self._route_diff_var = tk.StringVar(value="危险")
         diff_combo = _labeled(rr2, "难度:", self._make_combo(rr2, self._route_diff_var, list(MAPS_BY_DIFFICULTY.keys()), width=6))
         self._route_map_var = tk.StringVar(value=MAPS_BY_DIFFICULTY["危险"][0])
@@ -1794,7 +1881,7 @@ class Nmd3AssistantGUI(tk.Tk):
         tk.Button(rr2, text="导入跑法文件", font=(FONT_FAMILY, 9), command=self._route_import).pack(side="left")
 
         # Per-map style table: pick a style per map; unpicked = author default.
-        self._route_map_rows = tk.Frame(c3.body, bg=t["surface"])
+        self._route_map_rows = tk.Frame(c_route.body, bg=t["surface"])
         self._route_map_rows.pack(fill="x", pady=(2, 2))
 
         def _rebuild_map_rows(*_args):
@@ -1828,10 +1915,19 @@ class Nmd3AssistantGUI(tk.Tk):
 
         _rebuild_map_rows()
         diff_combo.bind("<<ComboboxSelected>>", _rebuild_map_rows)
-        self._route_status = tk.Label(c3.body, text="录制: 只能在单人训练中录。先选难度/地图/风格/名字, 点「开始录制」自动连接模拟器待命, 进单人训练选同样的难度地图开打, 脚本自动检测战斗画面对齐计时, 手动跑完前段后点「停止并保存」。录制与回放用同一套忍者/武器/卡组。地图池随赛季轮换, 每赛季更新对应表。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
+        vr = tk.Frame(c_route.body, bg=t["surface"]); vr.pack(fill="x", pady=(2, 2))
+        tk.Label(vr, text="验证跑法:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 4))
+        self._route_verify_var = tk.StringVar(value="")
+        self._route_verify_combo = self._make_combo(vr, self._route_verify_var, [], width=24)
+        self._route_verify_combo.pack(side="left", padx=(0, 6))
+        tk.Button(vr, text="刷新跑法列表", font=(FONT_FAMILY, 9), command=self._route_verify_refresh).pack(side="left", padx=(0, 6))
+        self._route_verify_btn = tk.Button(vr, text="验证回放(单人训练)", font=(FONT_FAMILY, 9), command=self._route_verify_replay)
+        self._route_verify_btn.pack(side="left")
+        self._route_status = tk.Label(c_route.body, text="录制: 只能在单人训练中录。先选难度/地图/风格/名字, 点「开始录制」自动连接模拟器待命, 进单人训练选同样的难度地图开打, 脚本自动检测战斗画面对齐计时, 手动跑完前段后点「停止并保存」。录制与回放用同一套忍者/武器/卡组。地图池随赛季轮换, 每赛季更新对应表。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
         self._route_status.pack(fill="x", padx=8, pady=(2, 4))
-        self._make_note(c3.body, "⚠ 账号曾被警告/禁赛过禁止使用；只打匹配模式绝不排位；只能在当前雷电模拟器和手机本体登录，禁止其他模拟器/云机。", danger=True).pack(fill="x", padx=8)
-        self._make_note(c3.body, "携带宝物: 煌昼、忍宗。禁用卡牌: 力量代价、能量代价、两败、破斧、贪婪之壶、诅咒盾、奔袭、疾风步、通灵号角、断波锁澜。禁用忍者: 隼白、二段跳+飘的忍者。").pack(fill="x", padx=8, pady=(0, 4))
+        self._make_note(c_route.body, "⚠ 账号曾被警告/禁赛过禁止使用；只打匹配模式绝不排位；只能在当前雷电模拟器和手机本体登录，禁止其他模拟器/云机。", danger=True).pack(fill="x", padx=8)
+        self.after(300, self._route_verify_refresh)
+        self._make_note(c_route.body, "携带宝物: 煌昼、忍宗。禁用卡牌: 力量代价、能量代价、两败、破斧、贪婪之壶、诅咒盾、奔袭、疾风步、通灵号角、断波锁澜。禁用忍者: 隼白、二段跳+飘的忍者。").pack(fill="x", padx=8, pady=(0, 4))
 
         # 4. 家族一站式
         v_c = self._get_bool_var("clan.enabled", c["enabled"])
