@@ -158,14 +158,6 @@ class Nmd3AssistantGUI(tk.Tk):
     # ---------- Route （跑法） recording ----------
     _route_recorder = None
 
-    def _route_refresh(self) -> None:
-        from nmd3.core.route import ensure_templates, list_routes
-
-        ensure_templates(BASE_DIR)
-        files = ["自动识别地图"]
-        self._route_combo["values"] = files
-        self._route_status.config(text=f"已刷新: 共 {len(list_routes('3v3', BASE_DIR))} 条跑法文件，自动识别地图时按难度+地图+风格匹配。")
-
     def _route_import(self) -> None:
         """Upload an existing route/macro file, analyse + convert it into a
         named route for the selected difficulty/map/style."""
@@ -274,7 +266,6 @@ class Nmd3AssistantGUI(tk.Tk):
         )
         out = routes_dir(BASE_DIR) / f"3v3_{name}.json"
         route.save(out)
-        self._route_refresh()
         self.vars["duel.route_3v3"].set(out.name)
         self._route_status.config(text=f"已保存跑法「{name}」({len(actions)} 个动作) 并设为当前跑法, 点右上角「保存」生效。")
 
@@ -1758,32 +1749,15 @@ class Nmd3AssistantGUI(tk.Tk):
         c3.register_toggle(CircleToggle(sr4, "自动匹配打满每日任务(含领赛季宝箱+信誉记录)", self._get_bool_var("duel.mode_3v3.auto_match_enabled", m3.get("auto_match_enabled", False)), self.icons, t)).pack(side="left", padx=(8, 16))
         _labeled(sr4, "单次上限(场):", self._make_spin(sr4, self._get_int_var("duel.mode_3v3.max_matches", int(m3.get("max_matches", 8))), 1, 20, 1, 4), padx=(0, 4))
 
-        DashedDivider(c3.body, t, "跑法 (自动识别地图，自己录的优先于默认跑法)")
-        # Only auto map recognition: a single manually-picked route cannot
-        # match every map. Routes are matched by difficulty+map+style.
-        route_files = ["自动识别地图"]
-        cur_route = "自动识别地图"
-        rr1 = tk.Frame(c3.body, bg=t["surface"]); rr1.pack(fill="x", pady=(2, 2))
-        self._route_combo = _labeled(rr1, "当前跑法:", self._make_combo(rr1, self._get_str_var("duel.route_3v3", cur_route), route_files, width=26))
-        tk.Button(rr1, text="刷新列表", font=(FONT_FAMILY, 9), command=self._route_refresh).pack(side="left", padx=(0, 16))
-        _style_cn = {"no_damage": "无伤", "speed": "一速", "coins": "金币"}
-        _cur_style = _style_cn.get(str(self.cfg.get("duel", {}).get("route_3v3_style", "无伤") or "无伤"), "无伤")
-        _labeled(rr1, "回放偏好:", self._make_combo(rr1, self._get_str_var("duel.route_3v3_style", _cur_style), ["无伤", "一速", "金币"], width=8))
-        rr2 = tk.Frame(c3.body, bg=t["surface"]); rr2.pack(fill="x", pady=(2, 2))
-        from nmd3.core.route import MAPS_BY_DIFFICULTY
+        DashedDivider(c3.body, t, "跑法 (自动识别难度+地图，自己录的优先，不选走作者默认跑法)")
+        from nmd3.core.route import MAPS_BY_DIFFICULTY, ensure_templates
 
+        ensure_templates(BASE_DIR)
+        rr2 = tk.Frame(c3.body, bg=t["surface"]); rr2.pack(fill="x", pady=(2, 2))
         self._route_diff_var = tk.StringVar(value="危险")
         diff_combo = _labeled(rr2, "难度:", self._make_combo(rr2, self._route_diff_var, list(MAPS_BY_DIFFICULTY.keys()), width=6))
         self._route_map_var = tk.StringVar(value=MAPS_BY_DIFFICULTY["危险"][0])
         self._route_map_combo = _labeled(rr2, "地图:", self._make_combo(rr2, self._route_map_var, list(MAPS_BY_DIFFICULTY["危险"]), width=8))
-
-        def _cascade_maps(*_args):
-            maps = list(MAPS_BY_DIFFICULTY.get(self._route_diff_var.get(), ()))
-            self._route_map_combo["values"] = maps
-            if self._route_map_var.get() not in maps and maps:
-                self._route_map_var.set(maps[0])
-
-        diff_combo.bind("<<ComboboxSelected>>", _cascade_maps)
         self._route_style_var = tk.StringVar(value="无伤跑法")
         _labeled(rr2, "录制风格:", self._make_combo(rr2, self._route_style_var, ["无伤跑法", "一速跑法", "金币跑法", "自定义"], width=10))
         self._route_name_var = tk.StringVar(value="我的跑法")
@@ -1793,8 +1767,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_stop_btn = tk.Button(rr2, text="停止并保存", font=(FONT_FAMILY, 9), state="disabled", command=self._route_record_stop)
         self._route_stop_btn.pack(side="left", padx=(0, 6))
         tk.Button(rr2, text="导入跑法文件", font=(FONT_FAMILY, 9), command=self._route_import).pack(side="left")
-        # Per-map style table: pick a style per map; unpicked maps use the
-        # author's bundled default route for that difficulty+map.
+
+        # Per-map style table: pick a style per map; unpicked = author default.
         self._route_map_rows = tk.Frame(c3.body, bg=t["surface"])
         self._route_map_rows.pack(fill="x", pady=(2, 2))
 
@@ -1802,25 +1776,24 @@ class Nmd3AssistantGUI(tk.Tk):
             for w in self._route_map_rows.winfo_children():
                 w.destroy()
             diff = self._route_diff_var.get()
+            maps = list(MAPS_BY_DIFFICULTY.get(diff, ()))
+            self._route_map_combo["values"] = maps
+            if self._route_map_var.get() not in maps and maps:
+                self._route_map_var.set(maps[0])
             saved = self.cfg.get("duel", {}).get("route_map_styles", {}) or {}
             tk.Label(self._route_map_rows, text=f"{diff} 每张地图用哪种跑法(不选=作者默认跑法):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(anchor="w", padx=8)
-            for map_name in MAPS_BY_DIFFICULTY.get(diff, ()):
+            for map_name in maps:
                 row = tk.Frame(self._route_map_rows, bg=t["surface"]); row.pack(fill="x", pady=1)
                 key = f"duel.route_map_styles.{diff}-{map_name}"
                 cur = str(saved.get(f"{diff}-{map_name}", "默认跑法") or "默认跑法")
                 _labeled(row, f"{map_name}:", self._make_combo(row, self._get_str_var(key, cur), ["默认跑法", "无伤", "一速", "金币", "自定义"], width=10))
 
         _rebuild_map_rows()
-        diff_combo.bind("<<ComboboxSelected>>", lambda e: (_cascade_maps(), _rebuild_map_rows()))
-        self._make_note(c3.body, "地图池随赛季轮换: 每赛季需更新难度-地图对应表(代码 nmd3/core/route.py 的 MAPS_BY_DIFFICULTY)，旧赛季跑法不会误用到新地图。").pack(fill="x", padx=8)
-        self._route_status = tk.Label(c3.body, text="录制方法: 先点「开始录制」待命, 再进3V3匹配模式实战(不要用排位录), 脚本自动检测战斗画面开始计时, 你手动跑完前段地图后点「停止并保存」。录制与回放请用同一套忍者/武器/卡组。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
+        diff_combo.bind("<<ComboboxSelected>>", _rebuild_map_rows)
+        self._route_status = tk.Label(c3.body, text="录制: 先点「开始录制」待命, 再进3V3匹配模式实战(不要排位), 脚本自动检测战斗画面计时, 手动跑完前段后点「停止并保存」。录制与回放用同一套忍者/武器/卡组。地图池随赛季轮换, 每赛季更新对应表。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
         self._route_status.pack(fill="x", padx=8, pady=(2, 4))
-
-        self._make_note(c3.body, "⚠ 如果账号曾被邮件警告/禁赛过，禁止使用3V3自动匹配，否则处罚会加重。", danger=True).pack(fill="x", padx=8)
-        self._make_note(c3.body, "⚠ 忍3对3V3匹配检测较严，可能出现消极比赛警告/禁赛，后果自负；本模块只打匹配模式，绝不排位。", danger=True).pack(fill="x", padx=8)
-        self._make_note(c3.body, "只能在当前雷电模拟器和手机本体登录，禁止其他模拟器/云机登录，否则可能直接警告/禁赛。", danger=True).pack(fill="x", padx=8)
-        self._make_note(c3.body, "一速跑法对电脑性能要求高(建议16G内存+独显)；困难鸦之巢传送门加速效果随机，偶尔跑图错位属正常。").pack(fill="x", padx=8)
-        self._make_note(c3.body, "需要携带的宝物: 煌昼、忍宗。禁止携带的卡牌: 力量代价、能量代价、两败、破斧、贪婪之壶、诅咒盾、奔袭、疾风步、通灵号角、断波锁澜。禁止使用的忍者: 隼白、二段跳+飘的忍者。").pack(fill="x", padx=8, pady=(0, 4))
+        self._make_note(c3.body, "⚠ 账号曾被警告/禁赛过禁止使用；只打匹配模式绝不排位；只能在当前雷电模拟器和手机本体登录，禁止其他模拟器/云机。", danger=True).pack(fill="x", padx=8)
+        self._make_note(c3.body, "携带宝物: 煌昼、忍宗。禁用卡牌: 力量代价、能量代价、两败、破斧、贪婪之壶、诅咒盾、奔袭、疾风步、通灵号角、断波锁澜。禁用忍者: 隼白、二段跳+飘的忍者。").pack(fill="x", padx=8, pady=(0, 4))
 
         # 4. 家族一站式
         v_c = self._get_bool_var("clan.enabled", c["enabled"])
