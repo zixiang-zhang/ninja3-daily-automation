@@ -82,11 +82,10 @@ def verify_route(route, cfg, base_dir, log, on_frame) -> None:
                         _time.sleep(1.5)
                         step = 0
                 else:
-                    _sp.run([adb, "-s", serial, "shell", "input", "swipe", "1000", "400", "300", "400", "700"],
-                            capture_output=True, timeout=5, creationflags=hide)
+                    _swipe_left()
                     log("训练场左滑找单人训练")
                     _time.sleep(1.0)
-            elif any(k in t for t in texts for k in ("黄金组", "组别榜", "经典模式", "当前排名奖励")):
+            elif any(k in t for t in texts for k in ("黄金组", "组别榜", "经典模式", "当前排名奖励", "官方赛事", "自定义赛事")):
                 log("误入竞技场，退回重走")
                 _sp.run([adb, "-s", serial, "shell", "input", "tap", "60", "60"],
                         capture_output=True, timeout=5, creationflags=hide)
@@ -101,8 +100,7 @@ def verify_route(route, cfg, base_dir, log, on_frame) -> None:
                         _time.sleep(1.5)
                         step = -4
                 else:
-                    _sp.run([adb, "-s", serial, "shell", "input", "swipe", "1000", "400", "300", "400", "700"],
-                            capture_output=True, timeout=5, creationflags=hide)
+                    _swipe_left()
                     log("决斗场左滑找训练场")
                     _time.sleep(1.0)
             elif step == -1:
