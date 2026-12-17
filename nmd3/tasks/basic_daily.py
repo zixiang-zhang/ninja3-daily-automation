@@ -872,7 +872,7 @@ class LimitedEventTask(BaseTask):
         '可领取' banner at (745, 240) — NEVER touches '立即充值' or any ¥
         milestone cards! (Verified layout: exp_d5_xiuluo.png + 2026-12-17 shot:
         banner center ~(745,240), red dot at its top-right ~(820,225).)"""
-        page_txt = self.nav.vision.read_text_concat(cur, roi=(250, 90, 1180, 700))
+        page_txt = self.nav.vision.read_text_concat(cur, roi=(250, 90, 1180, 430))
         if not self._is_cum_recharge_page(page_txt):
             return False, ""
         btn_roi = (560, 165, 900, 300)
@@ -907,10 +907,10 @@ class LimitedEventTask(BaseTask):
             return TaskResult(self.display_name, "error", "无法返回主界面")
 
         # Tap top seasonal/limited event banner around (505, 52)
-        self.nav.tap(505, 52, wait=1.8)
+        self.nav.tap(505, 52, wait=1.3)
         img = self.nav.capture(check_drift=False)
         if self.nav.is_home(img):
-            self.nav.tap(545, 52, wait=1.8)
+            self.nav.tap(545, 52, wait=1.3)
             img = self.nav.capture(check_drift=False)
             if self.nav.is_home(img):
                 return TaskResult(self.display_name, "ok", "顶部限时活动当前未打开额外页，已跳过")
@@ -931,22 +931,32 @@ class LimitedEventTask(BaseTask):
                 cum_unverified = "未核验" in cum_msg
                 details.append(cum_msg)
 
-        # Step 1: Check left sidebar tabs for 累充每日免费奖励 (when enabled!) and safe free event tabs
+        # Step 1: Go STRAIGHT to the cum-recharge sidebar tab by its label
+        # (修罗之剑/累充/充值) instead of touring all 5 slots with a full-page
+        # OCR each — that tour cost ~30s (2026-12-17). Only if no label
+        # matches do we tour red-dot slots; no red dot anywhere = nothing
+        # claimable today, skip the tour entirely.
         if want_cum and not cum_checked:
-            # First prioritize sidebar tabs carrying a white-ringed red dot, then scan remaining non-shop slots
-            slot_order: List[int] = []
+            labels = {}
+            red_slots = []
             for sy in self.SIDEBAR_SLOT_YS:
+                labels[sy] = self.nav.vision.read_text_concat(img, roi=(15, sy - 42, 225, sy + 42))
                 if self.nav.vision.has_red_dot_badge(img, (180, max(90, sy - 65), 245, min(700, sy + 15)), threshold=0.58):
-                    slot_order.append(sy)
-            for sy in self.SIDEBAR_SLOT_YS:
-                if sy not in slot_order:
-                    slot_order.append(sy)
-
-            for sy in slot_order:
-                tab_txt = self.nav.vision.read_text_concat(img, roi=(15, sy - 42, 225, sy + 42))
-                if any(skip in tab_txt for skip in ("特惠", "猫太")):
+                    red_slots.append(sy)
+            target_slots = [sy for sy, t in labels.items()
+                            if any(k in t for k in ("修罗", "累充", "充值", "累积"))]
+            if not target_slots:
+                target_slots = [sy for sy in red_slots
+                                if not any(skip in labels.get(sy, "") for skip in ("特惠", "猫太"))]
+            if not target_slots:
+                logger.info("[累充每日] 侧栏无累充页签且无红点，今日无可领，跳过巡检（页签=%s）。",
+                            list(labels.values()))
+                cum_checked = True
+                details.append("累充页签无红点，今日无可领免费奖励")
+            for sy in target_slots:
+                if any(skip in labels.get(sy, "") for skip in ("特惠", "猫太")):
                     continue
-                self.nav.tap(114, sy, wait=1.1)
+                self.nav.tap(114, sy, wait=0.9)
                 cur = self.nav.capture()
                 is_cum_tab, cum_msg = self._try_claim_cum_recharge_daily(cur)
                 if is_cum_tab:
@@ -955,7 +965,8 @@ class LimitedEventTask(BaseTask):
                     details.append(cum_msg)
                     break
             if not cum_checked:
-                logger.warning("[累充每日] 侧栏巡检未识别到累计充值页（want_cum=%s），请核对活动页截图/OCR。", want_cum)
+                logger.warning("[累充每日] 未识别到累计充值页（want_cum=%s，页签=%s）。",
+                               want_cum, list(labels.values()))
 
         # Step 2: General safe free claim scan on top limited-event screen (only when limited_event_claim=True!)
         if want_limited:
