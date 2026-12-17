@@ -231,20 +231,36 @@ class ArenaDailyTask(BaseTask):
         """Detect which option turned GREEN (correct) or RED (wrong) after tapping.
 
         Correct pick: the whole bar fills green (~30k px). WRONG pick: our bar
-        fills red and the correct option only gets a green FRAME (far fewer
-        green px) — the old 3500px green threshold missed that frame, so
+        fills red and the correct option only gains a green CHECKMARK icon (far fewer
+        green px) — the old 3500px green threshold missed that icon, so
         wrong answers were only recorded as eliminations and the correct
         answer was never learned (2026-12-17 quiz log). Green threshold is
         therefore low (400px) and the argmax band must clearly beat the rest.
         """
         counts = cls._feedback_color_counts(img, num_opts)
+        # Actual feedback (2026-12-17 screenshot): wrong pick fills ORANGE-RED
+        # with a red X icon; the correct option stays beige and only gains a
+        # green CHECKMARK icon at its left end. So green is a small icon, not
+        # a frame/fill: measure green in the left icon zone of each band with
+        # a low threshold, full-band green as a secondary signal.
         green_idx: Optional[int] = None
-        green_best = 400
+        green_best = 120
         red_idx: Optional[int] = None
         red_best = 1500
-        for idx, (g_px, r_px) in enumerate(counts):
-            if g_px > green_best:
-                green_best = g_px
+        for idx, (x1, y1, x2, y2) in enumerate(cls.QUIZ_COLOR_BANDS[:num_opts]):
+            icon = img[y1:y2, x1:x1 + 200]
+            if icon.size:
+                hsv = cv2.cvtColor(icon, cv2.COLOR_BGR2HSV)
+                g_icon = int(np.count_nonzero(
+                    (hsv[:, :, 0] >= 25) & (hsv[:, :, 0] <= 90)
+                    & (hsv[:, :, 1] >= 60) & (hsv[:, :, 2] >= 80)
+                ))
+            else:
+                g_icon = 0
+            g_px, r_px = counts[idx]
+            g_score = max(g_icon, g_px // 4)
+            if g_score > green_best:
+                green_best = g_score
                 green_idx = idx
             if r_px > red_best:
                 red_best = r_px
@@ -577,7 +593,7 @@ class ArenaDailyTask(BaseTask):
                         break
                     self.nav.sleep(0.45)
                 if r_idx is not None and g_idx is None:
-                    logger.info("[老板娘自学习] 答错但未检出绿色框，各选项绿/红像素=%s", fb_counts)
+                    logger.info("[老板娘自学习] 答错但未检出绿色对勾，各选项绿/红像素=%s", fb_counts)
                 correct_txt = opt_texts[g_idx] if (g_idx is not None and g_idx < len(opt_texts)) else None
                 wrong_txt = opt_texts[r_idx] if (r_idx is not None and r_idx < len(opt_texts)) else None
                 # Inference: with 3 options, if this wrong pick plus previously

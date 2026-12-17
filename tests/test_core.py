@@ -3471,17 +3471,15 @@ def test_2026_12_17_log_regressions():
         _gc._http_get_text = orig
     assert calls["n"] == 1, calls
 
-    # 4) Quiz feedback: wrong pick = red filled bar + green FRAME on correct
-    #    option; the frame alone must be detected so the correct answer is
-    #    learned, not just the elimination.
+    # 4) Quiz feedback (real layout, 2026-12-17 screenshot): wrong pick =
+    #    orange-red filled bar + red X; correct option stays beige with only
+    #    a green CHECKMARK icon at its left end. That icon alone must be
+    #    detected so the correct answer is learned, not just the elimination.
     import numpy as _np
-    img = _np.full((720, 1280, 3), (240, 235, 220), dtype=_np.uint8)
-    # option B (index1) filled red (BGR)
-    img[418:482, 640:1180] = (40, 40, 220)
-    # option C (index2) green frame only, 4px border (BGR green)
-    img[500:504, 640:1180] = (40, 200, 40)
-    img[560:564, 640:1180] = (40, 200, 40)
-    img[500:564, 640:644] = (40, 200, 40)
-    img[500:564, 1176:1180] = (40, 200, 40)
-    g_idx, r_idx = ArenaDailyTask._detect_feedback_colors(img, num_opts=3)
+    img = _np.full((720, 1280, 3), (220, 235, 240), dtype=_np.uint8)  # beige bars (BGR)
+    img[418:482, 640:1180] = (30, 110, 240)   # option B orange-red fill
+    # option C green checkmark: thick diagonal strokes in left icon zone
+    for i in range(28):
+        img[528 + i:532 + i, 688 + i:692 + i] = (40, 200, 40)
+        img[556 - i:560 - i, 716 + i:720 + i] = (40, 200, 40)
     assert (g_idx, r_idx) == (2, 1), (g_idx, r_idx, ArenaDailyTask._feedback_color_counts(img, 3))
