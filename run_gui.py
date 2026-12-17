@@ -1801,7 +1801,7 @@ class Nmd3AssistantGUI(tk.Tk):
         _rebuild_map_rows()
         diff_combo.bind("<<ComboboxSelected>>", lambda e: (_cascade_maps(), _rebuild_map_rows()))
         self._make_note(c3.body, "地图池随赛季轮换: 每赛季需更新难度-地图对应表(代码 nmd3/core/route.py 的 MAPS_BY_DIFFICULTY)，旧赛季跑法不会误用到新地图。").pack(fill="x", padx=8)
-        self._route_status = tk.Label(c3.body, text="录制方法: 进一局3V3, 战斗画面出现的那一刻点「开始录制」, 手动跑完前段地图后点「停止并保存」。录制与回放请用同一套忍者/武器/卡组。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
+        self._route_status = tk.Label(c3.body, text="录制方法: 先点「开始录制」待命, 再进单人训练/对局, 脚本自动检测战斗画面开始计时, 你手动跑完前段地图后点「停止并保存」。录制与回放请用同一套忍者/武器/卡组。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
         self._route_status.pack(fill="x", padx=8, pady=(2, 4))
 
         self._make_note(c3.body, "⚠ 如果账号曾被邮件警告/禁赛过，禁止使用3V3自动匹配，否则处罚会加重。", danger=True).pack(fill="x", padx=8)
