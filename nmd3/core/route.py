@@ -354,3 +354,43 @@ def resolve_route(mode: str, map_name: str, style: str = "",
     if not candidates:
         return None
     return max(candidates, key=lambda c: c[0])[1]
+
+
+def import_route_file(src: Path, name: str, difficulty: str, map_name: str,
+                      style: str, root: Optional[Path] = None) -> Route:
+    """Analyse an uploaded route/macro file and convert it to our format.
+
+    Accepted inputs:
+    - Our own route JSON (re-tagged with the chosen name/difficulty/map/style)
+    - Plain timeline text: one action per line "t x y" or "t,x,y"
+      (t = seconds since combat start), optional 4th/5th numbers = swipe end.
+    The converted route is saved into routes/ under the user's chosen name.
+    """
+    text = src.read_text(encoding="utf-8", errors="ignore").strip()
+    actions: List[RouteAction] = []
+    if text.startswith("{"):
+        data = json.loads(text)
+        for a in data.get("actions", []):
+            actions.append(RouteAction(**{k: a[k] for k in
+                           ("t", "kind", "x", "y", "x2", "y2", "dur_ms") if k in a}))
+    else:
+        for line in text.splitlines():
+            nums = re.findall(r"-?\d+\.?\d*", line)
+            if len(nums) < 3:
+                continue
+            t, x, y = float(nums[0]), int(float(nums[1])), int(float(nums[2]))
+            if len(nums) >= 5:
+                actions.append(RouteAction(t=t, kind="swipe", x=x, y=y,
+                                           x2=int(float(nums[3])), y2=int(float(nums[4]))))
+            else:
+                actions.append(RouteAction(t=t, kind="tap", x=x, y=y))
+    if not actions:
+        raise ValueError("文件里没有解析到任何动作（需要 JSON 跑法或 '秒 x y' 时间表文本）")
+    actions.sort(key=lambda a: a.t)
+    route = Route(name=name, mode="3v3", style=style, map_name=map_name,
+                  difficulty=difficulty, owner="custom", is_template=False,
+                  actions=actions)
+    out = routes_dir(root) / f"3v3_{difficulty}_{map_name}_{name}.json"
+    route.save(out)
+    logger.info("[跑法] 已导入转换 %s -> %s（%d 个动作）", src.name, out.name, len(actions))
+    return route

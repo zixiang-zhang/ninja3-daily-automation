@@ -166,6 +166,35 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_combo["values"] = files
         self._route_status.config(text=f"已刷新: 共 {len(list_routes('3v3', BASE_DIR))} 条跑法文件，自动识别地图时按难度+地图+风格匹配。")
 
+    def _route_import(self) -> None:
+        """Upload an existing route/macro file, analyse + convert it into a
+        named route for the selected difficulty/map/style."""
+        from tkinter import filedialog
+
+        from nmd3.core.route import import_route_file
+
+        src = filedialog.askopenfilename(
+            title="选择要导入的跑法/宏文件",
+            filetypes=[("跑法文件", "*.json *.txt *.macro"), ("所有文件", "*.*")],
+        )
+        if not src:
+            return
+        style_map = {"无伤跑法": "no_damage", "一速跑法": "speed", "金币跑法": "coins", "自定义": "custom"}
+        name = (self._route_name_var.get() or "导入跑法").strip()
+        try:
+            route = import_route_file(
+                Path(src), name=name,
+                difficulty=self._route_diff_var.get(),
+                map_name=self._route_map_var.get(),
+                style=style_map.get(self._route_style_var.get(), "custom"),
+                root=BASE_DIR,
+            )
+        except Exception as exc:
+            self._route_status.config(text=f"导入失败: {exc}")
+            return
+        self._route_status.config(
+            text=f"已导入并转换成跑法「{route.name}」({len(route.actions)} 个动作, {route.difficulty}-{route.map_name}), 自动识别地图时即可使用。")
+
     def _route_record_start(self) -> None:
         import shutil as _sh
 
@@ -1719,7 +1748,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_rec_btn = tk.Button(rr2, text="开始录制", font=(FONT_FAMILY, 9), command=self._route_record_start)
         self._route_rec_btn.pack(side="left", padx=(0, 6))
         self._route_stop_btn = tk.Button(rr2, text="停止并保存", font=(FONT_FAMILY, 9), state="disabled", command=self._route_record_stop)
-        self._route_stop_btn.pack(side="left")
+        self._route_stop_btn.pack(side="left", padx=(0, 6))
+        tk.Button(rr2, text="导入跑法文件", font=(FONT_FAMILY, 9), command=self._route_import).pack(side="left")
         # Per-map style table: pick a style per map; unpicked maps use the
         # author's bundled default route for that difficulty+map.
         self._route_map_rows = tk.Frame(c3.body, bg=t["surface"])
