@@ -521,6 +521,28 @@ class RankPrestigeTask(BaseTask):
             return
         from nmd3.core.route import Route, RoutePlayer, routes_dir
 
+        if route_name == "自动识别地图":
+            # OCR the loading/select screens until a known map name appears,
+            # then pick: user's own route for that map first, bundled
+            # default second (see route.resolve_route).
+            from nmd3.core.route import detect_map_name, resolve_route
+
+            map_name = ""
+            for _ in range(40):
+                frame = self.nav.capture(check_drift=False)
+                map_name = detect_map_name(self.nav.vision.read_text_concat(frame))
+                if map_name:
+                    break
+                if self.combat._looks_like_active_combat_hud(frame):
+                    break
+                self.nav.sleep(0.8)
+            style = str(self.cfg.get("duel", {}).get("route_3v3_style", "") or "")
+            resolved = resolve_route("3v3", map_name, style)
+            if resolved is None:
+                logger.warning("[跑法] 地图「%s」暂无可用跑法（默认/自录都没有），改用纯自动战斗。", map_name or "未识别")
+                return
+            logger.info("[跑法] 识别到地图「%s」，选用跑法 %s。", map_name or "通用", resolved.name)
+            route_name = resolved.name
         path = routes_dir() / route_name
         if not path.exists():
             logger.warning("[跑法] 选定的路线文件不存在：%s，改用纯自动战斗。", route_name)

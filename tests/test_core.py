@@ -3519,3 +3519,15 @@ def test_2026_12_17_log_regressions():
     player = RoutePlayer(route, tap=lambda x, y: fired.append((x, y)),
                          swipe=lambda *a: None, should_stop=lambda: "boss")
     assert player.play() == "boss" and fired == []
+    from nmd3.core.route import detect_map_name, resolve_route
+    assert detect_map_name("选择战场 鸦之巢 赤焰地") == "鸦之巢"
+    with tempfile.TemporaryDirectory() as td:
+        rd = _pl.Path(td) / "routes"; rd.mkdir()
+        dflt = make_template("speed"); dflt.is_template = False
+        dflt.map_name = "鸦之巢"; dflt.owner = "default"
+        dflt.save(rd / "3v3_鸦之巢_一速_默认.json")
+        mine = make_template("speed"); mine.is_template = False
+        mine.map_name = "鸦之巢"; mine.owner = "custom"
+        mine.save(rd / "3v3_鸦之巢_一速_我的.json")
+        assert resolve_route("3v3", "鸦之巢", "speed", _pl.Path(td)).name.endswith("我的.json")
+        assert resolve_route("3v3", "赤焰地", "speed", _pl.Path(td)) is None

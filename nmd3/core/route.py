@@ -62,6 +62,8 @@ class RouteCheckpoint:
 class Route:
     name: str
     mode: str = "3v3"               # 3v3 | arena | trial
+    map_name: str = ""              # 地图名, 如 鸦之巢; 空=通用/未指定
+    owner: str = "custom"           # default=随脚本发布的默认跑法, custom=用户自己录的(优先)
     style: str = "custom"           # no_damage | speed | coins | custom
     description: str = ""
     ninja: str = ""                 # recorded loadout note (speed must match)
@@ -268,3 +270,45 @@ class RoutePlayer:
             time.sleep(self.poll_sec)
         logger.info("[跑法] 「%s」回放完成，交接自动战斗。", self.route.name)
         return "finished"
+
+
+# ------------------------------------------------- map-aware route picking
+
+KNOWN_3V3_MAPS = ("鸦之巢", "赤焰地", "铸兵场")
+
+
+def detect_map_name(text: str, known=KNOWN_3V3_MAPS) -> str:
+    """Pick the map name out of OCR text (loading / battlefield-select screen)."""
+    for name in known:
+        if name in (text or ""):
+            return name
+    return ""
+
+
+def resolve_route(mode: str, map_name: str, style: str = "",
+                  root: Optional[Path] = None) -> Optional[Path]:
+    """Choose the route file for a recognised map.
+
+    Priority: user's own recording for this map+style > user's own for this
+    map (any style) > bundled default for this map+style > bundled default
+    for this map. Templates never resolve (they must be recorded over).
+    """
+    candidates = []
+    for path in list_routes(mode, root):
+        try:
+            r = Route.load(path)
+        except Exception:
+            continue
+        if r.is_template or (map_name and r.map_name != map_name):
+            continue
+        score = 0
+        if r.owner == "custom":
+            score += 4
+        if style and r.style == style:
+            score += 2
+        if map_name and r.map_name == map_name:
+            score += 1
+        candidates.append((score, path))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda c: c[0])[1]
