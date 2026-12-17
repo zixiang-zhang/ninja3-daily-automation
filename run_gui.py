@@ -204,8 +204,20 @@ class Nmd3AssistantGUI(tk.Tk):
 
         from nmd3.core.route import RouteRecorder
 
-        serial = str(self.cfg.get("adb", {}).get("serial", "") or "127.0.0.1:5557")
         adb = _sh.which("adb") or "adb"
+        serial = str(self.cfg.get("adb", {}).get("serial", "") or "")
+        if not serial:
+            # Auto-connect: probe common LDPlayer ADB ports, no daily run needed.
+            for cand in ("127.0.0.1:5557", "127.0.0.1:5555", "127.0.0.1:16384", "emulator-5554"):
+                try:
+                    _sp.run([adb, "connect", cand], capture_output=True, timeout=4)
+                    out = _sp.run([adb, "-s", cand, "get-state"], capture_output=True, timeout=4, text=True).stdout
+                except Exception:
+                    out = ""
+                if "device" in out:
+                    serial = cand
+                    break
+            serial = serial or "127.0.0.1:5557"
         self._route_recorder = RouteRecorder(adb, serial)
         self._route_recorder.start()
         self._route_rec_btn.config(state="disabled")
