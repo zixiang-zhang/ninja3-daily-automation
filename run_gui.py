@@ -1862,7 +1862,7 @@ class Nmd3AssistantGUI(tk.Tk):
             tooltip="在单人训练中录制跑法并验证回放；录好的跑法供3V3自动识别地图时选用。",
         )
         c_route.pack(fill="x", pady=(0, 10))
-                from nmd3.core.route import MAPS_BY_DIFFICULTY, ensure_templates
+        from nmd3.core.route import MAPS_BY_DIFFICULTY, ensure_templates
 
         ensure_templates(BASE_DIR)
         rr2 = tk.Frame(c_route.body, bg=t["surface"]); rr2.pack(fill="x", pady=(2, 2))
