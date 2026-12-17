@@ -235,6 +235,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "mode_3v3": {
             "enabled": False,
             "claim_rewards_only": True,  # 仅领限定活动奖励 / 赛季充电站奖励
+            "difficulty": "困难",  # 自动匹配时选择的战场难度
             "device_profile": "高配电脑",  # 跑图设备档位
             "card_group": "卡组4",  # 3V3战斗卡组
             "task_count": "5",  # 每日任务数量

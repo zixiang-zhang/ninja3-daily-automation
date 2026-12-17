@@ -1248,6 +1248,35 @@ class Mode3v3Task(BaseTask):
             return progress
         return {}
 
+    def _select_difficulty_if_needed(self) -> None:
+        """Lobby shows 当前选择：X with 难度选择 button (2026-12-17 screenshots).
+        Switch to the configured difficulty when it differs; rows that say
+        当前段位无法选择 are never tapped."""
+        want = str(self.cfg.get("duel", {}).get("mode_3v3", {}).get("difficulty", "") or "").strip()
+        if not want:
+            return
+        img = self.nav.capture(check_drift=False)
+        txt = self.nav.vision.read_text_concat(img, roi=(200, 600, 700, 720))
+        if "难度选择" not in txt:
+            return
+        if f"当前选择:{want}" in txt.replace(" ", "") or f"当前选择：{want}" in txt:
+            logger.info("[3V3] 当前难度已是「%s」。", want)
+            return
+        if not self.nav.tap_text(["难度选择"], roi=(200, 620, 500, 720), wait=1.2, img=img):
+            self.nav.tap(285, 676, wait=1.2, check_drift=False)
+        popup = self.nav.capture(check_drift=False)
+        ptxt = self.nav.vision.read_text_concat(popup, roi=(350, 100, 900, 620))
+        if want not in ptxt:
+            logger.warning("[3V3] 难度弹窗里没找到「%s」，保持当前难度。", want)
+            self.nav.tap_text(["确定"], roi=(450, 600, 850, 720), wait=1.0, img=popup)
+            return
+        # Tap the difficulty row (left label), avoiding 无法选择 rows.
+        btn = self.nav.vision.find_text(popup, [want], roi=(350, 120, 700, 620))
+        if btn:
+            self.nav.tap(640, btn.cy, wait=0.8, check_drift=False)
+        self.nav.tap_text(["确定"], roi=(450, 600, 850, 720), wait=1.2)
+        logger.info("[3V3] 已切换难度为「%s」。", want)
+
     def _play_one_match(self) -> bool:
         """Enter 匹配模式 (never 排位), replay route, auto-combat boss."""
         img = self.nav.capture(check_drift=False)
@@ -1258,6 +1287,7 @@ class Mode3v3Task(BaseTask):
             self.nav.tap(*self.MATCH_MODE_XY, wait=2.0, check_drift=False)
         else:
             return False
+        self._select_difficulty_if_needed()
         for _ in range(15):
             chk = self.nav.capture(check_drift=False)
             if self.nav.tap_text(["单人匹配", "开始匹配", "确认", "接受", "准备"], roi=(380, 420, 1220, 715), wait=1.5, img=chk):

@@ -1678,6 +1678,7 @@ class Nmd3AssistantGUI(tk.Tk):
         sr2 = tk.Frame(c3.body, bg=t["surface"]); sr2.pack(fill="x", pady=(2, 2))
         _labeled(sr2, "任务数量:", self._make_combo(sr2, self._get_str_var("duel.mode_3v3.task_count", str(m3.get("task_count", "5"))), ["3", "4", "5"], width=6))
         _labeled(sr2, "任务限时:", self._make_combo(sr2, self._get_str_var("duel.mode_3v3.time_limit", str(m3.get("time_limit", "90分钟"))), ["30分钟", "60分钟", "90分钟", "不限时"], width=8))
+        _labeled(sr2, "战场难度:", self._make_combo(sr2, self._get_str_var("duel.mode_3v3.difficulty", str(m3.get("difficulty", "困难"))), ["新手", "普通", "精锐", "困难", "危险", "噩梦", "无双", "天元"], width=6))
         sr3 = tk.Frame(c3.body, bg=t["surface"]); sr3.pack(fill="x", pady=(2, 2))
         c3.register_toggle(CircleToggle(sr3, "限定活动奖励领取", self._get_bool_var("duel.mode_3v3.claim_limited", m3.get("claim_limited", True)), self.icons, t)).pack(side="left", padx=(8, 24))
         c3.register_toggle(CircleToggle(sr3, "赛季充电站奖励领取", self._get_bool_var("duel.mode_3v3.claim_charging", m3.get("claim_charging", True)), self.icons, t)).pack(side="left")
