@@ -348,7 +348,22 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_status.config(text=f"验证待命: 停在单人训练选图页({route.difficulty}-{route.map_name})，脚本自动点进入战场、等战斗画面、回放「{route.name}」，你只管看。")
 
         def _run():
+            try:
+                _run_inner()
+            except Exception as exc:
+                import traceback
+
+                self._route_log(f"验证线程异常: {exc}")
+                try:
+                    with open(BASE_DIR / "logs" / "route_debug.log", "a", encoding="utf-8") as f:
+                        f.write(traceback.format_exc() + "\n")
+                except Exception:
+                    pass
+                self.after(0, lambda: self._route_verify_btn.config(state="normal", text="验证回放(单人训练)"))
+
+        def _run_inner():
             adb = _discover_adb_binary(_discover_ldplayer_dir()) or _sh.which("adb") or "adb"
+            self._route_log(f"验证启动: adb={adb}")
             serial = str(self.cfg.get("adb", {}).get("serial", "") or "127.0.0.1:5557")
             hide = getattr(_sp, "CREATE_NO_WINDOW", 0)
             import cv2
