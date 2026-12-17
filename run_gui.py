@@ -361,8 +361,8 @@ class Nmd3AssistantGUI(tk.Tk):
             from nmd3.core.vision import Vision as _Vision
 
             vision = _Vision()
-            step = 0
-            for _ in range(360):
+            step = -1
+            for _ in range(600):
                 try:
                     raw = _sp.run([adb, "-s", serial, "exec-out", "screencap", "-p"],
                                   capture_output=True, timeout=5, creationflags=hide).stdout
@@ -392,7 +392,41 @@ class Nmd3AssistantGUI(tk.Tk):
                             return True
                     return False
 
-                if step == 0:
+                if step == -4:
+                    # 训练场: swipe left to reveal 单人训练 card on the right
+                    if any("单人练习模式" in t or "单人训练" in t for t in texts):
+                        if _tap_text("单人练习模式") or _tap_text("单人训练"):
+                            _time.sleep(1.5)
+                            step = 0
+                    else:
+                        _sp.run([adb, "-s", serial, "shell", "input", "swipe", "1000", "400", "300", "400", "400"],
+                                capture_output=True, timeout=5, creationflags=hide)
+                        self._route_log("训练场左滑找单人训练")
+                        _time.sleep(1.0)
+                elif step == -3:
+                    if any("训练场" in t for t in texts) and any("切磋" in t for t in texts):
+                        step = -4
+                    elif _tap_text("训练场"):
+                        _time.sleep(1.5)
+                        step = -4
+                elif step == -2:
+                    if any("3V3决斗场" in t or "排位模式" in t for t in texts):
+                        step = -3
+                    elif _tap_text("决斗场"):
+                        _time.sleep(1.5)
+                        step = -3
+                elif step == -1:
+                    # back to home: home cues or tap back arrow top-left
+                    if any("集会所" in t for t in texts) and any("决斗场" in t for t in texts):
+                        step = -2
+                    elif any("进入战场" in t or "选择战场" in t for t in texts):
+                        step = 0
+                    else:
+                        _sp.run([adb, "-s", serial, "shell", "input", "tap", "60", "60"],
+                                capture_output=True, timeout=5, creationflags=hide)
+                        self._route_log("点返回箭头回主界面")
+                        _time.sleep(1.0)
+                elif step == 0:
                     if any("选择战场" in t for t in texts):
                         step = 1
                     elif any("进入战场" in t for t in texts):
