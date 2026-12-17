@@ -511,6 +511,57 @@ class RankPrestigeTask(BaseTask):
             already_in_prep=already_prep,
         )
 
+    def _replay_3v3_route_if_selected(self) -> None:
+        """Replay the user-selected recorded route for the fixed-map section,
+        then hand over to auto-combat at the boss (see nmd3/core/route.py).
+        No route selected / file missing / template not yet recorded over:
+        skip silently and let auto-combat handle the whole match."""
+        route_name = str(self.cfg.get("duel", {}).get("route_3v3", "") or "").strip()
+        if not route_name:
+            return
+        from nmd3.core.route import Route, RoutePlayer, routes_dir
+
+        path = routes_dir() / route_name
+        if not path.exists():
+            logger.warning("[跑法] 选定的路线文件不存在：%s，改用纯自动战斗。", route_name)
+            return
+        try:
+            route = Route.load(path)
+        except Exception as exc:
+            logger.warning("[跑法] 路线文件读取失败（%s），改用纯自动战斗。", exc)
+            return
+        if route.is_template:
+            logger.warning("[跑法] 「%s」还是模板未录制，请先用 record_route.py 录一遍覆盖。", route.name)
+            return
+        # Wait for combat HUD (t=0 alignment), up to 30s of loading/matching.
+        import time as _time
+
+        deadline = _time.time() + 30
+        while _time.time() < deadline:
+            img = self.nav.adb.screencap_fast()
+            if self.combat._looks_like_active_combat_hud(img):
+                break
+            self.nav.sleep(0.5)
+        else:
+            logger.warning("[跑法] 等待战斗画面超时，改用纯自动战斗。")
+            return
+
+        def should_stop() -> str:
+            frame = self.nav.adb.screencap_fast()
+            if route.stop_on_boss and self.combat.has_boss_hp_bar(frame):
+                return "boss"
+            if not self.combat._looks_like_active_combat_hud(frame):
+                return "settlement"
+            return ""
+
+        player = RoutePlayer(
+            route,
+            tap=lambda x, y: self.nav.adb.tap(x, y, jitter=2, delay_after=0.0),
+            swipe=lambda x, y, x2, y2, d: self.nav.adb.swipe(x, y, x2, y2, duration_ms=d),
+            should_stop=should_stop,
+        )
+        player.play()
+
     def _do_3v3_from_rank(self, tap_xy: Tuple[int, int], remaining: int) -> Tuple[int, str]:
         """Attempt casual 3V3 matches ('匹配模式', NEVER '排位模式'!) for 忍阶每日任务 when 3V3 is open (11:00~23:00)."""
         from datetime import datetime
@@ -546,6 +597,7 @@ class RankPrestigeTask(BaseTask):
                 if self.nav.detect_page(chk) not in ("duel", "mode_3v3", "home"):
                     break
                 self.nav.sleep(2.0)
+            self._replay_3v3_route_if_selected()
             self.combat.run_until_settled(mode="auto", max_seconds=240, label=f"忍阶每日-3V3第{r + 1}场")
             done += 1
         return done, f"已参与3V3匹配 {done}场"

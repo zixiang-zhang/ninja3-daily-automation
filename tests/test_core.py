@@ -3504,3 +3504,18 @@ def test_2026_12_17_log_regressions():
     assert BountyDailyTask._is_ordinary_s_card_text("SS级悬赏令") is False
     assert BountyDailyTask._is_ordinary_s_card_text("SS+级悬赏令") is False
     assert BountyDailyTask._is_ordinary_s_card_text("A级悬赏令") is False
+    # 8) Route system: templates, roundtrip, replay handoff on boss.
+    from nmd3.core.route import Route, RoutePlayer, make_template
+    for style in ("no_damage", "speed", "coins"):
+        tpl = make_template(style)
+        assert tpl.is_template and tpl.actions and tpl.duration > 0
+    import tempfile, pathlib as _pl
+    with tempfile.TemporaryDirectory() as td:
+        fp = _pl.Path(td) / "r.json"
+        make_template("speed").save(fp)
+        assert Route.load(fp).style == "speed"
+    fired = []
+    route = make_template("speed")
+    player = RoutePlayer(route, tap=lambda x, y: fired.append((x, y)),
+                         swipe=lambda *a: None, should_stop=lambda: "boss")
+    assert player.play() == "boss" and fired == []

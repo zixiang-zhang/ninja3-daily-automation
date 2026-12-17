@@ -209,6 +209,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         },
     },
     "duel": {
+        "route_3v3": "",  # routes/ 下的跑法文件名，空=不用跑法纯自动战斗
         "arena": {
             "enabled": True,
             "claim_daily_rank_reward": True,  # 每日排行榜奖励 / 竞技场结算
