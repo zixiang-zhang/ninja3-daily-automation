@@ -417,8 +417,8 @@ class Nmd3AssistantGUI(tk.Tk):
                             return True
                     return False
 
-                if step == -3:
-                    # 决斗场: swipe left to the end, tap 单人训练 card
+                if step == -4:
+                    # 训练场内: swipe left to the end, tap 单人训练 card
                     if any("单人训练" in t or "单人练习模式" in t for t in texts):
                         if _tap_text("单人练习模式") or _tap_text("单人训练"):
                             _time.sleep(1.5)
@@ -426,7 +426,20 @@ class Nmd3AssistantGUI(tk.Tk):
                     else:
                         _sp.run([adb, "-s", serial, "shell", "input", "swipe", "1000", "400", "300", "400", "400"],
                                 capture_output=True, timeout=5, creationflags=hide)
-                        self._route_log("决斗场左滑找单人训练")
+                        self._route_log("训练场左滑找单人训练")
+                        _time.sleep(1.0)
+                elif step == -3:
+                    # 决斗场: swipe left to 训练场 card, tap in
+                    if any("切磋训练场" in t for t in texts):
+                        step = -4
+                    elif any(t.strip() == "训练场" for t in texts):
+                        if _tap_text("训练场", exact=True):
+                            _time.sleep(1.5)
+                            step = -4
+                    else:
+                        _sp.run([adb, "-s", serial, "shell", "input", "swipe", "1000", "400", "300", "400", "400"],
+                                capture_output=True, timeout=5, creationflags=hide)
+                        self._route_log("决斗场左滑找训练场")
                         _time.sleep(1.0)
                 elif step == -2:
                     if any("3V3决斗场" in t or "排位模式" in t for t in texts):
