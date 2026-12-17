@@ -231,11 +231,23 @@ class Nmd3AssistantGUI(tk.Tk):
                     img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
                 except Exception:
                     img = None
+                if img is not None:
+                    self.after(0, lambda im=img: self._update_preview(im))
                 if img is not None and CombatAdapter._looks_like_active_combat_hud(img):
                     if self._route_recorder is not None:
                         self._route_recorder.mark_start()
                     self.after(0, lambda: self._route_status.config(
                         text="已检测到战斗画面，录制中... 跑完前段地图后点「停止并保存」。"))
+                    while self._route_recorder is not None:
+                        try:
+                            raw = _sp.run([adb, "-s", serial, "exec-out", "screencap", "-p"],
+                                          capture_output=True, timeout=5).stdout
+                            frame = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+                        except Exception:
+                            frame = None
+                        if frame is not None:
+                            self.after(0, lambda im=frame: self._update_preview(im))
+                        _th.Event().wait(0.5)
                     return
                 _th.Event().wait(0.5)
             self.after(0, lambda: self._route_status.config(
