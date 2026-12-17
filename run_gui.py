@@ -162,7 +162,7 @@ class Nmd3AssistantGUI(tk.Tk):
         from nmd3.core.route import ensure_templates, list_routes
 
         ensure_templates(BASE_DIR)
-        files = ["不使用跑法", "自动识别地图"] + [p.name for p in list_routes("3v3", BASE_DIR)]
+        files = ["自动识别地图"] + [p.name for p in list_routes("3v3", BASE_DIR)]
         self._route_combo["values"] = files
         self._route_status.config(text=f"已刷新: 共 {len(files) - 1} 条跑法可选。")
 
@@ -1687,7 +1687,7 @@ class Nmd3AssistantGUI(tk.Tk):
         _labeled(sr4, "单次上限(场):", self._make_spin(sr4, self._get_int_var("duel.mode_3v3.max_matches", int(m3.get("max_matches", 8))), 1, 20, 1, 4), padx=(0, 4))
 
         DashedDivider(c3.body, t, "跑法 (自动识别地图，自己录的优先于默认跑法)")
-        route_files = ["不使用跑法", "自动识别地图"] + [p.name for p in list_routes("3v3", BASE_DIR)]
+        route_files = ["自动识别地图"] + [p.name for p in list_routes("3v3", BASE_DIR)]
         cur_route = str(self.cfg.get("duel", {}).get("route_3v3", "") or "自动识别地图")
         if cur_route not in route_files:
             cur_route = "自动识别地图"
