@@ -331,7 +331,7 @@ class Nmd3AssistantGUI(tk.Tk):
             return
         route = Route.load(path)
         self._route_verify_btn.config(state="disabled", text="验证待命中...")
-        self._route_status.config(text=f"验证待命: 进单人训练选 {route.difficulty}-{route.map_name} 开打，检测到战斗画面自动回放「{route.name}」，你只管看。")
+        self._route_status.config(text=f"验证待命: 停在单人训练选图页({route.difficulty}-{route.map_name})，脚本自动点进入战场、等战斗画面、回放「{route.name}」，你只管看。")
 
         def _run():
             adb = _discover_adb_binary(_discover_ldplayer_dir()) or _sh.which("adb") or "adb"
@@ -342,6 +342,8 @@ class Nmd3AssistantGUI(tk.Tk):
 
             from nmd3.tasks.base import CombatAdapter
 
+            # Auto-enter: tap 进入战场 if visible, then wait for combat HUD.
+            entered = False
             for _ in range(240):
                 try:
                     raw = _sp.run([adb, "-s", serial, "exec-out", "screencap", "-p"],
@@ -353,6 +355,21 @@ class Nmd3AssistantGUI(tk.Tk):
                     self.after(0, lambda im=img: self._update_preview(im))
                     if CombatAdapter._looks_like_active_combat_hud(img):
                         break
+                    if not entered:
+                        from nmd3.core.vision import Vision as _Vision
+
+                        try:
+                            hits = _Vision().ocr(img, roi=(900, 580, 1280, 720))
+                        except Exception:
+                            hits = []
+                        for h in hits:
+                            if "进入战场" in h.text:
+                                cx, cy = (h.x1 + h.x2) // 2, (h.y1 + h.y2) // 2
+                                _sp.run([adb, "-s", serial, "shell", "input", "tap", str(cx), str(cy)],
+                                        capture_output=True, timeout=5, creationflags=hide)
+                                entered = True
+                                self.after(0, lambda: self._route_status.config(text="已自动点击进入战场，等待战斗画面..."))
+                                break
                 _time.sleep(0.5)
             else:
                 self.after(0, lambda: (self._route_verify_btn.config(state="normal", text="验证回放(单人训练)"),
@@ -368,7 +385,10 @@ class Nmd3AssistantGUI(tk.Tk):
                     cmd = [adb, "-s", serial, "shell", "input", "swipe",
                            str(int(a.x)), str(int(a.y)), str(int(a.x2)), str(int(a.y2)), str(int(a.duration_ms or 200))]
                 else:
-                    cmd = [adb, "-s", serial, "shell", "input", "tap", str(int(a.x)), str(int(a.y))]
+                    # Press with duration: instant taps are often ignored by the game.
+                    dur = int(a.duration_ms or 120)
+                    cmd = [adb, "-s", serial, "shell", "input", "swipe",
+                           str(int(a.x)), str(int(a.y)), str(int(a.x)), str(int(a.y)), str(max(dur, 80))]
                 _sp.run(cmd, capture_output=True, timeout=5, creationflags=hide)
             self.after(0, lambda: (self._route_verify_btn.config(state="normal", text="验证回放(单人训练)"),
                                    self._route_status.config(text=f"✅ 回放完成「{route.name}」({len(route.actions)} 个动作)。跑图顺畅=可复现；撞障碍/偏了就重录。")))
