@@ -406,6 +406,8 @@ class Nmd3AssistantGUI(tk.Tk):
                     self._route_log(f"OCR失败: {exc}")
                     hits = []
                 texts = [h.text for h in hits]
+                if step >= 0 and texts:
+                    self._route_log(f"步骤{step} 识别: " + "/".join(texts[:8]))
 
                 def _tap_text(target, exact=False):
                     for h in hits:
