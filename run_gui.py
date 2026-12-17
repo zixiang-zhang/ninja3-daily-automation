@@ -1696,7 +1696,7 @@ class Nmd3AssistantGUI(tk.Tk):
         tk.Button(rr1, text="刷新列表", font=(FONT_FAMILY, 9), command=self._route_refresh).pack(side="left", padx=(0, 16))
         _style_cn = {"no_damage": "无伤", "speed": "一速", "coins": "金币"}
         _cur_style = _style_cn.get(str(self.cfg.get("duel", {}).get("route_3v3_style", "无伤") or "无伤"), "无伤")
-        _labeled(rr1, "偏好风格:", self._make_combo(rr1, self._get_str_var("duel.route_3v3_style", _cur_style), ["无伤", "一速", "金币"], width=8))
+        _labeled(rr1, "回放偏好:", self._make_combo(rr1, self._get_str_var("duel.route_3v3_style", _cur_style), ["无伤", "一速", "金币"], width=8))
         rr2 = tk.Frame(c3.body, bg=t["surface"]); rr2.pack(fill="x", pady=(2, 2))
         from nmd3.core.route import MAPS_BY_DIFFICULTY
 
@@ -1713,7 +1713,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         diff_combo.bind("<<ComboboxSelected>>", _cascade_maps)
         self._route_style_var = tk.StringVar(value="无伤跑法")
-        _labeled(rr2, "风格:", self._make_combo(rr2, self._route_style_var, ["无伤跑法", "一速跑法", "金币跑法", "自定义"], width=10))
+        _labeled(rr2, "录制风格:", self._make_combo(rr2, self._route_style_var, ["无伤跑法", "一速跑法", "金币跑法", "自定义"], width=10))
         self._route_name_var = tk.StringVar(value="我的跑法")
         _labeled(rr2, "名字:", self._make_entry(rr2, self._route_name_var, width=12))
         self._route_rec_btn = tk.Button(rr2, text="开始录制", font=(FONT_FAMILY, 9), command=self._route_record_start)
