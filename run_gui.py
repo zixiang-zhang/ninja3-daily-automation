@@ -196,10 +196,14 @@ class Nmd3AssistantGUI(tk.Tk):
 
         from nmd3.core.route import RouteRecorder
 
+        # Immediate feedback first: probing ports can take seconds and must
+        # never look like a dead button.
+        self._route_rec_btn.config(state="disabled", text="连接中...")
+        self._route_status.config(text="正在连接模拟器...")
+        self.update_idletasks()
         adb = _sh.which("adb") or "adb"
         serial = str(self.cfg.get("adb", {}).get("serial", "") or "")
         if not serial:
-            # Auto-connect: probe common LDPlayer ADB ports, no daily run needed.
             for cand in ("127.0.0.1:5557", "127.0.0.1:5555", "127.0.0.1:16384", "emulator-5554"):
                 try:
                     _sp.run([adb, "connect", cand], capture_output=True, timeout=4)
@@ -210,11 +214,16 @@ class Nmd3AssistantGUI(tk.Tk):
                     serial = cand
                     break
             serial = serial or "127.0.0.1:5557"
-        self._route_recorder = RouteRecorder(adb, serial)
-        self._route_recorder.start()
-        self._route_rec_btn.config(state="disabled")
+        try:
+            self._route_recorder = RouteRecorder(adb, serial)
+            self._route_recorder.start()
+        except Exception as exc:
+            self._route_rec_btn.config(state="normal", text="开始录制")
+            self._route_status.config(text=f"录制启动失败: {exc}（确认雷电模拟器已打开）")
+            return
+        self._route_rec_btn.config(text="待命中...")
         self._route_stop_btn.config(state="normal")
-        self._route_status.config(text="待命: 进对局后脚本会自动检测战斗画面并开始计时，你只管手动跑。")
+        self._route_status.config(text=f"已连接 {serial}，待命: 进单人训练开打，脚本自动检测战斗画面开始计时。")
 
         def _wait_hud():
             import cv2
@@ -264,7 +273,7 @@ class Nmd3AssistantGUI(tk.Tk):
             return
         actions = self._route_recorder.stop()
         self._route_recorder = None
-        self._route_rec_btn.config(state="normal")
+        self._route_rec_btn.config(state="normal", text="开始录制")
         self._route_stop_btn.config(state="disabled")
         if not actions:
             self._route_status.config(text="没有录到点击: 请确认模拟器已连接且在战斗中操作。")
