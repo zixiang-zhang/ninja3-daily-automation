@@ -1790,7 +1790,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         _rebuild_map_rows()
         diff_combo.bind("<<ComboboxSelected>>", _rebuild_map_rows)
-        self._route_status = tk.Label(c3.body, text="录制: 先点「开始录制」待命, 再进3V3匹配模式实战(不要排位), 脚本自动检测战斗画面计时, 手动跑完前段后点「停止并保存」。录制与回放用同一套忍者/武器/卡组。地图池随赛季轮换, 每赛季更新对应表。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
+        self._route_status = tk.Label(c3.body, text="录制: 只能在单人训练中录。先选难度/地图/风格/名字, 点「开始录制」自动连接模拟器待命, 进单人训练选同样的难度地图开打, 脚本自动检测战斗画面对齐计时, 手动跑完前段后点「停止并保存」。录制与回放用同一套忍者/武器/卡组。地图池随赛季轮换, 每赛季更新对应表。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
         self._route_status.pack(fill="x", padx=8, pady=(2, 4))
         self._make_note(c3.body, "⚠ 账号曾被警告/禁赛过禁止使用；只打匹配模式绝不排位；只能在当前雷电模拟器和手机本体登录，禁止其他模拟器/云机。", danger=True).pack(fill="x", padx=8)
         self._make_note(c3.body, "携带宝物: 煌昼、忍宗。禁用卡牌: 力量代价、能量代价、两败、破斧、贪婪之壶、诅咒盾、奔袭、疾风步、通灵号角、断波锁澜。禁用忍者: 隼白、二段跳+飘的忍者。").pack(fill="x", padx=8, pady=(0, 4))
