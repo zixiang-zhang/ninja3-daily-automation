@@ -1210,6 +1210,24 @@ class Mode3v3Task(BaseTask):
             return False
         return all(cur >= tgt for cur, tgt in progress.values())
 
+    # Top icon row on 3V3决斗场 main screen (2026-12-17 screenshot, 1280x720)
+    TOP_ICONS = {
+        "赛季充电站": (590, 110), "赛季效果": (660, 110), "限定活动": (730, 110),
+        "每日任务": (800, 110), "3V3商店": (875, 110), "个人数据": (1045, 110),
+        "排行榜": (1120, 110), "战斗卡牌": (1195, 110),
+    }
+    MATCH_MODE_XY = (770, 500)  # 匹配模式 (排位模式 is the right button, never tap)
+
+    def _tap_top_icon(self, label: str) -> bool:
+        img = self.nav.capture(check_drift=False)
+        if self.nav.tap_text([label], roi=(520, 40, 1280, 180), wait=1.4, img=img):
+            return True
+        xy = self.TOP_ICONS.get(label)
+        if xy:
+            self.nav.tap(xy[0], xy[1], wait=1.4, check_drift=False)
+            return True
+        return False
+
     def _claim_rewards_and_chests(self) -> int:
         """Claim 活动奖励/赛季宝箱 rows that show 领取 (free chests only)."""
         claimed = 0
@@ -1223,8 +1241,7 @@ class Mode3v3Task(BaseTask):
         return claimed
 
     def _read_daily_progress(self) -> dict:
-        img = self.nav.capture(check_drift=False)
-        if self.nav.tap_text(["每日任务"], roi=(0, 0, 1280, 720), wait=1.2, img=img):
+        if self._tap_top_icon("每日任务"):
             panel = self.nav.capture(check_drift=False)
             progress = self.parse_daily_progress(self.nav.vision.read_text_concat(panel))
             self.nav.tap(1245, 35, wait=0.8, check_drift=False)  # panel X
@@ -1234,9 +1251,11 @@ class Mode3v3Task(BaseTask):
     def _play_one_match(self) -> bool:
         """Enter 匹配模式 (never 排位), replay route, auto-combat boss."""
         img = self.nav.capture(check_drift=False)
-        m_btn = self.nav.vision.find_text(img, ["匹配模式", "开始匹配", "快速匹配"], roi=(400, 350, 1000, 640))
+        m_btn = self.nav.vision.find_text(img, ["匹配模式", "开始匹配", "快速匹配"], roi=(560, 420, 960, 580))
         if m_btn:
             self.nav.tap(m_btn.cx, m_btn.cy, wait=2.0)
+        elif "3V3决斗场" in self.nav.vision.read_text_concat(img, roi=(80, 30, 420, 130)):
+            self.nav.tap(*self.MATCH_MODE_XY, wait=2.0, check_drift=False)
         else:
             return False
         for _ in range(15):
@@ -1336,9 +1355,10 @@ class Mode3v3Task(BaseTask):
 
     def _record_reputation(self) -> dict:
         """Open 信誉分 panel if reachable, parse + persist today's record."""
-        img = self.nav.capture(check_drift=False)
-        if not self.nav.tap_text(["信誉分"], roi=(0, 0, 1280, 720), wait=1.2, img=img):
+        if not self._tap_top_icon("个人数据"):
             return {}
+        img = self.nav.capture(check_drift=False)
+        self.nav.tap_text(["信誉分"], roi=(400, 80, 1000, 220), wait=1.2, img=img)
         panel = self.nav.capture(check_drift=False)
         rep = self.parse_reputation(
             self.nav.vision.read_text_concat(panel), datetime.now().strftime("%m-%d"))
@@ -1368,8 +1388,13 @@ class Mode3v3Task(BaseTask):
         if "下次开启时间" in self.nav.vision.read_text_concat(img, roi=(640, 580, 935, 695)):
             self.nav.return_home()
             return TaskResult(self.display_name, "ok", "3V3当前未开放(11:00~23:00)，跳过")
-        self.nav.tap(770, 400, wait=2.0)  # into 3V3决斗场 / 活动页
-        claimed = self._claim_rewards_and_chests()
+        claimed = 0
+        if m3.get("claim_limited", True) and self._tap_top_icon("限定活动"):
+            claimed += self._claim_rewards_and_chests()
+            self.nav.tap(1245, 120, wait=0.8, check_drift=False)  # close panel X
+        if m3.get("claim_charging", True) and self._tap_top_icon("赛季充电站"):
+            claimed += self._claim_rewards_and_chests()
+            self.nav.tap(1245, 120, wait=0.8, check_drift=False)
 
         if not m3.get("auto_match_enabled", False):
             self.nav.return_home()
