@@ -1272,17 +1272,20 @@ class Mode3v3Task(BaseTask):
         route_name = str(self.cfg.get("duel", {}).get("route_3v3", "") or "").strip()
         if route_name in ("", "不使用跑法"):
             return
-        from nmd3.core.route import Route, RoutePlayer, detect_map_name, resolve_route, routes_dir
+        from nmd3.core.route import Route, RoutePlayer, detect_difficulty, detect_map_name, resolve_route, routes_dir
 
         if route_name == "自动识别地图":
             map_name = ""
+            difficulty = ""
             for _ in range(40):
                 frame = self.nav.capture(check_drift=False)
-                map_name = detect_map_name(self.nav.vision.read_text_concat(frame))
+                _txt = self.nav.vision.read_text_concat(frame)
+                map_name = detect_map_name(_txt)
+                difficulty = detect_difficulty(_txt)
                 if map_name or self.combat._looks_like_active_combat_hud(frame):
                     break
                 self.nav.sleep(0.8)
-            resolved = resolve_route("3v3", map_name, str(self.cfg.get("duel", {}).get("route_3v3_style", "") or ""))
+            resolved = resolve_route("3v3", map_name, str(self.cfg.get("duel", {}).get("route_3v3_style", "") or ""), difficulty=difficulty)
             if resolved is None:
                 logger.warning("[跑法] 地图「%s」暂无可用跑法，纯自动战斗。", map_name or "未识别")
                 return

@@ -63,6 +63,7 @@ class Route:
     name: str
     mode: str = "3v3"               # 3v3 | arena | trial
     map_name: str = ""              # 地图名, 如 鸦之巢; 空=通用/未指定
+    difficulty: str = ""            # 难度等级: 新手/普通/精锐/困难/危险/噩梦/无双/天元
     owner: str = "custom"           # default=随脚本发布的默认跑法, custom=用户自己录的(优先)
     style: str = "custom"           # no_damage | speed | coins | custom
     description: str = ""
@@ -275,6 +276,14 @@ class RoutePlayer:
 # ------------------------------------------------- map-aware route picking
 
 KNOWN_3V3_MAPS = ("鸦之巢", "赤焰地", "铸兵场")
+DIFFICULTIES = ("新手", "普通", "精锐", "困难", "危险", "噩梦", "无双", "天元")
+
+
+def detect_difficulty(text: str) -> str:
+    for name in DIFFICULTIES:
+        if name in (text or ""):
+            return name
+    return ""
 
 
 def detect_map_name(text: str, known=KNOWN_3V3_MAPS) -> str:
@@ -286,7 +295,7 @@ def detect_map_name(text: str, known=KNOWN_3V3_MAPS) -> str:
 
 
 def resolve_route(mode: str, map_name: str, style: str = "",
-                  root: Optional[Path] = None) -> Optional[Path]:
+                  root: Optional[Path] = None, difficulty: str = "") -> Optional[Path]:
     """Choose the route file for a recognised map.
 
     Priority: user's own recording for this map+style > user's own for this
@@ -301,8 +310,12 @@ def resolve_route(mode: str, map_name: str, style: str = "",
             continue
         if r.is_template or (map_name and r.map_name != map_name):
             continue
+        if difficulty and r.difficulty and r.difficulty != difficulty:
+            continue
         score = 0
         if r.owner == "custom":
+            score += 8
+        if difficulty and r.difficulty == difficulty:
             score += 4
         if style and r.style == style:
             score += 2
