@@ -287,6 +287,7 @@ class Nmd3AssistantGUI(tk.Tk):
         route = Route(
             name=name, mode="3v3", style=style_map.get(self._route_style_var.get(), "custom"),
             map_name=self._route_map_var.get().strip(), difficulty=self._route_diff_var.get(), owner="custom",
+            segment="second" if self._route_segment_var.get() == "后半段" else "first",
             recorded_at=_dt.now().strftime("%Y-%m-%d %H:%M"), is_template=False, actions=actions,
         )
         out = routes_dir(BASE_DIR) / f"3v3_{route.difficulty}_{route.map_name}_{name}.json"
@@ -319,7 +320,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 continue
             if r.is_template:
                 continue
-            label = f"{r.difficulty}-{r.map_name}-{r.name} ({len(r.actions)}动作)"
+            label = f"{r.difficulty}-{r.map_name}-{'后半段' if r.segment == 'second' else '前半段'}-{r.name} ({len(r.actions)}动作)"
             names.append(label)
             self._route_verify_files[label] = path
         if hasattr(self, "_route_verify_combo"):
@@ -355,44 +356,83 @@ class Nmd3AssistantGUI(tk.Tk):
 
             from nmd3.tasks.base import CombatAdapter
 
-            # Auto-enter: tap 进入战场 if visible, then wait for combat HUD.
-            entered = 0
-            for _ in range(240):
+            # Full auto flow: 顶部箭头开详情 -> 选难度/地图 -> 确定 ->
+            # 进入战场 -> 常规/第二部分 -> 完成 -> 等战斗画面.
+            from nmd3.core.vision import Vision as _Vision
+
+            vision = _Vision()
+            step = 0
+            for _ in range(360):
                 try:
                     raw = _sp.run([adb, "-s", serial, "exec-out", "screencap", "-p"],
                                   capture_output=True, timeout=5, creationflags=hide).stdout
                     img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
                 except Exception:
                     img = None
-                if img is not None:
-                    self.after(0, lambda im=img: self._update_preview(im))
-                    if CombatAdapter._looks_like_active_combat_hud(img):
-                        break
-                    if entered < 2:
-                        from nmd3.core.vision import Vision as _Vision
+                if img is None:
+                    _time.sleep(0.5)
+                    continue
+                self.after(0, lambda im=img: self._update_preview(im))
+                if CombatAdapter._looks_like_active_combat_hud(img):
+                    break
+                try:
+                    hits = vision.ocr(img)
+                except Exception as exc:
+                    self._route_log(f"OCR失败: {exc}")
+                    hits = []
+                texts = [h.text for h in hits]
 
-                        try:
-                            hits = _Vision().ocr(img, roi=(700, 560, 1280, 720))
-                        except Exception as exc:
-                            hits = []
-                            self._route_log(f"OCR失败: {exc}")
-                        if hits:
-                            self._route_log("识别到文字: " + "/".join(h.text for h in hits[:6]))
-                        for h in hits:
-                            if entered == 0 and "进入战场" in h.text:
-                                cx, cy = (h.x1 + h.x2) // 2, (h.y1 + h.y2) // 2
-                                _sp.run([adb, "-s", serial, "shell", "input", "tap", str(cx), str(cy)],
-                                        capture_output=True, timeout=5, creationflags=hide)
-                                entered = 1
-                                self._route_log(f"点击进入战场 ({cx},{cy})")
-                                break
-                            if entered == 1 and h.text.strip() == "完成":
-                                cx, cy = (h.x1 + h.x2) // 2, (h.y1 + h.y2) // 2
-                                _sp.run([adb, "-s", serial, "shell", "input", "tap", str(cx), str(cy)],
-                                        capture_output=True, timeout=5, creationflags=hide)
-                                entered = 2
-                                self._route_log(f"点击完成 ({cx},{cy})，等待战斗画面")
-                                break
+                def _tap_text(target, exact=False):
+                    for h in hits:
+                        if (h.text.strip() == target) if exact else (target in h.text):
+                            cx, cy = (h.x1 + h.x2) // 2, (h.y1 + h.y2) // 2
+                            _sp.run([adb, "-s", serial, "shell", "input", "tap", str(cx), str(cy)],
+                                    capture_output=True, timeout=5, creationflags=hide)
+                            self._route_log(f"点击「{target}」({cx},{cy})")
+                            return True
+                    return False
+
+                if step == 0:
+                    if any("选择战场" in t for t in texts):
+                        step = 1
+                    elif any("进入战场" in t for t in texts):
+                        # tap top detail arrow to open map selection
+                        _sp.run([adb, "-s", serial, "shell", "input", "tap", "838", "105"],
+                                capture_output=True, timeout=5, creationflags=hide)
+                        self._route_log("点击顶部箭头打开详情")
+                        _time.sleep(1.0)
+                elif step == 1:
+                    # difficulty tabs across top; tap target difficulty then map
+                    if _tap_text(route.difficulty, exact=True):
+                        _time.sleep(0.8)
+                    step = 2
+                elif step == 2:
+                    if _tap_text(route.map_name):
+                        _time.sleep(0.8)
+                        step = 3
+                elif step == 3:
+                    if _tap_text("确定", exact=True):
+                        _time.sleep(1.0)
+                        step = 4
+                elif step == 4:
+                    if _tap_text("进入战场"):
+                        _time.sleep(1.5)
+                        step = 5
+                elif step == 5:
+                    if route.segment == "second":
+                        # open mode dropdown then pick 从地图第二部分开始
+                        if any("从地图第二部分开始" in t for t in texts):
+                            if _tap_text("从地图第二部分开始"):
+                                _time.sleep(0.8)
+                                step = 6
+                        elif _tap_text("常规训练模式"):
+                            _time.sleep(0.8)
+                    else:
+                        step = 6
+                elif step == 6:
+                    if _tap_text("完成", exact=True):
+                        _time.sleep(1.5)
+                        step = 7
                 _time.sleep(0.5)
             else:
                 self.after(0, lambda: (self._route_verify_btn.config(state="normal", text="验证回放(单人训练)"),
@@ -1915,6 +1955,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_map_combo = _labeled(rr2, "地图:", self._make_combo(rr2, self._route_map_var, list(MAPS_BY_DIFFICULTY["危险"]), width=8))
         self._route_style_var = tk.StringVar(value="无伤跑法")
         _labeled(rr2, "录制风格:", self._make_combo(rr2, self._route_style_var, ["无伤跑法", "一速跑法", "金币跑法", "自定义"], width=10))
+        self._route_segment_var = tk.StringVar(value="前半段")
+        _labeled(rr2, "段落:", self._make_combo(rr2, self._route_segment_var, ["前半段", "后半段"], width=6))
         self._route_name_var = tk.StringVar(value="我的跑法")
         _labeled(rr2, "名字:", self._make_entry(rr2, self._route_name_var, width=12))
         self._route_rec_btn = tk.Button(rr2, text="开始录制", font=(FONT_FAMILY, 9), command=self._route_record_start)

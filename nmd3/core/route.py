@@ -64,6 +64,7 @@ class Route:
     mode: str = "3v3"               # 3v3 | arena | trial
     map_name: str = ""              # 地图名, 如 鸦之巢; 空=通用/未指定
     difficulty: str = ""            # 难度等级: 新手/普通/精锐/困难/危险/噩梦/无双/天元
+    segment: str = "first"          # first=前半段(常规训练) | second=后半段(从地图第二部分开始)
     owner: str = "custom"           # default=随脚本发布的默认跑法, custom=用户自己录的(优先)
     style: str = "custom"           # no_damage | speed | coins | custom
     description: str = ""
