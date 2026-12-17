@@ -3492,3 +3492,9 @@ def test_2026_12_17_log_regressions():
     assert ClanDailyTask._parse_prep_reward_status("奖励信息 200/200 已领取 200/400") == (2, 1, False)
     assert ClanDailyTask._parse_prep_reward_status("奖励信息 0/200 0/400") == (2, 0, False)
     assert ClanDailyTask._parse_prep_reward_status("") == (0, 0, False)
+    # 6) Village-trial rice vote: truncated 13->1 must not win.
+    from nmd3.tasks.village_trial import VillageTrialTask
+    assert VillageTrialTask._vote_rice([1, 13, 13]) == 13
+    assert VillageTrialTask._vote_rice([1, 13]) == 13
+    assert VillageTrialTask._vote_rice([5, 5, 5]) == 5
+    assert VillageTrialTask._vote_rice([]) is None

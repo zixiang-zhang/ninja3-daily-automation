@@ -33,19 +33,41 @@ class VillageTrialTask(BaseTask):
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("daily", {}).get("village_trial", {}).get("enabled", True))
 
-    def _read_rice_balls(self, img: np.ndarray) -> Optional[int]:
-        """Read top-right rice-ball balance reliably (uses framed single-digit OCR so 0..9 never returns None!)."""
-        val = self.nav.vision.read_framed_int(img, (1145, 16, 1218, 58))
-        if val is not None and 0 <= val <= 999:
-            return val
-        sub = img[16:58, 1145:1218]
-        if sub.size == 0:
+    @staticmethod
+    def _vote_rice(candidates: List[int]) -> Optional[int]:
+        """Vote among rice readings. A truncated read (13 -> 1) is a digit
+        prefix of the true value, so prefer the longer consistent value."""
+        vals = [v for v in candidates if v is not None and 0 <= v <= 999]
+        if not vals:
             return None
-        big = cv2.resize(sub, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
-        padded = cv2.copyMakeBorder(big, 32, 32, 48, 48, cv2.BORDER_CONSTANT, value=(15, 15, 15))
-        txt = self.nav.vision.read_text_concat(padded)
-        m = re.search(r"(\d+)", txt)
-        return int(m.group(1)) if m else None
+        if len(set(vals)) == 1:
+            return vals[0]
+        for v in sorted(vals, reverse=True):
+            if any(str(o) == str(v)[:len(str(o))] and o != v for o in vals):
+                return v
+        vals_sorted = sorted(vals)
+        return vals_sorted[len(vals_sorted) // 2]
+
+    def _read_rice_balls(self, img: np.ndarray) -> Optional[int]:
+        """Read top-right rice-ball balance with multi-ROI voting.
+        2026-12-17: single narrow ROI read 13 as 1 and wrongly skipped sweep."""
+        candidates: List[int] = []
+        for roi in ((1145, 16, 1218, 58), (1128, 12, 1232, 62), (1110, 10, 1245, 64)):
+            val = self.nav.vision.read_framed_int(img, roi)
+            if val is not None:
+                candidates.append(val)
+        sub = img[10:64, 1110:1245]
+        if sub.size:
+            big = cv2.resize(sub, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+            padded = cv2.copyMakeBorder(big, 32, 32, 48, 48, cv2.BORDER_CONSTANT, value=(15, 15, 15))
+            txt = self.nav.vision.read_text_concat(padded)
+            m = re.search(r"(\d+)", txt)
+            if m:
+                candidates.append(int(m.group(1)))
+        result = self._vote_rice(candidates)
+        if len(set(candidates)) > 1:
+            logger.info("[忍村试炼] 饭团读数候选=%s，投票结果=%s", candidates, result)
+        return result
 
     def _find_visible_cards(self, img: np.ndarray, target_res: str) -> List[Tuple[int, int, int, float]]:
         """Dynamically locate ALL visible floor cards matching target_res across the full reward-icon strip.

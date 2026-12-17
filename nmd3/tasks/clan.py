@@ -249,7 +249,7 @@ class ClanDailyTask(BaseTask):
         when every tier row is 已领取 — personal progress alone (e.g. 400 on
         one module) says nothing about the other modules.
         """
-        t = re.sub(r"\s+", "", txt or "")
+        t = re.sub(r"\s+", " ", txt or "")  # keep spaces: deleting them merges 0/200 0/400 into 0/2000/400
         pairs = re.findall(r"(\d+)/(\d+)", t)
         rows = len(pairs)
         claimed = t.count("已领取")

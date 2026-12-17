@@ -1331,12 +1331,44 @@ class BountyDailyTask(BaseTask):
                 logger.warning("[自持S] 未找到「寻找队伍」按钮，文本片段: %s", cur_txt[:80])
                 last_note = "未找到寻找队伍按钮(未核验)"
                 break
-            if not self.nav.tap_text("寻找队伍", roi=(900, 580, 1270, 718), wait=1.8, img=cur):
-                self.nav.tap(1125, 668, wait=1.8)
-            room = self.nav.capture()
-            if not (self._is_in_bounty_team_room(room)
-                    or self.nav.vision.has_text(room, ["点击邀请好友", "至少需要", "队长"], roi=(40, 40, 1270, 718))):
-                logger.warning("[自持S] 点击寻找队伍后未进入组队房间。")
+            entered_room = False
+            insufficient = ""
+            for attempt in range(2):
+                if not self.nav.tap_text("寻找队伍", roi=(900, 580, 1270, 718), wait=1.8, img=cur):
+                    self.nav.tap(1125, 668, wait=1.8)
+                # Poll up to ~6s: room load can lag, and the game may instead
+                # pop 饭团不足 (own S entry costs rice balls; 13 was not enough
+                # on 2026-12-17) — that must be reported as-is, not as a
+                # generic room-entry failure, and never auto-purchase rice.
+                for _poll in range(5):
+                    room = self.nav.capture(check_drift=False)
+                    if (self._is_in_bounty_team_room(room)
+                            or self.nav.vision.has_text(room, ["点击邀请好友", "至少需要", "队长"], roi=(40, 40, 1270, 718))):
+                        entered_room = True
+                        break
+                    pop_txt = self.nav.vision.read_text_concat(room, roi=(240, 120, 1040, 640))
+                    if any(k in pop_txt for k in ("饭团不足", "体力不足", "数量不足", "补充饭团", "购买饭团")):
+                        insufficient = pop_txt[:60]
+                        self.nav.save_shot(room, "own_s_rice_insufficient", subfolder="errors")
+                        logger.warning("[自持S] 游戏提示饭团不足，未开战（弹窗文本: %s）。", insufficient)
+                        self.nav.adb.keyevent(4)  # dismiss popup, never buy
+                        self.nav.sleep(0.8)
+                        break
+                    self.nav.sleep(1.0)
+                if entered_room or insufficient:
+                    break
+                cur = self.nav.capture(check_drift=False)
+                if "寻找队伍" not in self.nav.vision.read_text_concat(cur, roi=(60, 60, 1240, 700)):
+                    break
+                logger.info("[自持S] 仍在卡片页，重试点击寻找队伍...")
+            if insufficient:
+                last_note = "自持S因饭团不足未开战(悬赏令未消耗)"
+                break
+            if not entered_room:
+                room = self.nav.capture(check_drift=False)
+                self.nav.save_shot(room, "own_s_no_room", subfolder="errors")
+                frag = self.nav.vision.read_text_concat(room, roi=(60, 60, 1240, 700))[:80]
+                logger.warning("[自持S] 点击寻找队伍后未进入组队房间，页面文本片段: %s", frag)
                 last_note = "未能进入自持S组队房间(未核验)"
                 break
             logger.info("[自持S] 已创建房间（队长），开始招募队友（至少3人开战）...")
