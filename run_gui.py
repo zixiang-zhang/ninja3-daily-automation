@@ -294,6 +294,19 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_status.config(
             text=f"✅ 已保存跑法「{name}」: {route.difficulty}-{route.map_name}, {len(actions)} 个动作, 时长 {route.duration:.1f} 秒。文件 routes/{out.name}, 自动识别到这张图就会用。")
 
+    def _route_log(self, msg: str) -> None:
+        from datetime import datetime as _dt
+
+        line = f"[{_dt.now().strftime('%H:%M:%S')}] {msg}"
+        try:
+            log_path = BASE_DIR / "logs" / "route_debug.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+        self.after(0, lambda: self._route_status.config(text=line))
+
     def _route_verify_refresh(self) -> None:
         from nmd3.core.route import Route, list_routes
 
@@ -360,29 +373,32 @@ class Nmd3AssistantGUI(tk.Tk):
 
                         try:
                             hits = _Vision().ocr(img, roi=(700, 560, 1280, 720))
-                        except Exception:
+                        except Exception as exc:
                             hits = []
+                            self._route_log(f"OCR失败: {exc}")
+                        if hits:
+                            self._route_log("识别到文字: " + "/".join(h.text for h in hits[:6]))
                         for h in hits:
                             if entered == 0 and "进入战场" in h.text:
                                 cx, cy = (h.x1 + h.x2) // 2, (h.y1 + h.y2) // 2
                                 _sp.run([adb, "-s", serial, "shell", "input", "tap", str(cx), str(cy)],
                                         capture_output=True, timeout=5, creationflags=hide)
                                 entered = 1
-                                self.after(0, lambda: self._route_status.config(text="已自动点击进入战场..."))
+                                self._route_log(f"点击进入战场 ({cx},{cy})")
                                 break
                             if entered == 1 and h.text.strip() == "完成":
                                 cx, cy = (h.x1 + h.x2) // 2, (h.y1 + h.y2) // 2
                                 _sp.run([adb, "-s", serial, "shell", "input", "tap", str(cx), str(cy)],
                                         capture_output=True, timeout=5, creationflags=hide)
                                 entered = 2
-                                self.after(0, lambda: self._route_status.config(text="已自动点击完成，等待战斗画面..."))
+                                self._route_log(f"点击完成 ({cx},{cy})，等待战斗画面")
                                 break
                 _time.sleep(0.5)
             else:
                 self.after(0, lambda: (self._route_verify_btn.config(state="normal", text="验证回放(单人训练)"),
                                        self._route_status.config(text="验证超时: 未检测到战斗画面。")))
                 return
-            self.after(0, lambda: self._route_status.config(text=f"回放中「{route.name}」... 看跑图对不对。"))
+            self._route_log(f"检测到战斗画面，开始回放「{route.name}」{len(route.actions)} 个动作")
             t0 = _time.time()
             for a in route.actions:
                 wait = t0 + a.t - _time.time()
