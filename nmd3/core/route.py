@@ -286,9 +286,23 @@ def detect_difficulty(text: str) -> str:
     return ""
 
 
-def detect_map_name(text: str, known=KNOWN_3V3_MAPS) -> str:
+def known_map_names(root: Optional[Path] = None) -> tuple:
+    """Built-in maps plus every map name users recorded routes for, so new
+    difficulty tiers become recognisable as soon as a route exists."""
+    names = list(KNOWN_3V3_MAPS)
+    for path in list_routes("3v3", root):
+        try:
+            name = Route.load(path).map_name
+        except Exception:
+            continue
+        if name and name not in names:
+            names.append(name)
+    return tuple(names)
+
+
+def detect_map_name(text: str, known=None) -> str:
     """Pick the map name out of OCR text (loading / battlefield-select screen)."""
-    for name in known:
+    for name in (known or known_map_names()):
         if name in (text or ""):
             return name
     return ""
