@@ -3,6 +3,7 @@ config.yaml
 presets/
 logs/
 assets/quiz_learned.json
+routes/recordings/
 
 # Python caches & virtual environments
 __pycache__/

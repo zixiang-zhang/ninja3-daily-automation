@@ -1,12 +1,10 @@
-"""Recordable route (跑法) system: per-user recorded timelines, replayed with
-checkpoint drift correction and automatic handoff to auto-combat at the boss.
+"""Recordable route (跑法) system: synchronized video and touchscreen timelines.
 
 Design (user-approved 2026-12-17):
 - A route is a standalone JSON file in ``routes/``. Anyone can record their
   own, pick which one to run, and share files. Nothing is hard-coded.
-- Recording: touch events are captured via ADB ``getevent`` while the user
-  plays manually; t=0 is the first combat-HUD frame, so loading time never
-  skews the timeline.
+- Recording: ADB records video, touch and keyboard frames together; t=0 is the first
+  combat-HUD frame, so loading time never skews the timeline.
 - Replay: actions fire on schedule; checkpoints (small reference crops taken
   during recording) measure drift and shift the remaining timeline.
   Unrecoverable drift, boss HP bar, or settlement stops replay cleanly and
@@ -22,13 +20,27 @@ import re
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, List, Optional
 
+from nmd3.core.touch_input import (
+    TouchDevice,
+    is_keyboard_event,
+    normalize_touch_event,
+    parse_getevent_line,
+    parse_touch_devices,
+)
+from nmd3.core.host_input import (
+    HOST_KEY_EVENT,
+    HostKeyboardRecorder,
+    is_host_keyboard_event,
+)
+
 logger = logging.getLogger("nmd3.route")
 
-ROUTE_FORMAT_VERSION = 1
+ROUTE_FORMAT_VERSION = 2
 BASE_W, BASE_H = 1280, 720
 ROUTES_DIRNAME = "routes"
 
@@ -50,6 +62,12 @@ class RouteAction:
     x2: int = 0       # swipe end (tap: unused)
     y2: int = 0
     dur_ms: int = 60  # swipe duration
+
+
+@dataclass
+class RouteTouchFrame:
+    t: float
+    events: List[tuple[int, int, int]]
 
 
 @dataclass
@@ -76,6 +94,9 @@ class Route:
     actions: List[RouteAction] = field(default_factory=list)
     checkpoints: List[RouteCheckpoint] = field(default_factory=list)
     stop_on_boss: bool = True       # hand over to auto-combat at boss HP bar
+    touch_frames: List[RouteTouchFrame] = field(default_factory=list)
+    recording_video: str = ""
+    video_alignment_offset: float = 0.0  # Seconds from route start to the first video frame.
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -86,16 +107,79 @@ class Route:
         data = json.loads(path.read_text(encoding="utf-8"))
         data["actions"] = [RouteAction(**a) for a in data.get("actions", [])]
         data["checkpoints"] = [RouteCheckpoint(**c) for c in data.get("checkpoints", [])]
+        data["touch_frames"] = [
+            RouteTouchFrame(
+                t=frame["t"],
+                events=[tuple(int(value) for value in event) for event in frame.get("events", [])],
+            )
+            for frame in data.get("touch_frames", [])
+        ]
         known = {f for f in cls.__dataclass_fields__}
         return cls(**{k: v for k, v in data.items() if k in known})
 
     @property
     def duration(self) -> float:
-        return max((a.t for a in self.actions), default=0.0)
+        return max(
+            max((a.t for a in self.actions), default=0.0),
+            max((frame.t for frame in self.touch_frames), default=0.0),
+        )
+
+    @property
+    def action_count(self) -> int:
+        if not self.touch_frames:
+            return len(self.actions)
+        tracking_starts = sum(
+            1
+            for frame in self.touch_frames
+            for event_type, code, value in frame.events
+            if event_type == 3 and code == 57 and value >= 0
+        )
+        touch_starts = sum(
+            1
+            for frame in self.touch_frames
+            for event_type, code, value in frame.events
+            if event_type == 1 and code == 330 and value == 1
+        )
+        keyboard_starts = sum(
+            1
+            for frame in self.touch_frames
+            for event_type, code, value in frame.events
+            if (
+                is_keyboard_event(event_type, code)
+                or is_host_keyboard_event(event_type, code)
+            )
+            and value == 1
+        )
+        return max(tracking_starts, touch_starts) + keyboard_starts
 
 
 def routes_dir(root: Optional[Path] = None) -> Path:
     return (root or Path(__file__).resolve().parents[2]) / ROUTES_DIRNAME
+
+
+def route_output_path(
+    name: str,
+    mode: str,
+    root: Optional[Path] = None,
+    difficulty: str = "",
+    map_name: str = "",
+) -> tuple[Path, str]:
+    directory = routes_dir(root)
+
+    def safe(value: str) -> str:
+        return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value).strip(" .") or "跑法"
+
+    for suffix in range(1, 10000):
+        saved_name = name if suffix == 1 else f"{name} ({suffix})"
+        safe_name = safe(saved_name)
+        if mode == "3v3" and (difficulty or map_name):
+            filename = f"3v3_{safe(difficulty)}_{safe(map_name)}_{safe_name}.json"
+        else:
+            filename = f"{safe(mode)}_{safe_name}.json"
+        path = directory / filename
+        if not path.exists():
+            return path, saved_name
+    raise RuntimeError("跑法目录中同名文件过多，无法为新跑法分配安全文件名。")
 
 
 def list_routes(mode: Optional[str] = None, root: Optional[Path] = None) -> List[Path]:
@@ -149,11 +233,8 @@ def ensure_templates(root: Optional[Path] = None) -> List[Path]:
 
 # ---------------------------------------------------------------- recorder
 
-_EVENT_RE = re.compile(r"\[\s*(\d+\.\d+)\]\s+\S+:\s+(EV_ABS|EV_KEY)\s+(\S+)\s+([0-9a-fA-F]+)")
-
-
 class RouteRecorder:
-    """Capture manual touches via `adb shell getevent -lt` while user plays.
+    """Capture touchscreen events via ADB and LDPlayer key-mapped keys on Windows.
 
     t=0 is set by mark_start() when the combat HUD first appears, so the
     timeline aligns with replay regardless of loading time.
@@ -162,53 +243,252 @@ class RouteRecorder:
     def __init__(self, adb_path: str, serial: str, dev_w: int = BASE_W, dev_h: int = BASE_H):
         self.adb_path, self.serial = adb_path, serial
         self.dev_w, self.dev_h = dev_w, dev_h
-        self.actions: List[RouteAction] = []
+        self.touch_frames: List[RouteTouchFrame] = []
+        self.touch_device: Optional[TouchDevice] = None
         self._t0: Optional[float] = None
         self._proc: Optional[subprocess.Popen] = None
         self._thread: Optional[threading.Thread] = None
-        self._cur: dict = {}
+        self._frame_events: List[tuple[int, int, int]] = []
+        self._current_slot = 0
+        self._active_slots = set()
+        self._legacy_touch_down = False
+        self._state_lock = threading.Lock()
+        self._host_keyboard = HostKeyboardRecorder()
 
-    def mark_start(self) -> None:
-        self._t0 = time.time()
+    def mark_start(self, started_at: Optional[float] = None) -> None:
+        timeline_start = started_at if started_at is not None else time.monotonic()
+        with self._state_lock:
+            self._frame_events.clear()
+            self._active_slots.clear()
+            self._legacy_touch_down = False
+            self._t0 = timeline_start
+        self._host_keyboard.mark_start(timeline_start)
 
     def start(self) -> None:
-        cmd = [self.adb_path, "-s", self.serial, "shell", "getevent", "-lt"]
+        result = subprocess.run(
+            [self.adb_path, "-s", self.serial, "shell", "getevent", "-lp"],
+            capture_output=True,
+            timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        output = result.stdout.decode("utf-8", errors="replace")
+        devices = parse_touch_devices(output)
+        if result.returncode != 0 or not devices:
+            raise RuntimeError("未能识别模拟器触摸设备；请检查 ADB 连接和触摸权限。")
+        self.touch_device = devices[0]
+        cmd = [self.adb_path, "-s", self.serial, "shell", "getevent", "-t", self.touch_device.path]
         self._proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            bufsize=1,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        time.sleep(0.1)
+        if self._proc.poll() is not None:
+            raise RuntimeError(f"无法读取触摸设备 {self.touch_device.path} 的事件流。")
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
         self._thread.start()
+        try:
+            self._host_keyboard.start()
+        except Exception:
+            self.stop()
+            raise
 
-    def stop(self) -> List[RouteAction]:
-        if self._proc:
-            self._proc.terminate()
+    def check_running(self) -> None:
+        proc = self._proc
+        if proc is None:
+            raise RuntimeError("触控事件采集进程尚未启动。")
+        return_code = proc.poll()
+        if return_code is not None:
+            raise RuntimeError(f"触控事件采集进程意外结束（退出码 {return_code}）。")
+        if self._thread is None or not self._thread.is_alive():
+            raise RuntimeError("触控事件读取线程意外结束。")
+        self._host_keyboard.check_running()
+
+    def stop(self) -> List[RouteTouchFrame]:
+        proc = self._proc
+        if proc is not None:
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
             self._proc = None
-        # Merge accidental double-taps (<90ms apart, same spot).
-        merged: List[RouteAction] = []
-        for a in sorted(self.actions, key=lambda a: a.t):
-            if merged and a.t - merged[-1].t < 0.09 and abs(a.x - merged[-1].x) < 24 and abs(a.y - merged[-1].y) < 24:
-                continue
-            merged.append(a)
-        return merged
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
+        if proc is not None and proc.stdout is not None:
+            proc.stdout.close()
+        self._finish_active_touches()
+        key_events = self._host_keyboard.stop()
+        self.touch_frames.extend(
+            RouteTouchFrame(
+                t=event_time,
+                events=[(HOST_KEY_EVENT, virtual_key, value)],
+            )
+            for event_time, virtual_key, value in key_events
+        )
+        return sorted(self.touch_frames, key=lambda frame: frame.t)
 
     def _read_loop(self) -> None:
-        assert self._proc and self._proc.stdout
-        for line in self._proc.stdout:
-            m = _EVENT_RE.search(line)
-            if not m:
-                continue
-            _ts, ev, code, val = m.groups()
-            v = int(val, 16)
-            if code == "ABS_MT_POSITION_X":
-                self._cur["x"] = v
-            elif code == "ABS_MT_POSITION_Y":
-                self._cur["y"] = v
-            elif code in ("BTN_TOUCH", "ABS_MT_TRACKING_ID"):
-                down = v != 0 and v != 0xFFFFFFFF
-                if down and "x" in self._cur and self._t0 is not None:
-                    x = int(self._cur["x"] * BASE_W / max(1, self.dev_w))
-                    y = int(self._cur["y"] * BASE_H / max(1, self.dev_h))
-                    self.actions.append(RouteAction(t=round(time.time() - self._t0, 3), kind="tap", x=x, y=y))
+        proc = self._proc
+        if proc is None or proc.stdout is None or self.touch_device is None:
+            return
+        for line in proc.stdout:
+            self._consume_getevent_line(line)
+
+    def _consume_getevent_line(self, line: str) -> None:
+        if self.touch_device is None:
+            return
+        parsed = parse_getevent_line(line)
+        if parsed is None:
+            return
+        path, event_type, code, value = parsed
+        if path != self.touch_device.path:
+            return
+        if is_keyboard_event(event_type, code):
+            return
+        event = normalize_touch_event((event_type, code, value), self.touch_device)
+        with self._state_lock:
+            if event_type == 0 and code == 0:
+                has_contact_event = any(
+                    (frame_type == 3 and frame_code == 57)
+                    or (frame_type == 1 and frame_code == 330)
+                    for frame_type, frame_code, _ in self._frame_events
+                )
+                has_active_contact = bool(self._active_slots or self._legacy_touch_down)
+                if (
+                    self._frame_events
+                    and self._t0 is not None
+                    and (has_contact_event or has_active_contact)
+                ):
+                    self.touch_frames.append(
+                        RouteTouchFrame(
+                            t=max(0.0, round(time.monotonic() - self._t0, 3)),
+                            events=list(self._frame_events) + [event],
+                        )
+                    )
+                self._frame_events.clear()
+                return
+            self._frame_events.append(event)
+            if event_type == 3 and code == 47:
+                self._current_slot = value
+            elif event_type == 3 and code == 57:
+                if value < 0:
+                    self._active_slots.discard(self._current_slot)
+                else:
+                    self._active_slots.add(self._current_slot)
+            elif event_type == 1 and code == 330:
+                self._legacy_touch_down = value != 0
+
+    def _finish_active_touches(self) -> None:
+        with self._state_lock:
+            if self._t0 is None:
+                return
+            events: List[tuple[int, int, int]] = []
+            for slot in sorted(self._active_slots):
+                events.extend(((3, 47, slot), (3, 57, -1)))
+            if self._legacy_touch_down:
+                events.append((1, 330, 0))
+            if events:
+                events.append((0, 0, 0))
+                self.touch_frames.append(
+                    RouteTouchFrame(
+                        t=max(0.0, round(time.monotonic() - self._t0, 3)),
+                        events=events,
+                    )
+                )
+            self._active_slots.clear()
+            self._legacy_touch_down = False
+
+
+class RouteVideoRecorder:
+    """Capture a synchronized emulator video and stop it cleanly on request."""
+
+    def __init__(self, adb_path: str, serial: str):
+        self.adb_path, self.serial = adb_path, serial
+        self.remote_path = f"/sdcard/nmd3_route_{uuid.uuid4().hex}.mp4"
+        self.process: Optional[subprocess.Popen] = None
+        self.remote_pid: Optional[str] = None
+        self.started_at: Optional[float] = None
+        self.alignment_offset = 0.0
+
+    def _run_adb(self, *args: str, timeout: float = 8.0) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [self.adb_path, "-s", self.serial, *args],
+            capture_output=True,
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+    def _screenrecord_pids(self) -> set[str]:
+        result = self._run_adb("shell", "pidof", "screenrecord")
+        return set(result.stdout.decode("ascii", errors="ignore").split())
+
+    def start(self) -> None:
+        existing = self._screenrecord_pids()
+        if existing:
+            raise RuntimeError("模拟器已有录屏任务运行；为避免误停其他录屏，请先结束它再录制跑法。")
+        self.process = subprocess.Popen(
+            [
+                self.adb_path, "-s", self.serial, "shell", "screenrecord",
+                "--time-limit", "180", "--bit-rate", "4000000", self.remote_path,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise RuntimeError("模拟器录屏启动失败，请检查 screenrecord 是否可用。")
+            pids = self._screenrecord_pids()
+            new_pids = pids - existing
+            if new_pids:
+                self.remote_pid = sorted(new_pids)[0]
+                self.started_at = time.monotonic()
+                return
+            time.sleep(0.1)
+        pids = self._screenrecord_pids() - existing
+        if pids:
+            self.remote_pid = sorted(pids)[0]
+            self._run_adb("shell", "kill", "-2", self.remote_pid)
+        if self.process.poll() is None:
+            self.process.terminate()
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=2)
+        self.process = None
+        raise RuntimeError("未能确认模拟器录屏已启动；请检查 ADB 和录屏权限。")
+
+    def mark_alignment(self, timeline_start: float) -> None:
+        if self.started_at is None:
+            raise RuntimeError("录屏尚未启动，无法对齐视频时间轴。")
+        self.alignment_offset = max(0.0, self.started_at - timeline_start)
+
+    def stop(self, local_path: Path) -> Path:
+        if self.process is None or self.remote_pid is None:
+            raise RuntimeError("录屏尚未成功启动，无法保存视频。")
+        running = self._screenrecord_pids()
+        if self.remote_pid in running:
+            result = self._run_adb("shell", "kill", "-2", self.remote_pid)
+            if result.returncode != 0:
+                raise RuntimeError("无法结束模拟器录屏进程，视频未能正常封装。")
+        try:
+            self.process.wait(timeout=12)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("等待模拟器录屏封装视频超时。") from exc
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        pulled = self._run_adb("pull", self.remote_path, str(local_path), timeout=45)
+        if pulled.returncode != 0 or not local_path.is_file() or local_path.stat().st_size == 0:
+            details = pulled.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"录屏文件保存失败: {details or 'ADB pull 未成功'}")
+        self._run_adb("shell", "rm", "-f", self.remote_path)
+        self.process = None
+        return local_path
 
 
 # ------------------------------------------------------------------ player
@@ -217,7 +497,8 @@ class RoutePlayer:
     """Replay a route timeline with drift correction and clean handoff.
 
     Callbacks keep this engine decoupled from the game tasks:
-    - tap(x, y) / swipe(x, y, x2, y2, dur_ms): perform input (1280x720 space)
+    - tap(x, y) / swipe(x, y, x2, y2, dur_ms): legacy route input
+    - touch_frame(frame) / release_touches(): replay captured touch/key frames
     - should_stop() -> str: non-empty reason (boss/settlement) to hand over
     - checkpoint_drift(cp) -> float|None: measured drift seconds at a
       checkpoint (positive = we are late); None = landmark not seen
@@ -232,48 +513,70 @@ class RoutePlayer:
         checkpoint_drift: Optional[Callable[[RouteCheckpoint], Optional[float]]] = None,
         max_drift: float = 1.2,
         poll_sec: float = 0.05,
+        touch_frame: Optional[Callable[[RouteTouchFrame], None]] = None,
+        release_touches: Optional[Callable[[], None]] = None,
     ):
         self.route, self.tap, self.swipe = route, tap, swipe
         self.should_stop = should_stop or (lambda: "")
         self.checkpoint_drift = checkpoint_drift
         self.max_drift, self.poll_sec = max_drift, poll_sec
+        self.touch_frame = touch_frame
+        self.release_touches = release_touches
 
     def play(self, t0: Optional[float] = None) -> str:
         """Returns why replay ended: finished | boss | settlement | drift | stopped."""
-        start = t0 if t0 is not None else time.time()
+        if self.route.touch_frames and self.touch_frame is None:
+            raise RuntimeError("此跑法包含触控或键盘轨迹，但当前回放设备未提供输入注入器。")
+        start = t0 if t0 is not None else time.monotonic()
         offset = 0.0  # accumulated drift correction
-        actions = sorted(self.route.actions, key=lambda a: a.t)
+        timeline = (
+            [(frame.t, frame) for frame in sorted(self.route.touch_frames, key=lambda f: f.t)]
+            if self.route.touch_frames
+            else [(action.t, action) for action in sorted(self.route.actions, key=lambda a: a.t)]
+        )
         checkpoints = sorted(self.route.checkpoints, key=lambda c: c.t)
         ai = ci = 0
-        logger.info("[跑法] 开始回放「%s」%d 个动作，预计 %.1fs。", self.route.name, len(actions), self.route.duration)
-        while ai < len(actions):
-            reason = self.should_stop()
-            if reason:
-                logger.info("[跑法] 回放交接：%s。", reason)
-                return reason
-            now = time.time() - start + offset
-            while ci < len(checkpoints) and checkpoints[ci].t <= now:
-                cp = checkpoints[ci]
-                ci += 1
-                if self.checkpoint_drift:
-                    drift = self.checkpoint_drift(cp)
-                    if drift is not None:
-                        if abs(drift) > self.max_drift:
-                            logger.warning("[跑法] 校准点「%s」漂移 %.2fs 超限，放弃回放切自动战斗。", cp.label, drift)
-                            return "drift"
-                        offset -= drift
-                        logger.info("[跑法] 校准点「%s」漂移 %.2fs，已纠偏。", cp.label, drift)
-            if actions[ai].t <= now:
-                a = actions[ai]
-                ai += 1
-                if a.kind == "swipe":
-                    self.swipe(a.x, a.y, a.x2, a.y2, a.dur_ms)
-                else:
-                    self.tap(a.x, a.y)
-                continue
-            time.sleep(self.poll_sec)
-        logger.info("[跑法] 「%s」回放完成，交接自动战斗。", self.route.name)
-        return "finished"
+        logger.info(
+            "[跑法] 开始回放「%s」%d 个操作，预计 %.1fs。",
+            self.route.name, self.route.action_count, self.route.duration,
+        )
+        next_stop_check = start
+        try:
+            while ai < len(timeline):
+                if time.monotonic() >= next_stop_check:
+                    reason = self.should_stop()
+                    next_stop_check = time.monotonic() + 0.25
+                    if reason:
+                        logger.info("[跑法] 回放交接：%s。", reason)
+                        return reason
+                now = time.monotonic() - start + offset
+                while ci < len(checkpoints) and checkpoints[ci].t <= now:
+                    cp = checkpoints[ci]
+                    ci += 1
+                    if self.checkpoint_drift:
+                        drift = self.checkpoint_drift(cp)
+                        if drift is not None:
+                            if abs(drift) > self.max_drift:
+                                logger.warning("[跑法] 校准点「%s」漂移 %.2fs 超限，放弃回放切自动战斗。", cp.label, drift)
+                                return "drift"
+                            offset -= drift
+                            logger.info("[跑法] 校准点「%s」漂移 %.2fs，已纠偏。", cp.label, drift)
+                event_time, event = timeline[ai]
+                if event_time <= now:
+                    ai += 1
+                    if self.route.touch_frames:
+                        self.touch_frame(event)
+                    elif event.kind == "swipe":
+                        self.swipe(event.x, event.y, event.x2, event.y2, event.dur_ms)
+                    else:
+                        self.tap(event.x, event.y)
+                    continue
+                time.sleep(self.poll_sec)
+            logger.info("[跑法] 「%s」回放完成，交接自动战斗。", self.route.name)
+            return "finished"
+        finally:
+            if self.route.touch_frames and self.release_touches is not None:
+                self.release_touches()
 
 
 # ------------------------------------------------- map-aware route picking
@@ -371,11 +674,19 @@ def import_route_file(src: Path, name: str, difficulty: str, map_name: str,
     """
     text = src.read_text(encoding="utf-8", errors="ignore").strip()
     actions: List[RouteAction] = []
+    touch_frames: List[RouteTouchFrame] = []
     if text.startswith("{"):
         data = json.loads(text)
         for a in data.get("actions", []):
             actions.append(RouteAction(**{k: a[k] for k in
                            ("t", "kind", "x", "y", "x2", "y2", "dur_ms") if k in a}))
+        touch_frames = [
+            RouteTouchFrame(
+                t=frame["t"],
+                events=[tuple(int(value) for value in event) for event in frame.get("events", [])],
+            )
+            for frame in data.get("touch_frames", [])
+        ]
     else:
         for line in text.splitlines():
             nums = re.findall(r"-?\d+\.?\d*", line)
@@ -387,13 +698,15 @@ def import_route_file(src: Path, name: str, difficulty: str, map_name: str,
                                            x2=int(float(nums[3])), y2=int(float(nums[4]))))
             else:
                 actions.append(RouteAction(t=t, kind="tap", x=x, y=y))
-    if not actions:
+    if not actions and not touch_frames:
         raise ValueError("文件里没有解析到任何动作（需要 JSON 跑法或 '秒 x y' 时间表文本）")
     actions.sort(key=lambda a: a.t)
+    touch_frames.sort(key=lambda frame: frame.t)
     route = Route(name=name, mode="3v3", style=style, map_name=map_name,
                   difficulty=difficulty, owner="custom", is_template=False,
-                  actions=actions)
-    out = routes_dir(root) / f"3v3_{difficulty}_{map_name}_{name}.json"
+                  actions=actions, touch_frames=touch_frames)
+    out, saved_name = route_output_path(name, "3v3", root, difficulty, map_name)
+    route.name = saved_name
     route.save(out)
-    logger.info("[跑法] 已导入转换 %s -> %s（%d 个动作）", src.name, out.name, len(actions))
+    logger.info("[跑法] 已导入转换 %s -> %s（%d 个操作）", src.name, out.name, route.action_count)
     return route

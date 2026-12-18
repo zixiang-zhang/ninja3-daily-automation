@@ -20,6 +20,18 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
+from nmd3.core.touch_input import (
+    TouchDevice,
+    is_keyboard_event,
+    parse_touch_devices,
+    scale_touch_event,
+)
+from nmd3.core.host_input import (
+    HOST_KEY_EVENT,
+    is_host_keyboard_event,
+    send_host_key_events,
+)
+
 logger = logging.getLogger("nmd3.adb")
 
 CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
@@ -199,6 +211,12 @@ class AdbClient:
         self._shell_reader: Optional[threading.Thread] = None
         self._shell_lock = threading.Lock()
         self._shell_seq: int = 0
+        self._touch_device: Optional[TouchDevice] = None
+        self._active_touch_slots: set[int] = set()
+        self._active_route_keys: set[int] = set()
+        self._active_host_keys: set[int] = set()
+        self._current_touch_slot = 0
+        self._legacy_touch_active = False
         self._shell_serial: str = ""
         # True when the last fast-shell command was sent but its completion
         # was never confirmed (timeout/EOF): it may already have executed,
@@ -548,6 +566,104 @@ class AdbClient:
         sx = max(0, min(self.actual_w - 1, sx))
         sy = max(0, min(self.actual_h - 1, sy))
         return sx, sy
+
+    def _get_touch_device(self) -> TouchDevice:
+        if self._touch_device is not None:
+            return self._touch_device
+        serial = self.ensure_connected()
+        result = self._run_adb(["-s", serial, "shell", "getevent", "-lp"], check=False, timeout=10.0)
+        output = result.stdout.decode("utf-8", errors="replace")
+        devices = parse_touch_devices(output)
+        if result.returncode != 0 or not devices:
+            details = result.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"未找到可注入的触摸设备: {details or 'getevent -lp 没有触摸坐标轴'}")
+        self._touch_device = devices[0]
+        return self._touch_device
+
+    def inject_touch_frame(self, frame) -> None:
+        """Inject one recorded multi-touch frame through the emulator input device."""
+        self._inject_touch_events(frame.events)
+
+    def _inject_touch_events(self, events) -> None:
+        host_events = [event for event in events if event[0] == HOST_KEY_EVENT]
+        touch_events = [event for event in events if event[0] != HOST_KEY_EVENT]
+        if touch_events:
+            self._inject_android_touch_events(touch_events)
+        if host_events:
+            self._inject_host_keyboard_events(host_events)
+
+    def _inject_android_touch_events(self, events) -> None:
+        device = self._get_touch_device()
+        scaled = [scale_touch_event(tuple(event), device) for event in events]
+        if not scaled:
+            return
+        commands = []
+        for event_type, code, value in scaled:
+            commands.append(f"sendevent {device.path} {event_type} {code} {value} || __nmd3_touch_failed=1")
+        command = "__nmd3_touch_failed=0; " + "; ".join(commands) + "; echo __NMD3_TOUCH_RC:$__nmd3_touch_failed"
+        result = self._exec_shell_fast(command, timeout=3.0)
+        if result is None or "__NMD3_TOUCH_RC:0" not in result:
+            self._track_touch_state(scaled, confirmed=False)
+            raise RuntimeError(f"触控帧注入失败 ({device.path}): {result or 'ADB shell 未确认执行'}")
+        self._track_touch_state(scaled, confirmed=True)
+
+    def _inject_host_keyboard_events(self, events) -> None:
+        if any(
+            not is_host_keyboard_event(event_type, code) or value not in (0, 1)
+            for event_type, code, value in events
+        ):
+            raise ValueError("包含无效的雷电主机键盘事件。")
+        for _, virtual_key, value in events:
+            if value:
+                self._active_host_keys.add(virtual_key)
+        send_host_key_events(events)
+        for _, virtual_key, value in events:
+            if value == 0:
+                self._active_host_keys.discard(virtual_key)
+
+    def _track_touch_state(self, events, confirmed: bool) -> None:
+        for event_type, code, value in events:
+            if event_type == 3 and code == 47:
+                self._current_touch_slot = value
+            elif event_type == 3 and code == 57:
+                if value < 0:
+                    if confirmed:
+                        self._active_touch_slots.discard(self._current_touch_slot)
+                else:
+                    self._active_touch_slots.add(self._current_touch_slot)
+            elif event_type == 1 and code == 330:
+                if value != 0:
+                    self._legacy_touch_active = True
+                elif confirmed:
+                    self._legacy_touch_active = False
+            elif is_keyboard_event(event_type, code):
+                if value == 0:
+                    if confirmed:
+                        self._active_route_keys.discard(code)
+                else:
+                    self._active_route_keys.add(code)
+
+    def release_route_touches(self) -> None:
+        """Release any touch contacts or keyboard keys left down during route replay."""
+        if (
+            not self._active_touch_slots
+            and not self._active_route_keys
+            and not self._active_host_keys
+            and not self._legacy_touch_active
+        ):
+            return
+        events = []
+        for slot in sorted(self._active_touch_slots):
+            events.extend(((3, 47, slot), (3, 57, -1)))
+        for code in sorted(self._active_route_keys):
+            events.append((1, code, 0))
+        for virtual_key in sorted(self._active_host_keys):
+            events.append((HOST_KEY_EVENT, virtual_key, 0))
+        if self._legacy_touch_active:
+            events.append((1, 330, 0))
+        if any(event_type != HOST_KEY_EVENT for event_type, _, _ in events):
+            events.append((0, 0, 0))
+        self._inject_touch_events(events)
 
     def _normalize_frame(self, img: np.ndarray, w: int, h: int) -> np.ndarray:
         self.actual_w, self.actual_h = w, h

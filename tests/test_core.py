@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Optional
@@ -1863,6 +1864,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
         ("私聊 家族 竞技场 发送 玩家A: 记得去每日签到领兑换码和神秘商店买碎片", "chat"),
         ("每日试炼 进阶战令 完成每日签到 在好友列表收取饭团 试炼奖励", "battlepass"),
         ("忍阶宝箱 当前忍阶 每日任务 完成每日签到 收取饭团", "rank"),
+        ("商店 召唤 故事 家族 集会所 决斗场 猫太酬宾礼", "home"),
     ):
         class _SynthVis:
             def __init__(self, t):
@@ -2232,6 +2234,422 @@ def test_gui_stop_completion_state():
     assert gui.lbl_conn_badge.values["text"] == "⏹ 已停止"
     assert banners[0][0:2] == ("partial", "⏹ 本轮日常已停止")
     assert toasts[0][0:2] == ("partial", "⏹ 本轮日常已停止")
+
+
+def test_route_verify_navigation_and_replay_actions():
+    from types import SimpleNamespace
+
+    from nmd3.core.route import (
+        Route,
+        RouteAction,
+        RoutePlayer,
+        RouteRecorder,
+        RouteVideoRecorder,
+        RouteTouchFrame,
+        import_route_file,
+        route_output_path,
+    )
+    from nmd3.core.host_input import (
+        HOST_KEY_EVENT,
+        HostKeyboardRecorder,
+        is_host_keyboard_event,
+    )
+    from nmd3.core.adb_client import AdbClient
+    from nmd3.core.route_verify import (
+        _find_single_training_label,
+        _find_text_box,
+        _enter_duel_from_home,
+        _ensure_game_foreground,
+        _perform_route_action,
+        _return_home_for_route,
+    )
+    from nmd3.core.touch_input import (
+        TouchDevice,
+        normalize_touch_event,
+        parse_getevent_line,
+        parse_touch_devices,
+        scale_touch_event,
+    )
+
+    class _SpyAdb:
+        def __init__(self):
+            self.actions = []
+
+        def tap(self, x, y, **kwargs):
+            self.actions.append(("tap", x, y, kwargs))
+
+        def swipe(self, x, y, x2, y2, **kwargs):
+            self.actions.append(("swipe", x, y, x2, y2, kwargs))
+
+    adb = _SpyAdb()
+    tap = RouteAction(t=1.0, kind="tap", x=1140, y=594)
+    _perform_route_action(adb, tap)
+    assert adb.actions[-1] == ("tap", 1140, 594, {"jitter": 0, "delay_after": 0})
+
+    swipe = RouteAction(t=2.0, kind="swipe", x=100, y=200, x2=300, y2=400, dur_ms=250)
+    _perform_route_action(adb, swipe)
+    assert adb.actions[-1] == (
+        "swipe", 100, 200, 300, 400,
+        {"duration_ms": 250, "delay_after": 0, "humanize": False},
+    )
+
+    title = SimpleNamespace(text="训练场", cx=230, cy=86)
+    training_card = SimpleNamespace(text="训练场", cx=1190, cy=405)
+    assert _find_text_box([title], "训练场", x_range=(700, 1260), y_range=(150, 560)) is None
+    assert _find_text_box([training_card], "训练场", x_range=(700, 1260), y_range=(150, 560)) is training_card
+    single_training = SimpleNamespace(text="单人练习模式", cx=1134, cy=636)
+    assert _find_single_training_label([single_training]) == "单人练习模式"
+    single_training_card = SimpleNamespace(text="单人训练", cx=1140, cy=405)
+    assert _find_single_training_label([single_training_card]) == "单人训练"
+    import numpy as np
+
+    fuzzy_card_label = SimpleNamespace(text="创练", cx=1192, cy=415)
+    gold_card = np.zeros((720, 1280, 3), dtype=np.uint8)
+    gold_card[:, :] = (0, 255, 255)
+    assert _find_single_training_label([fuzzy_card_label], gold_card) == "创练"
+    assert _find_single_training_label([], gold_card) == "右侧金色卡片(1.00)"
+    assert _find_single_training_label([fuzzy_card_label], np.zeros_like(gold_card)) is None
+
+    touch_devices = parse_touch_devices(
+        "add device 1: /dev/input/event2\n"
+        "  name: \"touchscreen\"\n"
+        "    ABS_MT_POSITION_X : value 0, min 0, max 1279\n"
+        "    ABS_MT_POSITION_Y : value 0, min 0, max 719\n"
+    )
+    assert len(touch_devices) == 1
+    touch_device = touch_devices[0]
+    assert (touch_device.path, touch_device.multitouch) == ("/dev/input/event2", True)
+    assert parse_getevent_line(
+        "[ 123.000] /dev/input/event2: EV_ABS ABS_MT_TRACKING_ID ffffffff"
+    ) == ("/dev/input/event2", 3, 57, -1)
+    assert parse_getevent_line(
+        "[ 123.000] /dev/input/event2: 0001 0011 00000001"
+    ) == ("/dev/input/event2", 1, 17, 1)
+    assert parse_getevent_line(
+        "[ 123.000] /dev/input/event2: EV_KEY KEY_W 00000001"
+    ) == ("/dev/input/event2", 1, 17, 1)
+    assert parse_getevent_line(
+        "[ 123.000] /dev/input/event2: 0001 0074 00000001"
+    ) is None
+    assert normalize_touch_event((3, 53, 1279), touch_device) == (3, 53, 1279)
+    assert scale_touch_event((3, 54, 719), touch_device) == (3, 54, 719)
+
+    recorder = RouteRecorder("unused-adb", "unused-serial")
+    recorder.touch_device = touch_device
+    recorder.mark_start()
+    aligned_recorder = RouteRecorder("unused-adb", "unused-serial")
+    aligned_recorder.touch_device = touch_device
+    aligned_recorder.mark_start(123.5)
+    assert aligned_recorder._t0 == 123.5
+    from unittest.mock import patch
+    with patch("nmd3.core.route.time.monotonic", return_value=123.75):
+        aligned_recorder._consume_getevent_line(
+            "[ 123.000] /dev/input/event2: EV_ABS ABS_MT_TRACKING_ID 00000001"
+        )
+        aligned_recorder._consume_getevent_line(
+            "[ 123.000] /dev/input/event2: EV_SYN SYN_REPORT 00000000"
+        )
+    assert aligned_recorder.touch_frames[0].t == 0.25
+
+    failed_recorder = RouteRecorder("unused-adb", "unused-serial")
+    failed_proc = subprocess.Popen(
+        [sys.executable, "-c", "raise SystemExit(7)"], stdout=subprocess.PIPE,
+    )
+    failed_proc.wait(timeout=5)
+    failed_recorder._proc = failed_proc
+    try:
+        failed_recorder.check_running()
+    except RuntimeError as exc:
+        assert "退出码 7" in str(exc)
+    else:
+        raise AssertionError("an exited touch stream must be reported")
+    if failed_proc.stdout is not None:
+        failed_proc.stdout.close()
+    guest_key_recorder = RouteRecorder("unused-adb", "unused-serial")
+    guest_key_recorder.touch_device = touch_device
+    guest_key_recorder.mark_start()
+    guest_key_recorder._consume_getevent_line(
+        "[ 123.000] /dev/input/event2: 0001 0011 00000001"
+    )
+    guest_key_recorder._consume_getevent_line(
+        "[ 123.000] /dev/input/event2: 0000 0000 00000000"
+    )
+    assert guest_key_recorder.touch_frames == []
+
+    states = {0x57: False}
+    focused = [True]
+    clock = [10.0]
+    host_recorder = HostKeyboardRecorder(
+        key_states=lambda: dict(states),
+        is_focused=lambda: focused[0],
+        clock=lambda: clock[0],
+    )
+    host_recorder.mark_start(10.0)
+    states[0x57] = True
+    clock[0] = 10.25
+    host_recorder._poll_once()
+    states[0x57] = False
+    clock[0] = 10.5
+    host_recorder._poll_once()
+    host_key_events = host_recorder.stop()
+    assert host_key_events == [(0.25, 0x57, 1), (0.5, 0x57, 0)]
+    host_route_frames = [
+        RouteTouchFrame(t, [(HOST_KEY_EVENT, key, value)])
+        for t, key, value in host_key_events
+    ]
+    assert is_host_keyboard_event(*host_route_frames[0].events[0][:2])
+    assert Route(name="keyboard", touch_frames=host_route_frames).action_count == 1
+
+    held_states = {0x20: False}
+    held_clock = [20.0]
+    held_recorder = HostKeyboardRecorder(
+        key_states=lambda: dict(held_states),
+        is_focused=lambda: True,
+        clock=lambda: held_clock[0],
+    )
+    held_recorder.mark_start(20.0)
+    held_states[0x20] = True
+    held_clock[0] = 20.05
+    held_recorder._poll_once()
+    assert held_recorder.stop()[-1] == (0.05, 0x20, 0)
+
+    def _event(kind, code, value):
+        recorder._consume_getevent_line(
+            f"[ 123.000] /dev/input/event2: {kind} {code} {value}"
+        )
+
+    _event("EV_ABS", "ABS_MT_SLOT", "00000000")
+    _event("EV_ABS", "ABS_MT_TRACKING_ID", "00000001")
+    _event("EV_ABS", "ABS_MT_POSITION_X", "00000280")
+    _event("EV_ABS", "ABS_MT_POSITION_Y", "00000168")
+    _event("EV_SYN", "SYN_REPORT", "00000000")
+    _event("EV_ABS", "ABS_MT_SLOT", "00000001")
+    _event("EV_ABS", "ABS_MT_TRACKING_ID", "00000002")
+    _event("EV_ABS", "ABS_MT_POSITION_X", "000003e8")
+    _event("EV_ABS", "ABS_MT_POSITION_Y", "000001f4")
+    _event("EV_SYN", "SYN_REPORT", "00000000")
+    _event("EV_ABS", "ABS_MT_SLOT", "00000000")
+    _event("EV_ABS", "ABS_MT_POSITION_X", "000002bc")
+    _event("EV_SYN", "SYN_REPORT", "00000000")
+    _event("EV_ABS", "ABS_MT_SLOT", "00000001")
+    _event("EV_ABS", "ABS_MT_TRACKING_ID", "ffffffff")
+    _event("EV_SYN", "SYN_REPORT", "00000000")
+    _event("EV_ABS", "ABS_MT_SLOT", "00000000")
+    _event("EV_ABS", "ABS_MT_TRACKING_ID", "ffffffff")
+    _event("EV_SYN", "SYN_REPORT", "00000000")
+    assert len(recorder.touch_frames) == 5
+    assert recorder.touch_frames[0].events == [
+        (3, 47, 0), (3, 57, 1), (3, 53, 640), (3, 54, 360), (0, 0, 0)
+    ]
+    assert recorder.touch_frames[1].events[0:2] == [(3, 47, 1), (3, 57, 2)]
+    assert recorder.touch_frames[3].events[1] == (3, 57, -1)
+    assert not recorder._active_slots
+    no_contact_recorder = RouteRecorder("unused-adb", "unused-serial")
+    no_contact_recorder.touch_device = touch_device
+    no_contact_recorder.mark_start()
+    no_contact_recorder._consume_getevent_line(
+        "[ 123.000] /dev/input/event2: EV_ABS ABS_MT_SLOT 00000000"
+    )
+    no_contact_recorder._consume_getevent_line(
+        "[ 123.000] /dev/input/event2: EV_SYN SYN_REPORT 00000000"
+    )
+    assert no_contact_recorder.touch_frames == []
+    unfinished_contact = RouteRecorder("unused-adb", "unused-serial")
+    unfinished_contact.mark_start()
+    unfinished_contact._active_slots.add(2)
+    final_frames = unfinished_contact.stop()
+    assert final_frames[-1].events == [(3, 47, 2), (3, 57, -1), (0, 0, 0)]
+
+    recorded_route = Route(
+        name="touch",
+        touch_frames=[
+            RouteTouchFrame(0.0, [(3, 47, 0), (3, 57, 1), (0, 0, 0)]),
+            RouteTouchFrame(0.1, [(3, 47, 0), (3, 57, -1), (0, 0, 0)]),
+        ],
+        recording_video="routes/recordings/touch.mp4",
+        video_alignment_offset=0.25,
+    )
+    assert recorded_route.action_count == 1
+    assert recorded_route.duration == 0.1
+    video_recorder = RouteVideoRecorder("unused-adb", "unused-serial")
+    video_recorder.started_at = 10.5
+    video_recorder.mark_alignment(10.0)
+    assert video_recorder.alignment_offset == 0.5
+    try:
+        RouteVideoRecorder("unused-adb", "unused-serial").mark_alignment(10.0)
+    except RuntimeError as exc:
+        assert "尚未启动" in str(exc)
+    else:
+        raise AssertionError("alignment without a started video must fail")
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as td:
+        route_path = Path(td) / "touch.json"
+        recorded_route.save(route_path)
+        loaded_route = Route.load(route_path)
+        assert loaded_route.touch_frames == recorded_route.touch_frames
+        assert loaded_route.recording_video == "routes/recordings/touch.mp4"
+        assert loaded_route.video_alignment_offset == 0.25
+        (Path(td) / "routes").mkdir()
+        first_path, first_name = route_output_path("mine", "3v3", Path(td), "危险", "鸦之巢")
+        assert first_name == "mine"
+        first_path.write_text("existing", encoding="utf-8")
+        second_path, second_name = route_output_path("mine", "3v3", Path(td), "危险", "鸦之巢")
+        assert second_name == "mine (2)" and second_path != first_path
+        imported = import_route_file(
+            route_path, "imported", "危险", "鸦之巢", "custom", root=Path(td),
+        )
+        assert imported.action_count == recorded_route.action_count
+        assert imported.touch_frames == recorded_route.touch_frames
+        legacy_route = Route(
+            name="legacy", version=1,
+            actions=[RouteAction(t=2.0, kind="tap", x=1, y=2)],
+        )
+        legacy_path = Path(td) / "legacy.json"
+        legacy_route.save(legacy_path)
+        assert Route.load(legacy_path).actions == legacy_route.actions
+
+    touch_adb = AdbClient.__new__(AdbClient)
+    touch_adb._touch_device = touch_device
+    touch_adb._active_touch_slots = set()
+    touch_adb._active_route_keys = set()
+    touch_adb._active_host_keys = set()
+    touch_adb._current_touch_slot = 0
+    touch_adb._legacy_touch_active = False
+    sent_commands = []
+    touch_adb._exec_shell_fast = lambda command, timeout: sent_commands.append(command) or "__NMD3_TOUCH_RC:0"
+    touch_adb.inject_touch_frame(
+        RouteTouchFrame(
+            0.0,
+            [(3, 47, 0), (3, 57, 9), (3, 53, 640), (3, 54, 360), (0, 0, 0)],
+        )
+    )
+    assert "sendevent /dev/input/event2 3 53 640" in sent_commands[-1]
+    assert touch_adb._active_touch_slots == {0}
+    touch_adb.release_route_touches()
+    assert touch_adb._active_touch_slots == set()
+    touch_adb.inject_touch_frame(
+        RouteTouchFrame(0.0, [(1, 17, 1), (0, 0, 0)])
+    )
+    assert touch_adb._active_route_keys == {17}
+    assert "sendevent /dev/input/event2 1 17 1" in sent_commands[-1]
+    touch_adb.release_route_touches()
+    assert touch_adb._active_route_keys == set()
+    assert "sendevent /dev/input/event2 1 17 0" in sent_commands[-1]
+    host_sent = []
+    with patch(
+        "nmd3.core.adb_client.send_host_key_events",
+        side_effect=lambda events: host_sent.extend(events),
+    ):
+        touch_adb.inject_touch_frame(
+            RouteTouchFrame(0.0, [(HOST_KEY_EVENT, 0x57, 1)])
+        )
+        assert touch_adb._active_host_keys == {0x57}
+        touch_adb.release_route_touches()
+    assert touch_adb._active_host_keys == set()
+    assert host_sent == [
+        (HOST_KEY_EVENT, 0x57, 1),
+        (HOST_KEY_EVENT, 0x57, 0),
+    ]
+
+    sent_frames = []
+    released = []
+    touch_player = RoutePlayer(
+        recorded_route,
+        tap=lambda *_: None,
+        swipe=lambda *_: None,
+        touch_frame=sent_frames.append,
+        release_touches=lambda: released.append(True),
+        poll_sec=0.001,
+    )
+    import time
+    assert touch_player.play(t0=time.monotonic() - 1) == "finished"
+    assert sent_frames == recorded_route.touch_frames
+    assert released == [True]
+
+    class _FakeNav:
+        def __init__(self):
+            self.pages = ["home"]
+            self.return_home_args = []
+
+        def detect_page(self, img):
+            return img
+
+        def return_home(self, max_steps):
+            self.return_home_args.append(max_steps)
+            return True
+
+        def capture(self, **kwargs):
+            assert kwargs == {"handle_interrupts": True, "check_drift": False}
+            return self.pages.pop(0)
+
+    nav = _FakeNav()
+    assert _return_home_for_route(nav, None, lambda _: None) == "home"
+    assert nav.return_home_args == [14]
+
+    class _FakeForegroundAdb:
+        def __init__(self):
+            self.foreground = iter([False, False, True])
+            self.launch_count = 0
+
+        def is_game_foreground(self):
+            return next(self.foreground)
+
+        def launch_game(self):
+            self.launch_count += 1
+
+    fg_adb = _FakeForegroundAdb()
+    fg_waits = []
+    assert _ensure_game_foreground(fg_adb, None, fg_waits.append, lambda _: None)
+    assert fg_adb.launch_count == 1
+    assert fg_waits == [1.0, 1.0, 3.0]
+
+    class _FakeDuelNav:
+        HOME_COORDS = {"duel": (1115, 610)}
+
+        def capture(self, **kwargs):
+            assert kwargs == {"handle_interrupts": True, "check_drift": False}
+            return "duel_frame"
+
+        def detect_page(self, img):
+            assert img == "duel_frame"
+            return "duel"
+
+    duel_adb = _SpyAdb()
+    duel_waits = []
+    duel_logs = []
+    assert _enter_duel_from_home(
+        _FakeDuelNav(),
+        duel_adb,
+        duel_waits.append,
+        duel_logs.append,
+    )
+    assert duel_adb.actions == [("tap", 1115, 610, {"jitter": 0, "delay_after": 0})]
+    assert duel_waits == [1.5]
+
+
+def test_route_verify_cancel_button():
+    from threading import Event
+
+    from run_gui import Nmd3AssistantGUI
+
+    class _FakeButton:
+        def __init__(self):
+            self.values = {}
+
+        def config(self, **kwargs):
+            self.values.update(kwargs)
+
+    gui = Nmd3AssistantGUI.__new__(Nmd3AssistantGUI)
+    gui._route_verify_stop_event = Event()
+    gui._route_verify_stop_btn = _FakeButton()
+    gui._route_log = lambda message: setattr(gui, "logged_message", message)
+
+    gui._route_verify_cancel()
+
+    assert gui._route_verify_stop_event.is_set()
+    assert gui._route_verify_stop_btn.values == {"state": "disabled", "text": "正在停止..."}
+    assert gui.logged_message == "已发送停止验证信号。"
 
 
 def test_bounty_combat_settlement_200blood_refresh_cap_and_log_fixes():
@@ -3419,6 +3837,8 @@ if __name__ == "__main__":
     test_shop_limit_dragon_blood_and_maotai()
     test_safety_regressions()
     test_gui_stop_completion_state()
+    test_route_verify_navigation_and_replay_actions()
+    test_route_verify_cancel_button()
     test_bounty_combat_settlement_200blood_refresh_cap_and_log_fixes()
     test_silver_key_drain_arena_rank_bar_quiz_chests_and_no_free_refresh()
     test_combat_escape_rank_offpage_and_repeat_signin_fixes()

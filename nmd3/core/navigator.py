@@ -391,6 +391,10 @@ class GameNavigator:
             "雪寂寒芒现" in txt and ("活动时间" in txt or "抽一次" in txt)
         ):
             return "limited_event"
+        # Home itself can display the 猫太酬宾礼 sidebar entry; classify the
+        # surrounding Home navigation before that keyword to avoid a false maotai page.
+        if "商店" in txt and "召唤" in txt and any(k in txt for k in ("故事", "家族", "集会所", "决斗场")):
+            return "home"
         if any(k in txt for k in ("猫太酬宾礼", "喵呜·首日礼", "喵呜·次日礼", "每日限购1个礼包")):
             return "maotai"
         if any(k in txt for k in ("游戏画质", "特效细节", "角色语音", "动态画质加载", "兑换码", "二级密码")):
@@ -514,10 +518,6 @@ class GameNavigator:
             return "squad"
         if any(k in txt for k in ("普通关卡", "忍者之书", "训练所")):
             return "story"
-
-        # Fallback home OCR check
-        if "商店" in txt and "召唤" in txt and any(k in txt for k in ("故事", "家族", "集会所", "决斗场")):
-            return "home"
 
         return "unknown"
 

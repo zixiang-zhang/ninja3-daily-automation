@@ -1359,8 +1359,13 @@ class Mode3v3Task(BaseTask):
         import time as _time
 
         deadline = _time.time() + 30
+        combat_started_at = None
         while _time.time() < deadline:
-            if self.combat._looks_like_active_combat_hud(self.nav.adb.screencap_fast()):
+            capture_started_at = _time.monotonic()
+            img = self.nav.adb.screencap_fast()
+            capture_finished_at = _time.monotonic()
+            if self.combat._looks_like_active_combat_hud(img):
+                combat_started_at = (capture_started_at + capture_finished_at) / 2
                 break
             self.nav.sleep(0.5)
         else:
@@ -1379,7 +1384,9 @@ class Mode3v3Task(BaseTask):
             tap=lambda x, y: self.nav.adb.tap(x, y, jitter=2, delay_after=0.0),
             swipe=lambda x, y, x2, y2, d: self.nav.adb.swipe(x, y, x2, y2, duration_ms=d),
             should_stop=should_stop,
-        ).play()
+            touch_frame=self.nav.adb.inject_touch_frame,
+            release_touches=self.nav.adb.release_route_touches,
+        ).play(t0=combat_started_at)
 
     @staticmethod
     def parse_reputation(text: str, today: str) -> dict:

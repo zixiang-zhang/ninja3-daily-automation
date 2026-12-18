@@ -5,7 +5,7 @@ Usage (Windows, in this folder):
 
 Steps:
 1. Run the command, then enter a match in the emulator.
-2. The moment the combat HUD appears, press Enter here (sets t=0).
+2. The moment the combat HUD appears, press Enter here to start synchronized video/touch capture.
 3. Play the fixed-map section manually.
 4. Press Enter again to stop; the route is saved into routes/.
 Pick it afterwards in the GUI/config (duel.route_3v3 = file name).
@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
-from nmd3.core.route import Route, RouteRecorder, routes_dir
+from nmd3.core.route import Route, RouteRecorder, RouteVideoRecorder, route_output_path, routes_dir
 
 
 def main() -> None:
@@ -34,22 +36,32 @@ def main() -> None:
     adb = shutil.which("adb") or "adb"
     rec = RouteRecorder(adb, args.serial)
     rec.start()
-    input("进对局后，战斗画面出现的那一刻按 Enter 开始计时...")
-    rec.mark_start()
+    input("进对局后，战斗画面出现时按 Enter 开始同步录制...")
+    video = RouteVideoRecorder(adb, args.serial)
+    recording_started_at = time.monotonic()
+    rec.mark_start(recording_started_at)
+    video.start()
+    video.mark_alignment(recording_started_at)
     input("手动跑完前段地图后按 Enter 停止录制...")
-    actions = rec.stop()
-    if not actions:
-        print("没有录到任何点击：确认模拟器触摸事件可被 getevent 读取，或检查 serial。")
+    touch_frames = rec.stop()
+    video_path = routes_dir(Path(__file__).resolve().parent) / "recordings" / f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}.mp4"
+    saved_video = video.stop(video_path)
+    if not touch_frames:
+        print(f"没有录到触控操作；同步视频已保存到 {saved_video}")
         return
     route = Route(
         name=args.name, mode=args.mode, style=args.style,
         ninja=args.ninja, weapon=args.weapon,
         recorded_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
-        is_template=False, actions=actions,
+        is_template=False, touch_frames=touch_frames,
+        recording_video=saved_video.relative_to(routes_dir(Path(__file__).resolve().parent).parent).as_posix(),
+        video_alignment_offset=video.alignment_offset,
     )
-    out = routes_dir(Path(__file__).resolve().parent) / f"{args.mode}_{args.name}.json"
+    out, saved_name = route_output_path(args.name, args.mode, Path(__file__).resolve().parent)
+    route.name = saved_name
     route.save(out)
-    print(f"已保存 {len(actions)} 个动作到 {out}")
+    print(f"已保存「{route.name}」的 {route.action_count} 个操作和 {len(touch_frames)} 个输入帧到 {out}")
+    print(f"同步视频：{saved_video}")
 
 
 if __name__ == "__main__":
