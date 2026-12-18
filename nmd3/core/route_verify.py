@@ -148,16 +148,16 @@ def _verify_route(route, cfg, base_dir, log, on_frame, stop_event, subprocess, s
     import cv2
     import numpy as np
 
-    from nmd3.core.adb_client import AdbClient, _discover_adb_binary, _discover_ldplayer_dir
+    from nmd3.core.adb_client import AdbClient
     from nmd3.core.navigator import GameNavigator
     from nmd3.core.vision import VisionEngine
     from nmd3.tasks.base import CombatAdapter
 
     emulator_cfg = cfg.get("emulator", {})
-    adb = _discover_adb_binary(_discover_ldplayer_dir()) or shutil.which("adb") or "adb"
     hide = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     vision = VisionEngine()
     adb_client = AdbClient(emulator_cfg, cfg.get("safety", {}))
+    adb = adb_client.adb_path or shutil.which("adb") or "adb"
     serial = adb_client.connect()
     log(f"验证启动: adb={adb}, serial={serial}")
     nav = GameNavigator(
@@ -174,6 +174,19 @@ def _verify_route(route, cfg, base_dir, log, on_frame, stop_event, subprocess, s
         else:
             time.sleep(seconds)
 
+    try:
+        _run_verify_steps(
+            route, adb_client, adb, serial, hide, vision, nav, CombatAdapter,
+            stop_event, pause_wait, log, on_frame, subprocess, time, cv2, np,
+        )
+    finally:
+        adb_client.close_shell()
+
+
+def _run_verify_steps(
+    route, adb_client, adb, serial, hide, vision, nav, CombatAdapter,
+    stop_event, pause_wait, log, on_frame, subprocess, time, cv2, np,
+) -> None:
     if not _ensure_game_foreground(adb_client, stop_event, pause_wait, log):
         return
     nav.capture(handle_interrupts=True, check_drift=False)
@@ -201,7 +214,7 @@ def _verify_route(route, cfg, base_dir, log, on_frame, stop_event, subprocess, s
                 timeout=5,
                 creationflags=hide,
             ).stdout
-            img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+            img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR) if raw else None
         except (OSError, subprocess.SubprocessError):
             img = None
         if img is None:
@@ -405,8 +418,5 @@ def _verify_route(route, cfg, base_dir, log, on_frame, stop_event, subprocess, s
                 _perform_route_action(adb_client, event)
         log(f"✅ 回放完成「{route.name}」({route.action_count} 个操作)。")
     finally:
-        try:
-            if route.touch_frames:
-                adb_client.release_route_touches()
-        finally:
-            adb_client.close_shell()
+        if route.touch_frames:
+            adb_client.release_route_touches()

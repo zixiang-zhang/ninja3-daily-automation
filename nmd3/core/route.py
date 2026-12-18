@@ -105,8 +105,16 @@ class Route:
     @classmethod
     def load(cls, path: Path) -> "Route":
         data = json.loads(path.read_text(encoding="utf-8"))
-        data["actions"] = [RouteAction(**a) for a in data.get("actions", [])]
-        data["checkpoints"] = [RouteCheckpoint(**c) for c in data.get("checkpoints", [])]
+        action_fields = set(RouteAction.__dataclass_fields__)
+        checkpoint_fields = set(RouteCheckpoint.__dataclass_fields__)
+        data["actions"] = [
+            RouteAction(**{k: v for k, v in a.items() if k in action_fields})
+            for a in data.get("actions", [])
+        ]
+        data["checkpoints"] = [
+            RouteCheckpoint(**{k: v for k, v in c.items() if k in checkpoint_fields})
+            for c in data.get("checkpoints", [])
+        ]
         data["touch_frames"] = [
             RouteTouchFrame(
                 t=frame["t"],
@@ -480,6 +488,12 @@ class RouteVideoRecorder:
         try:
             self.process.wait(timeout=12)
         except subprocess.TimeoutExpired as exc:
+            self.process.kill()
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            self.process = None
             raise RuntimeError("等待模拟器录屏封装视频超时。") from exc
         local_path.parent.mkdir(parents=True, exist_ok=True)
         pulled = self._run_adb("pull", self.remote_path, str(local_path), timeout=45)

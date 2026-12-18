@@ -20,6 +20,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+from nmd3.core.adb_client import _discover_adb_binary, _discover_ldplayer_dir
 from nmd3.core.route import Route, RouteRecorder, RouteVideoRecorder, route_output_path, routes_dir
 
 
@@ -33,19 +34,26 @@ def main() -> None:
     ap.add_argument("--weapon", default="", help="录制用的武器")
     args = ap.parse_args()
 
-    adb = shutil.which("adb") or "adb"
+    adb = _discover_adb_binary(_discover_ldplayer_dir()) or shutil.which("adb") or "adb"
     rec = RouteRecorder(adb, args.serial)
     rec.start()
-    input("进对局后，战斗画面出现时按 Enter 开始同步录制...")
-    video = RouteVideoRecorder(adb, args.serial)
-    recording_started_at = time.monotonic()
-    rec.mark_start(recording_started_at)
-    video.start()
-    video.mark_alignment(recording_started_at)
-    input("手动跑完前段地图后按 Enter 停止录制...")
-    touch_frames = rec.stop()
-    video_path = routes_dir(Path(__file__).resolve().parent) / "recordings" / f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}.mp4"
-    saved_video = video.stop(video_path)
+    touch_frames = None
+    video = None
+    saved_video = None
+    try:
+        input("进对局后，战斗画面出现时按 Enter 开始同步录制...")
+        video = RouteVideoRecorder(adb, args.serial)
+        recording_started_at = time.monotonic()
+        rec.mark_start(recording_started_at)
+        video.start()
+        video.mark_alignment(recording_started_at)
+        input("手动跑完前段地图后按 Enter 停止录制...")
+        touch_frames = rec.stop()
+        video_path = routes_dir(Path(__file__).resolve().parent) / "recordings" / f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}.mp4"
+        saved_video = video.stop(video_path)
+    finally:
+        if touch_frames is None:
+            rec.stop()
     if not touch_frames:
         print(f"没有录到触控操作；同步视频已保存到 {saved_video}")
         return

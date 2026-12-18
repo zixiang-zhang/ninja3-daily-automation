@@ -48,7 +48,7 @@ def focus_ldplayer_window() -> None:
         title = ctypes.create_unicode_buffer(512)
         user32.GetWindowTextW(hwnd, title, len(title))
         lowered = title.value.casefold()
-        if "雷电" in title.value or "ldplayer" in lowered:
+        if user32.IsWindowVisible(hwnd) and ("雷电" in title.value or "ldplayer" in lowered):
             matches.append(hwnd)
         return True
 
@@ -107,7 +107,7 @@ def send_host_key_events(events: List[Tuple[int, int, int]]) -> None:
         flags = 0 if value else 0x0002
         inputs.append(INPUT(1, INPUTUNION(ki=KEYBDINPUT(virtual_key, 0, flags, 0, 0))))
     input_array = (INPUT * len(inputs))(*inputs)
-    user32 = ctypes.windll.user32
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
     user32.SendInput.restype = wintypes.UINT
     sent = user32.SendInput(len(inputs), input_array, ctypes.sizeof(INPUT))

@@ -628,11 +628,13 @@ def test_all_toggles_on_off_isolation():
         c_one["duel"]["arena"][k] = True
         assert ArenaDailyTask(nav, c_one).is_enabled() is True, f"Arena failed to enable for {k}"
 
-    # 5. Verify Mode3v3 requires BOTH enabled AND claim_rewards_only
+    # 5. Verify Mode3v3 is controlled by duel.mode_3v3.enabled
     m3_cfg = copy.deepcopy(DEFAULT_CONFIG)
+    m3_cfg["duel"]["mode_3v3"]["enabled"] = False
+    assert Mode3v3Task(nav, m3_cfg).is_enabled() is False
     m3_cfg["duel"]["mode_3v3"]["enabled"] = True
     m3_cfg["duel"]["mode_3v3"]["claim_rewards_only"] = False
-    assert Mode3v3Task(nav, m3_cfg).is_enabled() is False
+    assert Mode3v3Task(nav, m3_cfg).is_enabled() is True
     m3_cfg["duel"]["mode_3v3"]["claim_rewards_only"] = True
     assert Mode3v3Task(nav, m3_cfg).is_enabled() is True
 
@@ -3259,6 +3261,9 @@ def test_combat_escape_rank_offpage_and_repeat_signin_fixes():
 
         def clear_expected_pages(self):
             pass
+
+        def return_home(self, max_steps=10):
+            return True
 
         def detect_page(self, img):
             return "activity"
