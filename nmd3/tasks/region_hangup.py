@@ -709,6 +709,8 @@ class RegionHangupTask(BaseTask):
     task_id = "region_hangup"
     display_name = "地区频道首领/活动玩法挂机"
     hub_key = "chat"
+    idempotent = False  # joins fights / shouts; never replay whole task after an error
+    _region_filter_confirmed = False
 
     # Calibrated 1280x720 coordinates verified on exp_chat_1_open.png, exp_chat_2_region.png, exp_chat_f1/f2/f3
     TAB_PRIVATE = (92, 38)
@@ -755,16 +757,20 @@ class RegionHangupTask(BaseTask):
         txt = self.nav.vision.read_text_concat(img, roi=(735, 195, 955, 365))
         return ("活动" in txt and "玩法" in txt) or ("3V3" in txt.upper() and "筛选" in txt)
 
-    def _ensure_region_filter_activity_only(self) -> None:
-        """Ensure Region Chat filter has 3V3=OFF (protects 3V3 credit!) and 活动玩法=ON."""
+    def _ensure_region_filter_activity_only(self) -> bool:
+        """Ensure Region Chat filter has 3V3=OFF (protects 3V3 credit!) and 活动玩法=ON.
+
+        Returns True only when that state is verified on screen; callers must
+        not join recruitment cards while it is unconfirmed.
+        """
         img = self.nav.capture(check_drift=False)
         if not self._is_filter_panel_expanded(img):
             # Tap yellow funnel icon to expand 筛选 panel
             self.nav.tap(*self.BTN_FILTER_ICON, wait=0.75, jitter=5)
             img = self.nav.capture(check_drift=False)
             if not self._is_filter_panel_expanded(img):
-                logger.debug("[地区挂机] 未检测到右侧筛选面板展开，跳过筛选切换。")
-                return
+                logger.warning("[地区挂机] 未检测到右侧筛选面板展开，筛选未确认，不加入招募卡片。")
+                return False
 
         v3_on = self._is_radio_checked(img, *self.RADIO_3V3)
         act_on = self._is_radio_checked(img, *self.RADIO_ACTIVITY)
@@ -779,10 +785,21 @@ class RegionHangupTask(BaseTask):
         if not act_on:
             logger.info("[地区挂机] 自动开启勾选「活动玩法」筛选...")
             self.nav.tap(*self.RADIO_ACTIVITY, wait=0.7, jitter=4)
+            img = self.nav.capture(check_drift=False)
+
+        confirmed = (
+            self._is_filter_panel_expanded(img)
+            and not self._is_radio_checked(img, *self.RADIO_3V3)
+            and self._is_radio_checked(img, *self.RADIO_ACTIVITY)
+        )
+        if not confirmed:
+            logger.warning("[地区挂机] 筛选状态未能确认（需3V3关/活动玩法开），不加入招募卡片。")
+            return False
 
         # Collapse filter panel cleanly so screen stays tidy
         self.nav.human_pause(0.3, 0.55)
         self.nav.tap(*self.BTN_FILTER_COLLAPSE, wait=0.55, jitter=4)
+        return True
 
     def _open_region_chat(self) -> Tuple[bool, str]:
         """Open (or seamlessly reuse!) 聊天 -> 4th tab (Region, province-agnostic) and return `(ok, region_name)`."""
@@ -790,14 +807,26 @@ class RegionHangupTask(BaseTask):
             return False, ""
         self.nav.human_pause(0.35, 0.65)
 
-        img = self.nav.capture(check_drift=False)
-        region_name = self.nav.vision.read_text_concat(img, roi=(555, 16, 725, 58)) or "地区频道"
-
-        # Tap 4th top tab (province-agnostic fixed coordinates!)
+        # Tap 4th top tab (province-agnostic fixed coordinates!), then verify.
+        self._region_filter_confirmed = False
         self.nav.tap(*self.TAB_REGION, wait=1.1, jitter=8)
         self.nav.human_pause(0.3, 0.55)
-        self._ensure_region_filter_activity_only()
+        img = self.nav.capture(check_drift=False)
+        if self.nav.detect_page(img) != "chat":
+            return False, ""
+        region_name = self.nav.vision.read_text_concat(img, roi=(555, 16, 725, 58)) or "地区频道"
+        self._region_filter_confirmed = self._ensure_region_filter_activity_only()
         return True, region_name
+
+    def _confirm_region_channel(self) -> bool:
+        """Re-tap the region tab and verify we are on the chat page with a
+        region (province) tab label; False means do not shout/join blind."""
+        self.nav.tap(*self.TAB_REGION, wait=0.9, jitter=8)
+        img = self.nav.capture(check_drift=False)
+        if self.nav.detect_page(img) != "chat":
+            return False
+        label = (self.nav.vision.read_text_concat(img, roi=(555, 16, 725, 58)) or "").strip()
+        return bool(label) and not any(k in label for k in ("私聊", "家族", "竞技场", "好友"))
 
     @staticmethod
     def extract_chat_cards(img: np.ndarray, vision) -> List[ChatCard]:
@@ -887,22 +916,29 @@ class RegionHangupTask(BaseTask):
     def _extract_chat_cards(self, img: np.ndarray) -> List[ChatCard]:
         return self.extract_chat_cards(img, self.nav.vision)
 
-    def _maybe_send_shout(self, text: str) -> None:
-        """Send an optional region shout naturally using Unicode input."""
+    def _maybe_send_shout(self, text: str) -> bool:
+        """Send an optional region shout naturally using Unicode input.
+
+        Only after re-confirming the region channel; unconfirmed = no shout.
+        """
         msg = (text or "").strip()[:50]
         if not msg:
-            return
+            return False
+        if not self._confirm_region_channel():
+            logger.warning("[地区挂机] 无法确认当前为地区频道，跳过本次自动喊话。")
+            return False
         logger.info("[地区挂机] 发送地区自动喊话: %s", msg)
         self.nav.tap(*self.INPUT_CHAT_BOX, wait=0.8, jitter=8)
         self.nav.adb.clear_focused_text(50)
         self.nav.human_pause(0.25, 0.45)
         if not self.nav.adb.input_unicode_text(msg):
             self.nav.tap(*self.IME_BAR_CONFIRM, wait=0.5)
-            return
+            return False
         self.nav.human_pause(0.5, 0.85)
         self.nav.tap(*self.IME_BAR_CONFIRM, wait=0.55, jitter=8)
         self.nav.human_pause(0.4, 0.75)
         self.nav.tap(*self.BTN_CHAT_SEND, wait=0.9, jitter=6)
+        return True
 
     @staticmethod
     def _find_green_ready_button(img: np.ndarray) -> Optional[Tuple[int, int]]:
@@ -1111,15 +1147,16 @@ class RegionHangupTask(BaseTask):
 
                 # Optional periodic auto-shout in Region Chat
                 if shout_enabled and shout_text and (now - last_shout_ts >= shout_interval):
-                    self._maybe_send_shout(shout_text)
-                    last_shout_ts = time.time()
+                    sent = self._maybe_send_shout(shout_text)
+                    last_shout_ts = time.time() if sent else time.time() - shout_interval + 30.0
                     cur = self.nav.capture(check_drift=False)
 
                 # Allow fallback difficulties (e.g. 简单/普通) if half the idle timeout passed with no primary hits
                 allow_fb = idle_timeout_min > 0 and (now - last_activity_ts) >= idle_timeout_min * 30.0
 
-                # Scan current Region Chat cards (newest at bottom first)
-                cards = self._extract_chat_cards(cur)
+                # Scan current Region Chat cards (newest at bottom first);
+                # 筛选未确认时不加入任何地区卡片（防误入3V3）。
+                cards = self._extract_chat_cards(cur) if self._region_filter_confirmed else []
                 joined_any = False
                 for card in cards:
                     if tried_cards.get(card.signature, 0.0) > now:
@@ -1202,7 +1239,7 @@ class RegionHangupTask(BaseTask):
                 self.nav.tap(*self.CLOSE_CHAT_EMPTY_SKY, wait=0.9, jitter=8)
             self.nav.return_home()
 
-        details: List[str] = [f"地区频道: {region_name}（已屏蔽3V3，仅看活动玩法）"]
+        details: List[str] = [f"地区频道: {region_name}（{'已屏蔽3V3，仅看活动玩法' if self._region_filter_confirmed else '筛选未确认，未加入地区卡片'}）"]
         if clan_envelopes_claimed:
             details.append(f"顺手领家族红包 {clan_envelopes_claimed} 个")
         if completed_runs:

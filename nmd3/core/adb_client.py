@@ -425,22 +425,82 @@ class AdbClient:
             return False
         return True
 
+    def _device_has_game(self, serial: str) -> bool:
+        """True only if the game package is confirmed installed on `serial`.
+
+        Auto-discovery must never blindly grab the first ADB device (could be
+        a USB phone or another account's emulator): unconfirmed == not usable.
+        """
+        filt = self.game_package or "ninjamustdie3"
+        try:
+            res = self._run_adb(
+                ["-s", serial, "shell", f"pm list packages {filt}"], check=False, timeout=8.0
+            )
+        except Exception:
+            return False
+        lines = [l.strip() for l in res.stdout.decode("utf-8", errors="replace").splitlines()]
+        if self.game_package:
+            return f"package:{self.game_package}" in lines
+        return any("ninjamustdie3" in l for l in lines)
+
     def _detect_any_adb_device(self) -> Optional[str]:
-        """Fallback for non-LDPlayer emulators (MuMu/BlueStacks/Nox) or already-connected ADB devices."""
+        """Fallback for non-LDPlayer emulators (MuMu/BlueStacks/Nox) or already-connected ADB devices.
+
+        Every candidate must have the game installed before it is selected;
+        if none can be confirmed, return None rather than connecting to the
+        first device found.
+        """
+        candidates: List[str] = []
         res = self._run_adb(["devices"], check=False)
         for line in res.stdout.decode("utf-8", errors="replace").splitlines()[1:]:
             parts = line.strip().split()
-            if len(parts) >= 2 and parts[1] == "device":
-                return parts[0]
+            if len(parts) >= 2 and parts[1] == "device" and parts[0] not in candidates:
+                candidates.append(parts[0])
+        for serial in candidates:
+            if self._device_has_game(serial):
+                return serial
+            logger.warning("[ADB] 自动发现设备 %s 未确认装有忍者必须死3，跳过。", serial)
 
         # Probe common emulator ADB ports (LDPlayer 5555/5557, MuMu 16384/7555, Nox 62001, MEmu 21503)
         for port in (5555, 5557, 5559, 16384, 7555, 62001, 21503):
             target = f"127.0.0.1:{port}"
+            if target in candidates:
+                continue
             r = self._run_adb(["connect", target], check=False, timeout=3.0)
             out = r.stdout.decode("utf-8", errors="replace")
             if "connected to" in out or "already connected" in out:
-                return target
+                if self._device_has_game(target):
+                    return target
+                logger.warning("[ADB] 探测到设备 %s 未确认装有忍者必须死3，断开并跳过。", target)
+                try:
+                    self._run_adb(["disconnect", target], check=False, timeout=3.0)
+                except Exception:
+                    pass
         return None
+
+    def _calibrate_resolution(self) -> None:
+        """Calibrate actual_w/h from `wm size` right after connect, so taps
+        before the first screencap already scale correctly on generic
+        devices (LDPlayer instances seed this from list2). Per-frame
+        _normalize_frame() remains authoritative afterwards. Non-fatal."""
+        try:
+            res = self._run_adb(["-s", self.serial, "shell", "wm size"], check=False, timeout=8.0)
+        except Exception:
+            return
+        out = res.stdout.decode("utf-8", errors="replace")
+        m = re.search(r"Override size:\s*(\d+)x(\d+)", out) or re.search(
+            r"Physical size:\s*(\d+)x(\d+)", out
+        )
+        if not m:
+            return
+        w, h = int(m.group(1)), int(m.group(2))
+        if w <= 0 or h <= 0:
+            return
+        if h > w:
+            w, h = h, w  # game runs landscape; wm size reports natural portrait on phones
+        if (w, h) != (self.actual_w, self.actual_h):
+            logger.info("[ADB] 分辨率校准: %dx%d -> %dx%d (wm size)", self.actual_w, self.actual_h, w, h)
+            self.actual_w, self.actual_h = w, h
 
     def _auto_detect_game_package(self) -> None:
         """Auto-detect installed Ninja Must Die 3 package across all channels (官服/小米/B站/TapTap/华为等)."""
@@ -487,10 +547,29 @@ class AdbClient:
                             chosen = inst
                             break
                 else:
-                    for inst in instances:
-                        if inst.running:
-                            chosen = inst
-                            break
+                    running = [inst for inst in instances if inst.running]
+                    if len(running) == 1:
+                        chosen = running[0]
+                    elif len(running) > 1:
+                        # Multiple running instances: pick the one confirmed to
+                        # have the game, never blindly the first (wrong account!).
+                        for inst in running:
+                            target = f"127.0.0.1:{inst.port}"
+                            try:
+                                self._run_adb(["connect", target], check=False, timeout=5.0)
+                            except Exception:
+                                continue
+                            if self._device_has_game(target):
+                                chosen = inst
+                                break
+                            logger.warning(
+                                "[ADB] 雷电实例 #%d (%s) 未确认装有忍者必须死3，跳过。", inst.index, inst.name
+                            )
+                        if chosen is None:
+                            raise RuntimeError(
+                                f"检测到 {len(running)} 个正在运行的雷电实例，但均未确认装有忍者必须死3，"
+                                "已拒绝盲连第一个。请在配置中指定 instance_index。"
+                            )
                 if chosen is None and self.auto_launch_emulator:
                     chosen = instances[0]
 
@@ -533,7 +612,10 @@ class AdbClient:
                 # Generic emulator / USB ADB auto-discovery (auto mode only)
                 found = self._detect_any_adb_device()
                 if not found:
-                    raise RuntimeError("未检测到正在运行的模拟器或 ADB 设备，请先打开模拟器（并确认已开启 ADB 调试）。")
+                    raise RuntimeError(
+                        "未检测到装有忍者必须死3的模拟器或 ADB 设备，请先打开模拟器（并确认已开启 ADB 调试）；"
+                        "如游戏包名特殊，请在配置中填写 game_package 或 serial。"
+                    )
                 self.serial = found
                 logger.info("自动连接到通用 ADB 设备: %s", self.serial)
 
@@ -551,6 +633,7 @@ class AdbClient:
             self._connected = False
             raise RuntimeError(f"ADB 设备未就绪 ({self.serial}): get-state={state_out!r}")
         self._connected = True
+        self._calibrate_resolution()
         self._auto_detect_game_package()
         return self.serial
 

@@ -16,6 +16,10 @@ safety:
   freeze_auto_restart: false
   freeze_restart_seconds: 180
   max_drift_retries: 5
+  max_error_retries: 2
+  resume_skip_completed: true
+  checkpoint_path: logs/checkpoint.json
+  task_timeout_sec: 1800
   speed_profile: normal
   ocr_backend: auto
   action_delay_ms: 120
@@ -184,6 +188,8 @@ assembly:
     enabled: false
     combat_mode: auto
 duel:
+  route_3v3_style: ''
+  route_map_styles: {}
   arena:
     enabled: true
     claim_daily_rank_reward: true
@@ -214,6 +220,7 @@ clan:
   pray_jade_count: 0
   boss_claim_and_run: true
   prep_dungeon: true
+  prep_max_challenges_per_module: 6
   clan_war: true
   clan_war_patrol_minutes: 120
   clan_war_patrol_interval_sec: 20

@@ -26,6 +26,20 @@ class KickedOfflineError(Exception):
     """Raised when another device logged into the account (顶号)."""
 
 
+class TaskTimeoutError(Exception):
+    """Raised by the global watchdog when a task exceeds safety.task_timeout_sec.
+
+    check_control() 在每次 sleep/capture/tap 前检查任务 deadline，超时即抛
+    本异常打断卡死/无限循环的模块；BaseTask.execute 捕获后退回主界面并
+    返回 partial（不写 checkpoint），下次重跑从断点续做。
+    """
+
+    def __init__(self, label: str = "", timeout_sec: float = 0.0):
+        self.label = label
+        self.timeout_sec = timeout_sec
+        super().__init__(f"任务「{label}」超过看门狗上限 {timeout_sec:g}s")
+
+
 class PageDriftError(Exception):
     """Raised when current screen unexpectedly drifted away from the active task's expected page(s)."""
 
@@ -122,6 +136,16 @@ class GameNavigator:
         self._fg_check_interval: float = 10.0
         self._last_change_ts: float = time.time()
         self._expected_pages: Optional[Set[str]] = None
+        # 抗干扰状态：上一模块是否结束在主界面 / 是否留在共享 hub 等下一模块衔接
+        # （hub_key 如 "assembly"/"duel"/"chat"，空 = 无衔接）。BaseTask 维护，
+        # execute 开始前据此决定跳过强制回主界面（无缝衔接）还是先恢复自愈。
+        self._last_task_ended_home: bool = True
+        self._hub_handoff_key: str = ""
+        # 全局看门狗：BaseTask.execute 设置的任务 deadline（time.time() 时间戳），
+        # None = 未启用/已豁免。check_control 超时抛 TaskTimeoutError。
+        self._task_deadline: Optional[float] = None
+        self._task_deadline_label: str = ""
+        self._task_timeout_sec: float = 0.0
 
     # ---------- Cooperative control & expected-page drift guard ----------
 
@@ -136,13 +160,36 @@ class GameNavigator:
         self._last_drift_verified_ts = 0.0
         self._last_drift_verified_img = None
 
+    def set_task_deadline(self, timeout_sec: float, label: str = "") -> None:
+        """启动全局看门狗：timeout_sec 秒后 check_control 抛 TaskTimeoutError。
+        timeout_sec <= 0 表示关闭（长蹲守类任务由 BaseTask 豁免，不调用本方法）。"""
+        if timeout_sec and float(timeout_sec) > 0:
+            self._task_timeout_sec = float(timeout_sec)
+            self._task_deadline = time.time() + float(timeout_sec)
+            self._task_deadline_label = label
+        else:
+            self.clear_task_deadline()
+
+    def clear_task_deadline(self) -> None:
+        self._task_deadline = None
+        self._task_deadline_label = ""
+        self._task_timeout_sec = 0.0
+
     def check_control(self) -> None:
         if self._stop_check and self._stop_check():
             raise StopRequested("用户请求停止任务")
-        while self._pause_check and self._pause_check():
-            if self._stop_check and self._stop_check():
-                raise StopRequested("用户请求停止任务")
-            time.sleep(0.3)
+        if self._pause_check and self._pause_check():
+            # 用户暂停期间不计看门狗时间：恢复后 deadline 顺延暂停时长，
+            # 避免「暂停一会儿回来任务被判超时」。
+            pause_started = time.time()
+            while self._pause_check():
+                if self._stop_check and self._stop_check():
+                    raise StopRequested("用户请求停止任务")
+                time.sleep(0.3)
+            if self._task_deadline is not None:
+                self._task_deadline += time.time() - pause_started
+        if self._task_deadline is not None and time.time() >= self._task_deadline:
+            raise TaskTimeoutError(self._task_deadline_label, self._task_timeout_sec)
 
     def sleep(self, seconds: float) -> None:
         end = time.time() + seconds
@@ -588,9 +635,12 @@ class GameNavigator:
                 self._last_drift_verified_ts = 0.0
                 self._last_drift_verified_img = None
                 raise PageDriftError(self._expected_pages, actual)
-            # Only stamp drift-verified freshness when check_drift=True actually passed!
-            self._last_drift_verified_img = img
-            self._last_drift_verified_ts = time.time()
+            # Only stamp drift-verified freshness on a positively identified
+            # expected page. 'unknown'/'reward_modal' must NOT refresh it,
+            # or the pre-tap guard would skip re-checking an unverified screen.
+            if actual in self._expected_pages:
+                self._last_drift_verified_img = img
+                self._last_drift_verified_ts = time.time()
 
         self._last_img = img
         self._last_capture_ts = time.time()
@@ -643,8 +693,11 @@ class GameNavigator:
                 self._last_drift_verified_ts = 0.0
                 self._last_drift_verified_img = None
                 raise PageDriftError(self._expected_pages, actual)
-            self._last_drift_verified_img = img
-            self._last_drift_verified_ts = time.time()
+            # 'unknown'/'reward_modal' is not verification: leave the verified
+            # baseline/timestamp untouched so the next tap re-classifies.
+            if actual in self._expected_pages:
+                self._last_drift_verified_img = img
+                self._last_drift_verified_ts = time.time()
         else:
             self._last_drift_verified_ts = time.time()
 
@@ -739,7 +792,10 @@ class GameNavigator:
             if self.vision.screen_diff(prev, curr) < diff_thresh:
                 return self.handle_global_popups(curr)
             prev = curr
-        return self.handle_global_popups(prev)
+        # Timed out while still animating: hand back the freshest frame,
+        # not the last loop frame (which may already be a beat stale).
+        latest = self.capture(handle_interrupts=False, check_drift=False)
+        return self.handle_global_popups(latest)
 
     def handle_global_popups(self, img: np.ndarray) -> np.ndarray:
         """Inspect and safely clear unexpected global popups (invites, rewards, recharge, disconnects)."""
@@ -779,11 +835,20 @@ class GameNavigator:
             if m_confirm:
                 top_txt = self.vision.read_text_concat(img, roi=(380, 30, 900, 180))
                 if any(k in top_txt for k in ("恭喜获得", "获得奖励", "奖励")):
-                    logger.info("[弹窗] 自动关闭「恭喜获得」奖励弹窗。")
-                    self.tap(m_confirm[0], m_confirm[1], wait=0.8)
-                    img = self.adb.screencap()
-                    handled = True
-                    continue
+                    # The same yellow 确定 confirms purchases; a 奖励 title is
+                    # not proof this is a reward close. Check the modal body
+                    # for purchase wording first, and if present fall through
+                    # to the purchase/recharge guards below instead of tapping.
+                    modal_txt = self.vision.read_text_concat(img, roi=(250, 120, 1030, 620))
+                    if self.looks_like_purchase_dialog(modal_txt):
+                        logger.warning("[安全拦截] 奖励弹窗疑似购买/消耗确认(%s)，拒绝点确定，交下方护栏处理。",
+                                       modal_txt[:40])
+                    else:
+                        logger.info("[弹窗] 自动关闭「恭喜获得」奖励弹窗。")
+                        self.tap(m_confirm[0], m_confirm[1], wait=0.8)
+                        img = self.adb.screencap()
+                        handled = True
+                        continue
 
             # 3. Tight popup zone OCR (reuses cached TOP/BOT/MODAL_TITLE strips with detect_page, zero dense body scan!)
             full_txt = self._read_zones(img, (self.TOP_ZONE_ROI, self.BOT_ZONE_ROI, self.MODAL_TITLE_ROI, self.DIALOG_BTN_ROI))
@@ -879,6 +944,43 @@ class GameNavigator:
         if img is None:
             img = self.adb.screencap()
         return self.detect_page(img) == "home"
+
+    # 识别为这些页面时先清全局弹窗再重新识别（弹窗盖住真实页面）。
+    _POPUP_PAGES = frozenset({"unknown", "reward_modal", "recharge_popup"})
+
+    def ensure_known_page(self, img: Optional[np.ndarray] = None) -> str:
+        """页面状态机恢复：确认当前处于已知页面，返回最终页面名。
+
+        流程：识别当前页 -> 已知页直接返回；未知/弹窗页先
+        handle_global_popups 清弹窗再识别；仍未知则 return_home 恢复，
+        成功返回 "home"，失败返回 "unknown"（调用方顺现状继续，模块自身
+        的入口逻辑与页面偏离守卫是下一道防线）。
+        人为干扰（手动切到任意页面、弹窗打断）后靠本方法回到已知状态，
+        BaseTask.execute 开始前调用实现被切页后自愈。
+        StopRequested/KickedOfflineError/TaskTimeoutError 原样上抛。
+        """
+        if self.adb is None and img is None:
+            return "unknown"
+        if img is None:
+            img = self.capture(handle_interrupts=False, check_drift=False)
+        page = self.detect_page(img)
+        if page not in self._POPUP_PAGES:
+            self._last_task_ended_home = page == "home"
+            return page
+        logger.info("[页面恢复] 当前页面=%s（未知/弹窗），先清全局弹窗再识别...", page)
+        img = self.handle_global_popups(img)
+        page = self.detect_page(img)
+        if page not in self._POPUP_PAGES:
+            self._last_task_ended_home = page == "home"
+            return page
+        logger.warning("[页面恢复] 清弹窗后仍为未知页面，执行 return_home 恢复到主界面...")
+        if self.return_home(max_steps=12):
+            self._last_task_ended_home = True
+            self._hub_handoff_key = ""
+            return "home"
+        logger.warning("[页面恢复] return_home 未能恢复到主界面，返回 unknown 顺现状继续。")
+        self._last_task_ended_home = False
+        return "unknown"
 
     def return_home(self, max_steps: int = 14) -> bool:
         """Universally escape from ANY screen, modal, active combat, combat pause, or animated overlay back to Home."""
@@ -1274,9 +1376,12 @@ class GameNavigator:
                 img = self.capture(handle_interrupts=True, check_drift=False)
                 actual = self.detect_page(img)
                 if actual == "unknown":
-                    logger.warning("[入口确认] 点击 %s 后页面仍未识别，按未知页面放行（期望=%s）", entry_key, sorted(expected_pages))
+                    # Never wave an unidentified page through as the expected
+                    # one: the task would tap blind on whatever this is.
+                    logger.warning("[入口确认] 点击 %s 后页面仍未识别，拒绝放行（期望=%s）", entry_key, sorted(expected_pages))
+                    return False
             if actual != "home":
-                if expected_pages is None or actual == "unknown" or actual in expected_pages:
+                if expected_pages is None or actual in expected_pages:
                     if expected_pages is not None:
                         self.set_expected_pages(expected_pages)
                     return True
@@ -1334,10 +1439,14 @@ class GameNavigator:
     def switch_squad_preset(self, slot_index: int) -> bool:
         """Switch active squad via Home -> 小队 (152, 650) -> preset slot 1..9 -> 一键上阵 (1130, 682).
         Calibrated on real 1280x720 exp_m_squad.png (slots 1..6 y centers: 175, 278, 346, 414, 482, 550).
-        slot_index <= 0 is a no-op returning True.
+        slot_index == 0 is a no-op returning True; any other out-of-range
+        slot is a config error and returns False instead of silently passing.
         """
-        if slot_index <= 0 or slot_index > 11:
+        if slot_index == 0:
             return True
+        if not isinstance(slot_index, int) or isinstance(slot_index, bool) or not 1 <= slot_index <= 11:
+            logger.warning("[小队切换] 非法预设槽位 %r（应为 0=不切换 或 1~11），跳过切队。", slot_index)
+            return False
         if not self.cfg.get("squad", {}).get("enabled", False):
             return True
         if not self.goto_home_entry("squad", wait=1.8, expected_pages={"squad"}):

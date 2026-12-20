@@ -38,6 +38,13 @@ from nmd3.tasks.shop_summon import (
     ShopAllInOneTask,
     SummonFreeTask,
 )
+from nmd3.tasks.parrot_parity import (
+    AbyssCardTimingTask,
+    DailyYulingfuTask,
+    JueshengXialuTask,
+    NinshuQiwenTask,
+    SnowRealmDailyTask,
+)
 from nmd3.tasks.village_trial import VillageTrialTask
 from nmd3.tasks.weekend_events import WeekendEventTask
 
@@ -69,6 +76,11 @@ TASK_CLASSES: List[Type[BaseTask]] = [
     VillageTrialTask,
     WorkshopDailyTask,
     SnowRealmEventTask,
+    SnowRealmDailyTask,
+    JueshengXialuTask,
+    DailyYulingfuTask,
+    NinshuQiwenTask,
+    AbyssCardTimingTask,
     WeekendEventTask,
     BattlePassTask,
     RedDotSweepTask,
@@ -137,6 +149,20 @@ class DailyRunner:
         "village_trial",
     )
 
+    @staticmethod
+    def _safe_is_enabled(task: BaseTask) -> bool:
+        """is_enabled() must never abort the whole run: a module whose enable
+        check throws (bad config shape etc.) is skipped, not fatal.
+        Stop/kicked signals still propagate."""
+        try:
+            return bool(task.is_enabled())
+        except (StopRequested, KickedOfflineError):
+            raise
+        except Exception as exc:
+            logger.warning("[容错] 模块 %s is_enabled 异常，按未启用跳过: %s",
+                           getattr(task, "display_name", task), exc)
+            return False
+
     def run_timed_maintenance_pass(self, reason: str = "蹲守期间定时巡检") -> int:
         """Run one lightweight pass of currently-enabled timed tasks (patrol/cabin/friends/mail/pouches/pass/rank/trial)
         without resetting the outer camping loop, then return cleanly to Home."""
@@ -151,7 +177,7 @@ class DailyRunner:
             if cls is None:
                 continue
             task = cls(self.nav, self.cfg)
-            if not task.is_enabled():
+            if not self._safe_is_enabled(task):
                 continue
             self._notify(cls.task_id, "running", "定时穿插巡检...")
             try:
@@ -298,7 +324,7 @@ class DailyRunner:
                 task.stay_in_hub = False
                 if task.hub_key and not force_single:
                     for nxt in task_instances[idx + 1 :]:
-                        if nxt.is_enabled():
+                        if self._safe_is_enabled(nxt):
                             if nxt.hub_key == task.hub_key and nxt.required_squad_slot() <= 0:
                                 task.stay_in_hub = True
                             break
@@ -337,7 +363,7 @@ class DailyRunner:
                 # Pre-next-module Home integrity & cascade circuit breaker:
                 # If the just-finished module failed to exit back to Home (and wasn't staying cleanly in a hub),
                 # NEVER blindly launch subsequent modules into cascaded '无法返回主界面' errors!
-                remaining_enabled = [t.display_name for t in task_instances[idx + 1 :] if t.is_enabled()]
+                remaining_enabled = [t.display_name for t in task_instances[idx + 1 :] if self._safe_is_enabled(t)]
                 stuck_off_home = (not (task.stay_in_hub and res.status != "error")) and (
                     (not getattr(self.nav, "_last_task_ended_home", True))
                     or any(k in res.summary for k in ("收尾未能返回主界面", "未能退出战令回主界面", "无法返回主界面"))

@@ -648,7 +648,15 @@ def resolve_route(mode: str, map_name: str, style: str = "",
     Priority: user's own recording for this map+style > user's own for this
     map (any style) > bundled default for this map+style > bundled default
     for this map. Templates never resolve (they must be recorded over).
+
+    Real-match replay starts at the map's first segment, so second-segment
+    routes never resolve here; without a recognised map AND difficulty no
+    route is picked at all (fall back to auto-combat instead of guessing).
     """
+    map_name = (map_name or "").strip()
+    difficulty = (difficulty or "").strip()
+    if not map_name or not difficulty:
+        return None
     candidates = []
     for path in list_routes(mode, root):
         try:
@@ -656,6 +664,8 @@ def resolve_route(mode: str, map_name: str, style: str = "",
         except Exception:
             continue
         if r.is_template or (map_name and r.map_name != map_name):
+            continue
+        if str(r.segment or "").strip().lower() not in ("", "first"):
             continue
         if difficulty and r.difficulty and r.difficulty != difficulty:
             continue

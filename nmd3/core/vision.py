@@ -495,15 +495,41 @@ class VisionEngine:
         if isinstance(keywords, str):
             keywords = [keywords]
         boxes = self.ocr(img, roi=roi, min_score=min_score)
+        # Negated action labels must not match the bare action word:
+        # 已领取 / 不可领取 / 取消准备 are NOT 领取 / 可领取 / 准备 buttons.
+        # A keyword that itself carries the negation (已领取, 取消, 不可…)
+        # is an explicit state search and is never filtered.
+        neg_markers = ("取消", "不可", "不能", "无法", "已", "不")
+
+        def _is_negated(text: str, kw: str) -> bool:
+            if any(m in kw for m in neg_markers):
+                return False
+            start = 0
+            while True:
+                i = text.find(kw, start)
+                if i < 0:
+                    return True  # every occurrence was negated
+                if not text[:i].endswith(neg_markers):
+                    return False
+                start = i + 1
+
+        # Prefer exact text, then higher OCR score (not first-in-OCR-order,
+        # which could return a low-confidence / negated box seen earlier).
+        best: Optional[TextBox] = None
+        best_key: Optional[tuple] = None
         for box in boxes:
-            for kw in keywords:
+            for kw_idx, kw in enumerate(keywords):
+                if not kw:
+                    continue
                 if exact:
-                    if box.text == kw:
-                        return box
-                else:
-                    if kw in box.text:
-                        return box
-        return None
+                    if box.text != kw:
+                        continue
+                elif kw not in box.text or _is_negated(box.text, kw):
+                    continue
+                key = (box.text == kw, box.score, -len(box.text), -kw_idx)
+                if best_key is None or key > best_key:
+                    best, best_key = box, key
+        return best
 
     def find_all_text(
         self,
@@ -735,6 +761,8 @@ class VisionEngine:
 
     def has_rmb_symbol(self, img: np.ndarray, roi: Optional[ROI] = None) -> bool:
         txt = self.read_text_concat(img, roi=roi)
+        if self.last_ocr_failed:
+            return True  # OCR down != no RMB price; fail closed like has_paid_currency
         return self._has_rmb_price_text(txt)
 
     def has_paid_currency(self, img: np.ndarray, roi: ROI, is_price_strip: bool = False) -> bool:
@@ -752,7 +780,9 @@ class VisionEngine:
 
     def is_safe_non_jade_roi(self, img: np.ndarray, roi: ROI, strict_no_jade: bool = True) -> bool:
         """Hard safety check: returns False if ROI contains 勾玉, 龙玉 (1:1 RMB), or RMB price."""
-        if strict_no_jade and self.has_jade_icon(img, roi):
+        # Same 70px threshold as has_paid_currency (default 85 missed small
+        # jade icons that the paid-currency guard would have blocked).
+        if strict_no_jade and self.has_jade_icon(img, roi, min_pixels=70):
             return False
         if self.has_longyu_icon(img, roi, check_gold_pixels=False):
             return False

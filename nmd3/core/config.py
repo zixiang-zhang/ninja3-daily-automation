@@ -25,6 +25,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "expected_width": 1280,
         "expected_height": 720,
     },
+    "parity": {
+        # 鹦鹉脚本对照补齐项（默认关，未实机验证入口时只巡检免费领取）
+        "juesheng_xialu": {"enabled": False, "auto_combat": False, "max_matches": 1, "max_run_seconds": 180},
+        "daily_yulingfu": {"enabled": False, "auto_combat": False, "max_matches": 1, "max_run_seconds": 180},
+        "ninshu_qiwen": {"enabled": False, "auto_combat": False, "max_matches": 1, "max_run_seconds": 180},
+        "snow_realm_daily": {"enabled": False, "auto_combat": False, "modes": ["single", "multi"], "max_matches_per_mode": 1, "max_run_seconds": 240, "max_total_minutes": 15},
+        "abyss_card_timing": {"enabled": False, "timing": "boss", "delay_seconds": 0},
+    },
     "safety": {
         "strict_no_rmb": True,  # Hard-block any real-money ¥ / recharge popup (opt-in 勾玉/龙玉 items work directly when checked!)
         "auto_reject_invite": True,  # Auto-click 拒绝 on friend bounty invites
@@ -33,6 +41,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "freeze_auto_restart": False,  # 卡屏自动重启游戏 (默认关，适合无人值守挂机时按需开启)
         "freeze_restart_seconds": 180,  # Restart if screen unchanged while running
         "max_drift_retries": 5,  # Auto-escape & resume task if page drifts away mid-task
+        "max_error_retries": 2,  # 模块意外异常后最多重试次数 (0~2, base.py 读取)
+        "resume_skip_completed": True,  # 抗干扰断点续做：今日(游戏日)已ok完成的模块重跑时跳过，force单模块调试不受影响
+        "checkpoint_path": "logs/checkpoint.json",  # 完成记录文件（默认随 logging.log_dir；改成其他路径则按所填路径）
+        "task_timeout_sec": 1800,  # 全局看门狗：单模块超时秒数，超时退回主界面记partial下次续做；0=关闭；地区/召令蹲守/家族巡逻自动豁免
         "speed_profile": "normal",  # "fast" (极速) / "normal" (标准流畅, 默认) / "safe" (稳健/云手机)
         "ocr_backend": "auto",  # "auto"(优先RapidOCR离线高精度，未装回退WinRT) / "rapidocr" / "winrt"
         "action_delay_ms": 120,  # Base delay jitter for human-like pacing
@@ -210,6 +222,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "duel": {
         "route_3v3": "",  # routes/ 下的跑法文件名，空=不用跑法纯自动战斗
+        "route_3v3_style": "",  # 3V3跑法风格: ""(默认)/无伤/一速/金币 (或 no_damage/speed/coins)
+        "route_map_styles": {},  # 按图覆盖风格: {"难度-地图名": "默认跑法"/无伤/一速/金币}
         "arena": {
             "enabled": True,
             "claim_daily_rank_reward": True,  # 每日排行榜奖励 / 竞技场结算
@@ -252,6 +266,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "pray_jade_count": 0,  # 0 = 仅免费; 1~4 = 额外勾玉祈福次数 (设>0即直接生效)
         "boss_claim_and_run": True,  # 家族首领奖励领取 / 可挑战时进图(idle占位)
         "prep_dungeon": True,  # 备战副本奖励领取 / 进图(idle占位)
+        "prep_max_challenges_per_module": 6,  # 备战副本单模块最多挑战次数 (防死循环)
         "clan_war": True,  # 家族战奖励领取 / 混团本参战箱子(到点开启时)
         "clan_war_patrol_minutes": 120,  # 家族战巡逻等待上限(分钟, 0=只查一轮; 默认120覆盖20:00~全部结束约21:30, 全部结束提前退出)
         "clan_war_patrol_interval_sec": 20,  # 家族战巡逻轮间隔(秒)
@@ -385,6 +400,10 @@ def _coerce_like(default: Any, value: Any, dotted: str) -> Any:
     Unconvertible values fall back to the default instead of crashing later
     at some distant ``int(...)`` / ``bool(...)`` call site.
     """
+    if value is None:
+        # YAML `key:` / `key: null` -> default. In particular a string field
+        # must never become the literal "None" (e.g. as a route filename).
+        return copy.deepcopy(default)
     if isinstance(default, dict):
         if not isinstance(value, dict):
             logger.warning("[配置] %s 应为映射，收到 %r，已用默认值", dotted, value)
@@ -415,7 +434,14 @@ def _coerce_like(default: Any, value: Any, dotted: str) -> Any:
             logger.warning("[配置] %s 应为数字，收到 %r，已用默认值 %r", dotted, value, default)
             return default
     if isinstance(default, str):
-        return value if isinstance(value, str) else str(value)
+        if isinstance(value, str):
+            # Hand-edited YAML `key: None` parses as the string "None", not
+            # null; treat it (and null/~) as unset rather than a real value.
+            if value.strip().lower() in ("none", "null", "~"):
+                logger.warning("[配置] %s 为 %r，已用默认值 %r", dotted, value, default)
+                return default
+            return value
+        return str(value)
     if isinstance(default, list):
         if isinstance(value, list):
             return copy.deepcopy(value)

@@ -209,7 +209,7 @@ class Nmd3AssistantGUI(tk.Tk):
         from nmd3.core.adb_client import _discover_adb_binary, _discover_ldplayer_dir
 
         adb = _discover_adb_binary(_discover_ldplayer_dir()) or _sh.which("adb") or "adb"
-        serial = str(self.cfg.get("adb", {}).get("serial", "") or "")
+        serial = str(self.cfg.get("emulator", {}).get("serial", "") or "")
         if not serial:
             for cand in ("127.0.0.1:5557", "127.0.0.1:5555", "127.0.0.1:16384", "emulator-5554"):
                 try:
@@ -1673,6 +1673,10 @@ class Nmd3AssistantGUI(tk.Tk):
 
         def _toggle_shop(val: bool) -> None:
             for k in shop_keys:
+                # 总开关打开时不自动启用消耗龙血的SS图卷项，须单独勾选；
+                # 总开关关闭时仍全部关掉。
+                if val and k == "daily.limit_shop_ss_scroll_blood":
+                    continue
                 if k in self.vars:
                     self.vars[k].set(val)
 
@@ -1867,7 +1871,7 @@ class Nmd3AssistantGUI(tk.Tk):
         st_row.pack(fill="x", pady=(0, 2))
         tk.Label(st_row, text="SS+ 星级:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(6, 8))
         raw_stars = b.get("ss_plus_allowed_stars")
-        cur_stars = {int(s) for s in raw_stars} if isinstance(raw_stars, list) and raw_stars else {1, 2, 3, 4, 5, 6}
+        cur_stars = {int(s) for s in raw_stars} if isinstance(raw_stars, list) else {1, 2, 3, 4, 5, 6}  # [] = 全不选，不回退全允许
         for s_num in range(1, 7):
             c1.register_toggle(
                 CircleToggle(st_row, f"{s_num}星", self._get_bool_var(f"assembly.bounty.ss_star_{s_num}", s_num in cur_stars), self.icons, t)
@@ -2582,23 +2586,22 @@ class Nmd3AssistantGUI(tk.Tk):
                 continue
             self._set_nested(self.cfg, k, var.get())
 
+        # 选了任一地图的专属跑法时，同步开启自动识别地图回放，
+        # 否则 route_map_styles 保存了也不会被真实回放使用。
+        _route_styles = self.cfg.get("duel", {}).get("route_map_styles", {}) or {}
+        if isinstance(_route_styles, dict) and any(
+            str(v or "").strip() not in ("", "默认跑法") for v in _route_styles.values()
+        ):
+            self.cfg.setdefault("duel", {})["route_3v3"] = "自动识别地图"
+
         # Keep legacy region.seasonal_events booleans strictly in sync with the 6 rich seasonal_configs master switches!
         s_cfgs_now = self.cfg.get("region", {}).get("seasonal_configs", {})
         s_ev_now = self.cfg.setdefault("region", {}).setdefault("seasonal_events", {})
         for ev_k in ("镜界百器", "异鬼活动", "拟态特训", "天权演武", "幽狱永镇", "海音长鸣"):
             if isinstance(s_cfgs_now.get(ev_k), dict) and "enabled" in s_cfgs_now[ev_k]:
                 s_ev_now[ev_k] = bool(s_cfgs_now[ev_k]["enabled"])
-        # Region uses per-category auto-cap stop; clear any legacy global max_runs cap when saving from GUI
-        self.cfg.setdefault("region", {})["max_runs"] = 0
-        # Bounty daily/S/SS+/helper drive directly off target_grades & helper_enabled without redundant toggles or caps!
-        b_save = self.cfg.setdefault("assembly", {}).setdefault("bounty", {})
-        b_save["auto_join_daily"] = True
-        b_save["join_call_bounty"] = True
-        b_save["camp_ss_plus_after_daily"] = True
-        b_save["camp_ss_plus_minutes"] = 0
-        b_save["call_bounty_timeout_sec"] = 0
-        b_save["max_daily_runs"] = 0
-        b_save["helper_max_runs"] = 0
+        # 不再强制覆盖 region.max_runs / bounty auto_join/camp 及各上限：
+        # 保存时保留 config 中已有的值（GUI 无对应控件时也不得擅自改）。
 
         self.cfg.setdefault("ui", {})["theme"] = self.theme_name
         save_config(self.cfg, CONFIG_PATH)

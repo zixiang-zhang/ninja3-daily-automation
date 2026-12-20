@@ -6,7 +6,9 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Sequence, Tuple
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -797,6 +799,23 @@ class BaseTask(ABC):
     idempotent: bool = True
     # Shared Home-entry hub identifier ("assembly" / "duel" / "chat" / "") for seamless consecutive handoff
     hub_key: str = ""
+    # True for long-camping tasks exempt from the global watchdog
+    # (safety.task_timeout_sec). Built-in campers are also exempt by task_id
+    # below so their files need no change.
+    watchdog_exempt: bool = False
+    WATCHDOG_EXEMPT_TASK_IDS = frozenset({"region_hangup", "call_bounty_camp", "clan_daily"})
+    # Checkpoint-skip exemption for repeat-by-design tasks: daemon red-dot
+    # patrol + camping timed-maintenance re-run these when new rewards/timers
+    # appear (runner.TIMED_MAINTENANCE_IDS), and clan_daily must re-run for
+    # the evening clan war even if the morning pass was ok. Skipping them
+    # after the first ok would silently disable those patrols. They still
+    # record completion; only the skip is bypassed.
+    checkpoint_exempt: bool = False
+    CHECKPOINT_EXEMPT_TASK_IDS = frozenset({
+        "beast_patrol", "ninja_cabin_training", "friend_rice_ball", "mail_claim",
+        "red_dot_sweep", "battlepass_claim", "rank_prestige_claim", "village_trial",
+        "clan_daily",
+    })
 
     def __init__(self, nav: GameNavigator, cfg: Dict[str, Any]):
         self.nav = nav
@@ -817,21 +836,210 @@ class BaseTask(ABC):
     def run(self) -> TaskResult:
         ...
 
+    # ---------- 抗干扰架构：checkpoint / 看门狗 / 页面恢复 ----------
+    # 人为干扰（手动切页、暂停、杀进程、弹窗打断）后的恢复分工：
+    # 1. checkpoint（core/resilience.py）：今日已 ok 完成的模块整模块跳过；
+    # 2. 模块内幂等：中途打断后重跑 run()，靠各模块已有的完成态核验
+    #    （次数归 0 / 已领取变暗 / 进度已满等）顺现状继续，不重复消费，
+    #    消费类模块（idempotent=False）ok 后同样写 checkpoint 受益；
+    # 3. 页面恢复：execute 开始前 ensure_known_page + 非主界面先归位；
+    # 4. 全局看门狗：单模块超时打断退回主界面记 partial，下次续做。
+
+    def _safety_cfg(self) -> Dict[str, Any]:
+        safety = self.cfg.get("safety", {}) if isinstance(self.cfg, dict) else {}
+        return safety if isinstance(safety, dict) else {}
+
+    @staticmethod
+    def _cfg_bool(value: Any, default: bool) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.strip().lower() in ("true", "false", "yes", "no", "on", "off", "1", "0"):
+            return value.strip().lower() in ("true", "yes", "on", "1")
+        if isinstance(value, (int, float)):
+            return bool(value)
+        return default
+
+    def _checkpoint_store(self):
+        from nmd3.core.resilience import CheckpointStore
+
+        raw = str(self._safety_cfg().get("checkpoint_path", "logs/checkpoint.json") or "logs/checkpoint.json")
+        path = Path(raw)
+        if raw == "logs/checkpoint.json":
+            # 默认路径跟随 logging.log_dir（用户改了日志目录时 checkpoint 一起走；
+            # 显式填了其他 checkpoint_path 则严格按所填路径）。
+            log_dir = str((self.cfg.get("logging", {}) or {}).get("log_dir", "logs") or "logs")
+            if log_dir != "logs":
+                path = Path(log_dir) / "checkpoint.json"
+        return CheckpointStore(path)
+
+    def _game_day(self, now: Optional[datetime] = None) -> date:
+        """游戏日日期键：按 schedule.daily_reset_hour/minute（默认 05:05）换算，
+        凌晨重置前完成算昨日、重置后自动失效；daemon 跨天无需清理。"""
+        now = now or datetime.now()
+        sched = self.cfg.get("schedule", {}) if isinstance(self.cfg, dict) else {}
+        try:
+            reset = timedelta(
+                hours=int((sched or {}).get("daily_reset_hour", 5)),
+                minutes=int((sched or {}).get("daily_reset_minute", 5)),
+            )
+        except (TypeError, ValueError):
+            reset = timedelta(hours=5, minutes=5)
+        return (now - reset).date()
+
+    def _watchdog_timeout_sec(self) -> float:
+        """本任务的看门狗上限秒数；0 = 关闭/豁免（长蹲守类任务）。"""
+        if self.watchdog_exempt or self.task_id in self.WATCHDOG_EXEMPT_TASK_IDS:
+            return 0.0
+        try:
+            return max(0.0, float(self._safety_cfg().get("task_timeout_sec", 1800)))
+        except (TypeError, ValueError):
+            return 1800.0
+
+    def _recover_to_home_before_run(self) -> None:
+        """execute 开始前页面恢复：被手动切页/弹窗打断后先回到主界面再跑模块。
+
+        stay_in_hub 无缝衔接（上一模块留在共享 hub、且本模块同 hub）时跳过
+        强制回主界面，保持单入口衔接；恢复失败不阻断，顺现状继续（模块入口
+        逻辑 + 页面偏离守卫是下一道防线）。
+        """
+        from nmd3.core.navigator import KickedOfflineError, StopRequested, TaskTimeoutError
+
+        handoff = str(getattr(self.nav, "_hub_handoff_key", "") or "")
+        if self.hub_key and handoff == self.hub_key:
+            logger.info("[页面恢复] 上一模块留在共享入口(%s)，本模块无缝衔接，跳过强制回主界面。", self.hub_key)
+            setattr(self.nav, "_hub_handoff_key", "")
+            return
+        if getattr(self.nav, "adb", None) is None or not hasattr(self.nav, "ensure_known_page"):
+            return
+        try:
+            page = self.nav.ensure_known_page()
+        except (StopRequested, KickedOfflineError, TaskTimeoutError):
+            raise
+        except Exception as exc:
+            logger.warning("[页面恢复] 开始前页面识别异常(%s)，顺现状继续执行「%s」。", exc, self.display_name)
+            return
+        if page == "home":
+            setattr(self.nav, "_last_task_ended_home", True)
+            setattr(self.nav, "_hub_handoff_key", "")
+            return
+        logger.warning(
+            "[页面恢复] 模块「%s」开始前不在主界面(当前=%s，可能被手动切页/打断)，先恢复到主界面再执行...",
+            self.display_name,
+            page,
+        )
+        home_ok = False
+        try:
+            home_ok = bool(self.nav.return_home(max_steps=12))
+        except (StopRequested, KickedOfflineError, TaskTimeoutError):
+            raise
+        except Exception as exc:
+            logger.warning("[页面恢复] return_home 异常(%s)，顺现状继续。", exc)
+        setattr(self.nav, "_last_task_ended_home", home_ok)
+        setattr(self.nav, "_hub_handoff_key", "")
+        if home_ok:
+            logger.info("[页面恢复] ✓ 已恢复到主界面，继续执行「%s」。", self.display_name)
+        else:
+            logger.warning("[页面恢复] 未能恢复到主界面，顺现状继续执行「%s」（靠模块入口与偏离守卫兜底）。", self.display_name)
+
     def execute(self, force: bool = False) -> TaskResult:
+        """抗干扰外壳：checkpoint 跳过已完成 -> 看门狗 -> 偏离/异常自愈执行
+        -> ok 写 checkpoint。force=True（单模块调试）绕过 checkpoint 跳过。"""
         if not force and not self.is_enabled():
             return TaskResult(name=self.display_name, status="skipped", summary="配置已关闭")
-        from nmd3.core.navigator import KickedOfflineError, PageDriftError, StopRequested
+        from nmd3.core.navigator import KickedOfflineError, StopRequested, TaskTimeoutError
+
+        safety = self._safety_cfg()
+        store = None
+        game_day = self._game_day()
+        checkpoint_skip = (
+            not force
+            and not self.checkpoint_exempt
+            and self.task_id not in self.CHECKPOINT_EXEMPT_TASK_IDS
+            and self._cfg_bool(safety.get("resume_skip_completed", True), True)
+        )
+        if checkpoint_skip:
+            try:
+                store = self._checkpoint_store()
+                record = store.get_record(self.task_id, day=game_day)
+            except Exception as exc:  # checkpoint 读失败绝不阻断任务
+                logger.warning("[checkpoint] 读取完成记录失败(%s)，照常执行「%s」。", exc, self.display_name)
+                record = None
+            if record is not None:
+                logger.info(
+                    "[checkpoint] 模块「%s」今日(%s)已于 %s 完成，跳过续做（单模块调试 force 可强制重跑）。",
+                    self.display_name,
+                    game_day.isoformat(),
+                    record.get("completed_at", "未知时间"),
+                )
+                return TaskResult(
+                    name=self.display_name,
+                    status="skipped",
+                    summary=f"今日已完成(checkpoint {record.get('completed_at', '')})，断点续做跳过",
+                )
+
+        timeout_sec = self._watchdog_timeout_sec()
+        t0 = time.time()
+        if timeout_sec > 0 and hasattr(self.nav, "set_task_deadline"):
+            self.nav.set_task_deadline(timeout_sec, label=self.display_name)
+        try:
+            res = self._execute_with_recovery(force=force)
+        except TaskTimeoutError as exc:
+            # 先关看门狗再归位，否则 return_home 内部 check_control 会立刻再抛超时。
+            if hasattr(self.nav, "clear_task_deadline"):
+                self.nav.clear_task_deadline()
+            logger.error("[看门狗] %s，正在退回主界面恢复（未完成，不写 checkpoint，下次续做）...", exc)
+            home_ok = False
+            try:
+                home_ok = bool(self.nav.return_home(max_steps=10))
+            except (StopRequested, KickedOfflineError):
+                raise
+            except Exception:
+                pass
+            setattr(self.nav, "_last_task_ended_home", home_ok)
+            setattr(self.nav, "_hub_handoff_key", "")
+            return TaskResult(
+                name=self.display_name,
+                status="partial",
+                summary=(
+                    f"任务超时({timeout_sec:g}s)看门狗中断，已{'退回主界面' if home_ok else '尝试恢复'}，"
+                    "下次将从断点续做"
+                ),
+                duration_sec=round(time.time() - t0, 1),
+            )
+        finally:
+            if hasattr(self.nav, "clear_task_deadline"):
+                self.nav.clear_task_deadline()
+
+        if res.status == "ok":
+            # 只有最终 ok 才写 checkpoint（收尾门禁降级 partial 的不写）；
+            # 写失败只告警，不改变任务结果。
+            try:
+                (store or self._checkpoint_store()).mark_completed(
+                    self.task_id, summary=res.summary, day=self._game_day()
+                )
+            except Exception as exc:
+                logger.warning("[checkpoint] 写入完成记录失败(%s)，任务结果不受影响。", exc)
+        return res
+
+    def _execute_with_recovery(self, force: bool = False) -> TaskResult:
+        # is_enabled 已由 execute() 外壳检查过，这里不重复调用。
+        from nmd3.core.navigator import KickedOfflineError, PageDriftError, StopRequested, TaskTimeoutError
 
         t0 = time.time()
         max_drift_retries = max(0, min(5, int(self.cfg.get("safety", {}).get("max_drift_retries", 5))))
         max_error_retries = max(0, min(2, int(self.cfg.get("safety", {}).get("max_error_retries", 2))))
         if not self.idempotent:
+            # 消费类任务禁止整任务重放：异常与页面偏离都可能已花掉货币，
+            # 重跑 run() 会二次消费（2026-12-20 全量审查）。
             max_error_retries = 0
+            max_drift_retries = 0
         drift_count = 0
         drift_same_page_streak = 0
         drift_last_actual = ""
         error_count = 0
         logger.info("========== 开始执行模块: %s ==========", self.display_name)
+        # 页面状态机恢复：被手动切页/弹窗打断后先归位再跑（hub 衔接时跳过）。
+        self._recover_to_home_before_run()
 
         while True:
             self.nav.clear_expected_pages()
@@ -853,6 +1061,7 @@ class BaseTask(ABC):
                     elif hasattr(self.nav, "capture"):
                         chk_img = self.nav.capture(handle_interrupts=False, check_drift=False)
                     already_home = bool(self.nav.is_home(chk_img)) if chk_img is not None else bool(self.nav.is_home())
+                    setattr(self.nav, "_hub_handoff_key", "")
                     if already_home:
                         setattr(self.nav, "_last_task_ended_home", True)
                     else:
@@ -866,8 +1075,15 @@ class BaseTask(ABC):
                             if not any(k in res.summary for k in ("未能返回主界面", "未能退出", "无法返回主界面")):
                                 res.details.append("收尾未能返回主界面")
                                 res.summary = f"{res.summary}；收尾未能返回主界面" if res.summary else "收尾未能返回主界面"
-                else:
+                elif self.stay_in_hub and self.hub_key and res.status in ("ok", "partial"):
+                    # 留在共享 hub 等下一同 hub 模块无缝衔接：明确标记未回主界面，
+                    # 下一模块 execute 开始前据 _hub_handoff_key 跳过强制归位。
+                    setattr(self.nav, "_hub_handoff_key", self.hub_key)
+                    setattr(self.nav, "_last_task_ended_home", False)
+                elif res.status != "skipped":
+                    setattr(self.nav, "_hub_handoff_key", "")
                     setattr(self.nav, "_last_task_ended_home", True)
+                # status == "skipped"：页面未动，保留原有 home/hub 标志供下一模块判断。
                 res.duration_sec = round(time.time() - t0, 1)
                 notes = []
                 if drift_count > 0:
@@ -905,9 +1121,12 @@ class BaseTask(ABC):
                     home_ok = False
                     try:
                         home_ok = bool(self.nav.return_home(max_steps=14))
+                    except (StopRequested, KickedOfflineError, TaskTimeoutError):
+                        raise
                     except Exception:
                         pass
                     setattr(self.nav, "_last_task_ended_home", home_ok)
+                    setattr(self.nav, "_hub_handoff_key", "")
                     return TaskResult(
                         name=self.display_name,
                         status="error",
@@ -928,16 +1147,20 @@ class BaseTask(ABC):
                 home_ok = False
                 try:
                     home_ok = bool(self.nav.return_home(max_steps=14))
+                except (StopRequested, KickedOfflineError, TaskTimeoutError):
+                    raise
                 except Exception:
                     pass
                 setattr(self.nav, "_last_task_ended_home", home_ok)
+                setattr(self.nav, "_hub_handoff_key", "")
                 return TaskResult(
                     name=self.display_name,
                     status="error",
                     summary=f"连续页面偏离未能恢复(已安全跳出): {drift}",
                     duration_sec=round(time.time() - t0, 1),
                 )
-            except (StopRequested, KickedOfflineError):
+            except (StopRequested, KickedOfflineError, TaskTimeoutError):
+                # 看门狗超时不走异常重试（重试只会再次超时/重复消费），上抛外壳归位记 partial。
                 self.nav.clear_expected_pages()
                 raise
             except Exception as e:
@@ -959,11 +1182,12 @@ class BaseTask(ABC):
                             self.nav.adb.launch_game()
                             self.nav.sleep(4.0)
                     home_ok = bool(self.nav.return_home(max_steps=14))
-                except (StopRequested, KickedOfflineError):
+                except (StopRequested, KickedOfflineError, TaskTimeoutError):
                     raise
                 except Exception:
                     pass
                 setattr(self.nav, "_last_task_ended_home", home_ok)
+                setattr(self.nav, "_hub_handoff_key", "")
                 if error_count <= max_error_retries:
                     logger.warning(
                         "[异常自愈 %d/%d] 已退回主界面，正在重新开始「%s」...",

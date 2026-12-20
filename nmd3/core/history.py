@@ -29,10 +29,42 @@ class HistoryStore:
             return []
         try:
             data = json.loads(self.json_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
+            if isinstance(data, list):
+                return data
+            raise ValueError("历史记录不是列表")
         except Exception as e:
-            logger.warning("读取历史记录失败: %s", e)
+            # Corrupt history must not be silently overwritten by the next
+            # append: keep a timestamped backup, then rebuild an empty file.
+            logger.warning("读取历史记录失败，备份损坏文件后重建: %s", e)
+            try:
+                backup = self.json_path.with_name(
+                    f"history.corrupt.{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+                )
+                self.json_path.replace(backup)
+                self.json_path.write_text("[]", encoding="utf-8")
+                logger.warning("损坏的历史记录已备份到 %s", backup)
+            except Exception as backup_err:
+                logger.warning("备份损坏历史记录失败: %s", backup_err)
             return []
+
+    @staticmethod
+    def format_resource_delta(
+        resources_before: Optional[Dict[str, Any]] = None,
+        resources_after: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """One-line resource snapshot for the GUI history table, e.g.
+        '饭团: 10 → 12 | 忍币: 1000 → 1200 | 勾玉: 5'. '-' when unknown."""
+        rb = resources_before if isinstance(resources_before, dict) else {}
+        ra = resources_after if isinstance(resources_after, dict) else {}
+        if not rb and not ra:
+            return "-"
+        keys = [k for k in ("饭团", "忍币", "勾玉") if k in rb or k in ra]
+        keys += list(dict.fromkeys(k for k in list(rb) + list(ra) if k not in keys))
+        parts = []
+        for k in keys:
+            v1, v2 = rb.get(k, "?"), ra.get(k, "?")
+            parts.append(f"{k}: {v1} → {v2}" if v1 != v2 else f"{k}: {v2}")
+        return " | ".join(parts) if parts else "-"
 
     def clear(self) -> None:
         self.json_path.write_text("[]", encoding="utf-8")

@@ -36,6 +36,50 @@ class BountyDailyTask(BaseTask):
         sched = self.cfg.get("schedule", {})
         return float(max(5, int(sched.get("daemon_poll_minutes", 15))) * 60)
 
+    def _is_bounty_hall(self, img) -> bool:
+        """悬赏令 hall markers: BOTH 每日悬赏 and 召令悬赏 scrolls visible
+        (inside one scroll only its own title shows)."""
+        roi = (150, 350, 1150, 650)
+        return (self.nav.vision.has_text(img, ["每日悬赏"], roi=roi)
+                and self.nav.vision.has_text(img, ["召令悬赏"], roi=roi))
+
+    def _enter_bounty_hall(self):
+        """Shared 集会所 -> 悬赏令 entry for all three callers (daily run,
+        SS+ camp, periodic-maintenance re-entry). Verifies the hall markers
+        （每日悬赏+召令悬赏） after tapping the card; on failure flips back
+        to Assembly page 1 and retries ONCE. Returns the hall image, or
+        None — callers must then abort instead of blind-tapping scrolls."""
+        for attempt in range(2):
+            img = self.nav.capture()
+            if self._is_bounty_hall(img):
+                return img
+            if self.nav.vision.has_text(img, ["快捷加入", "创建队伍", "我的召令悬赏"], roi=(40, 500, 1270, 718)):
+                # Inside a scroll already: back out to the hall, don't tap cards.
+                self.nav.tap(60, 52, wait=1.3)
+                img = self.nav.capture()
+                if self._is_bounty_hall(img):
+                    return img
+            if attempt:
+                # Retry: if we landed on some other feature page, back out
+                # first; then flip to Assembly page 1 before tapping again.
+                if not self.nav.vision.has_text(img, ["集会所", "忍村试炼", "创意工坊", "悬赏令"], roi=(60, 60, 1240, 660)):
+                    self.nav.tap(60, 52, wait=1.0)
+                    img = self.nav.capture()
+                    if self._is_bounty_hall(img):
+                        return img
+                self.nav.swipe(250, 360, 1100, 360, ms=420, wait=0.8)
+            elif self.nav.vision.has_text(img, ["忍村试炼", "创意工坊"], roi=(300, 100, 1200, 620)):
+                self.nav.swipe(250, 360, 1100, 360, ms=420, wait=0.8)
+            self.nav.tap(1090, 400, wait=1.6)
+            hall_img = self.nav.capture()
+            if self._is_bounty_hall(hall_img):
+                return hall_img
+            hall_img = self.nav.wait_stable(timeout=2.2, interval=0.30)
+            if self._is_bounty_hall(hall_img):
+                return hall_img
+            logger.warning("[悬赏令] 第%d次进悬赏令后未核验到大厅标志（每日悬赏/召令悬赏）。", attempt + 1)
+        return None
+
     def _run_periodic_maintenance_and_reenter_bounty(self, reason: str, reopen_scroll: str = "") -> bool:
         """Step out of Bounty Hall, run one periodic timed-task pass (patrol/cabin/friends/mail/pouches/pass/rank/trial),
         then immediately re-enter 集会所 -> 悬赏令 (and optionally re-unroll daily or call scroll) to keep camping!
@@ -46,11 +90,9 @@ class BountyDailyTask(BaseTask):
         maint_fn(reason)
         if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "bounty"}):
             return False
-        asm_cur = self.nav.capture()
-        if self.nav.vision.has_text(asm_cur, ["忍村试炼", "创意工坊"], roi=(300, 100, 1200, 620)):
-            self.nav.swipe(250, 360, 1100, 360, ms=420, wait=0.8)
-        self.nav.tap(1090, 400, wait=1.6)
-        self.nav.wait_stable(timeout=2.2, interval=0.30)
+        if self._enter_bounty_hall() is None:
+            logger.warning("[悬赏令] 定时穿插后未能核验回到悬赏令大厅，中止后续盲点。")
+            return False
         if reopen_scroll == "daily":
             self.nav.tap(360, 400, wait=2.6)
         elif reopen_scroll == "call":
@@ -747,7 +789,7 @@ class BountyDailyTask(BaseTask):
             if ss_on != want_ss:
                 self.nav.adb.tap(980, 172, jitter=2, delay_after=0.0)
                 self.nav.sleep(0.45)
-        logger.warning("[召令悬赏] 筛选勾选多次未生效 (S=%s, SS+=%s)，按当前状态继续。", s_on, ss_on)
+        logger.warning("[召令悬赏] 筛选勾选多次未生效 (S=%s, SS+=%s)，调用方将中止本轮抢队。", s_on, ss_on)
         return s_on, ss_on
 
     def _is_on_call_bounty_scroll(self, img: np.ndarray) -> bool:
@@ -978,6 +1020,7 @@ class BountyDailyTask(BaseTask):
         skipped_star_cards = 0
         # Track failed (full / already-started / rejected) card slots until next 刷新 clears the scroll!
         dead_slots: set = set()
+        filter_failed: Optional[Tuple[bool, bool, bool, bool]] = None
 
         while (hunt_budget_sec <= 0 or (time.time() - hunt_start < hunt_budget_sec)) and self._current_game_day() == start_day:
             self.nav.check_control()
@@ -1014,7 +1057,13 @@ class BountyDailyTask(BaseTask):
                             if cur_only_ss and need_star_filter:
                                 self.nav.save_shot(img, "call_ss_plus_card")
                                 stars = self._detect_card_star_count(img, px, py)
-                                if stars is not None and stars not in allowed_stars:
+                                if stars is None:
+                                    # Unknown star count must not pass the filter.
+                                    skipped_star_cards += 1
+                                    dead_slots.add(slot_key)
+                                    logger.info("[%s] SS+卡片星级未识别 (%d, %d)，跳过该卡不放行。", label, px, py)
+                                    continue
+                                if stars not in allowed_stars:
                                     skipped_star_cards += 1
                                     dead_slots.add(slot_key)
                                     logger.info(
@@ -1064,7 +1113,14 @@ class BountyDailyTask(BaseTask):
                     if not (need_s or need_ss):
                         logger.info("[召令悬赏] 目标额度已全部打完！(S=%d, SS+=%d)", eff_s, eff_ss)
                         break
-                    self._set_call_filter(need_s, need_ss)
+                    got_filter = self._set_call_filter(need_s, need_ss)
+                    if got_filter != (need_s, need_ss):
+                        # Wrong grade filter = could snatch an unwanted grade.
+                        logger.warning(
+                            "[召令悬赏] 筛选与目标不一致 (实际S=%s,SS+=%s, 目标S=%s,SS+=%s)，中止本轮抢队。",
+                            got_filter[0], got_filter[1], need_s, need_ss)
+                        filter_failed = (got_filter[0], got_filter[1], need_s, need_ss)
+                        break
                     cur_only_ss = need_ss and not need_s
                     label = f"召令悬赏({'/'.join(g for g, ok in (('S', need_s), ('SS+', need_ss)) if ok)})"
                     need_sync = False
@@ -1111,16 +1167,24 @@ class BountyDailyTask(BaseTask):
         logger.info("[召令悬赏] 本轮共刷新 %d 次，参与 %d 场 (星级跳过 %d 次)。", refreshes, snatched, skipped_star_cards)
         if self._is_call_scroll_fast(self._fast_cap()):
             self.nav.tap(60, 52, wait=1.4)
-        final_s = rem_s if rem_s is not None else 0
-        final_ss = rem_ss if rem_ss is not None else 0
-        all_done = not ((want_s_cfg and final_s > 0) or (want_ss_cfg and final_ss > 0))
+        if filter_failed is not None:
+            gs, gss, ws, wss = filter_failed
+            return False, (f"召令悬赏筛选未生效(实际S={gs},SS+={gss},目标S={ws},SS+={wss})，"
+                           f"已中止本轮抢队(参与{snatched}次，未核验)")
+        # A wanted grade whose remaining count was never read (None) is
+        # unverified — it must not be reported as 已打完/剩余0.
+        s_done = (not want_s_cfg) or (rem_s is not None and rem_s <= 0)
+        ss_done = (not want_ss_cfg) or (rem_ss is not None and rem_ss <= 0)
+        all_done = s_done and ss_done
+        disp_s = rem_s if rem_s is not None else "未核验"
+        disp_ss = rem_ss if rem_ss is not None else "未核验"
         if want_ss_cfg and not want_s_cfg:
             if all_done:
                 return True, f"SS+专蹲完成(参与{snatched}次, 星级={star_desc}, 剩余SS+:0)"
-            return False, f"SS+专蹲超时(刷新{refreshes}次, 星级={star_desc}, 仍剩SS+:{final_ss})"
+            return False, f"SS+专蹲未打满(刷新{refreshes}次, 星级={star_desc}, 仍剩SS+:{disp_ss})"
         if all_done:
-            return True, f"召令悬赏已全部打完(参与{snatched}次, 剩余S:{final_s}/SS+:{final_ss})"
-        return False, f"召令悬赏未抢满(已打{snatched}次, 仍剩S:{final_s}/SS+:{final_ss})"
+            return True, f"召令悬赏已全部打完(参与{snatched}次, 剩余S:{disp_s}/SS+:{disp_ss})"
+        return False, f"召令悬赏未抢满(已打{snatched}次, 仍剩S:{disp_s}/SS+:{disp_ss})"
 
     def _helper_call_snatch_pass(
         self,
@@ -1133,7 +1197,13 @@ class BountyDailyTask(BaseTask):
         """Run one S / SS+ call-bounty helper pass on the currently open 召令悬赏 scroll (ignores 0 remaining count!)."""
         need_star_filter = want_ss and (not want_s) and allowed_stars != {1, 2, 3, 4, 5, 6}
         lbl = f"帮打召令({'/'.join(g for g, ok in (('S', want_s), ('SS+', want_ss)) if ok)})"
-        self._set_call_filter(want_s, want_ss)
+        got_filter = self._set_call_filter(want_s, want_ss)
+        if got_filter != (want_s, want_ss):
+            logger.warning(
+                "[%s] 筛选与目标不一致 (实际S=%s,SS+=%s, 目标S=%s,SS+=%s)，中止本轮抢队。",
+                lbl, got_filter[0], got_filter[1], want_s, want_ss)
+            self.nav.sleep(2.0)
+            return 0
         helped_now = 0
         refreshes = 0
         last_refresh_ts = 0.0
@@ -1151,7 +1221,12 @@ class BountyDailyTask(BaseTask):
                     continue
                 if need_star_filter:
                     stars = self._detect_card_star_count(s_img, px, py)
-                    if stars is not None and stars not in allowed_stars:
+                    if stars is None:
+                        # Unknown star count must not pass the filter.
+                        dead_slots.add(sk)
+                        logger.info("[%s] SS+卡片星级未识别 (%d, %d)，跳过该卡不放行。", lbl, px, py)
+                        continue
+                    if stars not in allowed_stars:
                         dead_slots.add(sk)
                         continue
                 chosen_pt = (px, py)
@@ -1215,6 +1290,11 @@ class BountyDailyTask(BaseTask):
                 if time.time() - last_maint_ts >= maint_interval:
                     if self._run_periodic_maintenance_and_reenter_bounty("悬赏帮打定时穿插巡检", reopen_scroll="call"):
                         last_maint_ts = time.time()
+                    elif callable(getattr(self.nav, "_timed_maintenance_fn", None)):
+                        logger.warning("[悬赏帮打] 定时穿插后未核验回到悬赏令大厅，中止帮打盲点。")
+                        break
+                    else:
+                        last_maint_ts = time.time()
                 if not self._is_call_scroll_fast(self._fast_cap()):
                     self.nav.tap(920, 400, wait=0.4)
                     self._wait_call_scroll_unrolled(timeout=5.0)
@@ -1235,6 +1315,11 @@ class BountyDailyTask(BaseTask):
                 break
             if time.time() - last_maint_ts >= maint_interval:
                 if self._run_periodic_maintenance_and_reenter_bounty("悬赏帮打定时穿插巡检", reopen_scroll="daily"):
+                    last_maint_ts = time.time()
+                elif callable(getattr(self.nav, "_timed_maintenance_fn", None)):
+                    logger.warning("[悬赏帮打] 定时穿插后未核验回到悬赏令大厅，中止帮打盲点。")
+                    break
+                else:
                     last_maint_ts = time.time()
 
             # Mixed mode (daily + S/SS+): periodically peek 召令悬赏 scroll every 2 daily rounds
@@ -1314,6 +1399,25 @@ class BountyDailyTask(BaseTask):
                 return box
         return None
 
+    def _card_region_has_ss(self, img, card_box) -> bool:
+        """Second check before tapping an own-S card: re-read the card
+        region around the title; any SS/SS+ feature means the title OCR
+        may have dropped an S — skip that card, never touch SS scrolls."""
+        roi = (max(0, card_box.x1 - 120), max(0, card_box.y1 - 30),
+               min(1280, card_box.x2 + 180), min(720, card_box.y2 + 220))
+        txt = "".join(self.nav.vision.read_text_concat(img, roi=roi).split()).upper()
+        return bool(re.search(r"SS\+?级|SS\+悬赏|SS\+", txt))
+
+    def _own_s_card_tap_xy(self, img, card_box) -> Tuple[int, int]:
+        """Tap point on the card body, kept clear of the 寻找队伍 button
+        area (that button goes to other people's teams, never tap it)."""
+        tap_x = card_box.cx
+        tap_y = min(560, card_box.cy + 190)
+        btn = self.nav.vision.find_text(img, ["寻找队伍"], roi=(60, 140, 1240, 718))
+        if btn and btn.x1 - 40 <= tap_x <= btn.x2 + 40 and tap_y >= btn.y1 - 40:
+            tap_y = max(card_box.cy + 40, btn.y1 - 80)
+        return tap_x, tap_y
+
     def _clear_own_s_bounty(self, b_cfg: dict) -> str:
         """Clear own S bounty scroll(s): 召令悬赏 -> 我的召令悬赏 -> tap the
         bounty CARD itself -> leader room -> recruit (chat shout to
@@ -1350,10 +1454,20 @@ class BountyDailyTask(BaseTask):
                 # ~(235,410)) — NOT the bottom-right 寻找队伍 button, which
                 # goes to the find-others'-teams board (user-verified
                 # 2026-12-17; tapping it bounced straight back to the list).
-                card_box = self._find_ordinary_s_card(cur)
-                if card_box is None:
+                card_box = None
+                for cand in self.nav.vision.find_all_text(cur, ["级悬赏令"], roi=(60, 140, 1240, 640)):
+                    if not self._is_ordinary_s_card_text(cand.text):
+                        continue
+                    if self._card_region_has_ss(cur, cand):
+                        logger.warning("[自持S] 卡片区域二次核验含SS/SS+特征，跳过该卡不动。")
+                        continue
+                    card_box = cand
                     break
-                self.nav.tap(card_box.cx, min(560, card_box.cy + 190), wait=1.8)
+                if card_box is None:
+                    last_note = "自持S卡片二次核验含SS特征或无普通S卡，已跳过(未核验)"
+                    break
+                tap_x, tap_y = self._own_s_card_tap_xy(cur, card_box)
+                self.nav.tap(tap_x, tap_y, wait=1.8)
                 # Poll up to ~6s: room load can lag, and the game may instead
                 # pop 饭团不足 (own S entry costs rice balls; 13 was not enough
                 # on 2026-12-17) — that must be reported as-is, not as a
@@ -1389,6 +1503,8 @@ class BountyDailyTask(BaseTask):
                 if "寻找队伍" not in cur_txt2:
                     break
                 logger.info("[自持S] 仍在卡片页，重试点击悬赏令卡片...")
+            if "二次核验" in last_note and not entered_room:
+                break
             if insufficient:
                 last_note = "自持S因饭团不足未开战(悬赏令未消耗)"
                 break
@@ -1479,14 +1595,12 @@ class BountyDailyTask(BaseTask):
         if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "bounty"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
-        # Open 悬赏令 ONCE (right card at 1090, 400; swipe right first if Assembly stayed on Page 2)
-        asm_cur = self.nav.capture()
-        if self.nav.vision.has_text(asm_cur, ["忍村试炼", "创意工坊"], roi=(300, 100, 1200, 620)):
-            self.nav.swipe(250, 360, 1100, 360, ms=420, wait=0.8)
-        self.nav.tap(1090, 400, wait=1.5)
-        hall_img = self.nav.capture()
-        if not self.nav.vision.has_text(hall_img, ["每日悬赏", "召令悬赏"], roi=(150, 350, 1150, 650)):
-            hall_img = self.nav.wait_stable(timeout=2.2, interval=0.30)
+        # Open 悬赏令 via the shared verified entry; abort on failure
+        # instead of blind-tapping scrolls on an unknown page.
+        hall_img = self._enter_bounty_hall()
+        if hall_img is None:
+            self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
+            return TaskResult(self.display_name, "error", "未能进入悬赏令大厅(未核验)，已中止")
         rem_daily_hall, rem_s_hall, rem_ss_hall = self.read_hall_remaining_counts(hall_img, self.nav.vision)
         logger.info(
             "[悬赏令] 大厅剩余次数快检: 每日悬赏=%s | S召令=%s | SS+召令=%s",
@@ -1533,7 +1647,11 @@ class BountyDailyTask(BaseTask):
                 else:
                     won_cnt, final_rem = self._run_daily_bounties(b_cfg)
                     daily_final_rem = final_rem
-                    if final_rem is not None and final_rem > 0:
+                    if final_rem is None:
+                        # Unread remaining count is NOT 已打完/已为0.
+                        has_unverified = True
+                        details.append(f"每日悬赏剩余次数未核验(已打{won_cnt}次)")
+                    elif final_rem > 0:
                         has_unverified = True
                         details.append(f"每日悬赏未打完(已打{won_cnt}次, 仍剩{final_rem}次)")
                     elif won_cnt > 0:
@@ -1543,7 +1661,11 @@ class BountyDailyTask(BaseTask):
             else:
                 rem_now = self._read_daily_remaining(self.nav.capture())
                 daily_final_rem = rem_now
-                details.append(f"每日悬赏剩余{rem_now}次(未选D/C/B/A)")
+                if rem_now is None:
+                    has_unverified = True
+                    details.append("每日悬赏剩余次数未核验(未选D/C/B/A)")
+                else:
+                    details.append(f"每日悬赏剩余{rem_now}次(未选D/C/B/A)")
 
             # Step 3 (inside 每日悬赏): Claim bottom-left 每日任务 200 Dragon Blood right here!
             if b_cfg.get("claim_daily_200_blood", True):
@@ -1633,9 +1755,10 @@ class CallBountyCampTask(BaseTask):
         if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "bounty"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
-        self.nav.tap(1090, 400, wait=1.8)
-        self.nav.wait_stable(timeout=2.5, interval=0.35)
         helper = BountyDailyTask(self.nav, self.cfg)
+        if helper._enter_bounty_hall() is None:
+            self.nav.return_home()
+            return TaskResult(self.display_name, "error", "未能进入悬赏令大厅(未核验)，已中止")
         details: List[str] = []
         ok_all = True
 
@@ -1775,7 +1898,8 @@ class SnowRealmEventTask(BaseTask):
             boxes = self.nav.vision.find_all_text(cur, ["一键领取", "领取"], roi=(200, 140, 1180, 660))
             tapped = False
             for box in boxes:
-                if any(done_k in box.text for done_k in ("已领取", "己领取", "已完成", "前往")):
+                if any(done_k in box.text for done_k in ("已领取", "己领取", "已领", "不可领取", "未领取",
+                                                         "已完成", "前往", "购买", "充值", "勾玉", "龙玉", "解锁")):
                     continue
                 if not self.nav.vision.has_paid_currency(
                     cur, (max(0, box.x1 - 40), max(0, box.y1 - 20), min(1280, box.x2 + 40), min(720, box.y2 + 20))

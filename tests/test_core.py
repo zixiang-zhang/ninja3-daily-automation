@@ -145,7 +145,7 @@ def test_win_ocr_accuracy():
 def test_all_tasks_instantiable():
     from nmd3.core.runner import TASK_CLASSES, get_task_registry
 
-    assert len(TASK_CLASSES) == 23
+    assert len(TASK_CLASSES) == 28
     reg = get_task_registry()
     assert "shop_all" in reg
     assert "shenlong_contract" in reg
@@ -3949,12 +3949,12 @@ def test_2026_12_17_log_regressions():
     with tempfile.TemporaryDirectory() as td:
         rd = _pl.Path(td) / "routes"; rd.mkdir()
         dflt = make_template("speed"); dflt.is_template = False
-        dflt.map_name = "鸦之巢"; dflt.owner = "default"
+        dflt.map_name = "鸦之巢"; dflt.owner = "default"; dflt.difficulty = "危险"
         dflt.save(rd / "3v3_鸦之巢_一速_默认.json")
         mine = make_template("speed"); mine.is_template = False
-        mine.map_name = "鸦之巢"; mine.owner = "custom"
+        mine.map_name = "鸦之巢"; mine.owner = "custom"; mine.difficulty = "危险"
         mine.save(rd / "3v3_鸦之巢_一速_我的.json")
-        assert resolve_route("3v3", "鸦之巢", "speed", _pl.Path(td)).name.endswith("我的.json")
+        assert resolve_route("3v3", "鸦之巢", "speed", _pl.Path(td), difficulty="危险").name.endswith("我的.json")
         assert resolve_route("3v3", "赤焰地", "speed", _pl.Path(td)) is None
 
 
@@ -4254,3 +4254,308 @@ def test_clan_war_reasoning_fixes():
     assert order == ["war"]
     assert "家族战领箱完成" in res.summary
     assert res.status == "partial"  # 大厅未核验如实标注
+
+
+
+# ---------- 抗干扰架构：checkpoint / 看门狗 / 页面恢复 ----------
+
+def _resilience_cfg(td, **safety_overrides):
+    import copy
+
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    cfg["logging"]["log_dir"] = str(td)
+    cfg["safety"]["checkpoint_path"] = str(Path(td) / "checkpoint.json")
+    cfg["safety"].update(safety_overrides)
+    return cfg
+
+
+class _ResilienceNav:
+    """Minimal nav mock recording call order for BaseTask resilience tests."""
+
+    def __init__(self, page="home"):
+        self.adb = object()
+        self.safety = {}
+        self.page = page
+        self.order = []
+        self._hub_handoff_key = ""
+        self._last_task_ended_home = True
+
+    def clear_expected_pages(self):
+        pass
+
+    def ensure_known_page(self):
+        self.order.append("ensure_known_page")
+        return self.page
+
+    def return_home(self, max_steps=14):
+        self.order.append("return_home")
+        self.page = "home"
+        return True
+
+    def set_task_deadline(self, timeout_sec, label=""):
+        self.order.append(("set_deadline", timeout_sec))
+
+    def clear_task_deadline(self):
+        self.order.append("clear_deadline")
+
+
+def _make_resilience_task(nav, cfg, task_id="mock_resilience", status="ok", hub_key=""):
+    from nmd3.tasks.base import BaseTask, TaskResult
+
+    class _Task(BaseTask):
+        display_name = "抗干扰测试模块"
+
+        def is_enabled(self):
+            return True
+
+        def run(self):
+            nav.order.append("run")
+            return TaskResult(self.display_name, status, "完成")
+
+    _Task.task_id = task_id
+    _Task.hub_key = hub_key
+    return _Task(nav, cfg)
+
+
+def test_resilience_checkpoint_skip_completed_force_and_partial():
+    """checkpoint：今日 ok 后重跑跳过；force / 关闭开关强制重跑；partial 不写不跳过。"""
+    import tempfile
+
+    assert DEFAULT_CONFIG["safety"]["resume_skip_completed"] is True
+    assert DEFAULT_CONFIG["safety"]["checkpoint_path"] == "logs/checkpoint.json"
+    assert DEFAULT_CONFIG["safety"]["task_timeout_sec"] == 1800
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = _resilience_cfg(td)
+        nav = _ResilienceNav()
+        r1 = _make_resilience_task(nav, cfg).execute()
+        assert r1.status == "ok" and nav.order.count("run") == 1
+
+        # 人为干扰后重跑：今日已完成 -> 整模块跳过，run 不再执行
+        r2 = _make_resilience_task(nav, cfg).execute()
+        assert r2.status == "skipped" and "checkpoint" in r2.summary
+        assert nav.order.count("run") == 1
+
+        # force 单模块调试绕过 checkpoint
+        r3 = _make_resilience_task(nav, cfg).execute(force=True)
+        assert r3.status == "ok" and nav.order.count("run") == 2
+
+        # 关闭 resume_skip_completed 后照常重跑
+        cfg_off = _resilience_cfg(td, resume_skip_completed=False)
+        r4 = _make_resilience_task(nav, cfg_off).execute()
+        assert r4.status == "ok" and nav.order.count("run") == 3
+
+        # partial 不写 checkpoint：下次续做不跳过
+        nav2 = _ResilienceNav()
+        rp1 = _make_resilience_task(nav2, cfg, task_id="mock_partial", status="partial").execute()
+        rp2 = _make_resilience_task(nav2, cfg, task_id="mock_partial", status="partial").execute()
+        assert rp1.status == rp2.status == "partial"
+        assert nav2.order.count("run") == 2
+
+        # 巡检类任务豁免 checkpoint 跳过：daemon 红点/定时巡检需当日重跑
+        nav3 = _ResilienceNav()
+        for _ in range(2):
+            assert _make_resilience_task(nav3, cfg, task_id="mail_claim").execute().status == "ok"
+        assert nav3.order.count("run") == 2
+
+
+def test_checkpoint_cross_day_not_skipped_and_corrupt_rebuild():
+    """checkpoint 跨天（游戏日键）自动失效；文件损坏备份后重建且不阻断任务。"""
+    import json
+    import tempfile
+    from datetime import date, timedelta
+
+    from nmd3.core.resilience import CheckpointStore
+
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "checkpoint.json"
+        yesterday = date.today() - timedelta(days=1)
+        store = CheckpointStore(path, today_fn=lambda: yesterday)
+        assert store.mark_completed("mail_claim", summary="昨日完成") is True
+        assert store.is_completed("mail_claim") is True
+        # 跨天：同一文件、今天查询 -> 未完成（daemon 跨天自动失效）
+        assert CheckpointStore(path).is_completed("mail_claim") is False
+        assert store.is_completed("mail_claim", day=date.today()) is False
+        # 原子写不留 tmp 残留
+        assert list(Path(td).glob("*.tmp")) == []
+
+        # execute 层：只有昨日（游戏日）记录时今日不跳过
+        cfg = _resilience_cfg(td)
+        nav = _ResilienceNav()
+        task = _make_resilience_task(nav, cfg, task_id="mock_cross_day")
+        CheckpointStore(path).mark_completed(
+            "mock_cross_day", day=task._game_day() - timedelta(days=1)
+        )
+        assert task.execute().status == "ok"
+        assert nav.order.count("run") == 1
+        # 今日完成后再次执行才跳过
+        assert _make_resilience_task(nav, cfg, task_id="mock_cross_day").execute().status == "skipped"
+        assert nav.order.count("run") == 1
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = _resilience_cfg(td)
+        path = Path(cfg["safety"]["checkpoint_path"])
+        path.write_text("{损坏的 json!!!", encoding="utf-8")
+        nav = _ResilienceNav()
+        res = _make_resilience_task(nav, cfg, task_id="mock_corrupt").execute()
+        assert res.status == "ok" and nav.order.count("run") == 1, "损坏 checkpoint 不得阻断任务"
+        backups = list(Path(td).glob("checkpoint.json.corrupt-*"))
+        assert len(backups) == 1 and "损坏" in backups[0].read_text(encoding="utf-8")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert any("mock_corrupt" in bucket for bucket in data["days"].values())
+        assert CheckpointStore(path).is_completed("mock_corrupt") is True
+
+
+def test_watchdog_timeout_partial_and_exempt_campers():
+    """全局看门狗：超时打断 -> return_home 恢复 -> partial 且不写 checkpoint；
+    长蹲守 task_id（region_hangup 等）豁免不设 deadline。"""
+    import tempfile
+
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.core.resilience import CheckpointStore
+    from nmd3.tasks.base import BaseTask, TaskResult
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = _resilience_cfg(td, task_timeout_sec=0.2)
+        nav = GameNavigator(adb=object(), vision=object(), cfg=cfg)
+        order = []
+        nav.ensure_known_page = lambda: "home"
+        nav.return_home = lambda max_steps=10: order.append("return_home") or True
+        nav.capture = lambda **kw: object()
+        nav.is_home = lambda img=None: True
+
+        class _StuckTask(BaseTask):
+            task_id = "mock_stuck_watchdog"
+            display_name = "卡死模块"
+
+            def is_enabled(self):
+                return True
+
+            def run(self):
+                while True:  # 模拟卡死/无限循环，靠 check_control 看门狗打断
+                    self.nav.sleep(0.05)
+
+        res = _StuckTask(nav, cfg).execute()
+        assert res.status == "partial", res
+        assert "超时" in res.summary and "看门狗" in res.summary and "断点续做" in res.summary
+        assert order == ["return_home"]
+        assert nav._task_deadline is None, "超时恢复后 deadline 必须清除"
+        assert CheckpointStore(cfg["safety"]["checkpoint_path"]).is_completed(
+            "mock_stuck_watchdog"
+        ) is False, "超时未完成不得写 checkpoint"
+
+        # 豁免名单：即使配置超时极小也不设 deadline
+        for exempt_id in ("region_hangup", "call_bounty_camp", "clan_daily"):
+            seen = {}
+
+            class _CampTask(BaseTask):
+                display_name = "蹲守模块"
+
+                def is_enabled(self):
+                    return True
+
+                def run(self):
+                    seen["deadline"] = self.nav._task_deadline
+                    return TaskResult(self.display_name, "ok", "蹲守结束")
+
+            _CampTask.task_id = exempt_id
+            cfg_tiny = _resilience_cfg(td, task_timeout_sec=0.01)
+            assert _CampTask(nav, cfg_tiny).execute().status == "ok"
+            assert seen["deadline"] is None, f"{exempt_id} 应豁免看门狗"
+
+        # task_timeout_sec=0 关闭看门狗
+        seen2 = {}
+
+        class _NormalTask(BaseTask):
+            task_id = "mock_no_watchdog"
+            display_name = "普通模块"
+
+            def is_enabled(self):
+                return True
+
+            def run(self):
+                seen2["deadline"] = self.nav._task_deadline
+                return TaskResult(self.display_name, "ok", "完成")
+
+        assert _NormalTask(nav, _resilience_cfg(td, task_timeout_sec=0)).execute().status == "ok"
+        assert seen2["deadline"] is None
+
+
+def test_ensure_known_page_recover_unknown_and_popup():
+    """ensure_known_page：未知/弹窗先清弹窗再识别，仍未知 return_home 恢复。"""
+    from nmd3.core.navigator import GameNavigator
+
+    def _nav(pages, home_ok=True):
+        nav = GameNavigator(adb=object(), vision=object(), cfg=DEFAULT_CONFIG)
+        it = iter(pages)
+        calls = {"popup": 0, "home": 0}
+        nav.capture = lambda **kw: object()
+        nav.detect_page = lambda img: next(it)
+
+        def _popups(img):
+            calls["popup"] += 1
+            return img
+
+        def _home(max_steps=12):
+            calls["home"] += 1
+            return home_ok
+
+        nav.handle_global_popups = _popups
+        nav.return_home = _home
+        return nav, calls
+
+    # 已知页直接返回，不清弹窗不归位
+    nav, calls = _nav(["home"])
+    assert nav.ensure_known_page() == "home" and calls == {"popup": 0, "home": 0}
+
+    # 未知 -> 清弹窗 -> 识别为已知页 shop
+    nav, calls = _nav(["unknown", "shop"])
+    assert nav.ensure_known_page() == "shop" and calls == {"popup": 1, "home": 0}
+
+    # 奖励弹窗 -> 清弹窗仍未知 -> return_home 恢复到 home
+    nav, calls = _nav(["reward_modal", "unknown"], home_ok=True)
+    assert nav.ensure_known_page() == "home" and calls == {"popup": 1, "home": 1}
+    assert nav._last_task_ended_home is True
+
+    # 恢复失败如实返回 unknown（调用方顺现状继续）
+    nav, calls = _nav(["unknown", "unknown"], home_ok=False)
+    assert nav.ensure_known_page() == "unknown" and calls == {"popup": 1, "home": 1}
+    assert nav._last_task_ended_home is False
+
+
+def test_recover_before_run_after_manual_page_switch_and_hub_handoff():
+    """被手动切页后 execute 先恢复到主界面再跑；stay_in_hub 衔接跳过强制归位。"""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = _resilience_cfg(td)
+        # 手动切到商店页：ensure -> 非 home -> return_home -> 才 run
+        nav = _ResilienceNav(page="shop")
+        res = _make_resilience_task(nav, cfg, task_id="mock_switched").execute()
+        assert res.status == "ok"
+        steps = [s for s in nav.order if isinstance(s, str)]
+        assert steps[:3] == ["ensure_known_page", "return_home", "run"], nav.order
+
+        # 已在主界面：ensure 后直接 run，不多余 return_home
+        nav_home = _ResilienceNav(page="home")
+        assert _make_resilience_task(nav_home, cfg, task_id="mock_at_home").execute().status == "ok"
+        assert "return_home" not in nav_home.order
+
+        # hub 无缝衔接：上一模块 stay_in_hub 留在 assembly，
+        # 下一同 hub 模块跳过 ensure/强制归位直接跑
+        nav_hub = _ResilienceNav(page="assembly")
+        first = _make_resilience_task(nav_hub, cfg, task_id="mock_hub_a", hub_key="assembly")
+        first.stay_in_hub = True
+        assert first.execute().status == "ok"
+        assert nav_hub._hub_handoff_key == "assembly"
+        assert nav_hub._last_task_ended_home is False
+
+        nav_hub.order.clear()
+
+        def _boom():
+            raise AssertionError("hub 衔接时不得强制页面恢复")
+
+        nav_hub.ensure_known_page = _boom
+        second = _make_resilience_task(nav_hub, cfg, task_id="mock_hub_b", hub_key="assembly")
+        assert second.execute().status == "ok"
+        assert nav_hub.order.count("run") == 1 and "return_home" not in nav_hub.order

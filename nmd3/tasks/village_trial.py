@@ -168,7 +168,9 @@ class VillageTrialTask(BaseTask):
         box = self.nav.vision.find_text(img, ["扫荡", "扫"], roi=self.SWEEP_OCR_ROI)
         if box and box.cx < 1000 and yellow_px >= 900:
             return (min(max(box.cx, 815), 965), min(max(box.cy, 620), 664))
-        if yellow_px >= 1800 and self.nav.vision.has_text(img, ["出发", "每日5:00", "剩余挑战"], roi=(750, 555, 1275, 718)):
+        # 黄色像素 fallback 必须同时 OCR 到「扫荡」才盲点固定坐标，
+        # 否则布局漂移时可能点到「出发」进战斗（2026-12-20 全量审查）。
+        if yellow_px >= 1800 and self.nav.vision.has_text(img, ["扫荡"], roi=self.SWEEP_OCR_ROI):
             return self.SWEEP_FALLBACK_XY
         return None
 

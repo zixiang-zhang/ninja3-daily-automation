@@ -41,6 +41,9 @@ def main() -> int:
     parser.add_argument("--list-tasks", action="store_true", help="列出所有可用模块 ID")
     args = parser.parse_args()
 
+    if args.daemon and args.task:
+        print("[错误] --daemon 与 --task 不能同时使用（daemon 会跑全部日常，不会只跑指定任务）。")
+        return 2
     if args.list_tasks:
         print("可用任务模块:")
         for cls in TASK_CLASSES:

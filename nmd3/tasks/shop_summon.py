@@ -113,14 +113,15 @@ class ShenlongContractTask(BaseTask):
             or self.nav.vision.has_rmb_symbol(img, roi=(1000, 250, 1270, 500))
             or self.nav.vision.has_longyu_icon(img, roi=(1000, 250, 1270, 500), check_gold_pixels=False)
         )
-        if not already and (owned or "领取" in right_txt) and not is_unowned_buy:
+        # 必须同时有已开通证据（剩余天数/进度已领取）且 OCR 到领取按钮才点，
+        # 删除盲点 fallback，防未开通促销页误开购买（2026-12-20 审查）。
+        owned_strong = ("剩余" in left_txt and "天" in left_txt) or ("已领取" in prog_txt)
+        if not already and owned_strong and not is_unowned_buy:
             claim_box = self.nav.vision.find_text(img, ["领取"], roi=right_roi)
             if claim_box and "已领" not in claim_box.text:
                 self.nav.tap(claim_box.cx, claim_box.cy, wait=1.2)
-            else:
-                self.nav.tap(1160, 355, wait=1.2)
-            self.nav.dismiss_reward_popups(2)
-            claimed = True
+                self.nav.dismiss_reward_popups(2)
+                claimed = True
 
         # Check 30-day milestone bag at (1210, 560) if red dot (reuse current frame if nothing clicked!)
         if claimed:
@@ -469,7 +470,10 @@ class MysteryShopTask(BaseTask):
                 ref_txt = self.nav.vision.read_text_concat(img, roi=refresh_roi)
                 rem_paid = self.parse_refresh_remaining(ref_txt)
                 min_remaining = max(0, self.DAILY_JADE_REFRESH_CAP - jade_refreshes_target)
-                if rem_paid is not None and rem_paid <= min_remaining:
+                if rem_paid is None:
+                    logger.warning("[神秘商店] 勾玉刷新剩余次数读不到，安全停止刷新（防突破目标上限）。")
+                    break
+                if rem_paid <= min_remaining:
                     logger.info(
                         "[神秘商店] 今日勾玉刷新已达目标上限 (当前剩余 %d 次 <= 目标剩余 %d 次，上限 %d 次)，停止刷新！",
                         rem_paid,
@@ -488,7 +492,7 @@ class MysteryShopTask(BaseTask):
                 self.nav.tap(1135, 540, wait=1.1)
                 c_pop = self.nav.capture()
                 pop_txt = self.nav.vision.read_text_concat(c_pop, roi=(320, 180, 960, 620))
-                if "刷新" not in pop_txt:
+                if "刷新" not in pop_txt or any(k in pop_txt for k in ("不足", "充值")):
                     logger.warning("[神秘商店] 勾玉刷新弹窗未确认(%s)，不点确定、不计数。", pop_txt[:40])
                     self.nav.tap_text(["取消", "关闭"], roi=(320, 440, 960, 620), wait=0.8, img=c_pop)
                     break
@@ -825,7 +829,10 @@ class SummonFreeTask(BaseTask):
                 continue
             # Safe empty bottom-left-center tap (x=420 avoids BOTH 召唤一次[605..945] and top-right '+'!)
             self.nav.tap(420, 660, wait=1.0, check_drift=False)
-        return True
+        # 8 次仍未确认回到召唤主页：返回 False 停手，绝不假装成功继续点
+        # 下一轮按钮（可能点到再抽/购买，2026-12-20 全量审查）。
+        logger.warning("[召唤] 结果页关闭未核验，停止后续抽取。")
+        return False
 
     def _try_free_seal_refine(self, initial_img=None) -> bool:
         """Open 咒印炼化 from 金钥宝库 and perform daily 免费 炼化1次 ONLY (strictly blocks 勾玉!)."""
@@ -903,6 +910,11 @@ class SummonFreeTask(BaseTask):
 
         for i in range(40):
             img = initial_img if (i == 0 and initial_img is not None) else self.nav.capture()
+            # 每轮抽取前统一核验白银武库（免费/忍币抽同样适用，切错卡池
+            # 绝不点按钮，2026-12-20 全量审查）。
+            if not self.is_verified_silver_armory_screen(img, self.nav.vision):
+                logger.warning("[安全拦截] 未确认停留在「白银武库」页签，停止抽取。")
+                break
             btn_txt = self.nav.vision.read_text_concat(img, roi=btn_roi)
 
             # Hard safety: never touch jade, longyu, RMB, gold keys, or amulets
@@ -1115,8 +1127,11 @@ class MaotaiGiftTask(BaseTask):
             return TaskResult(self.display_name, "ok", "猫太酬宾礼今日已购买/已领取")
 
         # Direct opt-in: checking 猫太酬宾礼 immediately allows spending 龙玉 (still blocks ¥ real-money recharge!)
-        is_free = "免费" in btn_txt or ("领取" in btn_txt and "购买" not in btn_txt and not self.nav.vision.has_rmb_symbol(pop, btn_roi))
         is_longyu = self.nav.vision.has_longyu_icon(pop, btn_roi, check_gold_pixels=False)
+        # 先判龙玉/勾玉再判免费，含付费图标绝不按免费点（2026-12-20审查）
+        is_free = (not is_longyu) and not getattr(self.nav.vision, "has_jade_icon", lambda *a, **k: False)(pop, btn_roi) and (
+            "免费" in btn_txt or ("领取" in btn_txt and "购买" not in btn_txt and not self.nav.vision.has_rmb_symbol(pop, btn_roi))
+        )
         # WinRT OCR often drops the stylized '¥' icon on '¥ 6 购买' -> '6购买': treat numeric 'N购买' without 龙玉 icon as ¥ RMB!
         is_rmb = (not is_longyu) and (not is_free) and (
             any(sym in btn_txt for sym in ("¥", "￥", "元")) or bool(re.search(r"\d+\s*购买", btn_txt))

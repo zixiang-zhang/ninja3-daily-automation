@@ -12,6 +12,9 @@ def _find_text_box(
     x_range: Optional[tuple[int, int]] = None,
     y_range: Optional[tuple[int, int]] = None,
 ):
+    target = (target or "").strip()
+    if not target:
+        return None  # "" is a substring of every OCR box; never match it
     for hit in hits:
         text = hit.text.strip()
         matches = text == target if exact else target in text
@@ -125,6 +128,11 @@ def _enter_duel_from_home(nav, adb_client, pause_wait, log) -> bool:
 
 def verify_route(route, cfg, base_dir, log, on_frame, stop_event=None) -> None:
     """Run synchronously; the GUI owns the worker thread and its button state."""
+    if not str(getattr(route, "difficulty", "") or "").strip() or not str(
+        getattr(route, "map_name", "") or ""
+    ).strip():
+        log("拒绝验证：跑法未标注难度或地图，无法在单人训练中可靠选图。")
+        return
     import shutil as _sh
     import subprocess as _sp
     import time as _time

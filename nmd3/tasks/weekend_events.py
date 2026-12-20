@@ -37,9 +37,13 @@ class WeekendEventTask(BaseTask):
             )
             hit = False
             for b in boxes:
-                if any(bad in b.text for bad in ("已领取", "已开启", "购买", "充值", "勾玉", "龙玉", "前往", "解锁")):
+                if any(bad in b.text for bad in ("已领取", "己领取", "已领", "不可领取", "未领取",
+                                                 "已开启", "未开启", "购买", "充值", "勾玉", "龙玉",
+                                                 "前往", "解锁", "付费")):
                     continue
                 roi = (max(0, b.x1 - 45), max(0, b.y1 - 20), min(1280, b.x2 + 45), min(720, b.y2 + 20))
+                if self.nav.vision.has_paid_currency(cur, roi, is_price_strip=False):
+                    continue
                 if not self.nav.vision.is_safe_non_jade_roi(cur, roi, strict_no_jade=self.nav.strict_no_jade):
                     continue
                 self.nav.tap(b.cx, b.cy, wait=1.1)
@@ -85,8 +89,10 @@ class WeekendEventTask(BaseTask):
         cur = self.nav.capture()
         for sub_kw in ("任务", "奖励", "宝箱", "排行"):
             sub_box = self.nav.vision.find_text(cur, sub_kw, roi=(60, 20, 1265, 220))
-            if sub_box and "已领" not in sub_box.text:
+            if sub_box and not any(bad in sub_box.text for bad in ("已领", "已领取", "购买", "充值", "勾玉", "龙玉")):
                 sub_roi = (max(0, sub_box.x1 - 30), max(0, sub_box.y1 - 25), min(1280, sub_box.x2 + 45), min(720, sub_box.y2 + 25))
+                if self.nav.vision.has_paid_currency(cur, sub_roi, is_price_strip=False):
+                    continue
                 if self.nav.vision.has_red_dot(cur, sub_roi, min_pixels=18):
                     self.nav.tap(sub_box.cx, sub_box.cy, wait=1.2)
                     claimed += self._claim_visible_free_rewards()

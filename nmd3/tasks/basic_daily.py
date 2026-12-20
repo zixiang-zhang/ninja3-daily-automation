@@ -51,14 +51,12 @@ class MailClaimTask(BaseTask):
                         break
                 if not tapped_row:
                     break
-            if not found_on_page and scroll_pass == 0:
-                # Scroll once just in case an unread mail sits below the 6th row
-                prev = self.nav.capture()
-                self.nav.swipe(235, 540, 235, 190, ms=420, wait=0.7)
-                nxt = self.nav.capture()
-                if self.nav.vision.screen_diff(prev, nxt) < 1.5:
-                    break
-            elif not found_on_page:
+            # 每页清完都继续下滑到画面不变为止，第六行以下未读不漏扫
+            # （2026-12-20 全量审查：首屏有未读时旧逻辑不再下滑）。
+            prev = self.nav.capture()
+            self.nav.swipe(235, 540, 235, 190, ms=420, wait=0.7)
+            nxt = self.nav.capture()
+            if self.nav.vision.screen_diff(prev, nxt) < 1.5:
                 break
         return read_cnt
 
@@ -869,7 +867,10 @@ class BattlePassTask(BaseTask):
             return TaskResult(self.display_name, "error", "未能打开战令「每日试炼」页，拒绝假成功")
         details.append(progress_txt if "进度" in progress_txt else f"今日试炼进度: {progress_txt}")
         m_prog = re.search(r"(\d+)", progress_txt)
-        prog_val = int(m_prog.group(1)) if m_prog else 999
+        # 进度读不到时绝不假设满进度点全部宝箱（2026-12-20 全量审查）
+        prog_val = int(m_prog.group(1)) if m_prog else 0
+        if not m_prog:
+            details.append("每日试炼进度未读到，宝箱未核验")
 
         # Claim any individual daily trial tasks showing '领取' (skip already-claimed rows using find_all_text!)
         for _ in range(4):
@@ -879,6 +880,11 @@ class BattlePassTask(BaseTask):
                 None,
             )
             if d_box:
+                # 每日领取同样做付费护栏，防「勾玉领取」类合并文案误花
+                d_roi = (max(0, d_box.x1 - 60), max(0, d_box.y1 - 25), min(1280, d_box.x2 + 60), min(720, d_box.y2 + 25))
+                if not self.nav.vision.is_safe_non_jade_roi(img, d_roi, strict_no_jade=self.nav.strict_no_jade):
+                    logger.warning("[战令] 每日试炼领取按钮附近检出付费标识，安全跳过。")
+                    break
                 self.nav.tap(d_box.cx, d_box.cy, wait=0.8)
                 self.nav.dismiss_reward_popups(2)
                 img = self.nav.capture()
@@ -1080,6 +1086,11 @@ class LimitedEventTask(BaseTask):
             for _ in range(4):
                 cur = self.nav.capture()
                 _cur_txt = self.nav.vision.read_text_concat(cur, roi=(250, 90, 1180, 700))
+                # 猫太开关关时绝不在猫太/特惠页扫领取（防绕过开关，2026-12-20审查）
+                if any(k in _cur_txt for k in ("猫太酬宾", "猫太")) and not bool(
+                    self.cfg.get("daily", {}).get("maotai_daily_gift", False)
+                ):
+                    break
                 if self._is_cum_recharge_page(_cur_txt):
                     # Never click inside cumulative recharge page if want_cum is OFF!
                     if not want_cum:
@@ -1098,7 +1109,7 @@ class LimitedEventTask(BaseTask):
                 for b in boxes:
                     if any(bad in b.text for bad in ("已领取", "已签到", "购买", "充值", "累充", "首充", "龙玉", "勾玉", "解锁", "前往", "¥", "￥")):
                         continue
-                    roi = (max(0, b.x1 - 30), max(0, b.y1 - 20), min(1280, b.x2 + 30), min(720, b.y2 + 20))
+                    roi = (max(0, b.x1 - 90), max(0, b.y1 - 35), min(1280, b.x2 + 90), min(720, b.y2 + 35))
                     if not self.nav.vision.is_safe_non_jade_roi(cur, roi, strict_no_jade=self.nav.strict_no_jade):
                         continue
                     self.nav.tap(b.cx, b.cy, wait=1.1)
@@ -1410,7 +1421,7 @@ class RedDotSweepTask(BaseTask):
     # Calibrated 1280x720 coords verified on exp_rd_chat_private.png & exp_pouch_after1.png
     TAB_PRIVATE = (92, 38)
     TAB_PRIVATE_BADGE_ROI = (142, 8, 186, 36)
-    CLOSE_CHAT_SKY = (775, 460)
+    CLOSE_CHAT_SKY = (1100, 460)  # 抽屉外区域，旧775在抽屉消息区内会误点卡片（2026-12-20实测）
     # Right-side private-chat friend avatar column (x=733..872, y=68..645)
     FRIEND_TAP_X = 802  # Dead-center of avatar, safely away from blue 'x' (858,86) and red block (678,108)
     FRIEND_BADGE_STRIP = (740, 68, 764, 645)  # Clean left margin where ONLY red unread pills protrude (avatars start x>=760)

@@ -153,20 +153,21 @@ class NinjaCabinTrainingTask(BaseTask):
             if m_hm:
                 h, m = int(m_hm.group(1)), int(m_hm.group(2))
                 if 0 <= h <= 24 and 0 <= m <= 59:
-                    return True, has_dot, f"{h}小时{m}分"
+                    # 0小时0分=已完成可领取，不是修炼中（2026-12-20审查）
+                    return (h * 60 + m) > 0, has_dot, f"{h}小时{m}分"
             m_col = re.search(r"(\d{1,2}):(\d{2})", s)
             if m_col and 0 <= int(m_col.group(1)) <= 24 and 0 <= int(m_col.group(2)) <= 59:
-                return True, has_dot, f"{int(m_col.group(1))}小时{int(m_col.group(2))}分"
+                return (int(m_col.group(1)) * 60 + int(m_col.group(2))) > 0, has_dot, f"{int(m_col.group(1))}小时{int(m_col.group(2))}分"
         for s in candidates:
             m_h = re.search(r"(\d{1,2})小[时肘]?", s)
             if m_h and 0 <= int(m_h.group(1)) <= 24:
-                return True, has_dot, f"{int(m_h.group(1))}小时"
+                return int(m_h.group(1)) > 0, has_dot, f"{int(m_h.group(1))}小时"
             m_ms = re.search(r"(\d{1,2})分(\d{1,2})秒", s)
             if m_ms and 0 <= int(m_ms.group(1)) <= 59:
                 return True, has_dot, f"{int(m_ms.group(1))}分{int(m_ms.group(2))}秒"
             m_m = re.search(r"(\d{1,2})分钟?", s)
             if m_m and 0 <= int(m_m.group(1)) <= 59:
-                return True, has_dot, f"{int(m_m.group(1))}分"
+                return int(m_m.group(1)) > 0, has_dot, f"{int(m_m.group(1))}分"
             m_sec = re.search(r"(\d{1,2})秒", s)
             if m_sec and 0 <= int(m_sec.group(1)) <= 59:
                 return True, has_dot, f"{int(m_sec.group(1))}秒"
