@@ -189,6 +189,7 @@ assembly:
     combat_mode: auto
 duel:
   route_3v3_style: ''
+  route_3v3: ''
   route_map_styles: {}
   arena:
     enabled: true
@@ -212,6 +213,15 @@ duel:
     allow_paid_relay: false
     combat_mode: auto
   mode_3v3:
+    difficulty: 困难
+    device_profile: 高配电脑
+    card_group: 卡组4
+    task_count: '5'
+    time_limit: 90分钟
+    claim_limited: true
+    claim_charging: true
+    auto_match_enabled: false
+    max_matches: 8
     enabled: false
     claim_rewards_only: true
 clan:
@@ -321,3 +331,189 @@ logging:
   save_reward_screenshots: true
   save_error_screenshots: true
   log_dir: logs
+
+# 鹦鹉对照补齐任务(待实机验证)与鹦鹉UI复现补齐项(TODO 仅保存配置)
+parity:
+  juesheng_xialu:
+    enabled: false
+    auto_combat: false
+    max_matches: 1
+    max_run_seconds: 180
+  daily_yulingfu:
+    enabled: false
+    auto_combat: false
+    max_matches: 1
+    max_run_seconds: 180
+  ninshu_qiwen:
+    enabled: false
+    auto_combat: false
+    max_matches: 1
+    max_run_seconds: 180
+  snow_realm_daily:
+    enabled: false
+    auto_combat: false
+    modes:
+    - single
+    - multi
+    max_matches_per_mode: 1
+    max_run_seconds: 240
+    max_total_minutes: 15
+  abyss_card_timing:
+    enabled: false
+    timing: boss
+    delay_seconds: 0
+parrot:
+  verify:
+    card_key: ''
+    uninstall_hms: false
+    uninstall_oppo: false
+    uninstall_honor: false
+    clear_storage_cloud: false
+    authorize_channel_install: false
+    clear_screenshots: false
+  daily:
+    timed_enabled: true
+    single_enabled: true
+    jiren_xueying_signin: false
+  assembly_rotating:
+    谁是大萌家: false
+    棋道争锋: false
+    桌球忍者: false
+    骑乐无穷: false
+    万川修行: false
+    乐斗超级忍: false
+    寻宝大冒险: false
+    情报模拟战: false
+    须弥幻境: false
+  weekend_detail:
+    luandou_enabled: true
+    luandou_goal: 获取3个普通积分箱子后结束任务
+    tongping_enabled: true
+    tongping_goal: 完成4个任务后结束任务
+    duoren_enabled: true
+    duoren_goal: 完成4个任务后结束任务
+    guangying_enabled: true
+    guangying_goal: 完成5个每日任务后结束任务
+    weituo_enabled: true
+    taofa_guizu_enabled: true
+  workshop:
+    challenge_10_enabled: false
+    bounty_limit: 限30分钟
+  snow_detail:
+    multi_enabled: true
+    multi_limit: 限时90分钟
+    single_enabled: true
+    single_mode: 完成每日任务
+  duel:
+    quiz_mode: 随机选择
+    jump_interval_1: 400
+    jump_interval_2: 400
+    jump_interval_3: 2300
+    jump_interval_4: 0
+    relay_second: 无
+    wudao_dahui: false
+  clan:
+    card_pct_enabled: true
+    card_pct_time: 20:35后
+    card_normal_enabled: true
+    card_normal_time: 20:15后
+    boss_hp_timing: 满血才装备
+    throw_timing: 开局就扔
+    equip_method: 逐张卡牌装备(装备过程耗费6秒)
+    chest_screenshot: true
+    team_chest: true
+    prep_sss: false
+    clan_league: false
+  settings:
+    pause_key: 音量-键
+    resume_key: 音量+键
+    version_rollback: ''
+    data_stats_overlay: true
+    execution_order_enabled: false
+    region_hangup_duration: 30分钟
+  squad_extra:
+    逆袭悬赏位置:
+      enabled: false
+      slot: 1
+    武道会位置:
+      enabled: false
+      slot: 7
+    深渊军团位置:
+      enabled: false
+      slot: 9
+    雪落忍界位置:
+      enabled: false
+      slot: 2
+    藏宝图位置:
+      enabled: false
+      slot: 1
+    决胜狭路位置:
+      enabled: false
+      slot: 1
+    备战副本位置:
+      enabled: false
+      slot: 6
+    新版悬赏位置:
+      enabled: false
+      slot: 2
+  relay_extra:
+    深渊挑战接力:
+      enabled: false
+      slot1: 位置1
+      slot2: 位置1
+    异鬼活动接力:
+      enabled: false
+      slot1: 位置1
+      slot2: 无
+    新版悬赏接力:
+      enabled: true
+      slot1: 位置1
+      slot2: 无
+    逆袭悬赏接力:
+      enabled: true
+      slot1: 位置1
+      slot2: 无
+    首领BOSS接力:
+      enabled: false
+      slot1: 位置1
+      slot2: 无
+    家族BOSS接力:
+      enabled: false
+      slot1: 位置1
+      slot2: 无
+    师徒BOSS接力:
+      enabled: false
+      slot1: 位置1
+      slot2: 无
+    深渊军团接力:
+      enabled: false
+      slot1: 位置1
+      slot2: 无
+    幽狱永镇接力:
+      enabled: false
+      slot1: 位置1
+      slot2: 无
+    拟态特训接力:
+      enabled: false
+      slot1: 位置1
+      slot2: 无
+    天权演武接力:
+      enabled: false
+      slot1: 位置1
+      slot2: 无
+    海音长鸣接力:
+      enabled: false
+      slot1: 位置1
+      slot2: 无
+    镜界百器暗镜接力:
+      enabled: false
+      slot1: 位置1
+      slot2: 无
+    藏宝图接力:
+      enabled: false
+      slot1: 位置1
+      slot2: 无
+    雪落忍界接力:
+      enabled: false
+      slot1: 位置1
+      slot2: 无

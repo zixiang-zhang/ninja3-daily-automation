@@ -33,6 +33,118 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "snow_realm_daily": {"enabled": False, "auto_combat": False, "modes": ["single", "multi"], "max_matches_per_mode": 1, "max_run_seconds": 240, "max_total_minutes": 15},
         "abyss_card_timing": {"enabled": False, "timing": "boss", "delay_seconds": 0},
     },
+    "parrot": {
+        # 鹦鹉脚本(动物V6.1.314)UI 全量复现补齐项。标 TODO 的仅保存配置、任务逻辑未实现，
+        # 勾选不会触发任何游戏操作；默认值与鹦鹉界面当前值一致，高风险项默认关。
+        "verify": {
+            "card_key": "",  # TODO(未实现): 鹦鹉卡号1输入框，本项目免费开源无需卡密，仅复现 UI
+            "uninstall_hms": False,  # TODO(未实现): 卸载华为登录插件(HMS)
+            "uninstall_oppo": False,  # TODO(未实现): 卸载OPPO登录插件(移动服务)
+            "uninstall_honor": False,  # TODO(未实现): 卸载荣耀登录插件(荣耀基础服务)
+            "clear_storage_cloud": False,  # TODO(未实现): 清理存储空间数据(云手机)
+            "authorize_channel_install": False,  # TODO(未实现): 给渠道服游戏中心授权安装未知应用权限
+            "clear_screenshots": False,  # TODO(未实现): 清理所有脚本功能截图
+        },
+        "daily": {
+            "timed_enabled": True,  # TODO(未实现): 鹦鹉「定时操作」总开关语义，现有任务各自开关仍生效
+            "single_enabled": True,  # TODO(未实现): 鹦鹉「单次操作」总开关语义
+            "jiren_xueying_signin": False,  # TODO(未实现): 极刃血影签到独立模块(现仅限时活动通用扫签到顺带覆盖)
+        },
+        "assembly_rotating": {
+            # 集会所炒冷饭轮换活动(鹦鹉标注禁止勾选=当前未开放)，全部 TODO 未实现，默认关
+            "谁是大萌家": False,
+            "棋道争锋": False,
+            "桌球忍者": False,
+            "骑乐无穷": False,
+            "万川修行": False,
+            "乐斗超级忍": False,
+            "寻宝大冒险": False,
+            "情报模拟战": False,
+            "须弥幻境": False,
+        },
+        "weekend_detail": {
+            # 周末活动细项(鹦鹉集会页)，目标下拉文字与鹦鹉逐项一致；任务侧 TODO 未按细项执行
+            "luandou_enabled": True,
+            "luandou_goal": "获取3个普通积分箱子后结束任务",
+            "tongping_enabled": True,
+            "tongping_goal": "完成4个任务后结束任务",
+            "duoren_enabled": True,
+            "duoren_goal": "完成4个任务后结束任务",
+            "guangying_enabled": True,
+            "guangying_goal": "完成5个每日任务后结束任务",
+            "weituo_enabled": True,  # 忍者委托(只领取奖励，对应任务需要自己勾选)
+            "taofa_guizu_enabled": True,  # 讨伐鬼族(自己开房间打，不支持低配小号)
+        },
+        "workshop": {
+            "challenge_10_enabled": False,  # 工坊挑战-跑10局(本期活动已经结束，等待下一轮) TODO
+            "bounty_limit": "限30分钟",  # 工坊赏金-通关挑战限时
+        },
+        "snow_detail": {
+            "multi_enabled": True,
+            "multi_limit": "限时90分钟",
+            "single_enabled": True,
+            "single_mode": "完成每日任务",
+        },
+        "duel": {
+            "quiz_mode": "随机选择",  # 老板娘答题: 全部选A/B/C/随机选择/题库(暂无)；本项目默认题库答题，此项 TODO 未接线
+            "jump_interval_1": 400,
+            "jump_interval_2": 400,
+            "jump_interval_3": 2300,
+            "jump_interval_4": 0,
+            "relay_second": "无",  # 免费接力第二槽: 无/位置1/位置2
+            "wudao_dahui": False,  # TODO(未实现): 武道大会(鹦鹉禁止勾选)
+        },
+        "clan": {
+            "card_pct_enabled": True,
+            "card_pct_time": "20:35后",
+            "card_normal_enabled": True,
+            "card_normal_time": "20:15后",
+            "boss_hp_timing": "满血才装备",
+            "throw_timing": "开局就扔",
+            "equip_method": "逐张卡牌装备(装备过程耗费6秒)",
+            "chest_screenshot": True,  # 家族对战箱子奖励截图
+            "team_chest": True,  # 混团本参战箱子(映射 clan.clan_war_auto_join_team 已实现)
+            "prep_sss": False,  # TODO(未实现): 备战SSS(忍阶任务，高配云手机/电脑)
+            "clan_league": False,  # TODO(未实现): 家族联赛(鹦鹉禁止勾选)
+        },
+        "settings": {
+            "pause_key": "音量-键",  # TODO(未实现): 游戏内暂停快捷键(桌面端暂停已实现)
+            "resume_key": "音量+键",  # TODO(未实现): 游戏内继续快捷键
+            "version_rollback": "",  # TODO(未实现): 版本回退(鹦鹉版本号列表)
+            "data_stats_overlay": True,  # TODO(未实现): 数据统计悬浮窗(桌面端日志/战果已实现)
+            "execution_order_enabled": False,  # TODO(未实现): 自定义执行顺序(现为内置优化序)
+            "region_hangup_duration": "30分钟",
+        },
+        "squad_extra": {
+            # 设置页小队更换补齐项(现有 squad 组只覆盖6项)，TODO 未接线
+            "逆袭悬赏位置": {"enabled": False, "slot": 1},
+            "武道会位置": {"enabled": False, "slot": 7},
+            "深渊军团位置": {"enabled": False, "slot": 9},
+            "雪落忍界位置": {"enabled": False, "slot": 2},
+            "藏宝图位置": {"enabled": False, "slot": 1},
+            "决胜狭路位置": {"enabled": False, "slot": 1},
+            "备战副本位置": {"enabled": False, "slot": 6},
+            "新版悬赏位置": {"enabled": False, "slot": 2},
+        },
+        "relay_extra": {
+            # 设置页忍者接力补齐项，TODO 未接线；slot2="无"表示无第二接力
+            "深渊挑战接力": {"enabled": False, "slot1": "位置1", "slot2": "位置1"},
+            "异鬼活动接力": {"enabled": False, "slot1": "位置1", "slot2": "无"},
+            "新版悬赏接力": {"enabled": True, "slot1": "位置1", "slot2": "无"},
+            "逆袭悬赏接力": {"enabled": True, "slot1": "位置1", "slot2": "无"},
+            "首领BOSS接力": {"enabled": False, "slot1": "位置1", "slot2": "无"},
+            "家族BOSS接力": {"enabled": False, "slot1": "位置1", "slot2": "无"},
+            "师徒BOSS接力": {"enabled": False, "slot1": "位置1", "slot2": "无"},
+            "深渊军团接力": {"enabled": False, "slot1": "位置1", "slot2": "无"},
+            "幽狱永镇接力": {"enabled": False, "slot1": "位置1", "slot2": "无"},
+            "拟态特训接力": {"enabled": False, "slot1": "位置1", "slot2": "无"},
+            "天权演武接力": {"enabled": False, "slot1": "位置1", "slot2": "无"},
+            "海音长鸣接力": {"enabled": False, "slot1": "位置1", "slot2": "无"},
+            "镜界百器暗镜接力": {"enabled": False, "slot1": "位置1", "slot2": "无"},
+            "藏宝图接力": {"enabled": False, "slot1": "位置1", "slot2": "无"},
+            "雪落忍界接力": {"enabled": False, "slot1": "位置1", "slot2": "无"},
+        },
+    },
     "safety": {
         "strict_no_rmb": True,  # Hard-block any real-money ¥ / recharge popup (opt-in 勾玉/龙玉 items work directly when checked!)
         "auto_reject_invite": True,  # Auto-click 拒绝 on friend bounty invites
@@ -315,7 +427,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
                 "accept_invite": True,
                 "rank_limit": "影忍及以上",
                 "solo_mode_enabled": False,
-                "solo_mode_policy": "完成1层每日任务",
+                "solo_mode_policy": "完成1局每日任务",
             },
             "异鬼活动": {
                 "enabled": False,

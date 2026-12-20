@@ -477,6 +477,7 @@ class SnowRealmDailyTask(SafeEventTask):
 
 
 class AbyssCardTimingTask(BaseTask):
+    # TODO(未实现): 实际装备卡牌点击未写，缺深渊房间内卡牌按钮实机截图；现仅配置校验+日志返回 partial。
     """深渊卡牌装备时机：配置读取 + 日志 + 安全占位。
 
     家族深渊（周五 20:00）现有逻辑在 ``clan.py``，卡牌装备界面未经实机核验，

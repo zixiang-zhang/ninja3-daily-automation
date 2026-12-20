@@ -1171,8 +1171,25 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
             app = run_gui.Nmd3AssistantGUI()
             app.withdraw()
             try:
-                assert len(app._pages) == 7, f"Expected 7 Desktop Studio GUI pages, got {list(app._pages.keys())}"
-                assert set(app._pages.keys()) == {"dashboard", "daily", "shop_summon", "combat_hubs", "region", "history", "settings"}
+                assert len(app._pages) == 8, f"Expected 8 Desktop Studio GUI pages, got {list(app._pages.keys())}"
+                assert set(app._pages.keys()) == {"dashboard", "daily", "shop_summon", "combat_hubs", "region", "parrot", "history", "settings"}
+                # 鹦鹉全功能页: TODO 项默认关/下拉默认值与鹦鹉一致, 且保存往返不丢
+                assert app.vars["parrot.assembly_rotating.桌球忍者"].get() is False
+                assert app.vars["parrot.weekend_detail.luandou_goal"].get() == "获取3个普通积分箱子后结束任务"
+                assert app.vars["parrot.clan.card_pct_time"].get() == "20:35后"
+                assert app.vars["parrot.settings.pause_key"].get() == "音量-键"
+                assert app.vars["parity.juesheng_xialu.enabled"].get() is False
+                app.vars["parrot.assembly_rotating.桌球忍者"].set(True)
+                app.vars["parrot.duel.quiz_mode"].set("全部选A")
+                app.vars["parity.snow_realm_daily.mode_single"].set(True)
+                app.vars["parity.abyss_card_timing.timing_label"].set("延迟后")
+                assert app._save_ui_to_config(silent=True) is True
+                reloaded = load_config(tmp_cfg_path)
+                assert reloaded["parrot"]["assembly_rotating"]["桌球忍者"] is True
+                assert reloaded["parrot"]["duel"]["quiz_mode"] == "全部选A"
+                assert reloaded["parity"]["snow_realm_daily"]["modes"] == ["single", "multi"]
+                assert reloaded["parity"]["abyss_card_timing"]["timing"] == "delay"
+                app.vars["parrot.assembly_rotating.桌球忍者"].set(False)
                 assert len(app._quick_buttons) == 12, f"Expected 12 quick single-run buttons, got {len(app._quick_buttons)}"
                 assert len(app._quick_button_map) == 12
                 assert app._activity_bar is not None and len(app._seasonal_frames) == 6
