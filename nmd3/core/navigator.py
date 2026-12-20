@@ -416,11 +416,22 @@ class GameNavigator:
         if any(k in txt for k in ("通灵兽巡逻", "领取巡逻奖励", "开始巡逻", "更换皮肤", "后巡逻结束", "巡逻中")):
             return "patrol"
 
+        # Clan War hall/list (2026-12-20 live): strong combos only, chat
+        # mentions of clan war alone must not hijack other pages.
+        if (
+            "家族战大厅" in txt
+            or ("奖励预览" in txt and "详细规则" in txt)
+            or ("领取倒计时" in txt and "本场积分" in txt)
+            or ("查看战报" in txt and "胜者获得" in txt and "积分" in txt)
+        ):
+            return "clan_war"
+
         # Check Bounty screens BEFORE Shop/Workshop/Duel because 我的召令悬赏 empty-state tip says
         # '召令悬赏获取途径：竞技场抽奖，神秘商店，悬赏令商店，创意工坊商店'!
         # Also exclude 3V3 match lobby ('单人匹配'/'3V3'/'排位') from the '创建队伍' cue.
         if not any(
-            s in txt for s in ("超值特惠", "外观商店", "推荐商店", "距离自动刷新", "每周特惠", "限购商店", "煜购商")
+            s in txt for s in ("超值特惠", "外观商店", "推荐商店", "距离自动刷新", "每周特惠", "限购商店", "煜购商",
+                               "家族首领", "家族祈福", "备战副本", "深渊冒险")
         ) and (
             any(
                 k in txt

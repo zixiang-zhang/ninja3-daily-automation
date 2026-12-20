@@ -232,8 +232,109 @@ class ClanDailyTask(BaseTask):
             self._safe_back_to_clan_hall(2)
             return "已参与家族首领(自动战斗)"
 
+        # 2026-12-20 实机：首领页常态是「已召唤X(普通)」+黄色「创建队伍」
+        # 按钮（约475,610），旧代码找不到挑战就报「已检查」跳过，首领
+        # 从未真正打过。防御式补齐：创建队伍 -> 只点明确开始按钮 ->
+        # 自动战斗 -> 结算确定；未知画面离开房间不乱点（房内流程未实机）。
+        create_btn = self.nav.vision.find_text(img, "创建队伍", roi=(200, 480, 850, 690))
+        if create_btn is not None:
+            if self.nav.vision.has_jade_icon(
+                    img, (create_btn.x1 - 50, create_btn.y1 - 20,
+                          create_btn.x2 + 50, create_btn.y2 + 20)):
+                self._safe_back_to_clan_hall(1)
+                return "家族首领创建队伍按钮附近检出勾玉，未核验跳过"
+            logger.info("[家族首领] 点击创建队伍，防御式进入首领房...")
+            self.nav.clear_expected_pages()
+            self.nav.tap(create_btn.cx, create_btn.cy, wait=2.5, check_drift=False)
+            outcome = self._handle_clan_boss_room()
+            self._safe_back_to_clan_hall(2)
+            if outcome == "fought":
+                return "已参与家族首领(创建队伍自动战斗)"
+            return f"家族首领创建队伍后{outcome}（未核验）"
+
         self._safe_back_to_clan_hall(1)
-        return "家族首领已检查"
+        return "家族首领状态未核验（无领取/挑战/创建队伍入口）"
+
+    def _handle_clan_boss_room(self) -> str:
+        """创建队伍后的防御式处理：只点精确开始按钮与结算确定/返回，
+        战斗 HUD 交自动战斗；未知画面连续出现则离开队伍。房内流程
+        未经实机观察，首跑需盯截图 clan_boss_room_*。"""
+        import time as _time
+
+        t0 = _time.time()
+        fought = False
+        unknown_streak = 0
+        start_taps = 0
+        while _time.time() - t0 < 300:
+            img = self.nav.capture(handle_interrupts=False, check_drift=False)
+            txt = read_zones_safe(
+                self.nav.vision, img,
+                ((0, 0, 1280, 240), (0, 240, 1280, 480), (0, 480, 1280, 720)),
+            )
+            t = re.sub(r"\s+", "", txt)
+            if "家族首领" in t and "创建队伍" in t:
+                return "fought" if fought else "未能进入房间"
+            if any(k in t for k in ("购买", "消耗勾玉", "饭团不足", "确认购买")):
+                self.nav.save_shot(img, "clan_boss_room_purchase_guard", subfolder="errors")
+                self.nav.tap_text(["取消", "关闭", "返回"], roi=(160, 420, 1120, 718),
+                                  wait=1.2, img=img, check_drift=False)
+                return "遇购买/消耗弹窗已拒绝"
+            if any(k in t for k in ("恭喜获得", "分享和收藏", "伤害排行",
+                                     "战斗胜利", "战斗失败", "挑战成功",
+                                     "挑战失败", "点击空白处", "点击屏幕继续")):
+                fought = True
+                unknown_streak = 0
+                self.nav.save_shot(img, "clan_boss_room_settlement")
+                if not self.nav.tap_text(["确定", "关闭", "返回", "继续"],
+                                         roi=(160, 420, 1240, 718), wait=1.4,
+                                         img=img, check_drift=False):
+                    self.nav.sleep(1.5)
+                continue
+            start_btn = None
+            for b in self.nav.vision.ocr(img):
+                bt = re.sub(r"\s+", "", b.text or "")
+                if bt in ("开始挑战", "开始战斗", "开始", "出战", "确认出战"):
+                    start_btn = b
+                    break
+            if start_btn is not None:
+                unknown_streak = 0
+                roi = (max(0, start_btn.x1 - 45), max(0, start_btn.y1 - 20),
+                       min(1280, start_btn.x2 + 45), min(720, start_btn.y2 + 20))
+                if not self.nav.vision.is_safe_non_jade_roi(
+                        img, roi, strict_no_jade=self.nav.strict_no_jade):
+                    return "开始按钮附近检出勾玉"
+                start_taps += 1
+                if start_taps > 3:
+                    self.nav.tap_text(["离开队伍", "退出队伍", "返回"],
+                                      roi=(0, 0, 1280, 718), wait=1.2,
+                                      img=img, check_drift=False)
+                    return "开始按钮多次点击未进战斗已离开"
+                logger.info("[家族首领] 点击开始按钮「%s」...", start_btn.text)
+                self.nav.tap(start_btn.cx, start_btn.cy, wait=2.5, jitter=3,
+                             check_drift=False)
+                continue
+            hud_check = getattr(self.combat, "_looks_like_active_combat_hud", None)
+            if hud_check is not None and hud_check(img):
+                fought = True
+                unknown_streak = 0
+                logger.info("[家族首领] 已进入战斗，自动战斗打完...")
+                self.combat.run_until_settled(mode="auto", max_seconds=180,
+                                              label="家族首领")
+                continue
+            if any(k in t for k in ("离开队伍", "等待", "准备", "队伍", "首领")):
+                unknown_streak = 0
+                self.nav.sleep(2.5)
+                continue
+            unknown_streak += 1
+            if unknown_streak == 1:
+                self.nav.save_shot(img, "clan_boss_room_unknown", subfolder="errors")
+            if unknown_streak >= 6:
+                self.nav.tap_text(["离开队伍", "退出队伍", "返回"],
+                                  roi=(0, 0, 1280, 718), wait=1.2,
+                                  img=img, check_drift=False)
+                return "房内未识别画面已离开"
+            self.nav.sleep(2.0)
+        return "房内处理超时"
 
     # Bottom module cards on the 备战副本 page (2026-12-17 screenshots):
     # 消灭蝙蝠 / 切西瓜 / 收集金币 at fixed slots; tapping a card selects it
@@ -454,10 +555,14 @@ class ClanDailyTask(BaseTask):
             return flags
         if any(k in t for k in ClanDailyTask.CLAN_WAR_BATTLE_NAMES):
             flags.add("battle_card")
+        # list 必须有列表页特有文案：仅战斗名（如战斗 HUD/聊天弹幕里的
+        # 「团队战」）不能判定在列表页，否则巡逻会在战斗中误滑动。
         if any(k in t for k in ("查看战报", "进入战场", "剩余时间", "家族战奖励",
-                                 "奖励已领取", "领取倒计时", "本场积分")):
+                                 "奖励已领取", "领取倒计时", "本场积分",
+                                 "准备阶段", "参战阶段", "正在进行中",
+                                 "提交成绩", "距离下场比赛")) or re.search(
+                                     r"\d{1,2}:\d{2}开始", t):
             flags.add("battle_card")
-        if "battle_card" in flags:
             flags.add("list")
         if "准备阶段" in t or "参战阶段" in t:
             flags.add("preparing")
@@ -674,7 +779,7 @@ class ClanDailyTask(BaseTask):
             return "expired"
         self.nav.save_shot(rew, "clan_war_unknown_popup", subfolder="errors")
         logger.warning("[家族战] tap 宝箱后出现未识别画面，已截图，不乱点。")
-        return "unverified"
+        return "unknown_popup"
 
     def _clan_war_scan_view(self, img) -> tuple:
         """扫描当前视图：处理已打开的奖励弹窗 + 领取所有可见宝箱。
@@ -696,30 +801,42 @@ class ClanDailyTask(BaseTask):
             flags = self._read_clan_war_flags(img)
         if "list" not in flags:
             return claimed, flags, unverified
-        for chest in self._find_clan_war_chests(img):
+        # 每领一个就重新检测：半屏滑动/领取后旧坐标失效，沿用旧宝箱列表
+        # 会点到错位位置；未核验的同一宝箱本视图只试一次防反复 tap。
+        attempted: list = []
+        for _ in range(6):
+            chests = [
+                c for c in self._find_clan_war_chests(img)
+                if all(abs(c[0] - a[0]) > 70 or abs(c[1] - a[1]) > 70
+                       for a in attempted)
+            ]
+            if not chests:
+                break
+            chest = chests[0]
             x, y = chest[0], chest[1]
             if y < 90 or y > 640:
-                # 半屏遮挡：小步滑动让宝箱完整入画再检测（下一视图重叠也会覆盖）
+                # 半屏遮挡：小步滑动让宝箱完整入画再重新检测（坐标已变）
                 logger.info("[家族战] 宝箱(%d,%d)半屏，小步滑动后复查...", x, y)
                 if y > 640:
                     self.nav.swipe(900, 520, 900, 400, ms=300, wait=0.8, check_drift=False)
                 else:
                     self.nav.swipe(900, 260, 900, 380, ms=300, wait=0.8, check_drift=False)
                 img = self.nav.capture(handle_interrupts=False, check_drift=False)
-                near = [
-                    c for c in self._find_clan_war_chests(img)
-                    if abs(c[0] - x) <= 90 and 90 <= c[1] <= 640
-                ]
-                if not near:
-                    continue
-                chest = near[0]
+                flags |= self._read_clan_war_flags(img)
+                if "list" not in flags:
+                    break
+                continue
+            attempted.append(chest)
             outcome = self._claim_clan_war_chest(img, chest)
             if outcome == "claimed":
                 claimed += 1
-            elif outcome == "unverified":
+            elif outcome in ("unverified", "unknown_popup"):
                 unverified += 1
             img = self.nav.capture(handle_interrupts=False, check_drift=False)
             flags |= self._read_clan_war_flags(img)
+            if outcome == "unknown_popup" or "list" not in flags:
+                # 未识别弹窗未关闭前绝不再点/滑，避免点到弹窗按钮
+                break
         return claimed, flags, unverified
 
     def _enter_clan_war_list(self, max_tries: int = 6) -> bool:
@@ -999,8 +1116,12 @@ class ClanDailyTask(BaseTask):
         deadline = t0 + patrol_minutes * 60
         total_claimed = 0
         total_unverified = 0
+        if not self._clan_war_templates_gray_half():
+            logger.warning("[家族战] 宝箱模板全部缺失，宝箱检测不可用（未核验）。")
+            total_unverified += 1
         idle_rounds = 0
         round_no = 0
+        not_list_since = None  # 连续不在列表页起始时刻（玩家战斗中/大厅无入口等）
         while True:
             round_no += 1
             # 先全列表巡逻领箱：单场宝箱只有 10 分钟窗口，晚启动时已有
@@ -1044,6 +1165,19 @@ class ClanDailyTask(BaseTask):
                 if total_unverified:
                     msg += f"（{total_unverified}个宝箱未核验）"
                 return msg + join_note()
+            if saw_list:
+                not_list_since = None
+            elif not_list_since is None:
+                not_list_since = _time.time()
+            # 连续 15 分钟不在列表页（大厅无进入按钮/未知页/玩家久战）：
+            # 退出报未核验，不空转满巡逻上限堵住后续日常模块。
+            if not saw_list and not_list_since is not None and \
+                    _time.time() - not_list_since >= 900 and patrol_minutes != 0:
+                self.nav.return_home()
+                return (
+                    f"家族战巡逻结束：连续15分钟未进入列表页，领箱{total_claimed}个"
+                    "（未核验宝箱）" + join_note()
+                )
             if not saw_list:
                 idle_rounds += 1
             elif not (flags & {"preparing", "running", "settling", "not_started"}) and claimed == 0:
@@ -1138,8 +1272,16 @@ class ClanDailyTask(BaseTask):
         want_pray = bool(c_cfg.get("pray_free", True)) or (int(c_cfg.get("pray_jade_count", 0)) > 0)
         want_boss = bool(c_cfg.get("boss_claim_and_run", True))
         want_prep = bool(c_cfg.get("prep_dungeon", True))
+        want_war = bool(c_cfg.get("clan_war", True))
 
-        if want_pray or want_boss or want_prep:
+        def do_war() -> None:
+            msg_w = self._do_clan_war()
+            logger.info("[家族一站式] 家族战：%s", msg_w)
+            details.append(msg_w)
+
+        def do_hall_part() -> None:
+            if not (want_pray or want_boss or want_prep):
+                return
             if want_prep or want_boss:
                 self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("clan_prep_slot", 0)))
             entered_clan = False
@@ -1161,8 +1303,11 @@ class ClanDailyTask(BaseTask):
                     pass
                 self.nav.return_home()
             if not entered_clan:
-                return TaskResult(self.display_name, "error", "无法进入家族大厅（入口落点核验失败）")
-            logger.info("[家族一站式] 已进入家族大厅，依次扫描：①家族祈福 → ②家族首领 → ③备战副本 → ④家族战...")
+                # 大厅进不去只影响祈福/首领/备战，家族战走主界面独立入口，
+                # 不能连带跳过（旧代码直接 return error，家族战永不执行）。
+                details.append("未能进入家族大厅（祈福/首领/备战未核验）")
+                return
+            logger.info("[家族一站式] 已进入家族大厅，依次扫描：家族祈福 → 家族首领 → 备战副本...")
 
             # 1. Clan Pray (left table wheel)
             if want_pray:
@@ -1184,13 +1329,18 @@ class ClanDailyTask(BaseTask):
                 else:
                     details.append("未能切入家族右侧大厅")
 
-        # 4. Clan War (from Home icon when active on war days)
-        if c_cfg.get("clan_war", True):
-            msg_w = self._do_clan_war()
-            logger.info("[家族一站式] ④ 家族战：%s", msg_w)
-            details.append(msg_w)
+        # 家族战时段（周六/日20:00后）先家族战后大厅日常：祈福/首领/
+        # 备战打完可能错过团队战参战与单场宝箱10分钟窗口。
+        war_first = want_war and self._clan_war_schedule_state()[0] == "active"
+        if war_first:
+            do_war()
+            do_hall_part()
+        else:
+            do_hall_part()
+            if want_war:
+                do_war()
 
-        # 5. Abyss Friday 20:00-21:00 helper (auto-leave-if-leader & room timeout guard)
+        # Abyss Friday 20:00-21:00 helper (auto-leave-if-leader & room timeout guard)
         if c_cfg.get("abyss_enabled", False):
             details.append(self._do_abyss_friday(c_cfg))
 

@@ -4149,3 +4149,108 @@ def test_clan_war_schedule_and_team_join_logic():
     f = classify("团队战 我方胜利 剩余时间 8分钟 查看战报 距离下场比赛开始还有 10分钟")
     assert {"finished", "chest_banner", "not_started"} <= f
     assert ClanDailyTask._clan_war_round_done(f, 0) is False
+
+
+def test_clan_war_reasoning_fixes():
+    """2026-12-20 代码+实机干跑推演发现的逻辑修复回归测试。"""
+    import numpy as np
+
+    from nmd3.tasks.clan import ClanDailyTask
+
+    classify = ClanDailyTask._classify_clan_war_text
+    # 仅战斗名（战斗HUD/聊天弹幕）不能判定在列表页，巡逻不得误滑动
+    assert "list" not in classify("团队战")
+    assert "list" not in classify("王牌对战")
+    # 未开始卡片（标题+开始时间）是列表页
+    assert "list" in classify("终极头目战 无双 21:06开始 距离下场比赛开始还有5分钟")
+
+    # detect_page：家族战大厅/列表注册为 clan_war；首领页创建队伍不误判 bounty
+    from nmd3.core.navigator import GameNavigator
+
+    class _Vis:
+        def __init__(self, txt):
+            self._txt = txt
+
+        def match_template(self, *a, **k):
+            return None
+
+        def read_text_concat(self, img, roi=None):
+            return self._txt
+
+        def ocr(self, img, roi=None):
+            return []
+
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+    for txt, expected in (
+        ("赛季积分943 胜率40% 家族战大厅 失败 本场积分 进入战场 奖励预览 详细规则", "clan_war"),
+        ("失败 本场积分 奖励已领取 领取倒计时1小时31分 团队战", "clan_war"),
+        ("先锋战3 3V3 胜者获得1积分 敌方胜利 查看战报", "clan_war"),
+        ("家族首领 青面鬼 已召唤青面鬼(普通) 切换 创建队伍", "clan_boss"),
+    ):
+        nav = GameNavigator(adb=None, vision=_Vis(txt), cfg=DEFAULT_CONFIG)
+        nav._is_home_fast = lambda img: False
+        assert nav.detect_page(blank) == expected, txt
+
+    # scan_view：未知弹窗后立即停，不再点后续宝箱坐标
+    task = ClanDailyTask.__new__(ClanDailyTask)
+    claims = []
+
+    class _Nav2:
+        class vision:
+            pass
+
+        def capture(self, **k):
+            return blank
+
+        def swipe(self, *a, **k):
+            raise AssertionError("unknown popup must not swipe")
+
+    task.nav = _Nav2()
+    task._read_clan_war_flags = lambda img: {"list", "finished"}
+    task._find_clan_war_chests = lambda img: [
+        (215, 400, 0.9, "red"), (215, 600, 0.85, "brown")]
+
+    def fake_claim(img, chest):
+        claims.append(chest)
+        return "unknown_popup"
+
+    task._claim_clan_war_chest = fake_claim
+    claimed, _flags, unverified = task._clan_war_scan_view(blank)
+    assert claimed == 0 and unverified == 1 and len(claims) == 1
+
+    # run()：家族战时段先家族战；大厅进不去不连带跳过家族战
+    order = []
+    task2 = ClanDailyTask.__new__(ClanDailyTask)
+    task2.cfg = {"clan": {"clan_war": True}, "squad": {}}
+
+    class _Nav3:
+        def goto_home_entry(self, *a, **k):
+            return False
+
+        def capture(self, **k):
+            return blank
+
+        def detect_page(self, img):
+            return "unknown"
+
+        def save_shot(self, *a, **k):
+            pass
+
+        def return_home(self):
+            return True
+
+        def switch_squad_preset(self, slot):
+            pass
+
+    task2.nav = _Nav3()
+    task2._is_clan_hall = lambda img: False
+    task2._do_clan_war = lambda: order.append("war") or "家族战领箱完成"
+    orig_sched = ClanDailyTask._clan_war_schedule_state
+    ClanDailyTask._clan_war_schedule_state = staticmethod(lambda now=None: ("active", 0))
+    try:
+        res = task2.run()
+    finally:
+        ClanDailyTask._clan_war_schedule_state = orig_sched
+    assert order == ["war"]
+    assert "家族战领箱完成" in res.summary
+    assert res.status == "partial"  # 大厅未核验如实标注
