@@ -1328,13 +1328,14 @@ class ShopAllInOneTask(BaseTask):
                         return "已领取每周免费福利(1万忍币)"
                     logger.warning("[安全拦截] 每周免费福利确认框出现非免费标识，已取消！")
                     self.nav.tap(150, 150, wait=0.6)
-                    return "每周免费福利拦截跳过"
+                    return "每周免费福利拦截跳过（未核验领取）"
                 self.nav.dismiss_reward_popups(3)
                 after = self.nav.capture()
                 st_after = self.inspect_weekly_free_card(after, self.nav.vision)[0]
-                if st_after in ("sold_out", "not_found"):
-                    return "已领取每周免费福利(1万忍币)"
-                return "每周免费福利已点击"
+                if st_after == "sold_out":
+                    return "已领取每周免费福利(1万忍币，已核验售罄)"
+                # 卡片消失(not_found)不是领取证据，可能只是页面变化。
+                return "每周免费福利点击后未核验领取"
             if wk_state == "sold_out":
                 return "限购每周免费福利本周已领"
             return None
@@ -1356,7 +1357,8 @@ class ShopAllInOneTask(BaseTask):
         res_back = _try_claim_on_frame(self.nav.capture(), "回扫左侧")
         if res_back is not None:
             return res_back
-        return "限购每周免费福利已检查"
+        # 全程未找到免费福利卡：不能报已检查成功，降级未核验下次重试。
+        return "限购每周免费福利未核验（未找到卡片）"
 
     def _buy_limit_ss_scroll_with_blood(self) -> str:
         """Inside 限购商店→宝物养成 (1192, 532): dream-chase 2000 神龙之血 → 随机SS未鉴定图卷 (1x / 神龙2x)."""
@@ -1376,9 +1378,11 @@ class ShopAllInOneTask(BaseTask):
                 img = self.nav.capture()
                 state, info, card_xy = self.find_limit_ss_scroll_card(img, self.nav.vision)
             if state == "sold_out":
-                return f"追梦SS图卷买满({bought}张)" if bought else "追梦SS未鉴定图卷本周已买完"
+                return f"追梦SS图卷买满({bought}张，已核验)" if bought else "追梦SS未鉴定图卷本周已买完（已核验售罄）"
             if state != "buyable" or card_xy is None:
-                return f"追梦SS图卷跳过({state})"
+                # not_found/paid_blocked 不是完成证据，降级未核验。
+                return (f"追梦SS图卷×{bought}（已核验），后续未核验({state})" if bought
+                        else f"追梦SS图卷未核验({state})")
 
             blood = self.parse_dragon_blood_balance(img, self.nav.vision)
             if blood is not None and blood < 2000:
@@ -1431,7 +1435,8 @@ class ShopAllInOneTask(BaseTask):
                 logger.warning("[限购商店] 点击购买SS图卷后未核验到次数或龙血变化，停止重复尝试。")
                 break
 
-        return f"追梦2000龙血换SS图卷×{bought}" if bought else "追梦SS图卷已检查"
+        return (f"追梦2000龙血换SS图卷×{bought}（已核验）" if bought
+                else "追梦SS图卷未核验购买（点击后无次数/龙血变化证据）")
 
     def _ensure_limit_shop_open(self) -> bool:
         """Switch to 限购商店 (784, 693) inside 商店 and strictly verify right-side sub-tabs loaded."""
@@ -1468,7 +1473,7 @@ class ShopAllInOneTask(BaseTask):
             res_sh = sh.run()
             logger.info("[商店一站式] ① 神龙契约：%s", res_sh.summary)
             details.append(res_sh.summary)
-            if res_sh.status == "error":
+            if res_sh.status != "ok":
                 has_partial = True
 
         # 2. 限购商店 (784, 693) → 免费福利 + C/D悬赏奖册 + 追梦2000龙血SS图卷
@@ -1481,6 +1486,8 @@ class ShopAllInOneTask(BaseTask):
                     msg_free = self._claim_limit_shop_free_gifts()
                     logger.info("[商店一站式] ②-1 限购每周免费福利：%s", msg_free)
                     details.append(msg_free)
+                    if "未核验" in msg_free:
+                        has_partial = True
                 if want_cd_books:
                     self.nav.tap(1190, 375, wait=1.1)  # 限购商店 → 悬赏商店
                     ok_bk, msg_bk, _ = BountyShopBooksTask(self.nav, self.cfg).buy_books_in_limit_shop()
@@ -1494,6 +1501,8 @@ class ShopAllInOneTask(BaseTask):
                     msg_ss = self._buy_limit_ss_scroll_with_blood()
                     logger.info("[商店一站式] ②-3 追梦2000龙血SS图卷：%s", msg_ss)
                     details.append(msg_ss)
+                    if "未核验" in msg_ss:
+                        has_partial = True
             else:
                 details.append("未能切入限购商店")
                 has_partial = True
@@ -1504,7 +1513,7 @@ class ShopAllInOneTask(BaseTask):
             res_ms = ms_task.run_in_open_shop()
             logger.info("[商店一站式] ③ 神秘商店：%s", res_ms.summary)
             details.append(res_ms.summary)
-            if res_ms.status == "error":
+            if res_ms.status != "ok":
                 has_partial = True
 
         self.nav.return_home()

@@ -217,8 +217,13 @@ class ClanDailyTask(BaseTask):
             if self.nav.vision.is_safe_non_jade_roi(img, c_roi, strict_no_jade=self.nav.strict_no_jade):
                 self.nav.tap(claim_box.cx, claim_box.cy, wait=1.2)
                 self.nav.dismiss_reward_popups(3)
+                after = self.nav.capture()
+                still = self.nav.vision.find_text(after, ["领取奖励", "领取"], roi=(150, 450, 860, 700))
+                after_txt = self.nav.vision.read_text_concat(after, roi=(150, 450, 860, 700))
                 self._safe_back_to_clan_hall(1)
-                return "已领取家族首领奖励"
+                if still is not None and "已领取" not in still.text and "已领取" not in after_txt:
+                    return "家族首领奖励点击后未核验领取"
+                return "已领取家族首领奖励（已核验）"
 
         if "本周已完成首领击杀" in mid_txt or "已击杀" in mid_txt:
             self._safe_back_to_clan_hall(1)
@@ -228,9 +233,11 @@ class ClanDailyTask(BaseTask):
         btn = self.nav.vision.find_text(img, ["挑战", "开始挑战", "进入"], roi=(200, 480, 850, 690))
         if btn and not self.nav.vision.has_jade_icon(img, (btn.x1 - 50, btn.y1 - 20, btn.x2 + 50, btn.y2 + 20)):
             self.nav.tap(btn.cx, btn.cy, wait=3.0)
-            self.combat.run_until_settled(mode="auto", max_seconds=150, label="家族首领")
+            settled = self.combat.run_until_settled(mode="auto", max_seconds=150, label="家族首领")
             self._safe_back_to_clan_hall(2)
-            return "已参与家族首领(自动战斗)"
+            if not settled:
+                return "家族首领自动战斗未正常结算（未核验）"
+            return "已参与家族首领(自动战斗，已结算)"
 
         # 2026-12-20 实机：首领页常态是「已召唤X(普通)」+黄色「创建队伍」
         # 按钮（约475,610），旧代码找不到挑战就报「已检查」跳过，首领
@@ -1259,12 +1266,14 @@ class ClanDailyTask(BaseTask):
             if "准备" in r_txt and "取消准备" not in r_txt and "已准备" not in r_txt:
                 self.nav.tap_text("准备", roi=(400, 500, 1260, 715), wait=0.8, img=r_img)
             elif not any(k in r_txt for k in ("离开队伍", "取消准备", "等待", "深渊挑战")):
-                self.combat.run_until_settled(mode="auto", max_seconds=240, allow_free_relay=True, label="家族深渊")
-                fought += 1
+                settled = self.combat.run_until_settled(mode="auto", max_seconds=240, allow_free_relay=True, label="家族深渊")
+                if settled:
+                    fought += 1
                 break
             self.nav.sleep(1.5)
         self._safe_back_to_clan_hall(2)
-        return f"深渊挑战完成 {fought} 场" if fought else "深渊已巡检(防卡房退出)"
+        return (f"深渊挑战完成 {fought} 场（已结算）" if fought
+                else "深渊未核验完成战斗（防卡房退出/无队伍/未结算）")
 
     def run(self) -> TaskResult:
         c_cfg = self.cfg.get("clan", {})
@@ -1345,8 +1354,12 @@ class ClanDailyTask(BaseTask):
             details.append(self._do_abyss_friday(c_cfg))
 
         self.nav.return_home()
+        # 关键词判定收紧：子项只要出现失败/未核验措辞，整站不得报 ok。
+        # （已完成/已领满/已结算等成功措辞不含下列词，不会误降级。）
         has_unverified = any(
-            any(k in d for k in ("未核验", "未能进入", "未能切入", "无法返回", "未全部完成", "未领满"))
+            any(k in d for k in ("未核验", "未能", "无法", "未全部完成", "未领满",
+                                 "未正常结算", "超时", "未识别", "已离开",
+                                 "检出勾玉", "无可加入", "未进入", "未完成"))
             for d in details
         )
         status = "partial" if has_unverified else "ok"

@@ -2833,7 +2833,7 @@ def test_bounty_combat_settlement_200blood_refresh_cap_and_log_fixes():
 
     b200_nav = _Blood200Nav()
     ok200, msg200 = BountyDailyTask(b200_nav, DEFAULT_CONFIG)._claim_200_dragon_blood((150, 668))
-    assert ok200 is True and "领取1项(已领2/2)" in msg200, f"Row 2 200-blood claim failed: {(ok200, msg200)}"
+    assert ok200 is True and "已全领(2/2" in msg200 and "领取1项已核验" in msg200, f"Row 2 200-blood claim failed: {(ok200, msg200)}"
 
     # 7. Mystery Shop Jade refresh cap: target=2 means stop at 剩余 8 次!
     assert MysteryShopTask.parse_refresh_remaining("20刷新 剩余10次") == 10
@@ -3320,7 +3320,7 @@ def test_combat_escape_rank_offpage_and_repeat_signin_fixes():
             self.adb = adb
 
         def read_text_concat(self, img, roi=None):
-            return "本局获得宝箱 确定" if self.adb.step > 3 else ""
+            return "本局获得宝箱 确定" if 3 < self.adb.step < 6 else ""  # 确认后结算层消失
 
         def read_text_zones(self, img, rois):
             return self.read_text_concat(img)
@@ -4578,3 +4578,96 @@ def test_recover_before_run_after_manual_page_switch_and_hub_handoff():
         second = _make_resilience_task(nav_hub, cfg, task_id="mock_hub_b", hub_key="assembly")
         assert second.execute().status == "ok"
         assert nav_hub.order.count("run") == 1 and "return_home" not in nav_hub.order
+
+
+def test_no_inflated_success_reporting():
+    """回报虚高回归：找不到入口/点击无变化不得报 ok 或计数；有证据保持成功。"""
+    from types import SimpleNamespace as NS
+
+    from nmd3.tasks.parrot_parity import JueshengXialuTask
+    from nmd3.tasks.weekend_events import WeekendEventTask
+
+    box = NS(text="领取", cx=640, cy=400, x1=600, y1=380, x2=680, y2=420)
+
+    def _parity_task(after_boxes, after_txt=""):
+        task = JueshengXialuTask.__new__(JueshengXialuTask)
+        task.cfg = {"parity": {"juesheng_xialu": {"enabled": True}}}
+        state = {"tapped": False}
+        vision = NS(
+            find_all_text=lambda img, words, roi=None: (after_boxes if state["tapped"] else [box]),
+            read_text_concat=lambda img, roi=None: after_txt,
+            has_paid_currency=lambda *a, **k: False,
+            is_safe_non_jade_roi=lambda *a, **k: True,
+        )
+        task.nav = NS(
+            vision=vision, check_control=lambda: None,
+            capture=lambda **k: object(),
+            tap=lambda *a, **k: state.__setitem__("tapped", True),
+            dismiss_reward_popups=lambda *a, **k: None,
+        )
+        return task
+
+    # 点击后按钮原样还在：不计数、记未核验
+    claimed, paid, unverified = _parity_task([box])._claim_free_rewards()
+    assert (claimed, paid, unverified) == (0, False, 1)
+    # 点击后按钮消失：已核验计数
+    claimed, paid, unverified = _parity_task([])._claim_free_rewards()
+    assert (claimed, paid, unverified) == (1, False, 0)
+
+    # 找不到入口：partial 未核验（不写 checkpoint），不报 ok
+    task = JueshengXialuTask.__new__(JueshengXialuTask)
+    task.cfg = {"parity": {"juesheng_xialu": {"enabled": True}}}
+    task._enter_event = lambda: ("absent", ["activity内未找到入口"])
+    task._finish = lambda status, details: NS(status=status, details=details)
+    res = task.run()
+    assert res.status == "partial" and any("未核验" in d for d in res.details)
+
+    # 周末领奖同理：按钮还在不计数
+    wk = WeekendEventTask.__new__(WeekendEventTask)
+    state = {"tapped": False}
+    wk.nav = NS(
+        strict_no_jade=True,
+        vision=NS(
+            find_all_text=lambda img, words, roi=None: [box],
+            read_text_concat=lambda img, roi=None: "",
+            has_paid_currency=lambda *a, **k: False,
+            is_safe_non_jade_roi=lambda *a, **k: True,
+        ),
+        capture=lambda **k: object(),
+        tap=lambda *a, **k: state.__setitem__("tapped", True),
+        dismiss_reward_popups=lambda *a, **k: None,
+    )
+    assert wk._claim_visible_free_rewards() == (0, 1)
+
+
+def test_bounty_and_shop_unverified_not_success():
+    """悬赏免费/200龙血未领满、商店未找到卡片：返回未核验而非成功。"""
+    from types import SimpleNamespace as NS
+
+    from nmd3.tasks.assembly import BountyDailyTask
+    from nmd3.tasks.shop_summon import ShopAllInOneTask
+
+    # 200龙血：弹窗已开但 0/2 且无可领按钮 -> False 未领满
+    task = BountyDailyTask.__new__(BountyDailyTask)
+    task.nav = NS(
+        tap=lambda *a, **k: None,
+        capture=lambda **k: object(),
+        vision=NS(
+            has_text=lambda img, words, roi=None: True,
+            find_all_text=lambda img, words, roi=None: [],
+            read_text_concat=lambda img, roi=None: "",
+            has_paid_currency=lambda *a, **k: False,
+        ),
+    )
+    ok, msg = task._claim_200_dragon_blood((275, 672))
+    assert ok is False and "未领满" in msg
+
+    # 商店免费福利：全程未找到卡 -> 未核验措辞（上层据此降 partial）
+    shop = ShopAllInOneTask.__new__(ShopAllInOneTask)
+    shop.nav = NS(
+        tap=lambda *a, **k: None, swipe=lambda *a, **k: None,
+        capture=lambda **k: object(),
+        vision=NS(screen_diff=lambda *a, **k: 99.0),
+    )
+    shop.inspect_weekly_free_card = lambda img, vision: ("not_found", None)
+    assert "未核验" in shop._claim_limit_shop_free_gifts()

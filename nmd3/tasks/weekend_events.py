@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from typing import List
+from datetime import datetime
+from typing import List, Tuple
 
 from nmd3.tasks.base import BaseTask, TaskResult
 
@@ -28,8 +29,11 @@ class WeekendEventTask(BaseTask):
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("assembly", {}).get("weekend_events", {}).get("enabled", True))
 
-    def _claim_visible_free_rewards(self) -> int:
+    def _claim_visible_free_rewards(self) -> Tuple[int, int]:
+        """返回 (已核验领取数, 未核验点击数)：点击后同位置领取按钮消失
+        或出现已领取文案才计数；按钮原样还在不计数、不反复点。"""
         claimed = 0
+        unverified = 0
         for _ in range(6):
             cur = self.nav.capture()
             boxes = self.nav.vision.find_all_text(
@@ -48,12 +52,22 @@ class WeekendEventTask(BaseTask):
                     continue
                 self.nav.tap(b.cx, b.cy, wait=1.1)
                 self.nav.dismiss_reward_popups(3)
+                after = self.nav.capture()
+                still = [x for x in self.nav.vision.find_all_text(
+                    after, ["一键领取", "领取奖励", "全部领取", "领取", "开箱", "开启"], roi=(60, 80, 1240, 700))
+                    if abs(x.cx - b.cx) <= 60 and abs(x.cy - b.cy) <= 40
+                    and not any(k in x.text for k in ("已领取", "己领取", "已领"))]
+                after_txt = self.nav.vision.read_text_concat(after, roi=(60, 80, 1240, 700))
+                if still and not any(k in after_txt for k in ("已领取", "领取成功")):
+                    logger.warning("[周末活动] 点击领取后按钮仍在原位，未核验到账，停止重复点击")
+                    unverified += 1
+                    return claimed, unverified
                 claimed += 1
                 hit = True
                 break
             if not hit:
                 break
-        return claimed
+        return claimed, unverified
 
     def run(self) -> TaskResult:
         w_cfg = self.cfg.get("assembly", {}).get("weekend_events", {})
@@ -75,7 +89,12 @@ class WeekendEventTask(BaseTask):
 
         if not matched_name and not has_dot and not is_settled:
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
-            return TaskResult(self.display_name, "ok", "当前集会所未检测到开放/待领奖的周末活动，跳过")
+            # 工作日无周末活动属预期跳过；周末找不到卡片可能是 OCR/页面
+            # 变化，不能报 ok 写 checkpoint，报未核验下次重试。
+            if datetime.now().weekday() >= 5:
+                return TaskResult(self.display_name, "partial",
+                                  "周末未在集会所检测到周末活动卡片，未核验完成，下次重试")
+            return TaskResult(self.display_name, "ok", "非周末时段，集会所无周末活动，跳过")
 
         label = matched_name or "周末活动"
         logger.info("[周末活动] 发现右侧活动卡片「%s」(红点=%s, 已结算=%s)，进入检查领奖...", label, has_dot, is_settled)
@@ -83,7 +102,7 @@ class WeekendEventTask(BaseTask):
         self.nav.dismiss_reward_popups(3)
 
         details: List[str] = []
-        claimed = self._claim_visible_free_rewards()
+        claimed, claim_unverified = self._claim_visible_free_rewards()
 
         # Check common sub-buttons like 任务 / 奖励 / 排行奖励 inside weekend event screens
         cur = self.nav.capture()
@@ -95,14 +114,18 @@ class WeekendEventTask(BaseTask):
                     continue
                 if self.nav.vision.has_red_dot(cur, sub_roi, min_pixels=18):
                     self.nav.tap(sub_box.cx, sub_box.cy, wait=1.2)
-                    claimed += self._claim_visible_free_rewards()
+                    more, unv = self._claim_visible_free_rewards()
+                    claimed += more
+                    claim_unverified += unv
                     self.nav.tap(60, 52, wait=0.9)
                     cur = self.nav.capture()
 
         if claimed > 0:
-            details.append(f"{label}领取奖励 {claimed} 项")
+            details.append(f"{label}领取奖励 {claimed} 项（已核验）")
         elif is_settled:
-            details.append(f"{label}(已结算)已检查领奖")
+            details.append(f"{label}(已结算)无可领奖励（已检查）")
+        else:
+            details.append(f"{label}暂无可核验领取项")
 
         # Optional auto-play matches when event is LIVE (NOT settled) and auto_play_matches=True
         played = 0
@@ -119,11 +142,23 @@ class WeekendEventTask(BaseTask):
                     break
                 logger.info("[周末活动] 启动「%s」第 %d/%d 局...", label, m_idx + 1, max_m)
                 self.nav.tap(start_box.cx, start_box.cy, wait=3.5)
-                self.combat.run_until_settled(mode=combat_mode, max_seconds=180, label=f"{label}第{m_idx + 1}局")
+                settled = self.combat.run_until_settled(mode=combat_mode, max_seconds=180, label=f"{label}第{m_idx + 1}局")
+                if not settled:
+                    details.append(f"{label}第{m_idx + 1}局未正常结算（未核验）")
+                    claim_unverified += 1
+                    break
                 played += 1
             if played:
-                claimed_after = self._claim_visible_free_rewards()
-                details.append(f"自动完成{played}局" + (f"并领奖{claimed_after}项" if claimed_after else ""))
+                claimed_after, unv_after = self._claim_visible_free_rewards()
+                claim_unverified += unv_after
+                details.append(f"自动完成{played}局（已结算）" + (f"并领奖{claimed_after}项（已核验）" if claimed_after else ""))
 
         self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
-        return TaskResult(self.display_name, "ok", "；".join(details) or f"{label}已检查完毕", details=details)
+        # 进了活动页却无任何已核验领取/结算证据、且非已结算无奖：不恒报 ok。
+        verified_any = claimed > 0 or played > 0 or is_settled
+        status = "ok" if (verified_any and not claim_unverified) else "partial"
+        if claim_unverified:
+            details.append(f"{claim_unverified} 次操作未核验到账/结算")
+        if not verified_any:
+            details.append("未核验到领取或完成证据，下次重试")
+        return TaskResult(self.display_name, status, "；".join(details) or f"{label}已检查完毕", details=details)

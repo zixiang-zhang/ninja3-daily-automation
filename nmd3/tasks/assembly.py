@@ -293,7 +293,8 @@ class BountyDailyTask(BaseTask):
         rem_after = self._read_daily_remaining(img_after)
         if claimed or (rem_before is not None and rem_after is not None and rem_after > rem_before):
             return True, f"免费次数+1(剩余{rem_before}->{rem_after})"
-        return True, "免费次数已检查(非免费跳过)"
+        # 有免费提示却没核验到次数增加：不能报已检查成功，降级未核验重试。
+        return False, f"免费次数未核验领取(剩余{rem_before}->{rem_after})"
 
     def _claim_200_dragon_blood(self, btn_xy: Tuple[int, int]) -> Tuple[bool, str]:
         """Open bottom-left 每日任务 gift box, claim all available 200 Dragon Blood tasks, and strictly verify."""
@@ -309,6 +310,8 @@ class BountyDailyTask(BaseTask):
         # whether it costs 勾玉 is unconfirmed, and a daily-claim task must
         # never guess on a spend button.
         claimed = 0
+        unverified_clicks = 0
+        done_before = None
         for _ in range(4):
             boxes = self.nav.vision.find_all_text(pop, ["领取奖励", "领取"], roi=(760, 215, 1040, 520))
             target_box = None
@@ -321,10 +324,23 @@ class BountyDailyTask(BaseTask):
                 target_box = b
                 break
             if target_box:
+                if done_before is None:
+                    _t = self.nav.vision.read_text_concat(pop, roi=(760, 215, 1040, 520))
+                    done_before = sum(_t.count(k) for k in ("已领取", "己领取", "已完成", "己完成"))
                 self.nav.tap(target_box.cx, target_box.cy, wait=1.1)
                 self.nav.dismiss_reward_popups(2)
-                claimed += 1
                 pop = self.nav.capture()
+                _t = self.nav.vision.read_text_concat(pop, roi=(760, 215, 1040, 520))
+                done_now = sum(_t.count(k) for k in ("已领取", "己领取", "已完成", "己完成"))
+                still = [b for b in self.nav.vision.find_all_text(pop, ["领取奖励", "领取"], roi=(760, 215, 1040, 520))
+                         if abs(b.cx - target_box.cx) <= 60 and abs(b.cy - target_box.cy) <= 40
+                         and not any(k in b.text for k in ("已领取", "己领取", "已完成", "己完成", "直接完成"))]
+                if still and done_now <= (done_before or 0):
+                    logger.warning("[200龙血] 点击领取后按钮仍在且已领数未增，未核验到账")
+                    unverified_clicks += 1
+                    break
+                claimed += 1
+                done_before = done_now
             else:
                 break
 
@@ -333,11 +349,11 @@ class BountyDailyTask(BaseTask):
         # Close modal via X at (1020, 158)
         self.nav.tap(1020, 158, wait=0.9)
 
-        if claimed > 0:
-            return True, f"200龙血任务领取{claimed}项(已领{done_count}/2)"
-        if done_count >= 2:
-            return True, "200龙血任务今日已全领(2/2)"
-        return True, f"200龙血任务已检查(当前已领{done_count}/2)"
+        if done_count >= 2 and not unverified_clicks:
+            return True, f"200龙血任务今日已全领(2/2，本次领取{claimed}项已核验)"
+        # 未领满（任务未完成/点击未核验）不报成功：降级未核验，下次重试。
+        return False, (f"200龙血任务未领满(已领{done_count}/2，本次核验领取{claimed}项"
+                       + (f"，{unverified_clicks}次点击未核验" if unverified_clicks else "") + ")")
 
     def _is_call_scroll_fast(self, img: np.ndarray) -> bool:
         """~2ms template check for the unique yellow '我的召令悬赏' button (bottom-right) -> we are on the 召令悬赏 board.
@@ -1637,8 +1653,10 @@ class BountyDailyTask(BaseTask):
         if need_enter_daily:
             self.nav.tap(360, 400, wait=2.6)  # Scroll unroll animation
             if want_free:
-                _, free_msg = self._claim_free_daily_count()
+                ok_free, free_msg = self._claim_free_daily_count()
                 details.append(free_msg)
+                if not ok_free:
+                    has_unverified = True
 
             if want_fight:
                 t_mode = str(b_cfg.get("team_mode", "quick_join"))
@@ -1837,13 +1855,19 @@ class WorkshopDailyTask(BaseTask):
                 if not self.nav.tap_text(["单人挑战", "开始挑战", "开始"], roi=(760, 620, 1100, 718), wait=2.2, img=detail, check_drift=False):
                     self.nav.tap(956, 682, wait=2.2, check_drift=False)
                 self.nav.clear_expected_pages()
-                self.combat.run_until_settled(mode=combat_mode, max_seconds=max_run_sec, label=f"工坊赏金第{runs_done + 1}局")
+                settled = self.combat.run_until_settled(mode=combat_mode, max_seconds=max_run_sec, label=f"工坊赏金第{runs_done + 1}局")
+                if not settled:
+                    self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
+                    return TaskResult(self.display_name, "partial",
+                                      f"创意工坊赏金第{runs_done + 1}局未正常结算（未核验），已核验完成 {runs_done} 局")
                 runs_done += 1
                 self.nav.dismiss_reward_popups(2)
                 if self.nav.is_home():
                     break
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
-            return TaskResult(self.display_name, "ok", f"创意工坊赏金限时({bounty_mins}分钟)完成 {runs_done} 局")
+            if runs_done == 0:
+                return TaskResult(self.display_name, "partial", "创意工坊赏金未核验完成任何一局，下次重试")
+            return TaskResult(self.display_name, "ok", f"创意工坊赏金限时({bounty_mins}分钟)完成 {runs_done} 局（已结算）")
 
         # Default: Open first featured map card at (490, 315) and tap '单人挑战' at (956, 682)
         self.nav.tap(490, 315, wait=1.5)
@@ -1852,13 +1876,15 @@ class WorkshopDailyTask(BaseTask):
             self.nav.tap(956, 682, wait=2.4)
 
         self.nav.clear_expected_pages()
-        self.combat.run_until_settled(
+        settled = self.combat.run_until_settled(
             mode=combat_mode,
             max_seconds=max_run_sec,
             label="创意工坊",
         )
         self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
-        return TaskResult(self.display_name, "ok", "创意工坊单人地图已运行并结算")
+        if not settled:
+            return TaskResult(self.display_name, "partial", "创意工坊单人地图未正常结算（未核验），下次重试")
+        return TaskResult(self.display_name, "ok", "创意工坊单人地图已运行并结算（已核验）")
 
 
 class SnowRealmEventTask(BaseTask):
@@ -1893,6 +1919,7 @@ class SnowRealmEventTask(BaseTask):
         # Open 任务 top-right at calibrated (1095, 88) and claim all completed free rewards
         self.nav.tap(1095, 88, wait=1.3)
         claimed = 0
+        claim_unverified = 0
         for _ in range(5):
             cur = self.nav.capture()
             boxes = self.nav.vision.find_all_text(cur, ["一键领取", "领取"], roi=(200, 140, 1180, 660))
@@ -1906,13 +1933,31 @@ class SnowRealmEventTask(BaseTask):
                 ):
                     self.nav.tap(box.cx, box.cy, wait=1.0)
                     self.nav.dismiss_reward_popups(2)
+                    after = self.nav.capture()
+                    still = [b for b in self.nav.vision.find_all_text(after, ["一键领取", "领取"], roi=(200, 140, 1180, 660))
+                             if abs(b.cx - box.cx) <= 60 and abs(b.cy - box.cy) <= 40
+                             and not any(k in b.text for k in ("已领取", "己领取", "已领", "已完成"))]
+                    after_txt = self.nav.vision.read_text_concat(after, roi=(200, 140, 1180, 660))
+                    if still and not any(k in after_txt for k in ("已领取", "领取成功")):
+                        logger.warning("[雪落忍界] 点击领取后按钮仍在原位，未核验到账，停止重复点击")
+                        claim_unverified += 1
+                        tapped = True
+                        break
                     claimed += 1
                     tapped = True
                     break
-            if not tapped:
+            if not tapped or claim_unverified:
                 break
 
         # Close 任务 modal cleanly via top-right X (1190, 108) before returning to Assembly or Home
         self.nav.tap(1190, 108, wait=0.8)
         self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
-        return TaskResult(self.display_name, "ok", f"雪落忍界任务巡检完成，领取 {claimed} 项")
+        if claim_unverified:
+            return TaskResult(self.display_name, "partial",
+                              f"雪落忍界领取 {claimed} 项（已核验），{claim_unverified} 次点击未核验到账")
+        if claimed == 0:
+            # 无已核验领取证据：任务可能未完成，也可能领取按钮未识别，
+            # 不恒报 ok 写 checkpoint，报未核验下次重试。
+            return TaskResult(self.display_name, "partial",
+                              "雪落忍界任务巡检未核验到可领取项（任务未完成或按钮未识别），下次重试")
+        return TaskResult(self.display_name, "ok", f"雪落忍界任务巡检完成，领取 {claimed} 项（已核验）")

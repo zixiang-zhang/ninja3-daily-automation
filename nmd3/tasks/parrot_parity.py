@@ -188,9 +188,12 @@ class SafeEventTask(BaseTask):
         return ("absent" if hub_opened else "hub_error"), details
 
     # ---------- 免费领取扫描 ----------
-    def _claim_free_rewards(self, max_rounds: int = 6) -> Tuple[int, bool]:
-        """只点通过付费护栏的免费领取按钮。返回 (领取数, 是否撞到付费弹窗)。"""
+    def _claim_free_rewards(self, max_rounds: int = 6) -> Tuple[int, bool, int]:
+        """只点通过付费护栏的免费领取按钮。返回 (已核验领取数, 付费弹窗, 未核验点击数)。
+        核验标准：点击后同位置领取按钮消失或出现已领取/领取成功文案；
+        按钮原样还在=没领到，不计数、不反复点同一按钮。"""
         claimed = 0
+        unverified = 0
         paid_popup = False
         for _ in range(max(1, min(10, max_rounds))):
             self.nav.check_control()
@@ -209,22 +212,31 @@ class SafeEventTask(BaseTask):
                 logger.info("[%s] 领取免费奖励「%s」(%d,%d)", self.display_name, box.text, box.cx, box.cy)
                 self.nav.tap(box.cx, box.cy, wait=1.1, check_drift=False)
                 self.nav.dismiss_reward_popups(3)
+                after = self.nav.capture(check_drift=False)
+                still = [b for b in self.nav.vision.find_all_text(after, list(CLAIM_WORDS), roi=(60, 80, 1245, 705))
+                         if abs(b.cx - box.cx) <= 60 and abs(b.cy - box.cy) <= 40
+                         and not any(w in b.text for w in DONE_WORDS)]
+                after_txt = self._page_text(after)
+                if still and not any(k in after_txt for k in ("已领取", "领取成功")):
+                    logger.warning("[%s] 点击领取后按钮仍在原位，未核验到账，停止重复点击", self.display_name)
+                    unverified += 1
+                    return claimed, paid_popup, unverified
                 claimed += 1
                 tapped = True
                 break
             if not tapped:
                 break
-        return claimed, paid_popup
+        return claimed, paid_popup, unverified
 
-    def _claim_with_scroll(self) -> Tuple[int, bool]:
-        claimed, paid = self._claim_free_rewards()
-        if paid:
-            return claimed, paid
+    def _claim_with_scroll(self) -> Tuple[int, bool, int]:
+        claimed, paid, unverified = self._claim_free_rewards()
+        if paid or unverified:
+            return claimed, paid, unverified
         # 奖励列表可能在下方：下滑一屏再扫，然后滑回顶部。
         self.nav.swipe(750, 560, 750, 260, ms=600, wait=0.8, check_drift=False)
-        more, paid = self._claim_free_rewards()
+        more, paid, unverified = self._claim_free_rewards()
         self.nav.swipe(750, 260, 750, 560, ms=600, wait=0.8, check_drift=False)
-        return claimed + more, paid
+        return claimed + more, paid, unverified
 
     # ---------- 可选自动战斗（默认关） ----------
     def _try_auto_combat(self, label: str) -> Tuple[int, bool]:
@@ -262,10 +274,10 @@ class SafeEventTask(BaseTask):
                 allow_free_relay=False, allow_paid_relay=False,
                 label=f"{label}第{idx + 1}局",
             )
-            played += 1
             if not settled:
                 all_settled = False
                 break
+            played += 1  # 只计已正常结算的局数，未结算不虚报完成
             self.nav.dismiss_reward_popups(2)
             if not self._verify_page():
                 break  # 结算后已离开活动页，不再盲目续打
@@ -287,26 +299,32 @@ class SafeEventTask(BaseTask):
     def run(self) -> TaskResult:
         state, details = self._enter_event()
         if state == "absent":
-            return self._finish("ok", details + ["当前无此活动入口，跳过"])
+            # 找不到入口可能是活动未开，也可能是入口词/OCR 未命中；入口未经
+            # 实机核验，不能报 ok 写 checkpoint 当天不重试——报未核验。
+            return self._finish("partial", details + ["未找到活动入口（活动未开或入口未核验），未核验完成，下次重试"])
         if state == "hub_error":
             return self._finish("error", details + ["入口大厅均未能打开"])
         if state == "unverified":
             return self._finish("partial", details + ["已点击入口但进页验证失败，已恢复回主界面，未做任何领取/战斗"])
 
-        claimed, paid_popup = self._claim_with_scroll()
+        claimed, paid_popup, claim_unverified = self._claim_with_scroll()
         if claimed:
-            details.append(f"领取免费奖励 {claimed} 项")
+            details.append(f"领取免费奖励 {claimed} 项（已核验）")
         played, settled = self._try_auto_combat(self.display_name)
         if played:
-            details.append(f"自动战斗完成 {played} 局")
-            more, paid2 = (self._claim_free_rewards() if self._verify_page() else (0, False))
+            details.append(f"自动战斗完成 {played} 局（已结算）")
+            more, paid2, unv2 = (self._claim_free_rewards() if self._verify_page() else (0, False, 0))
             if more:
-                details.append(f"战后补领 {more} 项")
+                details.append(f"战后补领 {more} 项（已核验）")
             paid_popup = paid_popup or paid2
+            claim_unverified += unv2
         elif not self.auto_combat:
             details.append("自动战斗未开启（parity 配置），仅巡检领奖")
 
         status = "ok"
+        if claim_unverified:
+            status = "partial"
+            details.append(f"{claim_unverified} 次领取点击未核验到账")
         if paid_popup:
             status = "partial"
             details.append("途中撞到付费弹窗已拒绝，未完成全部巡检")
@@ -388,20 +406,20 @@ class SnowRealmDailyTask(SafeEventTask):
     def run(self) -> TaskResult:
         state, details = self._enter_event()
         if state == "absent":
-            return self._finish("ok", details + ["集会所当前无雪落忍界活动，跳过"])
+            return self._finish("partial", details + ["集会所未找到雪落忍界入口（活动未开或入口未核验），未核验完成，下次重试"])
         if state == "hub_error":
             return self._finish("error", details + ["无法进入集会所"])
         if state == "unverified":
             return self._finish("partial", details + ["已点击雪落入口但进页验证失败，已恢复回主界面"])
 
         # 先领任务页已完成的免费奖励（与 snow_realm_event 互补，不重复进模式）。
-        claimed, paid_popup = self._claim_with_scroll()
+        claimed, paid_popup, claim_unverified = self._claim_with_scroll()
         if claimed:
-            details.append(f"领取免费奖励 {claimed} 项")
+            details.append(f"领取免费奖励 {claimed} 项（已核验）")
 
         if not self.auto_combat:
             details.append("自动战斗未开启（parity 配置），未进单人/多人模式打每日任务，仅巡检领奖")
-            return self._finish("partial" if paid_popup else "ok", details)
+            return self._finish("partial" if (paid_popup or claim_unverified) else "ok", details)
 
         deadline = time.time() + self._cfg_int("max_total_minutes", 15, 1, 90) * 60
         per_mode = self._cfg_int("max_matches_per_mode", 1, 1, 10)
@@ -426,13 +444,14 @@ class SnowRealmDailyTask(SafeEventTask):
             played, settled = self._play_mode_matches(mode_label, per_mode, deadline)
             details.append(f"{mode_label}模式自动战斗 {played} 局")
             all_settled = all_settled and settled
-            more, paid2 = self._claim_free_rewards() if self._verify_page() else (0, False)
+            more, paid2, unv2 = self._claim_free_rewards() if self._verify_page() else (0, False, 0)
             if more:
-                details.append(f"{mode_label}模式战后补领 {more} 项")
+                details.append(f"{mode_label}模式战后补领 {more} 项（已核验）")
             paid_popup = paid_popup or paid2
+            claim_unverified += unv2
             self._back_to_snow_home()
 
-        status = "ok" if (all_settled and not paid_popup) else "partial"
+        status = "ok" if (all_settled and not paid_popup and not claim_unverified) else "partial"
         if paid_popup:
             details.append("途中撞到付费弹窗已拒绝")
         return self._finish(status, details)
@@ -468,10 +487,10 @@ class SnowRealmDailyTask(SafeEventTask):
                 allow_free_relay=False, allow_paid_relay=False,
                 label=f"雪落{mode_label}第{idx + 1}局",
             )
-            played += 1
             if not settled:
                 settled_all = False
                 break
+            played += 1
             self.nav.dismiss_reward_popups(2)
         return played, settled_all
 

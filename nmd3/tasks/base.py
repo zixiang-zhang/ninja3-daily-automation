@@ -601,7 +601,8 @@ class CombatAdapter:
                 if any(k in s_txt for k in ("购买饭团", "饭团不足", "是否消耗", "消耗勾玉", "补签", "确认购买")):
                     logger.warning("[结算] 检测到购买/消耗确认框，拒绝点确定，改点取消/返回。")
                     self.nav.tap_text(["取消", "返回", "离开"], roi=(160, 460, 900, 718), wait=1.3, img=s_img, check_drift=False)
-                    break
+                    # 付费弹窗未确认已退出结算层，不得恒报清理成功。
+                    return False
                 if self.nav.tap_text(["返回大厅", "返回", "确定", "离开", "退出", "继续"], roi=(160, 460, 1240, 718), wait=1.3, img=s_img, check_drift=False):
                     continue
 
@@ -609,7 +610,10 @@ class CombatAdapter:
                     self.nav.tap(640, 675, wait=1.2, check_drift=False)
                     continue
                 break
-            return True
+            # 循环耗尽/未知画面 break 都不是清理成功证据：只有回到大厅页
+            # 且无结算覆盖层（上方 return True）才算清理完成。
+            logger.warning("[%s] 结算清理未核验回到大厅页，报未完成", label)
+            return False
         finally:
             if saved_exp is not None:
                 self.nav.set_expected_pages(saved_exp)

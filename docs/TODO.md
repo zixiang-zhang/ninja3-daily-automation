@@ -44,9 +44,12 @@
   claim_rewards_only 无 GUI 无消费（语义由 auto_match_enabled 承担）。
 - 预留/兼容键（无影响）：emulator.expected_width/height、village_trial.allow_manual_combat_idle、
   daily.summon_free_shrine（已停用兼容旧配置）。
-- parity 四巡检任务缺口（待实机验证）：找不到入口报 ok 并写 checkpoint（当天不重试）；
-  领取/自动战斗计数无到账核验；入口词同词自证。补齐需各活动入口/主页/结算截图。
-- 已实现但回报虚高（待修核验强度）：工坊/周末/雪落领奖恒 ok、家族一站式关键词判定、
-  商店 free/SS not_found 报 ok、悬赏免费次数/200龙血未领满不降级、结算清理恒 True。
+- parity 四巡检任务缺口（待实机验证）：入口词同词自证仍在，补齐需各活动入口/主页/结算截图。
+  （2026-12-21 已修：找不到入口报 partial 未核验不写 checkpoint；领取点击后按钮消失/
+  已领取文案才计数；自动战斗只计已结算局数。）
+- 回报虚高已修（2026-12-21）：工坊/周末/雪落领奖核验后计数、无证据报 partial；
+  家族一站式关键词收紧（子项失败措辞整站降级，首领领取/战斗/深渊结算核验）；
+  商店 free/SS not_found 报未核验并降级、神龙/神秘 partial 传播；
+  悬赏免费次数未核验/200龙血未领满降级；结算清理未知/付费弹窗报 False。
 - 死代码闲置函数若干（gift_codes.summary_counts、navigator.safe_tap_non_jade 等），
   不影响运行，未删除（等用户决定）。
