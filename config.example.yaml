@@ -161,9 +161,8 @@ assembly:
     - 3
     - 4
     - 5
-    - 6
     ss_plus_min_star: 1
-    ss_plus_max_star: 6
+    ss_plus_max_star: 5
     team_mode: quick_join
     helper_enabled: false
     helper_grades:
@@ -255,7 +254,7 @@ region:
   relay_slot: 1
   auto_shout_enabled: false
   auto_shout_text: ''
-  auto_shout_interval_sec: 90
+  auto_shout_interval_sec: 120
   seasonal_events:
     镜界百器: false
     异鬼活动: false
@@ -276,7 +275,7 @@ region:
       accept_invite: true
       rank_limit: 影忍及以上
       solo_mode_enabled: false
-      solo_mode_policy: 完成1层每日任务
+      solo_mode_policy: 完成1局每日任务
     异鬼活动:
       enabled: false
       min_level: 20
@@ -288,7 +287,7 @@ region:
       reward_screenshot: false
       clear_own_yigui: false
       clear_difficulty: 普通
-      clear_rank_limit: 最高忍阶
+      clear_rank_limit: 最高忍阶限制
       clear_card_policy: 不用卡牌
     拟态特训:
       enabled: false
@@ -386,6 +385,88 @@ parrot:
     寻宝大冒险: false
     情报模拟战: false
     须弥幻境: false
+  rotating_detail:
+    谁是大萌家:
+      daily_task: true
+      infinite: false
+    棋道争锋:
+      daily_task: true
+      infinite: false
+    骑乐无穷:
+      daily_task: true
+      infinite_duel: false
+    万川修行:
+      daily_task: true
+      infinite: false
+    乐斗超级忍:
+      daily_task: true
+      daily_limit: 限时90分钟
+      infinite: false
+    寻宝大冒险:
+      hangup_mode: 速刷5层（低配装备+快速进门+跳过BOSS）
+      daily_task: true
+      infinite: false
+      discard_enabled: false
+      discard_quality: 绿
+    情报模拟战:
+      daily_task: true
+      infinite: false
+    须弥幻境:
+      daily_task: true
+      daily_mode: 完成所有任务
+  seasonal_detail:
+    深渊军团:
+      interval_minutes: 30
+      use_cards: false
+      card_count: 3张
+      card_swipe: 卡牌列表往右滑动4次
+    藏宝图:
+      hangup_mode: 2.在其他日常做完后去寻宝界面抢藏宝图
+      chase_chuansong: true
+      chase_shenpin: true
+      chase_shenpin_grade: 打绝品及以上追碎片
+      click_interval_ms: 100
+      infinite_invited: false
+      claim_event_reward: false
+      shop_jade_refresh: 0次
+      claim_treasure_coin: false
+      ninbi_buy: false
+      clear_enabled: false
+      clear_quality: 珍
+      clear_mode: 清完指定品质
+      shenpin_screenshot: false
+      merge_fragments: false
+      wheel_dice: false
+      matrix_凡品_云之国: true
+      matrix_凡品_雷王山: true
+      matrix_凡品_海之国: true
+      matrix_凡品_神炎国: true
+      matrix_珍品_云之国: true
+      matrix_珍品_雷王山: true
+      matrix_珍品_海之国: true
+      matrix_珍品_神炎国: true
+      matrix_绝品_云之国: true
+      matrix_绝品_雷王山: true
+      matrix_绝品_海之国: true
+      matrix_绝品_神炎国: true
+      matrix_神品_云之国: true
+      matrix_神品_雷王山: true
+      matrix_神品_海之国: true
+      matrix_神品_神炎国: true
+    逆袭悬赏:
+      grade_a: true
+      grade_s: true
+      chase: true
+      screenshot_s_plus: false
+      click_interval_ms: 20
+      clear_enabled: true
+      clear_target: 逆袭A
+  region_shout:
+    mode: 地区喊话
+    content_2: ''
+    content_3: ''
+    content_4: ''
+    content_5: ''
   weekend_detail:
     luandou_enabled: true
     luandou_goal: 获取3个普通积分箱子后结束任务
@@ -413,6 +494,10 @@ parrot:
     jump_interval_4: 0
     relay_second: 无
     wudao_dahui: false
+    wudao_points: true
+    wudao_guess: true
+    wudao_claim_rewards: true
+    wudao_guess_screenshot: false
   clan:
     card_pct_enabled: true
     card_pct_time: 20:35后
@@ -424,7 +509,11 @@ parrot:
     chest_screenshot: true
     team_chest: true
     prep_sss: false
+    prep_sss_task: 拯救神木[三段跳忍者]
+    prep_sss_limit_minutes: 240
     clan_league: false
+    league_chest_screenshot: true
+    league_team_chest: true
   settings:
     pause_key: 音量-键
     resume_key: 音量+键

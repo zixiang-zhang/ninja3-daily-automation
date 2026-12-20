@@ -46,12 +46,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "clear_screenshots": False,  # TODO(未实现): 清理所有脚本功能截图
         },
         "daily": {
-            "timed_enabled": True,  # TODO(未实现): 鹦鹉「定时操作」总开关语义，现有任务各自开关仍生效
-            "single_enabled": True,  # TODO(未实现): 鹦鹉「单次操作」总开关语义
+            # 定时/单次总开关仅保留配置兼容(无功能语义)，GUI 已按用户要求去掉控件，
+            # 各细项开关在常规日常/商店召唤页各自生效。
+            "timed_enabled": True,
+            "single_enabled": True,
             "jiren_xueying_signin": False,  # 极刃血影签到独立巡检(2026-12-21实机无入口/活动未开放，开放后只扫免费签到)
         },
         "assembly_rotating": {
-            # 集会所炒冷饭轮换活动(鹦鹉标注禁止勾选=当前未开放)，全部 TODO 未实现，默认关
+            # 集会炒冷饭轮换活动总开关。鹦鹉「(禁止勾选)」只是文案标签，实机可勾选展开
+            # (2026-12-21 勾选展开探索)，细项见 rotating_detail；全部 TODO 未实现，默认关。
             "谁是大萌家": False,
             "棋道争锋": False,
             "桌球忍者": False,
@@ -61,6 +64,75 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "寻宝大冒险": False,
             "情报模拟战": False,
             "须弥幻境": False,
+        },
+        "rotating_detail": {
+            # 上列 9 个炒冷饭模块的勾选展开细项(下拉选项/默认值与鹦鹉实机一致)，TODO 未实现。
+            # 桌球忍者无子控件(仅注文)，故无细项键。
+            "谁是大萌家": {"daily_task": True, "infinite": False},  # 无限打只限做成就任务
+            "棋道争锋": {"daily_task": True, "infinite": False},
+            "骑乐无穷": {"daily_task": True, "infinite_duel": False},  # 无限对决模式(成就任务)
+            "万川修行": {"daily_task": True, "infinite": False},
+            "乐斗超级忍": {"daily_task": True, "daily_limit": "限时90分钟", "infinite": False},
+            "寻宝大冒险": {
+                "hangup_mode": "速刷5层（低配装备+快速进门+跳过BOSS）",
+                "daily_task": True,
+                "infinite": False,
+                "discard_enabled": False,  # 丢弃战利品
+                "discard_quality": "绿",
+            },
+            "情报模拟战": {"daily_task": True, "infinite": False},
+            "须弥幻境": {"daily_task": True, "daily_mode": "完成所有任务"},
+        },
+        "seasonal_detail": {
+            # 深渊军团/藏宝图/逆袭悬赏勾选展开细项；总开关沿用 region.seasonal_events 同名键
+            # (地区活动页原季节模块内补细项，不平行新增)，TODO 未实现。
+            "深渊军团": {
+                "interval_minutes": 30,  # 每隔N分钟执行1次
+                "use_cards": False,
+                "card_count": "3张",
+                "card_swipe": "卡牌列表往右滑动4次",
+            },
+            "藏宝图": {
+                "hangup_mode": "2.在其他日常做完后去寻宝界面抢藏宝图",
+                "chase_chuansong": True,  # 追传颂
+                "chase_shenpin": True,  # 追神品碎片
+                "chase_shenpin_grade": "打绝品及以上追碎片",
+                "click_interval_ms": 100,
+                "infinite_invited": False,  # 无限打被邀请的凡品珍品
+                "claim_event_reward": False,
+                "shop_jade_refresh": "0次",  # 商店勾玉刷新次数
+                "claim_treasure_coin": False,  # 领取寻宝币
+                "ninbi_buy": False,  # 忍币购买商品
+                "clear_enabled": False,  # 清理藏宝图
+                "clear_quality": "珍",
+                "clear_mode": "清完指定品质",
+                "shenpin_screenshot": False,
+                "merge_fragments": False,  # 合成藏宝图碎片(慎用)
+                "wheel_dice": False,  # 轮盘扔骰子(独立功能，勾选后其他模块不执行)
+                # 品质×属性矩阵 16 格(凡/珍/绝/神 × 云之国/雷王山/海之国/神炎国)，鹦鹉全勾
+                **{f"matrix_{q}_{r}": True
+                   for q in ("凡品", "珍品", "绝品", "神品")
+                   for r in ("云之国", "雷王山", "海之国", "神炎国")},
+            },
+            "逆袭悬赏": {
+                "grade_a": True,  # 逆A
+                "grade_s": True,  # 逆S
+                "chase": True,  # 追逆袭
+                "screenshot_s_plus": False,  # 逆袭S级以上奖励截图
+                "click_interval_ms": 20,
+                "clear_enabled": True,  # 清理逆袭悬赏(不支持金密令)
+                "clear_target": "逆袭A",
+            },
+        },
+        "region_shout": {
+            # 自动喊话细项，挂地区活动页原「地区自动喊话」卡；总开关/内容1/间隔沿用
+            # region.auto_shout_enabled/auto_shout_text/auto_shout_interval_sec(已实现)。
+            # TODO(未实现): 方式/内容2-5 轮换发送未接线。
+            "mode": "地区喊话",
+            "content_2": "",
+            "content_3": "",
+            "content_4": "",
+            "content_5": "",
         },
         "weekend_detail": {
             # 周末活动细项(鹦鹉集会页)，目标下拉文字与鹦鹉逐项一致；任务侧 TODO 未按细项执行
@@ -76,10 +148,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "taofa_guizu_enabled": True,  # 讨伐鬼族(自己开房间打，不支持低配小号)
         },
         "workshop": {
-            "challenge_10_enabled": False,  # 工坊挑战-跑10局(本期活动已经结束，等待下一轮) TODO
-            "bounty_limit": "限30分钟",  # 工坊赏金-通关挑战限时
+            "challenge_10_enabled": False,  # 工坊挑战-跑10局(本期已结束，鹦鹉灰显真禁用) TODO
+            # 工坊赏金限时保留兼容；GUI 唯一控件为 assembly.workshop_daily.bounty_challenge_minutes
+            "bounty_limit": "限30分钟",
         },
         "snow_detail": {
+            # multi/single_enabled 保留兼容；GUI 唯一开关为 parity.snow_realm_daily 的
+            # mode_multi/mode_single(雪落忍界模块区块内)，此处只留两个下拉细项。
             "multi_enabled": True,
             "multi_limit": "限时90分钟",
             "single_enabled": True,
@@ -93,6 +168,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "jump_interval_4": 0,
             "relay_second": "无",  # 免费接力第二槽: 无/位置1/位置2
             "wudao_dahui": False,  # 武道大会巡检(2026-12-21实机决斗场有入口，休赛期仅冠军展示，只扫免费领取)
+            # 武道大会勾选展开细项(鹦鹉默认前三勾、截图未勾)，TODO 未按细项执行
+            "wudao_points": True,  # 武道会积分赛
+            "wudao_guess": True,  # 武道会竞猜
+            "wudao_claim_rewards": True,  # 领取参赛奖励和头像
+            "wudao_guess_screenshot": False,  # 武道会竞猜奖励截图
         },
         "clan": {
             "card_pct_enabled": True,
@@ -103,9 +183,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "throw_timing": "开局就扔",
             "equip_method": "逐张卡牌装备(装备过程耗费6秒)",
             "chest_screenshot": True,  # 家族对战箱子奖励截图
-            "team_chest": True,  # TODO(未实现): 混团本参战箱子复现项，实际开关为 clan.clan_war_auto_join_team
-            "prep_sss": False,  # TODO(未实现): 备战SSS(忍阶任务，高配云手机/电脑)
+            # 混团本参战箱子保留兼容；GUI 唯一开关为 clan.clan_war_auto_join_team(家族战自动参加一场团队战)
+            "team_chest": True,
+            "prep_sss": False,  # TODO(未实现): 备战SSS(忍阶任务，高配云手机/电脑)，独立功能
+            "prep_sss_task": "拯救神木[三段跳忍者]",  # 备战SSS单选任务(5选1)
+            "prep_sss_limit_minutes": 240,  # 备战SSS任务限时(分钟)
             "clan_league": False,  # 家族联赛巡检(2026-12-21实机家族大厅无入口，防御式按文字找)
+            "league_chest_screenshot": True,  # 家族联赛箱子奖励截图 TODO
+            "league_team_chest": True,  # 家族联赛混团本参战箱子 TODO
         },
         "settings": {
             "pause_key": "音量-键",  # TODO(未实现): 游戏内暂停快捷键(桌面端暂停已实现)
@@ -303,9 +388,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "camp_ss_plus_minutes": 0,  # 0=不限时一直蹲到本周 SS+ 归 0；>0 可手动限时(分钟)
             "max_daily_runs": 0,  # 0=不设人工上限，打到当日剩余次数归 0 为止
             "target_grades": ["A", "S", "SS+"],
-            "ss_plus_allowed_stars": [1, 2, 3, 4, 5, 6],  # SS+ 允许加入的星级 (1~6星自由勾选)
+            "ss_plus_allowed_stars": [1, 2, 3, 4, 5],  # SS+ 星级区间(鹦鹉双下拉 1星-5星，选项1~6星)展开
             "ss_plus_min_star": 1,
-            "ss_plus_max_star": 6,
+            "ss_plus_max_star": 5,
             "team_mode": "quick_join",  # quick_join (快捷加入陌生人队伍) / create_room (自己创建队伍邀请族员好友)
             "helper_enabled": False,  # 悬赏帮打工具人开关 (尾置无限帮打，期间定时穿插日常巡检)
             "helper_grades": ["A"],  # 自由勾选要无限帮打的悬赏难度: D / C / B / A / S / SS+
@@ -406,7 +491,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "relay_slot": 1,  # 接力位置 (0=不接力, 1=位置1, 2=位置2)
         "auto_shout_enabled": False,  # 地区频道定时自动喊话 (默认关)
         "auto_shout_text": "",  # 自动喊话内容 (最多50字)
-        "auto_shout_interval_sec": 90,  # 喊话间隔(秒, 最低30)
+        "auto_shout_interval_sec": 120,  # 喊话间隔(秒, 最低30；鹦鹉默认120)
         # 限时轮换活动招募 (默认全关，轮到对应活动时在GUI勾选启用即可)
         "seasonal_events": {
             "镜界百器": False,
@@ -442,7 +527,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
                 "reward_screenshot": False,
                 "clear_own_yigui": False,
                 "clear_difficulty": "普通",
-                "clear_rank_limit": "最高忍阶",
+                "clear_rank_limit": "最高忍阶限制",
                 "clear_card_policy": "不用卡牌",
             },
             "拟态特训": {

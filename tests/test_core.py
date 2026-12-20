@@ -38,6 +38,19 @@ def test_config_merge():
     assert merged["safety"]["speed_profile"] == "normal"
     assert merged["safety"]["action_delay_ms"] == 120
     assert "strict_no_jade" not in merged["safety"]
+    # config.example.yaml 与 DEFAULT_CONFIG 同步(叶子键/值全等，新增 parrot.* 细项不漏)
+    import yaml as _yaml
+
+    _ex = _yaml.safe_load((BASE_DIR / "config.example.yaml").read_text(encoding="utf-8"))
+
+    def _leaves(d, prefix=""):
+        if isinstance(d, dict):
+            for k, v in d.items():
+                yield from _leaves(v, f"{prefix}.{k}")
+        else:
+            yield prefix, d
+
+    assert dict(_leaves(_ex)) == dict(_leaves(DEFAULT_CONFIG))
 
 
 def test_mystery_shop_matcher():
@@ -1174,7 +1187,22 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert len(app._pages) == 7, f"Expected 7 Desktop Studio GUI pages, got {list(app._pages.keys())}"
                 assert set(app._pages.keys()) == {"dashboard", "daily", "shop_summon", "combat_hubs", "region", "history", "settings"}
                 # 鹦鹉控件已按功能域分发进各页(无独立鹦鹉页): TODO 项默认关/下拉默认值一致, 保存往返不丢
-                assert len([k for k in app.vars if k.startswith("parrot.")]) == 120, [k for k in app.vars if k.startswith("parrot.")]
+                assert len([k for k in app.vars if k.startswith("parrot.")]) == 191, [k for k in app.vars if k.startswith("parrot.")]
+                # 去重删除的控件不再出现(配置键保留兼容)：定时/单次总开关、雪落多人/单人重复开关、
+                # 工坊赏金重复下拉、混团本参战箱子重复开关
+                for _gone in ("parrot.daily.timed_enabled", "parrot.daily.single_enabled",
+                              "parrot.snow_detail.multi_enabled", "parrot.snow_detail.single_enabled",
+                              "parrot.workshop.bounty_limit", "parrot.clan.team_chest"):
+                    assert _gone not in app.vars, _gone
+                # 勾选展开细项默认值与鹦鹉一致
+                assert app.vars["assembly.bounty.ss_plus_min_star_label"].get() == "1星"
+                assert app.vars["assembly.bounty.ss_plus_max_star_label"].get() == "5星"
+                assert app.vars["parrot.rotating_detail.乐斗超级忍.daily_limit"].get() == "限时90分钟"
+                assert app.vars["parrot.seasonal_detail.藏宝图.matrix_神品_神炎国"].get() is True
+                assert app.vars["parrot.seasonal_detail.深渊军团.card_swipe"].get() == "卡牌列表往右滑动4次"
+                assert app.vars["parrot.clan.prep_sss_task"].get() == "拯救神木[三段跳忍者]"
+                assert app.vars["parrot.clan.prep_sss_limit_minutes"].get() == 240
+                assert app.vars["region.auto_shout_interval_sec"].get() == 120
                 assert len([k for k in app.vars if k.startswith("parity.")]) == 21
                 assert app.vars["parrot.assembly_rotating.桌球忍者"].get() is False
                 assert app.vars["parrot.weekend_detail.luandou_goal"].get() == "获取3个普通积分箱子后结束任务"
@@ -1182,12 +1210,20 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert app.vars["parrot.settings.pause_key"].get() == "音量-键"
                 assert app.vars["parity.juesheng_xialu.enabled"].get() is False
                 app.vars["parrot.assembly_rotating.桌球忍者"].set(True)
+                app.vars["parrot.rotating_detail.须弥幻境.daily_mode"].set("做除大千伤害外任务（无1勾忍宗小号）")
+                app.vars["parrot.seasonal_detail.藏宝图.matrix_凡品_云之国"].set(False)
+                app.vars["parrot.region_shout.content_3"].set("测试喊话")
+                app.vars["parrot.duel.wudao_guess_screenshot"].set(True)
                 app.vars["parrot.duel.quiz_mode"].set("全部选A")
                 app.vars["parity.snow_realm_daily.mode_single"].set(True)
                 app.vars["parity.abyss_card_timing.timing_label"].set("延迟后")
                 assert app._save_ui_to_config(silent=True) is True
                 reloaded = load_config(tmp_cfg_path)
                 assert reloaded["parrot"]["assembly_rotating"]["桌球忍者"] is True
+                assert reloaded["parrot"]["rotating_detail"]["须弥幻境"]["daily_mode"] == "做除大千伤害外任务（无1勾忍宗小号）"
+                assert reloaded["parrot"]["seasonal_detail"]["藏宝图"]["matrix_凡品_云之国"] is False
+                assert reloaded["parrot"]["region_shout"]["content_3"] == "测试喊话"
+                assert reloaded["parrot"]["duel"]["wudao_guess_screenshot"] is True
                 assert reloaded["parrot"]["duel"]["quiz_mode"] == "全部选A"
                 assert reloaded["parity"]["snow_realm_daily"]["modes"] == ["single", "multi"]
                 assert reloaded["parity"]["abyss_card_timing"]["timing"] == "delay"
@@ -1227,8 +1263,8 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 # Ablate critical multi-value & mapped widgets -> save -> reload YAML -> verify exact values!
                 for g in ("D", "C", "B", "A", "S", "SS+"):
                     app.vars[f"assembly.bounty.grade_{g}"].set(False)
-                for s in range(1, 7):
-                    app.vars[f"assembly.bounty.ss_star_{s}"].set(False)
+                app.vars["assembly.bounty.ss_plus_min_star_label"].set("2星")
+                app.vars["assembly.bounty.ss_plus_max_star_label"].set("5星")
                 app.vars["daily.beast_patrol.duration_label"].set("8小时(夜间)")
                 app.vars["daily.beast_patrol.extra_food"].set(True)
                 app.vars["assembly.bounty.team_mode_label"].set("自己创建队伍邀请族员好友")
@@ -1291,7 +1327,9 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert sc_r["海音长鸣"]["tower_daily"] is True and sc_r["海音长鸣"]["tower_target_floor"] == "打第15层"
                 assert sc_r["海音长鸣"]["relay_slot"] == 2
                 assert reloaded["assembly"]["bounty"]["target_grades"] == []
-                assert reloaded["assembly"]["bounty"]["ss_plus_allowed_stars"] == []
+                assert reloaded["assembly"]["bounty"]["ss_plus_min_star"] == 2
+                assert reloaded["assembly"]["bounty"]["ss_plus_max_star"] == 5
+                assert reloaded["assembly"]["bounty"]["ss_plus_allowed_stars"] == [2, 3, 4, 5]
                 assert reloaded["daily"]["beast_patrol"]["duration_hours"] == 8
                 assert reloaded["daily"]["beast_patrol"]["extra_food"] is True
                 assert reloaded["assembly"]["bounty"]["team_mode"] == "create_room"
