@@ -3985,6 +3985,15 @@ def test_clan_war_countdown_and_classification():
     assert "reward_popup" in classify("胜利奖励 风锤 x1 确定")
     assert "reward_popup" in classify("参与奖励 家族币 x150 确定")
     assert "list" not in classify("家族大厅 在线成员 家族商店")
+    # 2026-12-20 实测：主界面进家族战先落大厅页（含本场积分+进入战场），
+    # 必须识别为 hall 而非 list+summary，否则巡逻直接退出领不到宝箱
+    f = classify(
+        "赛季积分 943 胜率 40% 最近对战 10场 家族战大厅 江门市 广东省 "
+        "南部赛区 全服 失败 对战已经结束，查看结果 2小时3分 10 本场积分 "
+        "39 本场积分 进入战场 奖励预览 详细规则"
+    )
+    assert f == {"hall"}
+    assert ClanDailyTask._clan_war_round_done(f, 0) is False
 
     done = ClanDailyTask._clan_war_round_done
     assert done({"list", "finished", "summary", "summary_claimed"}, 0) is True

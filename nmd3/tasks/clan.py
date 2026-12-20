@@ -434,12 +434,24 @@ class ClanDailyTask(BaseTask):
     def _classify_clan_war_text(txt: str) -> set:
         """家族战页面文案 -> 状态标志集合（纯逻辑，可离线测）。
 
-        标志：list(在列表页) / preparing / running / settling(结算过渡) /
-        not_started / finished / summary(总结区) / summary_claimed /
-        chest_banner(剩余时间横幅) / reward_popup。
+        标志：hall(家族战大厅) / list(在列表页) / preparing / running /
+        settling(结算过渡) / not_started / finished / summary(总结区) /
+        summary_claimed / chest_banner(剩余时间横幅) / reward_popup。
+
+        2026-12-20 21:57 实测：主界面点「家族战」先落到大厅页（顶部
+        赛季积分/胜率/最近对战 + 家族战大厅/江门市/广东省/南部赛区/全服
+        页签 + 双方本场积分 + 底部黄色「进入战场」+ 左下奖励预览/右下
+        详细规则），点「进入战场」(640,645) 才进战斗列表页。大厅文案含
+        本场积分+进入战场，旧分类会误判 list+summary 直接退出、一个宝箱
+        都领不到，必须先识别 hall 并进列表。
         """
         t = re.sub(r"\s+", "", txt or "")
         flags = set()
+        if "家族战大厅" in t or ("奖励预览" in t and "详细规则" in t) or (
+            "赛季积分" in t and "最近对战" in t
+        ):
+            flags.add("hall")
+            return flags
         if any(k in t for k in ClanDailyTask.CLAN_WAR_BATTLE_NAMES):
             flags.add("battle_card")
         if any(k in t for k in ("查看战报", "进入战场", "剩余时间", "家族战奖励",
@@ -710,6 +722,32 @@ class ClanDailyTask(BaseTask):
             flags |= self._read_clan_war_flags(img)
         return claimed, flags, unverified
 
+    def _enter_clan_war_list(self, max_tries: int = 6) -> bool:
+        """家族战大厅 -> 点底部「进入战场」进战斗列表页（2026-12-20 实测）。
+
+        大厅的「进入战场」(640,645) 只是进列表看各场战斗，不是进某场
+        战斗；列表里每场卡片另有自己的进入战场按钮，自动参战仍走团队战
+        三重对齐校验。已在列表页直接返回 True；加载中/未知画面只等待。
+        """
+        for _ in range(max_tries):
+            img = self.nav.capture(handle_interrupts=False, check_drift=False)
+            flags = self._read_clan_war_flags(img)
+            if "list" in flags:
+                return True
+            if "hall" in flags:
+                btn = self.nav.vision.find_text(
+                    img, "进入战场", roi=(450, 560, 830, 720))
+                bx, by = (btn.cx, btn.cy) if btn is not None else (640, 645)
+                logger.info("[家族战] 在家族战大厅，点击「进入战场」进列表页 (%d,%d)...",
+                            bx, by)
+                self.nav.tap(bx, by, wait=2.2, jitter=3, check_drift=False)
+                continue
+            if "reward_popup" in flags:
+                return False  # 交给巡逻领箱处理弹窗
+            self.nav.sleep(1.5)  # 加载中/未知：只等不点
+        return "list" in self._read_clan_war_flags(
+            self.nav.capture(handle_interrupts=False, check_drift=False))
+
     def _clan_war_patrol_round(self) -> tuple:
         """一轮全列表巡逻：先上滑钳制到底逐视图查，再下滑回顶逐视图查。
         滑动 x=900 避开居中「进入战场/查看战报」按钮区，步长 260px 小于一屏
@@ -719,6 +757,8 @@ class ClanDailyTask(BaseTask):
         unverified = 0
         flags: set = set()
         saw_list = False
+        # 可能停在大厅（刚进家族战/参战后回大厅）：先进列表再巡逻
+        self._enter_clan_war_list()
         img = self.nav.capture(handle_interrupts=False, check_drift=False)
         # direction: -1 上滑看下方，+1 下滑回上方；每方向最多 16 步防死循环
         for direction in (-1, 1):
@@ -773,6 +813,12 @@ class ClanDailyTask(BaseTask):
             )
             t = re.sub(r"\s+", "", txt)
             flags = self._classify_clan_war_text(txt)
+            if "hall" in flags and (entered_combat or saw_settlement):
+                logger.info("[家族战] 团队战已打完/结算并回到家族战大厅。")
+                return "joined"
+            if "hall" in flags and entered_inside:
+                logger.warning("[家族战] 已回到大厅但未确认团队战战斗/结算（未核验）。")
+                return "joined_unverified"
             if "list" in flags and ("进入战场" in t or "查看战报" in t):
                 if entered_combat or saw_settlement:
                     logger.info("[家族战] 团队战已打完/结算并回到列表页。")
@@ -863,6 +909,7 @@ class ClanDailyTask(BaseTask):
         只进团队战：标题+阶段+按钮三重对齐校验通过才 tap 进入战场。
         """
         flags: set = set()
+        self._enter_clan_war_list()
         img = self.nav.capture(handle_interrupts=False, check_drift=False)
         for direction in (-1, 1):
             for _step in range(16):
