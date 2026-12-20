@@ -2194,7 +2194,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._make_spin(ws_row, self._get_int_var("assembly.workshop_daily.bounty_challenge_minutes", int(ws_cfg.get("bounty_challenge_minutes", 0))), 0, 60, 5, 4).pack(side="left")
         self._make_note(c7.body, "开启后自动挑选推荐工坊图进图跑图结算；设限时 >0 时切换至工坊赏金循环挑战。").pack(fill="x", padx=6)
 
-        self._build_parrot_cards(page, {"assembly", "duel", "clan", "parity_combat"})
+        self._build_parrot_cards(page, {"assembly", "duel", "clan_abyss", "clan_war", "parity_combat", "parity_abyss"}, parents={"arena": c2, "family": c4, "abyss": c5})
 
     # ==================== VIEW 7: 引擎设置 (Speed/Safety + Squad + Relay + Profile Templates + Emulator) ====================
 
@@ -2371,12 +2371,13 @@ class Nmd3AssistantGUI(tk.Tk):
 
     # ==================== 鹦鹉控件分发卡片 (动物V6.1.314, 按功能域整合进各页) ====================
 
-    def _build_parrot_cards(self, page, sections) -> None:
+    def _build_parrot_cards(self, page, sections, parents=None) -> None:
         """鹦鹉控件按功能域分发到现有页签(不再设独立鹦鹉页)：
         verify/settings->引擎设置, daily/parity_daily->常规日常,
         assembly/duel/clan/parity_combat->悬赏竞技, region_note->地区活动。
         未实现项绑定 parrot.*/parity.* 配置并在标签标注 TODO，勾选只保存不触发游戏操作。
         下拉选项文字/顺序/默认值与鹦鹉实机逐项一致(见 docs/鹦鹉UI全清单.md)。"""
+        parents = parents or {}
         t = self.theme
         cfg = self.cfg
         par = cfg.get("parrot", {}) if isinstance(cfg.get("parrot"), dict) else {}
@@ -2385,7 +2386,13 @@ class Nmd3AssistantGUI(tk.Tk):
             v = par.get(name, {})
             return v if isinstance(v, dict) else {}
 
-        def card(title, tooltip=""):
+        def card(title, tooltip="", parent=None):
+            if parent is not None:
+                # 鹦鹉式层级: 子选项挂在模块卡片内, 随主开关一起置灰
+                from types import SimpleNamespace
+                tk.Label(parent.body, text=title, bg=t["surface"], fg=t["text"],
+                         font=(FONT_FAMILY, 9, "bold")).pack(anchor="w", padx=8, pady=(8, 2))
+                return SimpleNamespace(body=parent.body, register_toggle=parent.register_toggle)
             c = SectionCard(page, title, self.icons, t, tooltip=tooltip)
             c.pack(fill="x", pady=(0, 10))
             return c
@@ -2493,7 +2500,7 @@ class Nmd3AssistantGUI(tk.Tk):
         if "duel" in sections:
             # ---- 决斗页签补充 ----
             du = sub("duel")
-            c = card("决斗 · 竞技场/3V3 细项", "竞技场与3V3已实现项在悬赏竞技页；此处补鹦鹉独有细项。")
+            c = card("鹦鹉决斗细项", parent=parents.get("arena"))
             combo_row(c, "老板娘答题 (TODO·本项目题库答题)", "parrot.duel.quiz_mode", du.get("quiz_mode", "随机选择"),
                       ["全部选A", "全部选B", "全部选C", "随机选择", "题库(暂无)"], width=18)
             for i in range(1, 5):
@@ -2503,18 +2510,14 @@ class Nmd3AssistantGUI(tk.Tk):
             checks(c, [("parrot.duel.wudao_dahui", "武道大会 (TODO·禁止勾选)", du.get("wudao_dahui", False))])
             note(c, "已实现：每日排行榜奖励/难度模式(经典模式|疾风模式)/首次进组/忍阶声望/周常挑战/总跑图次数/免费祝福/开场冲刺/替身卷轴/复活人偶/免费接力位置1-3/3V3滑步匹配(跑图设备高配电脑|中配设备、卡组1-7、任务数量、任务限时、限定/充电站奖励)。决胜狭路见本页对照补齐任务卡。")
 
-        if "clan" in sections:
-            # ---- 家族页签补充 ----
+        if "clan_abyss" in sections:
+            # 鹦鹉家族页签层级: 深渊挑战(主开关) -> 卡牌装备子选项
             cl = sub("clan")
-            c = card("家族 · 深渊卡牌/家族对战细项", "卡牌时机下拉与鹦鹉逐项一致；实际装备动作 TODO(待实机验证卡牌按钮)。")
+            c = card("卡牌装备 (TODO·实际装备动作待实机验证卡牌按钮)", parent=parents.get("abyss"))
             checks(c, [
                 ("parrot.clan.card_pct_enabled", "装备百分比伤害卡牌 (TODO)", cl.get("card_pct_enabled", True)),
                 ("parrot.clan.card_normal_enabled", "装备普通卡牌 (TODO)", cl.get("card_normal_enabled", True)),
-                ("parrot.clan.chest_screenshot", "箱子奖励截图 (TODO)", cl.get("chest_screenshot", True)),
-                ("parrot.clan.team_chest", "混团本参战箱子 (TODO·实际开关见上方家族一站式)", cl.get("team_chest", True)),
-                ("parrot.clan.prep_sss", "备战SSS(忍阶任务) (TODO)", cl.get("prep_sss", False)),
-                ("parrot.clan.clan_league", "家族联赛 (TODO·禁止勾选)", cl.get("clan_league", False)),
-            ])
+            ], cols=2)
             times = [f"20:{m:02d}后" for m in range(0, 60, 5)]
             combo_row(c, "百分比卡牌装备时间 (TODO)", "parrot.clan.card_pct_time", cl.get("card_pct_time", "20:35后"), times, width=14)
             combo_row(c, "普通卡牌装备时间 (TODO)", "parrot.clan.card_normal_time", cl.get("card_normal_time", "20:15后"), times, width=14)
@@ -2524,7 +2527,18 @@ class Nmd3AssistantGUI(tk.Tk):
                       ["开局就扔", "忍术开完后再扔"], width=18)
             combo_row(c, "卡牌装备方式 (TODO)", "parrot.clan.equip_method", cl.get("equip_method", "逐张卡牌装备(装备过程耗费6秒)"),
                       ["逐张卡牌装备(装备过程耗费6秒)", "一键装配(请提前把废弃的卡牌上锁)"], width=36)
-            note(c, "已实现：备战副本/深渊挑战/房间超时自动退出/队长自动退出/家族对战巡逻领箱+自动参加一场团队战。")
+            note(c, "注(鹦鹉): 平时深渊最后一局结束时间-百分比卡牌使用时间>15分钟才扔。已实现：深渊进房/房间超时自动退出/队长自动退出；实际装备卡牌 TODO。")
+
+        if "clan_war" in sections:
+            cl = sub("clan")
+            c = card("家族对战/备战细项", parent=parents.get("family"))
+            checks(c, [
+                ("parrot.clan.chest_screenshot", "箱子奖励截图 (TODO)", cl.get("chest_screenshot", True)),
+                ("parrot.clan.team_chest", "混团本参战箱子 (TODO·实际开关见上方家族战)", cl.get("team_chest", True)),
+                ("parrot.clan.prep_sss", "备战SSS(忍阶任务) (TODO)", cl.get("prep_sss", False)),
+                ("parrot.clan.clan_league", "家族联赛 (TODO·禁止勾选)", cl.get("clan_league", False)),
+            ], cols=2)
+            note(c, "已实现：备战副本/家族对战巡逻领箱+自动参加一场团队战。")
 
         if "settings" in sections:
             # ---- 设置页签补充 ----
@@ -2587,12 +2601,15 @@ class Nmd3AssistantGUI(tk.Tk):
                 ], cols=2)
                 spin_row(c, "雪落每模式最多局数", "parity.snow_realm_daily.max_matches_per_mode", snow_p.get("max_matches_per_mode", 1), 1, 20)
                 spin_row(c, "雪落总时长上限(分钟)", "parity.snow_realm_daily.max_total_minutes", snow_p.get("max_total_minutes", 15), 1, 90)
-                aby = par_cfg.get("abyss_card_timing", {}) if isinstance(par_cfg.get("abyss_card_timing"), dict) else {}
-                checks(c, [("parity.abyss_card_timing.enabled", "深渊卡牌装备时机 (TODO·未实际装备)", aby.get("enabled", False))], cols=2)
-                combo_row(c, "深渊卡牌时机", "parity.abyss_card_timing.timing_label",
-                          {"boss": "BOSS出现时", "immediate": "开局立即", "delay": "延迟后", "never": "不装备"}.get(str(aby.get("timing", "boss")), "BOSS出现时"),
-                          ["BOSS出现时", "开局立即", "延迟后", "不装备"], width=16)
-                spin_row(c, "深渊卡牌延迟秒数", "parity.abyss_card_timing.delay_seconds", aby.get("delay_seconds", 0), 0, 600)
+        if "parity_abyss" in sections:
+            par_cfg = cfg.get("parity", {}) if isinstance(cfg.get("parity"), dict) else {}
+            aby = par_cfg.get("abyss_card_timing", {}) if isinstance(par_cfg.get("abyss_card_timing"), dict) else {}
+            c = card("深渊卡牌装备时机", parent=parents.get("abyss"))
+            checks(c, [("parity.abyss_card_timing.enabled", "启用时机判定 (TODO·未实际装备)", aby.get("enabled", False))], cols=2)
+            combo_row(c, "装备时机", "parity.abyss_card_timing.timing_label",
+                      {"boss": "BOSS出现时", "immediate": "开局立即", "delay": "延迟后", "never": "不装备"}.get(str(aby.get("timing", "boss")), "BOSS出现时"),
+                      ["BOSS出现时", "开局立即", "延迟后", "不装备"], width=16)
+            spin_row(c, "延迟秒数", "parity.abyss_card_timing.delay_seconds", aby.get("delay_seconds", 0), 0, 600)
 
     def _build_page_history(self) -> None:
         t = self.theme
