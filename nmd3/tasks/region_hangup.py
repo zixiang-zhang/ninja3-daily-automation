@@ -478,8 +478,9 @@ def match_clan_opportunistic_card(card_text: str, cfg: Dict) -> Optional[Tuple[s
                     if star not in allowed_stars:
                         return None
                     return "clan_bounty_ss_plus", f"家族SS+({star}星)悬赏"
-                return "clan_bounty_ss_plus", "家族SS+悬赏"
-            if grade == "SS" and ("SS" in allowed_grades or "SS+" in allowed_grades):
+                # 星级读不到 fail-closed：不得绕过星级白名单加入。
+                return None
+            if grade == "SS" and "SS" in allowed_grades:  # SS 与 SS+ 严格分离
                 return "clan_bounty_ss", "家族SS悬赏"
             if grade == "S" and "S" in allowed_grades:
                 return "clan_bounty_s", "家族S悬赏"
@@ -550,6 +551,12 @@ def _card_passes_rank_limit(txt: str, rank_limit: str) -> bool:
     return max(found_tiers) >= min_tier
 
 
+def parse_solo_mode_target(policy) -> int:
+    """明镜单人模式下拉 -> 目标局数：完成1局每日任务=1，打5/10/30/50局=N。"""
+    m = re.search(r"(\d+)\s*局", str(policy or ""))
+    return max(1, min(50, int(m.group(1)))) if m else 1
+
+
 def _match_rich_seasonal_event(txt: str, rcfg: Dict, allow_fallback: bool = False) -> Optional[Tuple[str, str]]:
     """Match any enabled rotating seasonal activity card using its full per-activity config (difficulties,
     skip_exhausted 枯竭, rank_limit 忍阶限制, BOSS level range, special_boss, fallback_policy).
@@ -564,6 +571,13 @@ def _match_rich_seasonal_event(txt: str, rcfg: Dict, allow_fallback: bool = Fals
             continue
         if not any(a in txt for a in aliases):
             continue
+
+        # 0. 镜界百器明镜单人模式（鹦鹉细项，当前开放活动）：单人卡单独分类，
+        #    按 solo_mode_policy 目标局数封顶（run 循环计数）；入口/重置关卡
+        #    方式未实机核验，卡片路径与多人招募卡一致，待开放时盯守。
+        if ev_name == "镜界百器" and bool(ecfg.get("solo_mode_enabled", False)) \
+                and "单人" in txt:
+            return "event:镜界百器单人", "明镜单人模式"
 
         # 1. 不打枯竭 filter (镜界百器 / 天权演武 / 海音长鸣)
         if bool(ecfg.get("skip_exhausted", False)) and "枯竭" in txt:
@@ -1081,6 +1095,8 @@ class RegionHangupTask(BaseTask):
             ecfg = s_cfgs.get(ev_name) if isinstance(s_cfgs.get(ev_name), dict) else {}
             if bool(ecfg.get("enabled", False)) or bool(s_flags.get(ev_name, False)):
                 cats.add(f"event:{ev_name}")
+                if ev_name == "镜界百器" and bool(ecfg.get("solo_mode_enabled", False)):
+                    cats.add("event:镜界百器单人")
         return cats
 
     def run(self) -> TaskResult:
@@ -1177,6 +1193,14 @@ class RegionHangupTask(BaseTask):
                         completed_runs.append(label)
                         last_activity_ts = time.time()  # Reset idle timer after real participation!
                         logger.info("[地区挂机] ✓ 成功完成 %s (累计已打 %d 场)!", label, len(completed_runs))
+                        if cat_key == "event:镜界百器单人":
+                            _solo_cfg = ((rcfg.get("seasonal_configs") or {}).get("镜界百器") or {})
+                            _solo_target = parse_solo_mode_target(_solo_cfg.get("solo_mode_policy"))
+                            _solo_done = sum(1 for x in completed_runs if x == "明镜单人模式")
+                            if _solo_done >= _solo_target:
+                                exhausted_cats.add(cat_key)
+                                cap_notes.append(f"明镜单人模式已完成{_solo_done}/{_solo_target}局，停止单人")
+                                logger.info("[地区挂机] 明镜单人已达目标 %d 局，停止单人。", _solo_target)
                     elif outcome == "cap_reached":
                         exhausted_cats.add(cat_key)
                         cap_notes.append(note)

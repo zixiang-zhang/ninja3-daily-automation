@@ -110,6 +110,7 @@ class GameNavigator:
         self.vision = vision
         self.cfg = cfg
         self.safety = cfg.get("safety", {})
+        self.auto_launch_game = bool(cfg.get("emulator", {}).get("auto_launch_game", True))
         # Non-opt-in screens ALWAYS enforce strict Jade/Longyu guards; opt-in items (ninja fragments,
         # jade refresh, maotai gift, extra clan pray, paid relay) take effect directly when checked!
         self.strict_no_jade: bool = True
@@ -598,8 +599,11 @@ class GameNavigator:
         ):
             self._last_fg_check_ts = now
             if not self.adb.is_game_foreground():
-                logger.warning("检测到游戏不在前台，尝试切回/启动游戏...")
-                self.adb.launch_game()
+                if not self.auto_launch_game:
+                    logger.warning("游戏不在前台且 auto_launch_game=False，不自动启动")
+                else:
+                    logger.warning("检测到游戏不在前台，尝试切回/启动游戏...")
+                    self.adb.launch_game()
                 self._last_fg_check_ts = 0.0
                 self.sleep(4.0)
 
@@ -797,6 +801,20 @@ class GameNavigator:
         latest = self.capture(handle_interrupts=False, check_drift=False)
         return self.handle_global_popups(latest)
 
+    def _seasonal_accept_invite_event(self, text: str) -> str:
+        """弹窗文案命中已启用且勾选 accept_invite 的季节活动时返回活动名（纯逻辑）。"""
+        aliases = {"镜界百器": ("镜界百器", "镜界", "明镜"), "天权演武": ("天权演武", "天权"),
+                   "幽狱永镇": ("幽狱永镇", "幽狱"), "海音长鸣": ("海音长鸣", "海音", "幻音塔")}
+        region = (self.cfg.get("region", {}) or {}) if isinstance(self.cfg, dict) else {}
+        s_cfgs = region.get("seasonal_configs") or {}
+        s_flags = region.get("seasonal_events") or {}
+        for ev, names in aliases.items():
+            ecfg = s_cfgs.get(ev) if isinstance(s_cfgs.get(ev), dict) else {}
+            enabled = bool(ecfg.get("enabled", False)) or bool(s_flags.get(ev, False))
+            if enabled and bool(ecfg.get("accept_invite", False)) and any(n in (text or "") for n in names):
+                return ev
+        return ""
+
     def handle_global_popups(self, img: np.ndarray) -> np.ndarray:
         """Inspect and safely clear unexpected global popups (invites, rewards, recharge, disconnects)."""
         saved_exp = self._expected_pages
@@ -817,16 +835,28 @@ class GameNavigator:
                 return img
 
             # 1. Friend bounty / team invite popup
-            if self.auto_reject_invite:
-                m_reject = self.vision.match_template(img, "btn_reject", roi=(340, 470, 610, 590), threshold=0.80)
-                if m_reject:
-                    mid_txt = self.vision.read_text_concat(img, roi=(150, 180, 1130, 450))
-                    if any(k in mid_txt for k in ("来自好友", "悬赏", "邀请", "忽略该玩家")):
-                        logger.info("[防打断] 检测到好友悬赏/组队邀请，自动点击拒绝。")
-                        self.tap(m_reject[0], m_reject[1], wait=0.9)
+            # 季节活动 accept_invite（鹦鹉地区细项，当前开放镜界百器）：活动已启用
+            # 且勾了接受邀请、弹窗文案含该活动名时点接受；悬赏/SS 邀请永不接受，
+            # 其余邀请仍按 auto_reject_invite 自动拒绝。
+            m_reject = self.vision.match_template(img, "btn_reject", roi=(340, 470, 610, 590), threshold=0.80)
+            if m_reject:
+                mid_txt = self.vision.read_text_concat(img, roi=(150, 180, 1130, 450))
+                accept_ev = self._seasonal_accept_invite_event(mid_txt)
+                if accept_ev and not any(k in mid_txt for k in ("悬赏", "SS+", "SS悬赏")):
+                    logger.info("[接受邀请] 季节活动「%s」邀请且已勾接受邀请，点击接受。", accept_ev)
+                    if self.tap_text(["接受", "同意", "加入"], roi=(620, 440, 1130, 620), wait=1.2, img=img):
                         img = self.adb.screencap()
                         handled = True
                         continue
+                    logger.warning("[接受邀请] 未找到接受按钮，不自动拒绝，留待人工处理。")
+                    return img
+                if self.auto_reject_invite and any(
+                        k in mid_txt for k in ("来自好友", "悬赏", "邀请", "忽略该玩家")):
+                    logger.info("[防打断] 检测到好友悬赏/组队邀请，自动点击拒绝。")
+                    self.tap(m_reject[0], m_reject[1], wait=0.9)
+                    img = self.adb.screencap()
+                    handled = True
+                    continue
 
             # 2. Universal "恭喜获得" reward popup (both centered and bottom-left '确定' + right '再抽一次')
             m_confirm = self.vision.match_template(
@@ -925,7 +955,9 @@ class GameNavigator:
             is_in_game_prep = any(
                 k in full_txt for k in ("备战道具", "随机祝福", "饭团选择", "经典模式", "疾风模式", "竞技场", "创意工坊", "忍村试炼", "悬赏")
             )
-            if (
+            # 登录恢复必须有登录页特征佐证，活动页「开始游戏」不得误点进战斗。
+            is_login_screen = any(k in full_txt for k in ("登录", "账号", "服务器", "点击开始", "进入游戏"))
+            if is_login_screen and (
                 any(k in full_txt for k in ("进入游戏", "点击开始"))
                 or ("开始游戏" in full_txt and not is_in_game_prep)
             ):

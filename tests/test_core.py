@@ -145,7 +145,7 @@ def test_win_ocr_accuracy():
 def test_all_tasks_instantiable():
     from nmd3.core.runner import TASK_CLASSES, get_task_registry
 
-    assert len(TASK_CLASSES) == 28
+    assert len(TASK_CLASSES) == 31  # +极刃血影/武道大会/家族联赛巡检(2026-12-21)
     reg = get_task_registry()
     assert "shop_all" in reg
     assert "shenlong_contract" in reg
@@ -4671,3 +4671,123 @@ def test_bounty_and_shop_unverified_not_success():
     )
     shop.inspect_weekly_free_card = lambda img, vision: ("not_found", None)
     assert "未核验" in shop._claim_limit_shop_free_gifts()
+
+
+def test_abyss_card_decision_logic():
+    """深渊卡牌判定层：时钟门槛/血条阈值/扔卡时机/15分钟护栏/装备方式。"""
+    from nmd3.tasks.parrot_parity import (
+        abyss_card_decision, parse_boss_hp_threshold, parse_clock_after)
+
+    assert parse_clock_after("20:35后", 0) == 20 * 60 + 35
+    assert parse_clock_after("乱码", 123) == 123
+    assert parse_boss_hp_threshold("满血才装备") == 1.0
+    assert parse_boss_hp_threshold(">=70%血条才装备") == 0.7
+
+    cfg = {"parrot": {"clan": {
+        "card_pct_enabled": True, "card_pct_time": "20:35后",
+        "card_normal_enabled": True, "card_normal_time": "20:15后",
+        "boss_hp_timing": ">=70%血条才装备", "throw_timing": "忍术开完后再扔",
+        "equip_method": "一键装配(请提前把废弃的卡牌上锁)"}}}
+    # 20:10 未到任何门槛
+    plan = abyss_card_decision(cfg, now_minutes=20 * 60 + 10)
+    assert not plan["equip_normal"] and not plan["equip_pct"]
+    # 20:20 只装普通；20:40 两张都装，一键方式
+    plan = abyss_card_decision(cfg, now_minutes=20 * 60 + 20)
+    assert plan["equip_normal"] and not plan["equip_pct"]
+    plan = abyss_card_decision(cfg, now_minutes=20 * 60 + 40, minutes_until_abyss_end=20)
+    assert plan["equip_normal"] and plan["equip_pct"] and plan["equip_method"] == "one_click"
+    # 距结束<=15分钟不装百分比卡
+    plan = abyss_card_decision(cfg, now_minutes=20 * 60 + 50, minutes_until_abyss_end=10)
+    assert plan["equip_normal"] and not plan["equip_pct"]
+    # 战斗内：血量未知/低于阈值不扔；忍术未开完不扔；都满足才扔未扔过的
+    plan = abyss_card_decision(cfg, now_minutes=20 * 60 + 40, phase="battle",
+                               boss_hp_ratio=None, equipped=("normal", "pct"))
+    assert plan["throw_cards"] == []
+    plan = abyss_card_decision(cfg, now_minutes=20 * 60 + 40, phase="battle",
+                               boss_hp_ratio=0.5, ninja_skill_done=True,
+                               equipped=("normal", "pct"))
+    assert plan["throw_cards"] == []
+    plan = abyss_card_decision(cfg, now_minutes=20 * 60 + 40, phase="battle",
+                               boss_hp_ratio=0.9, ninja_skill_done=False,
+                               equipped=("normal", "pct"))
+    assert plan["throw_cards"] == []
+    plan = abyss_card_decision(cfg, now_minutes=20 * 60 + 40, phase="battle",
+                               boss_hp_ratio=0.9, ninja_skill_done=True,
+                               equipped=("normal", "pct"), thrown=("normal",))
+    assert plan["throw_cards"] == ["pct"]
+
+
+def test_custom_execution_order():
+    """自定义执行顺序：中文名/task_id混写、未列出排后面、关闭时内置序。"""
+    from nmd3.core.runner import TASK_CLASSES, order_task_classes
+
+    base = [c.task_id for c in TASK_CLASSES]
+    assert [c.task_id for c in order_task_classes(TASK_CLASSES, {})] == base
+    cfg = {"parrot": {"settings": {"execution_order_enabled": True,
+                                   "execution_order": ["地区挂机", "mode_3v3", "不存在的", "地区挂机"]}}}
+    ordered = [c.task_id for c in order_task_classes(TASK_CLASSES, cfg)]
+    assert ordered[:2] == ["region_hangup", "mode_3v3"]
+    assert sorted(ordered) == sorted(base) and len(ordered) == len(base)
+    cfg["parrot"]["settings"]["execution_order"] = "竞技场,新版悬赏"
+    ordered = [c.task_id for c in order_task_classes(TASK_CLASSES, cfg)]
+    assert ordered[:2] == ["arena_daily", "bounty_daily"]
+
+
+def test_3v3_dropdown_wiring_parsers():
+    """3V3四下拉解析：任务数量/限时/卡组/目标条数。"""
+    from nmd3.tasks.duel_arena import Mode3v3Task
+
+    assert Mode3v3Task.parse_task_count("5") == 5
+    assert Mode3v3Task.parse_task_count("完成3个") == 3
+    assert Mode3v3Task.parse_task_count("") == 5
+    assert Mode3v3Task.parse_time_limit_minutes("90分钟") == 90
+    assert Mode3v3Task.parse_time_limit_minutes("不限时") == 0
+    assert Mode3v3Task.parse_card_group("卡组4") == 4
+    assert Mode3v3Task.parse_card_group("卡组9") == 7
+    progress = {"参加3场": (3, 3), "击杀": (4, 4), "金鱼币": (100, 3000)}
+    assert Mode3v3Task.daily_target_met(progress, 2)
+    assert not Mode3v3Task.daily_target_met(progress, 3)
+    assert not Mode3v3Task.daily_target_met({}, 1)
+
+
+def test_seasonal_accept_invite_and_solo_mode():
+    """镜界百器接受邀请判定 + 明镜单人卡片匹配/目标局数。"""
+    from types import SimpleNamespace as NS
+
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.tasks.region_hangup import match_region_card, parse_solo_mode_target
+
+    nav = GameNavigator.__new__(GameNavigator)
+    nav.cfg = {"region": {"seasonal_configs": {"镜界百器": {"enabled": True, "accept_invite": True}}}}
+    assert nav._seasonal_accept_invite_event("好友邀请你参加镜界百器炼狱") == "镜界百器"
+    assert nav._seasonal_accept_invite_event("好友邀请你参加悬赏") == ""
+    nav.cfg["region"]["seasonal_configs"]["镜界百器"]["accept_invite"] = False
+    assert nav._seasonal_accept_invite_event("邀请你参加明镜") == ""
+
+    assert parse_solo_mode_target("完成1局每日任务") == 1
+    assert parse_solo_mode_target("打30局") == 30
+    rcfg = {"seasonal_configs": {"镜界百器": {
+        "enabled": True, "difficulties": ["炼狱"], "solo_mode_enabled": True,
+        "solo_mode_policy": "完成1局每日任务"}}}
+    hit = match_region_card("明镜单人模式点击加入", rcfg)
+    assert hit == ("event:镜界百器单人", "明镜单人模式")
+    rcfg["seasonal_configs"]["镜界百器"]["solo_mode_enabled"] = False
+    hit = match_region_card("镜界百器炼狱点击加入人数3/4", rcfg)
+    assert hit is not None and hit[0] == "event:镜界百器"
+
+
+def test_parity_new_tasks_enable_switches():
+    """极刃/武道/家族联赛巡检开关复用鹦鹉复现配置，默认关。"""
+    from nmd3.tasks.parrot_parity import (
+        ClanLeagueTask, JirenXueyingSigninTask, WudaoDahuiTask)
+
+    for cls, cfg in (
+        (JirenXueyingSigninTask, {"parrot": {"daily": {"jiren_xueying_signin": True}}}),
+        (WudaoDahuiTask, {"parrot": {"duel": {"wudao_dahui": True}}}),
+        (ClanLeagueTask, {"parrot": {"clan": {"clan_league": True}}}),
+    ):
+        task = cls.__new__(cls)
+        task.cfg = cfg
+        assert task.is_enabled()
+        task.cfg = {}
+        assert not task.is_enabled()

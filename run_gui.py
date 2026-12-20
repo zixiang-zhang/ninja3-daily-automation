@@ -2030,15 +2030,16 @@ class Nmd3AssistantGUI(tk.Tk):
             return widget
 
         sr1 = tk.Frame(c3.body, bg=t["surface"]); sr1.pack(fill="x", pady=(2, 2))
-        _labeled(sr1, "跑图设备:", self._make_combo(sr1, self._get_str_var("duel.mode_3v3.device_profile", str(m3.get("device_profile", "高配电脑"))), ["高配电脑", "中配电脑", "低配电脑"], width=10))
+        _labeled(sr1, "跑图设备:", self._make_combo(sr1, self._get_str_var("duel.mode_3v3.device_profile", str(m3.get("device_profile", "高配电脑"))), ["高配电脑", "中配设备", "低配设备"], width=10))
         _labeled(sr1, "卡组选择:", self._make_combo(sr1, self._get_str_var("duel.mode_3v3.card_group", str(m3.get("card_group", "卡组4"))), [f"卡组{i}" for i in range(1, 8)], width=8))
         sr2 = tk.Frame(c3.body, bg=t["surface"]); sr2.pack(fill="x", pady=(2, 2))
-        _labeled(sr2, "任务数量:", self._make_combo(sr2, self._get_str_var("duel.mode_3v3.task_count", str(m3.get("task_count", "5"))), ["3", "4", "5"], width=6))
-        _labeled(sr2, "任务限时:", self._make_combo(sr2, self._get_str_var("duel.mode_3v3.time_limit", str(m3.get("time_limit", "90分钟"))), ["30分钟", "60分钟", "90分钟", "不限时"], width=8))
+        _labeled(sr2, "任务数量:", self._make_combo(sr2, self._get_str_var("duel.mode_3v3.task_count", str(m3.get("task_count", "5"))), ["1", "2", "3", "4", "5"], width=6))
+        _labeled(sr2, "任务限时:", self._make_combo(sr2, self._get_str_var("duel.mode_3v3.time_limit", str(m3.get("time_limit", "90分钟"))), ["50分钟", "60分钟", "70分钟", "80分钟", "90分钟", "120分钟", "不限时"], width=8))
         _labeled(sr2, "战场难度:", self._make_combo(sr2, self._get_str_var("duel.mode_3v3.difficulty", str(m3.get("difficulty", "困难"))), ["新手", "普通", "精锐", "困难", "危险", "噩梦", "无双", "天元"], width=6))
         sr3 = tk.Frame(c3.body, bg=t["surface"]); sr3.pack(fill="x", pady=(2, 2))
         c3.register_toggle(CircleToggle(sr3, "限定活动奖励领取", self._get_bool_var("duel.mode_3v3.claim_limited", m3.get("claim_limited", True)), self.icons, t)).pack(side="left", padx=(8, 24))
-        c3.register_toggle(CircleToggle(sr3, "赛季充电站奖励领取", self._get_bool_var("duel.mode_3v3.claim_charging", m3.get("claim_charging", True)), self.icons, t)).pack(side="left")
+        c3.register_toggle(CircleToggle(sr3, "赛季充电站奖励领取", self._get_bool_var("duel.mode_3v3.claim_charging", m3.get("claim_charging", True)), self.icons, t)).pack(side="left", padx=(0, 24))
+        c3.register_toggle(CircleToggle(sr3, "仅领奖(不开匹配)", self._get_bool_var("duel.mode_3v3.claim_rewards_only", m3.get("claim_rewards_only", False)), self.icons, t)).pack(side="left")
         sr4 = tk.Frame(c3.body, bg=t["surface"]); sr4.pack(fill="x", pady=(2, 2))
         c3.register_toggle(CircleToggle(sr4, "自动匹配打满每日任务(含领赛季宝箱+信誉记录)", self._get_bool_var("duel.mode_3v3.auto_match_enabled", m3.get("auto_match_enabled", False)), self.icons, t)).pack(side="left", padx=(8, 16))
         _labeled(sr4, "单次上限(场):", self._make_spin(sr4, self._get_int_var("duel.mode_3v3.max_matches", int(m3.get("max_matches", 8))), 1, 20, 1, 4), padx=(0, 4))
@@ -2443,7 +2444,7 @@ class Nmd3AssistantGUI(tk.Tk):
             # 地区细项已在本页上方各卡实现(其他挂机/家族BOSS/师徒BOSS/首领BOSS等级/
             # 讨伐鬼族/自动喊话)，此处只留季节细项 TODO 说明，不重复造控件。
             c = card("地区 · 季节活动细项说明", "鹦鹉地区页签细项归属说明。")
-            note(c, "镜界百器等季节活动难度/不打枯竭/忍阶限制已实现(见上方周期复刻活动中心，下拉选项与鹦鹉一致)；接受邀请/明镜单人模式/异鬼卡牌与清理自己异鬼/幻音塔爬塔等细项 TODO 未接线（见 docs/TODO.md）。")
+            note(c, "镜界百器等季节活动难度/不打枯竭/忍阶限制已实现(见上方周期复刻活动中心，下拉选项与鹦鹉一致)；镜界百器接受邀请/明镜单人模式已接线（当前开放活动）；异鬼卡牌与清理自己异鬼/幻音塔爬塔等细项 TODO 未接线（见 docs/TODO.md）。")
 
         if "daily" in sections:
             # ---- 日常页签补充 ----
@@ -2452,7 +2453,7 @@ class Nmd3AssistantGUI(tk.Tk):
             checks(c, [
                 ("parrot.daily.timed_enabled", "定时操作 (TODO·总开关语义)", dpar.get("timed_enabled", True)),
                 ("parrot.daily.single_enabled", "单次操作 (TODO·总开关语义)", dpar.get("single_enabled", True)),
-                ("parrot.daily.jiren_xueying_signin", "极刃血影签到 (TODO·独立模块)", dpar.get("jiren_xueying_signin", False)),
+                ("parrot.daily.jiren_xueying_signin", "极刃血影签到 (独立巡检·活动未开放时跳过)", dpar.get("jiren_xueying_signin", False)),
             ])
             note(c, "已实现细项：饭团回赠领取/忍者修炼/竞技场结算/忍阶声望/战令奖励(领取所有奖励|每日+月度奖励)/兑换码/喂龙(忍村|忍之谷|竹叶寨|雷王山|雾之湖|云之国)/忍村试炼6格(忍币|锤子|火纹石|雷纹石|水纹石|风纹石|随机纹石)/家族祈福/神龙契约/邮件读取/每日御灵符/每日银钥匙(免费|免费|4000|免费|4000|8000)/家族首领奖励/每日签到/累充每日奖励/猫太酬宾礼/忍书奇闻/神秘商店(勾玉刷新次数0|1|2+11忍币项+5饭团项+26忍者碎片)。")
 
@@ -2507,27 +2508,27 @@ class Nmd3AssistantGUI(tk.Tk):
                 spin_row(c, f"跳跃间隔{i} (TODO)", f"parrot.duel.jump_interval_{i}", du.get(f"jump_interval_{i}", (400, 400, 2300, 0)[i - 1]), 0, 5000)
             combo_row(c, "免费接力第二槽 (TODO)", "parrot.duel.relay_second", du.get("relay_second", "无"),
                       ["无", "位置1", "位置2"], width=14)
-            checks(c, [("parrot.duel.wudao_dahui", "武道大会 (TODO·禁止勾选)", du.get("wudao_dahui", False))])
+            checks(c, [("parrot.duel.wudao_dahui", "武道大会巡检 (休赛期只扫免费领取)", du.get("wudao_dahui", False))])
             note(c, "已实现：每日排行榜奖励/难度模式(经典模式|疾风模式)/首次进组/忍阶声望/周常挑战/总跑图次数/免费祝福/开场冲刺/替身卷轴/复活人偶/免费接力位置1-3/3V3滑步匹配(跑图设备高配电脑|中配设备、卡组1-7、任务数量、任务限时、限定/充电站奖励)。决胜狭路见本页对照补齐任务卡。")
 
         if "clan_abyss" in sections:
             # 鹦鹉家族页签层级: 深渊挑战(主开关) -> 卡牌装备子选项
             cl = sub("clan")
-            c = card("卡牌装备 (TODO·实际装备动作待实机验证卡牌按钮)", parent=parents.get("abyss"))
+            c = card("卡牌装备 (判定已接线·一键装配待周五实机验证)", parent=parents.get("abyss"))
             checks(c, [
-                ("parrot.clan.card_pct_enabled", "装备百分比伤害卡牌 (TODO)", cl.get("card_pct_enabled", True)),
-                ("parrot.clan.card_normal_enabled", "装备普通卡牌 (TODO)", cl.get("card_normal_enabled", True)),
+                ("parrot.clan.card_pct_enabled", "装备百分比伤害卡牌", cl.get("card_pct_enabled", True)),
+                ("parrot.clan.card_normal_enabled", "装备普通卡牌", cl.get("card_normal_enabled", True)),
             ], cols=2)
             times = [f"20:{m:02d}后" for m in range(0, 60, 5)]
-            combo_row(c, "百分比卡牌装备时间 (TODO)", "parrot.clan.card_pct_time", cl.get("card_pct_time", "20:35后"), times, width=14)
-            combo_row(c, "普通卡牌装备时间 (TODO)", "parrot.clan.card_normal_time", cl.get("card_normal_time", "20:15后"), times, width=14)
-            combo_row(c, "BOSS血条比例装备卡牌时机 (TODO)", "parrot.clan.boss_hp_timing", cl.get("boss_hp_timing", "满血才装备"),
+            combo_row(c, "百分比卡牌装备时间", "parrot.clan.card_pct_time", cl.get("card_pct_time", "20:35后"), times, width=14)
+            combo_row(c, "普通卡牌装备时间", "parrot.clan.card_normal_time", cl.get("card_normal_time", "20:15后"), times, width=14)
+            combo_row(c, "BOSS血条比例装备卡牌时机", "parrot.clan.boss_hp_timing", cl.get("boss_hp_timing", "满血才装备"),
                       ["满血才装备"] + [f">={n}%血条才装备" for n in (70, 60, 50, 40, 30, 20, 10)], width=22)
-            combo_row(c, "扔卡牌时机 (TODO)", "parrot.clan.throw_timing", cl.get("throw_timing", "开局就扔"),
+            combo_row(c, "扔卡牌时机 (判定已接线·扔卡点击TODO)", "parrot.clan.throw_timing", cl.get("throw_timing", "开局就扔"),
                       ["开局就扔", "忍术开完后再扔"], width=18)
-            combo_row(c, "卡牌装备方式 (TODO)", "parrot.clan.equip_method", cl.get("equip_method", "逐张卡牌装备(装备过程耗费6秒)"),
+            combo_row(c, "卡牌装备方式 (逐张TODO·一键已接线)", "parrot.clan.equip_method", cl.get("equip_method", "逐张卡牌装备(装备过程耗费6秒)"),
                       ["逐张卡牌装备(装备过程耗费6秒)", "一键装配(请提前把废弃的卡牌上锁)"], width=36)
-            note(c, "注(鹦鹉): 平时深渊最后一局结束时间-百分比卡牌使用时间>15分钟才扔。已实现：深渊进房/房间超时自动退出/队长自动退出；实际装备卡牌 TODO。")
+            note(c, "注(鹦鹉): 平时深渊最后一局结束时间-百分比卡牌使用时间>15分钟才扔。已实现：深渊进房/防卡房退出/卡牌时机判定/一键装配(2026-12-21实机坐标，待周五验证)；逐张装备与战斗内扔卡 TODO。")
 
         if "clan_war" in sections:
             cl = sub("clan")
@@ -2536,14 +2537,14 @@ class Nmd3AssistantGUI(tk.Tk):
                 ("parrot.clan.chest_screenshot", "箱子奖励截图 (TODO)", cl.get("chest_screenshot", True)),
                 ("parrot.clan.team_chest", "混团本参战箱子 (TODO·实际开关见上方家族战)", cl.get("team_chest", True)),
                 ("parrot.clan.prep_sss", "备战SSS(忍阶任务) (TODO)", cl.get("prep_sss", False)),
-                ("parrot.clan.clan_league", "家族联赛 (TODO·禁止勾选)", cl.get("clan_league", False)),
+                ("parrot.clan.clan_league", "家族联赛巡检 (实机无入口·防御式)", cl.get("clan_league", False)),
             ], cols=2)
             note(c, "已实现：备战副本/家族对战巡逻领箱+自动参加一场团队战。")
 
         if "settings" in sections:
             # ---- 设置页签补充 ----
             st = sub("settings")
-            c = card("设置 · 辅助设置/执行顺序 (TODO)", "桌面端暂停/继续、顶号重登、闪退/卡屏重启已实现(引擎设置页)；游戏内快捷键与悬浮窗 TODO。")
+            c = card("设置 · 辅助设置/执行顺序", "桌面端暂停/继续、顶号重登、闪退/卡屏重启已实现(引擎设置页)；游戏内快捷键与悬浮窗 TODO。")
             keys = ["音量-键", "音量+键", "后退键△", "Home键○", "多任务键□"]
             combo_row(c, "暂停快捷键 (TODO)", "parrot.settings.pause_key", st.get("pause_key", "音量-键"), keys, width=16)
             combo_row(c, "继续快捷键 (TODO)", "parrot.settings.resume_key", st.get("resume_key", "音量+键"), keys, width=16)
@@ -2553,9 +2554,12 @@ class Nmd3AssistantGUI(tk.Tk):
                       [f"{n}分钟" for n in (30, 40, 50, 60, 90)], width=14)
             checks(c, [
                 ("parrot.settings.data_stats_overlay", "数据统计悬浮窗 (TODO)", st.get("data_stats_overlay", True)),
-                ("parrot.settings.execution_order_enabled", "自定义执行顺序 (TODO·现内置优化序)", st.get("execution_order_enabled", False)),
+                ("parrot.settings.execution_order_enabled", "自定义执行顺序 (按下方列表重排)", st.get("execution_order_enabled", False)),
             ])
-            note(c, "鹦鹉执行顺序：定时操作→深渊挑战→家族对战→决胜狭路→3V3匹配→创意工坊→周末活动→备战副本→单次操作→神秘商店→竞技场→新版悬赏→定时操作→地区挂机→逆袭悬赏→藏宝图→雪落忍界→地区挂机。本项目为内置优化序(同入口合并)，不支持拖拽排序 (TODO)。")
+            _order_val = st.get("execution_order") or []
+            entry_row(c, "执行顺序(逗号分隔)", "parrot.settings.execution_order_text",
+                      ",".join(_order_val) if isinstance(_order_val, list) else str(_order_val), width=64)
+            note(c, "鹦鹉执行顺序：定时操作→深渊挑战→家族对战→决胜狭路→3V3匹配→创意工坊→周末活动→备战副本→单次操作→神秘商店→竞技场→新版悬赏→定时操作→地区挂机→逆袭悬赏→藏宝图→雪落忍界→地区挂机。勾选自定义后按下方顺序执行(可写鹦鹉模块名或task_id，逗号分隔)，未列出的按内置序排后面；不勾选为内置优化序。")
 
             sq = sub("squad_extra")
             c = card("设置 · 小队更换补齐 (TODO)", "现有6项小队位置在引擎设置页已实现；以下为鹦鹉多出的位置项，TODO 未接线。")
@@ -2605,7 +2609,7 @@ class Nmd3AssistantGUI(tk.Tk):
             par_cfg = cfg.get("parity", {}) if isinstance(cfg.get("parity"), dict) else {}
             aby = par_cfg.get("abyss_card_timing", {}) if isinstance(par_cfg.get("abyss_card_timing"), dict) else {}
             c = card("深渊卡牌装备时机", parent=parents.get("abyss"))
-            checks(c, [("parity.abyss_card_timing.enabled", "启用时机判定 (TODO·未实际装备)", aby.get("enabled", False))], cols=2)
+            checks(c, [("parity.abyss_card_timing.enabled", "启用时机判定 (装配在家族深渊流程)", aby.get("enabled", False))], cols=2)
             combo_row(c, "装备时机", "parity.abyss_card_timing.timing_label",
                       {"boss": "BOSS出现时", "immediate": "开局立即", "delay": "延迟后", "never": "不装备"}.get(str(aby.get("timing", "boss")), "BOSS出现时"),
                       ["BOSS出现时", "开局立即", "延迟后", "不装备"], width=16)
@@ -2844,6 +2848,11 @@ class Nmd3AssistantGUI(tk.Tk):
             if k == "parity.abyss_card_timing.timing_label":
                 t_map = {"BOSS出现时": "boss", "开局立即": "immediate", "延迟后": "delay", "不装备": "never"}
                 self.cfg.setdefault("parity", {}).setdefault("abyss_card_timing", {})["timing"] = t_map.get(str(var.get()), "boss")
+                continue
+            if k == "parrot.settings.execution_order_text":
+                raw = str(var.get()).strip()
+                self.cfg.setdefault("parrot", {}).setdefault("settings", {})["execution_order"] = [
+                    x.strip() for x in raw.replace("，", ",").replace("→", ",").split(",") if x.strip()]
                 continue
             if k == "daily.redeem_codes":
                 raw = str(var.get()).strip()

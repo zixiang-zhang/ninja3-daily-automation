@@ -1001,7 +1001,7 @@ class ArenaDailyTask(BaseTask):
 
     def run(self) -> TaskResult:
         a_cfg = self.cfg.get("duel", {}).get("arena", {})
-        self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("arena_slot", 0)))
+        self.nav.switch_squad_preset(self.required_squad_slot())  # 尊重小队总开关
         if not self.nav.enter_or_reuse_hub("duel", wait=1.5, expected_pages={"duel", "arena", "arena_quiz", "arena_shop"}):
             return TaskResult(self.display_name, "error", "无法进入决斗场")
 
@@ -1235,6 +1235,66 @@ class Mode3v3Task(BaseTask):
     }
     MATCH_MODE_XY = (770, 500)  # 匹配模式 (排位模式 is the right button, never tap)
 
+    # ---------- 鹦鹉四下拉接线（2026-12-21） ----------
+    @staticmethod
+    def parse_task_count(raw) -> int:
+        """任务数量下拉 -> 目标完成每日任务条数（1~5，默认5）。"""
+        import re as _re
+        m = _re.search(r"(\d+)", str(raw or ""))
+        return max(1, min(5, int(m.group(1)))) if m else 5
+
+    @staticmethod
+    def parse_time_limit_minutes(raw) -> int:
+        """任务限时下拉 -> 分钟上限；不限时/解析失败=0（无上限）。"""
+        import re as _re
+        t = str(raw or "")
+        if "不限" in t:
+            return 0
+        m = _re.search(r"(\d+)", t)
+        return max(0, int(m.group(1))) if m else 0
+
+    @staticmethod
+    def parse_card_group(raw) -> int:
+        """卡组选择下拉 -> 卡组号 1~7（默认4）。"""
+        import re as _re
+        m = _re.search(r"(\d+)", str(raw or ""))
+        return max(1, min(7, int(m.group(1)))) if m else 4
+
+    @classmethod
+    def daily_target_met(cls, progress: dict, task_count: int) -> bool:
+        """已完成每日任务条数 >= 任务数量下拉目标即停（不必全满5条）。"""
+        done = sum(1 for cur, tgt in (progress or {}).values() if cur >= tgt)
+        return done >= max(1, min(5, int(task_count)))
+
+    def _device_profile(self) -> str:
+        return str(self.cfg.get("duel", {}).get("mode_3v3", {}).get("device_profile", "高配电脑"))
+
+    def _ensure_card_group(self, m3: dict) -> str:
+        """卡组选择：战斗卡牌页左上角数字为当前卡组（2026-12-21 实机显示 7）。
+        一致则核验通过；不一致时只找「卡组N」文字按钮点，找不到不盲点数字
+        （点选/切换方式未实机核验），返回说明供汇总如实标注。"""
+        want = self.parse_card_group(m3.get("card_group", "卡组4"))
+        if not self._tap_top_icon("战斗卡牌"):
+            return f"卡组{want}未核验（战斗卡牌页未打开）"
+        img = self.nav.capture(check_drift=False)
+        head = self.nav.vision.read_text_concat(img, roi=(70, 10, 260, 110))
+        import re as _re
+        m = _re.search(r"(\d)", head or "")
+        cur = int(m.group(1)) if m else None
+        note = ""
+        if cur == want:
+            note = f"卡组{want}已核验（当前卡组一致）"
+        elif self.nav.tap_text([f"卡组{want}"], roi=(0, 0, 1280, 300), wait=1.0, img=img):
+            after = self.nav.capture(check_drift=False)
+            head2 = self.nav.vision.read_text_concat(after, roi=(70, 10, 260, 110))
+            note = (f"卡组已切换为{want}（核验）" if str(want) in (head2 or "")
+                    else f"卡组{want}切换未核验（当前{cur}）")
+        else:
+            note = f"卡组{want}未切换（当前{cur}，切换方式待实机验证，未盲点）"
+        self.nav.tap(35, 38, wait=1.0, check_drift=False)  # 返回3V3主界面
+        return note
+
+
     def _is_3v3_main(self, img) -> bool:
         """Verify the 3V3 main screen: title contains 3V3, or the top icon
         row / 匹配+排位 mode buttons are visible. The duel hub (where the
@@ -1412,6 +1472,10 @@ class Mode3v3Task(BaseTask):
         return self.combat.run_until_settled(mode="auto", max_seconds=300, label="3V3匹配")
 
     def _replay_route_if_selected(self) -> None:
+        if "高配" not in self._device_profile():
+            # 鹦鹉注文：滑步匹配只限高配；中/低配跳过跑法回放，纯自动战斗防卡顿误触
+            logger.info("[3V3] 跑图设备=%s（非高配），跳过跑法回放，纯自动战斗。", self._device_profile())
+            return
         route_name = str(self.cfg.get("duel", {}).get("route_3v3", "") or "").strip()
         if route_name in ("", "不使用跑法"):
             return
@@ -1562,22 +1626,22 @@ class Mode3v3Task(BaseTask):
             return TaskResult(self.display_name, "error", "无法进入决斗场")
         img = self.nav.capture()
         if not self._is_3v3_main(img):
-            # On the duel hub: check the 3V3 card is open, then tap its
-            # centre (~785,400) and VERIFY the 3V3 main screen opened.
-            if "下次开启时间" in self.nav.vision.read_text_concat(img, roi=(640, 580, 935, 695)):
-                self.nav.return_home()
-                return TaskResult(self.display_name, "ok", "3V3当前未开放(11:00~23:00)，跳过")
+            # On the duel hub: tap the 3V3 card centre (~785,400) and VERIFY
+            # entry. NOTE (2026-12-21 live): the card AND main screen show
+            # 「下次开启时间12:00~00:00」even while open — that text alone must
+            # NOT be treated as closed; only failed entry + that text = closed.
             entered = False
             for _attempt in range(2):
                 self.nav.tap(785, 400, wait=2.0)
                 self.nav.dismiss_reward_popups(2)
                 img = self.nav.capture(check_drift=False)
-                if "下次开启时间" in self.nav.vision.read_text_concat(img, roi=(540, 480, 1020, 708)):
-                    self.nav.return_home()
-                    return TaskResult(self.display_name, "ok", "3V3当前未开放(11:00~23:00)，跳过")
                 if self._is_3v3_main(img):
                     entered = True
                     break
+            if not entered and "下次开启时间" in self.nav.vision.read_text_concat(
+                    img, roi=(540, 480, 1020, 708)):
+                self.nav.return_home()
+                return TaskResult(self.display_name, "ok", "3V3当前未开放（点击未进入且显示下次开启时间），跳过")
             if not entered:
                 logger.warning("[3V3] 点击3V3卡片后未核验进入3V3主界面，中止（不报领取0项）。")
                 self.nav.return_home()
@@ -1593,19 +1657,31 @@ class Mode3v3Task(BaseTask):
             else:
                 claim_unverified = True
 
-        if not m3.get("auto_match_enabled", False):
+        # claim_rewards_only（仅领奖）与 auto_match_enabled 同时开时以仅领奖为准
+        claim_only = bool(m3.get("claim_rewards_only", False))
+        if not m3.get("auto_match_enabled", False) or claim_only:
             self.nav.return_home()
             status = "partial" if claim_unverified else "ok"
             suffix = "（部分领奖面板未核验打开）" if claim_unverified else ""
-            return TaskResult(self.display_name, status, f"3V3奖励/宝箱领取 {claimed} 项（未开启自动匹配）{suffix}")
+            why = "仅领奖模式" if claim_only and m3.get("auto_match_enabled", False) else "未开启自动匹配"
+            return TaskResult(self.display_name, status, f"3V3奖励/宝箱领取 {claimed} 项（{why}）{suffix}")
 
+        card_note = self._ensure_card_group(m3)
+        logger.info("[3V3] %s；跑图设备=%s", card_note, self._device_profile())
+        task_count = self.parse_task_count(m3.get("task_count", "5"))
+        limit_min = self.parse_time_limit_minutes(m3.get("time_limit", "90分钟"))
+        import time as _time
+        deadline = _time.time() + limit_min * 60 if limit_min > 0 else None
         max_matches = int(m3.get("max_matches", 8))
         played = 0
         while played < max_matches:
+            if deadline is not None and _time.time() >= deadline:
+                logger.info("[3V3每日] 已达任务限时%d分钟，停止匹配。", limit_min)
+                break
             progress = self._read_daily_progress()
             if progress:
                 logger.info("[3V3每日] 当前进度 %s", progress)
-                if self.daily_complete(progress):
+                if self.daily_target_met(progress, task_count):
                     break
             if not self._play_one_match():
                 logger.warning("[3V3每日] 未能进入匹配模式，停止循环。")
@@ -1613,7 +1689,7 @@ class Mode3v3Task(BaseTask):
             played += 1
             claimed += self._claim_rewards_and_chests()
         progress = self._read_daily_progress()
-        done = self.daily_complete(progress)
+        done = self.daily_target_met(progress, task_count) if progress else False
         rep = self._record_reputation()
         rep_txt = ""
         if rep.get("score") is not None:
@@ -1625,5 +1701,5 @@ class Mode3v3Task(BaseTask):
         progress_txt = "已全部完成" if done else (f"未全满 {progress}" if progress else "进度未核验")
         return TaskResult(
             self.display_name, status,
-            f"3V3打了{played}场，领奖/宝箱{claimed}项，每日任务{progress_txt}{rep_txt}",
+            f"3V3打了{played}场，领奖/宝箱{claimed}项，每日任务{progress_txt}（目标{task_count}条）；{card_note}{rep_txt}",
         )

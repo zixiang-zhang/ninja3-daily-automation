@@ -1,4 +1,13 @@
-"""Parrot-parity gap tasks: 决胜狭路 / 每日御灵符 / 忍书奇闻 / 雪落每日任务 / 深渊卡牌时机.
+"""Parrot-parity gap tasks: 决胜狭路 / 每日御灵符 / 忍书奇闻 / 雪落每日任务 / 深渊卡牌时机
+/ 极刃血影签到 / 武道大会 / 家族联赛巡检.
+
+2026-12-21 实机盘点（截图 ~/workspace/adb-bridge/explore-20261221/）：
+集会所仅 雪落忍界/四象探秘/悬赏令/创意工坊/忍村试炼/多人竞速(已结算)；
+活动页仅 每日签到/忍生纪念册；顶部限时活动左栏 雪寂寒芒现/雪临特惠/修罗之剑/
+猫太酬宾礼/雪原狼影/雪原剑客行；决斗场 竞技场/3v3/赛事/天元赛/武道大会/单人训练。
+故 决胜狭路/御灵符/忍书奇闻/极刃血影 当前均无入口（活动未开放），防御式巡检；
+武道大会入口存在但仅冠军展示页（无报名/战斗按钮）；家族大厅无家族联赛入口；
+雪落忍界入口与单人/多人页已实机确认。
 
 对照鹦鹉脚本（动物 V6.1.314）功能清单补齐本项目原先缺失/较弱的活动项。
 这些活动的入口位置随版本轮换，未经实机核验固定坐标，因此统一走
@@ -90,9 +99,11 @@ class SafeEventTask(BaseTask):
         return self._cfg_bool("auto_combat", False)
 
     # ---------- 付费/排位/SS+ 护栏 ----------
-    @staticmethod
-    def _text_forbidden(text: str) -> bool:
-        return any(w in (text or "") for w in FORBIDDEN_WORDS)
+    extra_forbidden: Tuple[str, ...] = ()
+
+    @classmethod
+    def _text_forbidden(cls, text: str) -> bool:
+        return any(w in (text or "") for w in FORBIDDEN_WORDS + tuple(cls.extra_forbidden))
 
     def _button_is_safe(self, img, box) -> bool:
         """按钮本体文字 + 邻域图标双重检查：含勾玉/龙玉/¥/排位/SS+ 一律拒绝。"""
@@ -112,6 +123,12 @@ class SafeEventTask(BaseTask):
                 "assembly", wait=1.5, expected_pages={"assembly", "snow_realm", "workshop", "bounty"}))
         if hub == "activity":
             return bool(self.nav.goto_home_entry("activity", wait=1.5, expected_pages={"activity"}))
+        if hub == "duel":
+            return bool(self.nav.enter_or_reuse_hub(
+                "duel", wait=1.5, expected_pages={"duel", "mode_3v3"}))
+        if hub == "clan":
+            return bool(self.nav.goto_home_entry(
+                "clan", wait=2.0, expected_pages={"clan", "clan_prep", "profile"}))
         if hub == "top_limited":
             if not self.nav.return_home():
                 return False
@@ -137,12 +154,18 @@ class SafeEventTask(BaseTask):
         box = self._find_entry_box(img)
         if box is not None:
             return box
-        if hub == "assembly":
+        if hub in ("assembly", "duel"):
             for x1, x2 in ((1100, 250), (250, 1100)):  # 去第2页再回来
                 self.nav.swipe(x1, 360, x2, 360, ms=420, wait=0.9)
                 box = self._find_entry_box(self.nav.capture())
                 if box is not None:
                     return box
+        elif hub == "clan":
+            # 家族大厅中段 -> 右厅（备战副本箭头）再找一次
+            self.nav.tap(1168, 368, wait=1.8, check_drift=False)
+            box = self._find_entry_box(self.nav.capture())
+            if box is not None:
+                return box
         elif hub in ("activity", "top_limited"):
             for y1, y2 in ((560, 200), (200, 560)):  # 左侧页签列上下滑
                 self.nav.swipe(130, y1, 130, y2, ms=600, wait=0.8)
@@ -258,6 +281,8 @@ class SafeEventTask(BaseTask):
                     break
             if start is None:
                 logger.info("[%s] 未找到安全的开始按钮（或次数已用完），停止自动战斗", self.display_name)
+                if played == 0:
+                    all_settled = False  # 开了自动战斗却一局没打：未核验，不报 ok
                 break
             logger.info("[%s] 自动战斗第 %d/%d 局：点击「%s」", self.display_name, idx + 1, max_matches, start.text)
             self.nav.tap(start.cx, start.cy, wait=2.5, check_drift=False)
@@ -344,7 +369,7 @@ class JueshengXialuTask(SafeEventTask):
     parity_key = "juesheng_xialu"
     entry_keywords = ("决胜狭路",)
     verify_keywords = ("决胜狭路", "狭路")
-    hubs = ("assembly", "activity", "top_limited")
+    hubs = ("assembly", "activity", "top_limited", "duel")
 
 
 class DailyYulingfuTask(SafeEventTask):
@@ -383,6 +408,9 @@ class SnowRealmDailyTask(SafeEventTask):
     verify_keywords = ("雪落忍界", "雪落", "单人模式", "多人模式")
     hubs = ("assembly",)
     hub_key = "assembly"
+    # 2026-12-21 实机：集会所「雪落忍界」卡 -> 单人模式/多人模式页（活动剩余9天23小时，
+    # 单人下方「当前正在对局中」）；入口/页面已核验，自动战斗流程仍待实机。
+    unverified = False
 
     def _modes(self) -> List[Tuple[str, str]]:
         raw = self.parity_cfg().get("modes", ["single", "multi"])
@@ -473,6 +501,8 @@ class SnowRealmDailyTask(SafeEventTask):
                     break
             if start is None:
                 logger.info("[雪落每日] %s模式未找到安全的开始按钮，停止", mode_label)
+                if played == 0:
+                    settled_all = False
                 break
             self.nav.tap(start.cx, start.cy, wait=2.5, check_drift=False)
             pre_txt = self._page_text()
@@ -495,14 +525,175 @@ class SnowRealmDailyTask(SafeEventTask):
         return played, settled_all
 
 
-class AbyssCardTimingTask(BaseTask):
-    # TODO(未实现): 实际装备卡牌点击未写，缺深渊房间内卡牌按钮实机截图；现仅配置校验+日志返回 partial。
-    """深渊卡牌装备时机：配置读取 + 日志 + 安全占位。
+class JirenXueyingSigninTask(SafeEventTask):
+    """极刃血影签到独立模块（鹦鹉日常单次项）。
 
-    家族深渊（周五 20:00）现有逻辑在 ``clan.py``，卡牌装备界面未经实机核验，
-    本任务**不假装完成**：只校验/记录时机配置并返回 partial。
-    主控后续可把 ``should_equip_now`` 接入 clan 深渊战斗循环，
-    在实机确认卡牌按钮位置后再实现真正的装备点击。
+    2026-12-21 实机：活动页/顶部限时活动/集会所均无极刃血影入口（活动未开放），
+    防御式巡检：开放后按文字找入口，只扫免费签到/领取，绝不补签（补签在禁用词表）。
+    开关复用鹦鹉复现配置 parrot.daily.jiren_xueying_signin（默认关）。
+    """
+
+    task_id = "jiren_xueying_signin"
+    display_name = "极刃血影签到(活动巡检/只扫免费签到)"
+    parity_key = "jiren_xueying_signin"
+    entry_keywords = ("极刃血影签到", "极刃血影")
+    verify_keywords = ("极刃血影",)
+    hubs = ("activity", "top_limited", "assembly")
+
+    def is_enabled(self) -> bool:
+        daily = (self.cfg.get("parrot", {}) or {}).get("daily", {}) or {}
+        return bool(daily.get("jiren_xueying_signin", False)) or super().is_enabled()
+
+
+class WudaoDahuiTask(SafeEventTask):
+    """武道大会巡检（鹦鹉决斗项，原禁止勾选）。
+
+    2026-12-21 实机：决斗场横滑第2页有「忍界第一武道大会」卡（竞技场/3v3/赛事/
+    天元赛/武道大会/单人训练），内页仅天枢/天璇/天玑/天权四组冠军展示，
+    无报名/战斗按钮（休赛期）。防御式实现：进页验证后只扫免费领取，
+    报名/参赛/匹配一律禁用；开关 parrot.duel.wudao_dahui（默认关）。
+    """
+
+    task_id = "wudao_dahui"
+    display_name = "武道大会(巡检领奖/不报名不匹配)"
+    parity_key = "wudao_dahui"
+    entry_keywords = ("武道大会",)
+    verify_keywords = ("武道大会", "忍界第一")
+    hubs = ("duel",)
+    hub_key = "duel"
+    extra_forbidden = ("报名", "参赛", "开始匹配", "切磋")
+
+    def is_enabled(self) -> bool:
+        duel = (self.cfg.get("parrot", {}) or {}).get("duel", {}) or {}
+        return bool(duel.get("wudao_dahui", False)) or super().is_enabled()
+
+
+class ClanLeagueTask(SafeEventTask):
+    """家族联赛巡检（鹦鹉家族项，原禁止勾选）。
+
+    2026-12-21 实机：家族大厅中段（商品/备战副本）与右厅（首领/家族战/深渊传送门）
+    均无家族联赛入口。防御式实现：大厅+右厅按文字找入口，只扫免费领取；
+    开关 parrot.clan.clan_league（默认关）。
+    """
+
+    task_id = "clan_league"
+    display_name = "家族联赛(巡检领奖)"
+    parity_key = "clan_league"
+    entry_keywords = ("家族联赛", "联赛")
+    verify_keywords = ("家族联赛", "联赛")
+    hubs = ("clan",)
+    extra_forbidden = ("报名", "参赛", "开始匹配")
+
+    def is_enabled(self) -> bool:
+        clan = (self.cfg.get("parrot", {}) or {}).get("clan", {}) or {}
+        return bool(clan.get("clan_league", False)) or super().is_enabled()
+
+
+# ---------- 深渊卡牌时机判定层（纯逻辑，离线可测） ----------
+# 2026-12-21 实机（周一，深渊挑战关闭态）：家族右厅蓝色传送门 -> 深渊冒险页，
+# 顶部 召唤兽/深渊卡牌(761,52)/上轮成绩/个人积分/深渊积分/奖励预览；
+# 备战副本「已开启」，深渊挑战「周五20:00-21:00开启」按钮 (860,568) 关闭态点击无反应。
+# 深渊卡牌弹窗：6 个「未选择」槽位、右下「一键装配」(1145,385)、关闭 X (1215,45)，
+# 注文「深渊卡只能在周五深渊BOSS挑战使用，每周日凌晨5点清空，每张卡只能使用一次」，
+# 底部库存横滑（真·群体雷盾/真·群体风刃/群体水精灵/群体雷精灵/武器精通/回旋镖/
+# 刀客·协奏/蓄势·强力/群体显象驭电/战鼓/纸人…，金/紫/白品质，带 xN 数量）。
+# 仍缺实机数据：逐张点选库存卡进槽位的确认方式、百分比卡与普通卡的名称区分、
+# 战斗内「扔卡」按钮位置/文案。故判定层全实现，一键装配点击已接入 clan 深渊流程
+# （待周五实机验证），逐张装备与战斗内扔卡保留 TODO 不盲点。
+
+def parse_clock_after(text: Any, default_minutes: int) -> int:
+    """'20:35后' -> 1235（当日分钟数）；解析失败回默认。"""
+    import re as _re
+    m = _re.search(r"(\d{1,2})[:：](\d{2})", str(text or ""))
+    if not m:
+        return default_minutes
+    return max(0, min(23, int(m.group(1)))) * 60 + max(0, min(59, int(m.group(2))))
+
+
+def parse_boss_hp_threshold(text: Any) -> float:
+    """鹦鹉 BOSS血条下拉 -> 装备所需最低血量比例：满血才装备=1.0，'>=70%…'=0.7。"""
+    import re as _re
+    t = str(text or "")
+    if "满血" in t:
+        return 1.0
+    m = _re.search(r"(\d{1,3})\s*%", t)
+    if m:
+        return max(0.0, min(1.0, int(m.group(1)) / 100.0))
+    return 1.0
+
+
+def abyss_card_decision(cfg: Dict[str, Any], *, now_minutes: int,
+                        phase: str = "prebattle",
+                        boss_hp_ratio: Optional[float] = None,
+                        ninja_skill_done: bool = False,
+                        equipped: Sequence[str] = (),
+                        thrown: Sequence[str] = (),
+                        minutes_until_abyss_end: Optional[int] = None) -> Dict[str, Any]:
+    """深渊卡牌判定（纯逻辑）：读 parrot.clan 卡牌细项，输出本轮动作。
+
+    phase='prebattle'（深渊冒险页装配阶段）：只看时钟门槛，血条未知不阻塞装配；
+    phase='battle'（战斗内）：装备/扔卡都要求 BOSS 血量比例 >= 阈值，
+    血量未知（None）一律不动作（不盲扔）。
+    百分比卡护栏（鹦鹉注文）：距深渊结束 <=15 分钟不再装百分比卡
+    （原文：最后一局结束时间-百分比卡牌使用时间>15分钟才扔）。
+    返回 {equip_normal, equip_pct, throw_cards, equip_method, reasons}。
+    """
+    clan = ((cfg.get("parrot", {}) or {}).get("clan", {}) or {}) if isinstance(cfg, dict) else {}
+    reasons: List[str] = []
+    equip_method = "one_click" if "一键" in str(clan.get("equip_method", "")) else "per_card"
+    hp_threshold = parse_boss_hp_threshold(clan.get("boss_hp_timing", "满血才装备"))
+    hp_ok = True
+    if phase == "battle":
+        if boss_hp_ratio is None:
+            hp_ok = False
+            reasons.append("BOSS血量未知，战斗内不装备/不扔卡")
+        elif boss_hp_ratio < hp_threshold - 1e-9:
+            hp_ok = False
+            reasons.append(f"BOSS血量{boss_hp_ratio:.0%}<阈值{hp_threshold:.0%}，等待")
+    equip_normal = equip_pct = False
+    if "normal" not in equipped:
+        if not clan.get("card_normal_enabled", True):
+            reasons.append("普通卡牌未启用")
+        elif now_minutes < parse_clock_after(clan.get("card_normal_time", "20:15后"), 20 * 60 + 15):
+            reasons.append(f"未到普通卡牌时间{clan.get('card_normal_time', '20:15后')}")
+        elif hp_ok:
+            equip_normal = True
+    if "pct" not in equipped:
+        if not clan.get("card_pct_enabled", True):
+            reasons.append("百分比卡牌未启用")
+        elif now_minutes < parse_clock_after(clan.get("card_pct_time", "20:35后"), 20 * 60 + 35):
+            reasons.append(f"未到百分比卡牌时间{clan.get('card_pct_time', '20:35后')}")
+        elif minutes_until_abyss_end is not None and minutes_until_abyss_end <= 15:
+            reasons.append(f"距深渊结束{minutes_until_abyss_end}分钟<=15，不装百分比卡(鹦鹉注文)")
+        elif hp_ok:
+            equip_pct = True
+    throw_cards: List[str] = []
+    throw_timing = str(clan.get("throw_timing", "开局就扔"))
+    throw_ready = ("忍术" not in throw_timing) or ninja_skill_done
+    if phase == "battle" and hp_ok:
+        if not throw_ready:
+            reasons.append("扔卡时机=忍术开完后再扔，忍术未开完")
+        else:
+            throw_cards = [c for c in equipped if c not in thrown]
+    return {
+        "equip_normal": equip_normal,
+        "equip_pct": equip_pct,
+        "throw_cards": throw_cards,
+        "equip_method": equip_method,
+        "hp_threshold": hp_threshold,
+        "reasons": reasons,
+    }
+
+
+
+class AbyssCardTimingTask(BaseTask):
+    """深渊卡牌装备时机：判定层 + 配置校验（实际装配点击在 clan 深渊流程）。
+
+    判定逻辑见 ``abyss_card_decision``（百分比/普通卡时钟门槛、BOSS 血条阈值、
+    扔卡时机、装备方式、距结束<=15分钟不装百分比卡），已接入 clan.py
+    周五深渊流程（一键装配，待实机验证）。本独立任务只按当前时间输出判定
+    计划并返回 partial，不单独进游戏点击，避免与 clan 流程重复装配。
+    TODO(未实现): 逐张装备点选方式与战斗内扔卡按钮缺实机截图（见判定层注释）。
     """
 
     task_id = "abyss_card_timing"
@@ -551,21 +742,29 @@ class AbyssCardTimingTask(BaseTask):
         return elapsed_sec >= self.delay_seconds()  # delay
 
     def run(self) -> TaskResult:
+        from datetime import datetime as _dt
         timing = self.timing()
         delay = self.delay_seconds()
         desc = {"immediate": "开局立即装备", "boss": "Boss/首领出现时装备",
                 "delay": f"开战后延迟 {delay} 秒装备", "never": "不装备卡牌"}[timing]
-        logger.info("[深渊卡牌时机] 配置 timing=%s (%s)，delay_seconds=%d；"
-                    "卡牌装备界面未经实机核验，本任务仅校验配置，不点击任何卡牌按钮。",
-                    timing, desc, delay)
+        now = _dt.now()
+        plan = abyss_card_decision(
+            self.cfg if isinstance(self.cfg, dict) else {},
+            now_minutes=now.hour * 60 + now.minute,
+            phase="prebattle",
+            minutes_until_abyss_end=(21 * 60 - (now.hour * 60 + now.minute))
+            if now.weekday() == 4 else None,
+        )
+        logger.info("[深渊卡牌时机] timing=%s (%s) delay=%ds 判定=%s",
+                    timing, desc, delay, plan)
         details = [
-            f"深渊卡牌时机配置已读取：{desc}",
-            "未实机验证：卡牌装备按钮位置/时机未确认，未实际装备卡牌（安全占位，不假装完成）",
-            "待主控把 should_equip_now 接入 clan 深渊循环并实机核验后再启用真实装备",
+            f"深渊卡牌时机配置：{desc}；装配方式={'一键装配' if plan['equip_method'] == 'one_click' else '逐张装备'}",
+            f"当前判定：普通卡={'装' if plan['equip_normal'] else '不装'}，"
+            f"百分比卡={'装' if plan['equip_pct'] else '不装'}"
+            + (f"（{'；'.join(plan['reasons'])}）" if plan["reasons"] else ""),
+            "实际一键装配已接入家族深渊周五流程（待实机验证）；逐张装备/战斗内扔卡仍 TODO（缺实机截图）",
         ]
-        # 占位任务不进游戏界面，避免在未知页面盲点；如实报 partial。
         return TaskResult(self.display_name, "partial", "；".join(details), details=details)
-
 
 # 供主控注册到 runner.TASK_CLASSES 时直接引用（本文件不自行注册）。
 PARITY_TASK_CLASSES: List[type] = [
@@ -574,6 +773,9 @@ PARITY_TASK_CLASSES: List[type] = [
     NinshuQiwenTask,
     SnowRealmDailyTask,
     AbyssCardTimingTask,
+    JirenXueyingSigninTask,
+    WudaoDahuiTask,
+    ClanLeagueTask,
 ]
 
 __all__ = [
@@ -583,5 +785,11 @@ __all__ = [
     "NinshuQiwenTask",
     "SnowRealmDailyTask",
     "AbyssCardTimingTask",
+    "JirenXueyingSigninTask",
+    "WudaoDahuiTask",
+    "ClanLeagueTask",
+    "abyss_card_decision",
+    "parse_boss_hp_threshold",
+    "parse_clock_after",
     "PARITY_TASK_CLASSES",
 ]

@@ -499,7 +499,7 @@ class VisionEngine:
         # 已领取 / 不可领取 / 取消准备 are NOT 领取 / 可领取 / 准备 buttons.
         # A keyword that itself carries the negation (已领取, 取消, 不可…)
         # is an explicit state search and is never filtered.
-        neg_markers = ("取消", "不可", "不能", "无法", "已", "不")
+        neg_markers = ("取消", "不可", "不能", "无法", "已", "不", "未", "尚", "暂")
 
         def _is_negated(text: str, kw: str) -> bool:
             if any(m in kw for m in neg_markers):

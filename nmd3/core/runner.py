@@ -40,10 +40,13 @@ from nmd3.tasks.shop_summon import (
 )
 from nmd3.tasks.parrot_parity import (
     AbyssCardTimingTask,
+    ClanLeagueTask,
     DailyYulingfuTask,
+    JirenXueyingSigninTask,
     JueshengXialuTask,
     NinshuQiwenTask,
     SnowRealmDailyTask,
+    WudaoDahuiTask,
 )
 from nmd3.tasks.village_trial import VillageTrialTask
 from nmd3.tasks.weekend_events import WeekendEventTask
@@ -65,12 +68,15 @@ TASK_CLASSES: List[Type[BaseTask]] = [
     MaotaiGiftTask,
     SummonFreeTask,
     LimitedEventTask,
+    JirenXueyingSigninTask,
     RedeemCodeTask,
     NinjaCabinTrainingTask,
     BeastPatrolTask,
     ClanDailyTask,
+    ClanLeagueTask,
     ArenaDailyTask,
     Mode3v3Task,
+    WudaoDahuiTask,
     RankPrestigeTask,
     BountyDailyTask,
     VillageTrialTask,
@@ -87,6 +93,41 @@ TASK_CLASSES: List[Type[BaseTask]] = [
     RegionHangupTask,
     CallBountyCampTask,
 ]
+
+
+# 鹦鹉执行顺序模块名 -> 本项目 task_id（自定义顺序里可写中文名或 task_id）
+EXECUTION_ORDER_ALIASES = {
+    "定时操作": "mail_claim", "深渊挑战": "clan_daily", "家族对战": "clan_daily",
+    "决胜狭路": "juesheng_xialu", "3V3匹配": "mode_3v3", "3v3匹配": "mode_3v3",
+    "创意工坊": "workshop_daily", "周末活动": "weekend_event", "备战副本": "clan_daily",
+    "单次操作": "daily_signin", "神秘商店": "shop_all", "竞技场": "arena_daily",
+    "新版悬赏": "bounty_daily", "地区挂机": "region_hangup", "雪落忍界": "snow_realm_event",
+    "武道大会": "wudao_dahui", "家族联赛": "clan_league", "极刃血影签到": "jiren_xueying_signin",
+    "每日御灵符": "daily_yulingfu", "忍书奇闻": "ninshu_qiwen",
+}
+
+
+def order_task_classes(classes, cfg) -> list:
+    """自定义执行顺序（纯逻辑）：parrot.settings.execution_order_enabled 开启且
+    execution_order 非空时，按列表顺序（task_id 或鹦鹉模块名）重排；
+    未列出的任务保持内置相对顺序排在后面；未知/重复项忽略。"""
+    settings = ((cfg.get("parrot", {}) or {}).get("settings", {}) or {}) if isinstance(cfg, dict) else {}
+    if not settings.get("execution_order_enabled", False):
+        return list(classes)
+    raw = settings.get("execution_order") or []
+    if isinstance(raw, str):
+        raw = [x.strip() for x in raw.replace("，", ",").replace("→", ",").split(",") if x.strip()]
+    wanted: list = []
+    for item in raw:
+        tid = EXECUTION_ORDER_ALIASES.get(str(item).strip(), str(item).strip())
+        if tid and tid not in wanted:
+            wanted.append(tid)
+    if not wanted:
+        return list(classes)
+    by_id = {cls.task_id: cls for cls in classes}
+    ordered = [by_id[tid] for tid in wanted if tid in by_id]
+    ordered += [cls for cls in classes if cls.task_id not in set(wanted)]
+    return ordered
 
 
 def get_task_registry() -> Dict[str, Type[BaseTask]]:
@@ -257,7 +298,10 @@ class DailyRunner:
                     else:
                         logger.warning("未知的 task_id: %s，已忽略。", tid)
             else:
-                ordered_classes = list(TASK_CLASSES)
+                ordered_classes = order_task_classes(TASK_CLASSES, self.cfg)
+                if ordered_classes != list(TASK_CLASSES):
+                    logger.info("[执行顺序] 自定义顺序生效: %s",
+                                " -> ".join(c.task_id for c in ordered_classes))
 
             task_instances = [cls(self.nav, self.cfg) for cls in ordered_classes]
             force_single = target_set is not None and len(ordered_classes) == 1
@@ -532,7 +576,13 @@ class DailyRunner:
                     ]
                     if pending_rice_ball_ids:
                         logger.info("[定时调度] 本轮以下模块因饭团不足暂留，饭团自然恢复后将自动续跑: %s", pending_rice_ball_ids)
-                    last_full_day = effective_day
+                    # partial/error 不算当天全量完成：不标记 last_full_day，
+                    # 后续巡检轮次在尝试上限内补跑（checkpoint 跳过已 ok 项）。
+                    incomplete = [r.name for r in day_results if r.status in ("partial", "error")]
+                    if incomplete:
+                        logger.info("[定时调度] 本轮仍有未完成模块 %s，不标记全量完成，将补跑", incomplete)
+                    else:
+                        last_full_day = effective_day
                     poll_cycle = 0
                 else:
                     poll_cycle += 1

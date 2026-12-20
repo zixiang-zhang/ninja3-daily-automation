@@ -48,7 +48,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "daily": {
             "timed_enabled": True,  # TODO(未实现): 鹦鹉「定时操作」总开关语义，现有任务各自开关仍生效
             "single_enabled": True,  # TODO(未实现): 鹦鹉「单次操作」总开关语义
-            "jiren_xueying_signin": False,  # TODO(未实现): 极刃血影签到独立模块(现仅限时活动通用扫签到顺带覆盖)
+            "jiren_xueying_signin": False,  # 极刃血影签到独立巡检(2026-12-21实机无入口/活动未开放，开放后只扫免费签到)
         },
         "assembly_rotating": {
             # 集会所炒冷饭轮换活动(鹦鹉标注禁止勾选=当前未开放)，全部 TODO 未实现，默认关
@@ -92,7 +92,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "jump_interval_3": 2300,
             "jump_interval_4": 0,
             "relay_second": "无",  # 免费接力第二槽: 无/位置1/位置2
-            "wudao_dahui": False,  # TODO(未实现): 武道大会(鹦鹉禁止勾选)
+            "wudao_dahui": False,  # 武道大会巡检(2026-12-21实机决斗场有入口，休赛期仅冠军展示，只扫免费领取)
         },
         "clan": {
             "card_pct_enabled": True,
@@ -105,14 +105,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "chest_screenshot": True,  # 家族对战箱子奖励截图
             "team_chest": True,  # TODO(未实现): 混团本参战箱子复现项，实际开关为 clan.clan_war_auto_join_team
             "prep_sss": False,  # TODO(未实现): 备战SSS(忍阶任务，高配云手机/电脑)
-            "clan_league": False,  # TODO(未实现): 家族联赛(鹦鹉禁止勾选)
+            "clan_league": False,  # 家族联赛巡检(2026-12-21实机家族大厅无入口，防御式按文字找)
         },
         "settings": {
             "pause_key": "音量-键",  # TODO(未实现): 游戏内暂停快捷键(桌面端暂停已实现)
             "resume_key": "音量+键",  # TODO(未实现): 游戏内继续快捷键
             "version_rollback": "",  # TODO(未实现): 版本回退(鹦鹉版本号列表)
             "data_stats_overlay": True,  # TODO(未实现): 数据统计悬浮窗(桌面端日志/战果已实现)
-            "execution_order_enabled": False,  # TODO(未实现): 自定义执行顺序(现为内置优化序)
+            "execution_order_enabled": False,  # 自定义执行顺序总开关(runner按execution_order重排)
+            "execution_order": [],  # task_id列表，如["clan_daily","mode_3v3","region_hangup"]；未列出的按内置序排在后面
             "region_hangup_duration": "30分钟",
         },
         "squad_extra": {
@@ -360,7 +361,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         },
         "mode_3v3": {
             "enabled": False,
-            "claim_rewards_only": True,  # 仅领限定活动奖励 / 赛季充电站奖励
+            "claim_rewards_only": False,  # 仅领奖模式：开启后即使勾了自动匹配也只领奖不匹配(GUI可调)
             "difficulty": "困难",  # 自动匹配时选择的战场难度
             "device_profile": "高配电脑",  # 跑图设备档位
             "card_group": "卡组4",  # 3V3战斗卡组
@@ -383,7 +384,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "clan_war_patrol_minutes": 120,  # 家族战巡逻等待上限(分钟, 0=只查一轮; 默认120覆盖20:00~全部结束约21:30, 全部结束提前退出)
         "clan_war_patrol_interval_sec": 20,  # 家族战巡逻轮间隔(秒)
         "clan_war_auto_join_team": True,  # 自动参加一场团队战解锁总结区参与奖励宝箱(仅团队战,只打一场)
-        "abyss_enabled": False,  # 深渊挑战 (周五 20:00-21:00)
+        "abyss_enabled": False,  # 深渊挑战 (周五 20:00-21:00，2026-12-21实机确认时段文案)
+        "abyss_card_equip_enabled": True,  # 深渊流程内按鹦鹉卡牌细项判定一键装配(逐张方式仍TODO)
         "abyss_auto_leave_if_leader": True,
         "abyss_auto_leave_timeout_sec": 90,
     },

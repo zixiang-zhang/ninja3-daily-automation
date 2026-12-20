@@ -344,7 +344,8 @@ class ClanDailyTask(BaseTask):
         return "房内处理超时"
 
     # Bottom module cards on the 备战副本 page (2026-12-17 screenshots):
-    # 消灭蝙蝠 / 切西瓜 / 收集金币 at fixed slots; tapping a card selects it
+    # 模块名按周轮换(2026-12-21: 消灭河豚/收集礼带/守护春日祭; 旧: 消灭蝙蝠/切西瓜/收集金币)
+    # at fixed slots; tapping a card selects it
     # and the top panel (progress / 奖励入口 / 挑战) switches to that module.
     PREP_MODULE_SLOTS = ((285, 620), (660, 620), (1030, 620))
 
@@ -1229,9 +1230,58 @@ class ClanDailyTask(BaseTask):
                 )
             self.nav.sleep(interval_sec)
 
+    def _maybe_equip_abyss_cards(self, c_cfg: dict) -> str:
+        """深渊卡牌装配（2026-12-21 实机坐标，待周五实机验证）。
+
+        深渊冒险页顶部「深渊卡牌」(761,52) -> 6 槽位弹窗，右下「一键装配」
+        (1145,385)，关闭 X (1215,45)。判定走 parrot_parity.abyss_card_decision
+        （时钟门槛/百分比卡15分钟护栏/装备方式）。逐张装备的点选确认方式与
+        百分比/普通卡名称区分缺实机数据：该方式下只记录不盲点（TODO）。
+        任何核验失败都关弹窗继续深渊流程，不阻塞、不假装装配成功。
+        """
+        if not bool(c_cfg.get("abyss_card_equip_enabled", True)):
+            return "深渊卡牌装配已关闭(clan.abyss_card_equip_enabled)"
+        from nmd3.tasks.parrot_parity import abyss_card_decision
+        now = datetime.now()
+        plan = abyss_card_decision(
+            self.cfg, now_minutes=now.hour * 60 + now.minute, phase="prebattle",
+            minutes_until_abyss_end=21 * 60 - (now.hour * 60 + now.minute))
+        if not (plan["equip_normal"] or plan["equip_pct"]):
+            return "深渊卡牌本轮不装配：" + ("；".join(plan["reasons"]) or "已装配")
+        if plan["equip_method"] != "one_click":
+            return ("深渊卡牌逐张装备TODO：点选确认方式未实机核验，未盲点"
+                    "（可改一键装配方式启用自动装配）")
+        img = self.nav.capture(check_drift=False)
+        page_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 560, 125), (600, 10, 1265, 125)))
+        if "深渊" not in page_txt:
+            return "深渊卡牌装配未核验：不在深渊冒险页，跳过装配"
+        if not self.nav.tap_text("深渊卡牌", roi=(680, 10, 850, 125), wait=1.6, img=img):
+            self.nav.tap(761, 52, wait=1.6, check_drift=False)
+        pop = self.nav.capture(check_drift=False)
+        pop_txt = read_zones_safe(self.nav.vision, pop, ((0, 90, 1280, 430),))
+        if "一键装配" not in pop_txt and "未选择" not in pop_txt:
+            self.nav.tap(1215, 45, wait=0.8, check_drift=False)
+            return "深渊卡牌弹窗未核验打开，跳过装配"
+        empty_before = pop_txt.count("未选择")
+        if empty_before == 0:
+            self.nav.tap(1215, 45, wait=0.8, check_drift=False)
+            return "深渊卡牌6槽位已装配（核验无未选择）"
+        if not self.nav.tap_text("一键装配", roi=(1040, 340, 1265, 430), wait=1.6, img=pop):
+            self.nav.tap(1145, 385, wait=1.6, check_drift=False)
+        after = self.nav.capture(check_drift=False)
+        after_txt = read_zones_safe(self.nav.vision, after, ((0, 90, 1280, 430),))
+        empty_after = after_txt.count("未选择")
+        self.nav.tap(1215, 45, wait=0.8, check_drift=False)
+        if empty_after < empty_before:
+            return f"深渊卡牌一键装配已核验（空槽{empty_before}->{empty_after}，待周五实机确认）"
+        return f"深渊卡牌一键装配未核验（空槽仍{empty_after}），继续深渊流程"
+
+
     def _do_abyss_friday(self, c_cfg: dict) -> str:
         """Friday 20:00-21:00 Clan Abyss helper with auto-leave-if-leader & idle-room timeout guard."""
-        now = datetime.now()
+        # 深渊时段按中国时区判定（与家族战一致），不依赖本机时区。
+        from zoneinfo import ZoneInfo
+        now = datetime.now(ZoneInfo("Asia/Shanghai"))
         if not (now.weekday() == 4 and now.hour == 20):
             return "非周五20:00深渊时段，跳过"
 
@@ -1242,16 +1292,19 @@ class ClanDailyTask(BaseTask):
             return "深渊无法切入右侧大厅"
 
         self.nav.tap(1150, 420, wait=1.8)
+        # 深渊冒险页（2026-12-21 实机）：先按判定装配卡牌，再点深渊挑战 (860,568)
+        card_note = self._maybe_equip_abyss_cards(c_cfg)
+        logger.info("[深渊挑战] %s", card_note)
         img = self.nav.capture()
         if not self.nav.tap_text("深渊挑战", roi=(640, 490, 1080, 640), wait=1.8, img=img):
-            self.nav.tap(860, 560, wait=1.8)
+            self.nav.tap(860, 568, wait=1.8)
 
         leave_if_leader = bool(c_cfg.get("abyss_auto_leave_if_leader", True))
         room_timeout = max(30, int(c_cfg.get("abyss_auto_leave_timeout_sec", 90)))
         cur = self.nav.capture()
         if not self.nav.tap_text(["加入队伍", "快捷加入", "开始挑战", "进入"], roi=(200, 480, 1240, 715), wait=2.0, img=cur):
             self._safe_back_to_clan_hall(2)
-            return "深渊当前无可加入队伍"
+            return f"深渊当前无可加入队伍；{card_note}"
 
         import time as _time
         t0 = _time.time()
@@ -1272,8 +1325,10 @@ class ClanDailyTask(BaseTask):
                 break
             self.nav.sleep(1.5)
         self._safe_back_to_clan_hall(2)
-        return (f"深渊挑战完成 {fought} 场（已结算）" if fought
-                else "深渊未核验完成战斗（防卡房退出/无队伍/未结算）")
+        # 战斗内扔卡按钮缺实机截图：判定层已就绪(abyss_card_decision battle阶段)，
+        # 实际扔卡点击保留 TODO，不盲点。
+        return (f"深渊挑战完成 {fought} 场（已结算）；{card_note}" if fought
+                else f"深渊未核验完成战斗（防卡房退出/无队伍/未结算）；{card_note}")
 
     def run(self) -> TaskResult:
         c_cfg = self.cfg.get("clan", {})

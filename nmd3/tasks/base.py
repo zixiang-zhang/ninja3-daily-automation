@@ -807,7 +807,7 @@ class BaseTask(ABC):
     # (safety.task_timeout_sec). Built-in campers are also exempt by task_id
     # below so their files need no change.
     watchdog_exempt: bool = False
-    WATCHDOG_EXEMPT_TASK_IDS = frozenset({"region_hangup", "call_bounty_camp", "clan_daily"})
+    WATCHDOG_EXEMPT_TASK_IDS = frozenset({"region_hangup", "call_bounty_camp", "clan_daily", "bounty_daily"})  # 悬赏蹲守按设计长时运行
     # Checkpoint-skip exemption for repeat-by-design tasks: daemon red-dot
     # patrol + camping timed-maintenance re-run these when new rewards/timers
     # appear (runner.TIMED_MAINTENANCE_IDS), and clan_daily must re-run for
@@ -1018,8 +1018,9 @@ class BaseTask(ABC):
             # 只有最终 ok 才写 checkpoint（收尾门禁降级 partial 的不写）；
             # 写失败只告警，不改变任务结果。
             try:
+                # 固定任务开始时的游戏日：跨 05:05 重置完成不得写进新一天。
                 (store or self._checkpoint_store()).mark_completed(
-                    self.task_id, summary=res.summary, day=self._game_day()
+                    self.task_id, summary=res.summary, day=game_day
                 )
             except Exception as exc:
                 logger.warning("[checkpoint] 写入完成记录失败(%s)，任务结果不受影响。", exc)

@@ -223,7 +223,7 @@ duel:
     auto_match_enabled: false
     max_matches: 8
     enabled: false
-    claim_rewards_only: true
+    claim_rewards_only: false
 clan:
   enabled: true
   pray_free: true
@@ -238,6 +238,7 @@ clan:
   abyss_enabled: false
   abyss_auto_leave_if_leader: true
   abyss_auto_leave_timeout_sec: 90
+  abyss_card_equip_enabled: true
 region:
   enabled: true
   duration_minutes: 10
@@ -430,6 +431,7 @@ parrot:
     version_rollback: ''
     data_stats_overlay: true
     execution_order_enabled: false
+    execution_order: []
     region_hangup_duration: 30分钟
   squad_extra:
     逆袭悬赏位置:

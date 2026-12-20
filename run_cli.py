@@ -39,15 +39,23 @@ def main() -> int:
     parser.add_argument("--once", action="store_true", help="只跑一轮就退出（覆盖 config 里的 daemon 设置）")
     parser.add_argument("--task", action="append", help="仅运行指定 task_id (可多次指定)")
     parser.add_argument("--list-tasks", action="store_true", help="列出所有可用模块 ID")
+    parser.add_argument("--dry-run", action="store_true", help="只校验配置并列出将运行模块，不连接 ADB/不写 checkpoint")
     args = parser.parse_args()
 
+    # 参数互斥检查必须在任何文件/锁/Runner 副作用之前。
     if args.daemon and args.task:
         print("[错误] --daemon 与 --task 不能同时使用（daemon 会跑全部日常，不会只跑指定任务）。")
+        return 2
+    if args.daemon and args.once:
+        print("[错误] --daemon 与 --once 不能同时使用。")
         return 2
     if args.list_tasks:
         print("可用任务模块:")
         for cls in TASK_CLASSES:
             print(f"  {cls.task_id:<24} {cls.display_name}")
+        aliases = sorted(set(get_task_registry()) - {c.task_id for c in TASK_CLASSES})
+        if aliases:
+            print("隐藏别名（--task 可用）: " + ", ".join(aliases))
         return 0
 
     config_path = Path(args.config)
@@ -63,6 +71,13 @@ def main() -> int:
             return 2
 
     cfg = load_config(config_path)
+    if args.dry_run:
+        print("[dry-run] 配置加载成功，将运行模块（不连接 ADB、不写 checkpoint/历史）:")
+        for cls in TASK_CLASSES:
+            if args.task and cls.task_id not in args.task:
+                continue
+            print(f"  {cls.task_id:<24} {cls.display_name}")
+        return 0
     log_dir = BASE_DIR / cfg.get("logging", {}).get("log_dir", "logs")
     setup_logging(log_dir, cfg.get("logging", {}).get("level", "INFO"))
 
@@ -73,10 +88,6 @@ def main() -> int:
         return 3
     try:
         runner = DailyRunner(cfg, BASE_DIR)
-        # --once wins over config; --daemon wins over --once only if both given is a user error.
-        if args.daemon and args.once:
-            print("[错误] --daemon 与 --once 不能同时使用。")
-            return 2
         if args.daemon or (not args.once and cfg.get("schedule", {}).get("mode") == "daemon"):
             runner.run_daemon()
             return 0
