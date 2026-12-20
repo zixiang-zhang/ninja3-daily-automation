@@ -103,7 +103,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "throw_timing": "开局就扔",
             "equip_method": "逐张卡牌装备(装备过程耗费6秒)",
             "chest_screenshot": True,  # 家族对战箱子奖励截图
-            "team_chest": True,  # 混团本参战箱子(映射 clan.clan_war_auto_join_team 已实现)
+            "team_chest": True,  # TODO(未实现): 混团本参战箱子复现项，实际开关为 clan.clan_war_auto_join_team
             "prep_sss": False,  # TODO(未实现): 备战SSS(忍阶任务，高配云手机/电脑)
             "clan_league": False,  # TODO(未实现): 家族联赛(鹦鹉禁止勾选)
         },

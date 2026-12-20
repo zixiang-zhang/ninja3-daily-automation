@@ -2437,7 +2437,7 @@ class Nmd3AssistantGUI(tk.Tk):
         ])
         spin_row(c, "首领BOSS最低等级", "region.story_boss_min_level", reg.get("story_boss_min_level", 90), 90, 135)
         spin_row(c, "首领BOSS最高等级", "region.story_boss_max_level", reg.get("story_boss_max_level", 130), 90, 135)
-        note(c, "镜界百器/异鬼活动/拟态特训/天权演武/幽狱永镇/海音长鸣细项(难度/不打枯竭/忍阶限制/单人模式等)已实现：见地区活动页周期复刻活动中心，下拉选项与鹦鹉一致。")
+        note(c, "镜界百器等季节活动难度/不打枯竭/忍阶限制已实现；接受邀请/明镜单人模式/异鬼卡牌与清理自己异鬼/幻音塔爬塔等细项 TODO 未接线（见 docs/TODO.md）：见地区活动页周期复刻活动中心，下拉选项与鹦鹉一致。")
 
         # ---- 日常页签补充 ----
         dpar = sub("daily")
@@ -2459,19 +2459,19 @@ class Nmd3AssistantGUI(tk.Tk):
         wk = sub("weekend_detail")
         c = card("集会 · 周末活动细项 (TODO·细项目标)", "下拉选项与鹦鹉逐项一致；周末活动领奖已实现，细项目标判定 TODO。")
         checks(c, [
-            ("parrot.weekend_detail.luandou_enabled", "忍界乱斗", wk.get("luandou_enabled", True)),
-            ("parrot.weekend_detail.tongping_enabled", "同屏竞速", wk.get("tongping_enabled", True)),
-            ("parrot.weekend_detail.duoren_enabled", "多人竞速", wk.get("duoren_enabled", True)),
-            ("parrot.weekend_detail.guangying_enabled", "光影忍法帖", wk.get("guangying_enabled", True)),
-            ("parrot.weekend_detail.weituo_enabled", "忍者委托(只领取奖励)", wk.get("weituo_enabled", True)),
-            ("parrot.weekend_detail.taofa_guizu_enabled", "讨伐鬼族(自己开房间打)", wk.get("taofa_guizu_enabled", True)),
+            ("parrot.weekend_detail.luandou_enabled", "忍界乱斗 (TODO)", wk.get("luandou_enabled", True)),
+            ("parrot.weekend_detail.tongping_enabled", "同屏竞速 (TODO)", wk.get("tongping_enabled", True)),
+            ("parrot.weekend_detail.duoren_enabled", "多人竞速 (TODO)", wk.get("duoren_enabled", True)),
+            ("parrot.weekend_detail.guangying_enabled", "光影忍法帖 (TODO)", wk.get("guangying_enabled", True)),
+            ("parrot.weekend_detail.weituo_enabled", "忍者委托(只领取奖励) (TODO)", wk.get("weituo_enabled", True)),
+            ("parrot.weekend_detail.taofa_guizu_enabled", "讨伐鬼族(自己开房间打) (TODO)", wk.get("taofa_guizu_enabled", True)),
         ])
-        combo_row(c, "忍界乱斗目标", "parrot.weekend_detail.luandou_goal", wk.get("luandou_goal", "获取3个普通积分箱子后结束任务"),
+        combo_row(c, "忍界乱斗目标 (TODO)", "parrot.weekend_detail.luandou_goal", wk.get("luandou_goal", "获取3个普通积分箱子后结束任务"),
                   ["获取3个普通积分箱子后结束任务"] + [f"每日排行积分{n}+后结束任务" for n in (400, 500, 600, 700)], width=34)
         race_goals = ["完成4个任务后结束任务", "完成5个任务后结束(含第一名)", "跑25局进排行榜后结束任务", "跑25局以上并且拿到第一名后结束"]
-        combo_row(c, "同屏竞速目标", "parrot.weekend_detail.tongping_goal", wk.get("tongping_goal", race_goals[0]), race_goals, width=34)
-        combo_row(c, "多人竞速目标", "parrot.weekend_detail.duoren_goal", wk.get("duoren_goal", race_goals[0]), race_goals, width=34)
-        combo_row(c, "光影忍法帖目标", "parrot.weekend_detail.guangying_goal", wk.get("guangying_goal", "完成5个每日任务后结束任务"),
+        combo_row(c, "同屏竞速目标 (TODO)", "parrot.weekend_detail.tongping_goal", wk.get("tongping_goal", race_goals[0]), race_goals, width=34)
+        combo_row(c, "多人竞速目标 (TODO)", "parrot.weekend_detail.duoren_goal", wk.get("duoren_goal", race_goals[0]), race_goals, width=34)
+        combo_row(c, "光影忍法帖目标 (TODO)", "parrot.weekend_detail.guangying_goal", wk.get("guangying_goal", "完成5个每日任务后结束任务"),
                   ["完成5个每日任务后结束任务"] + [f"获得{n}积分后结束任务" for n in (30, 40, 50, 60)], width=34)
 
         ws = sub("workshop")
@@ -2479,14 +2479,14 @@ class Nmd3AssistantGUI(tk.Tk):
         c = card("集会 · 创意工坊/雪落忍界细项", "工坊赏金限时与雪落模式下拉与鹦鹉一致。")
         checks(c, [
             ("parrot.workshop.challenge_10_enabled", "工坊挑战-跑10局 (TODO·本期已结束)", ws.get("challenge_10_enabled", False)),
-            ("parrot.snow_detail.multi_enabled", "雪落多人模式每日任务", snow.get("multi_enabled", True)),
-            ("parrot.snow_detail.single_enabled", "雪落单人模式", snow.get("single_enabled", True)),
+            ("parrot.snow_detail.multi_enabled", "雪落多人模式每日任务 (TODO·见下方雪落任务)", snow.get("multi_enabled", True)),
+            ("parrot.snow_detail.single_enabled", "雪落单人模式 (TODO·见下方雪落任务)", snow.get("single_enabled", True)),
         ])
-        combo_row(c, "工坊赏金-通关挑战", "parrot.workshop.bounty_limit", ws.get("bounty_limit", "限30分钟"),
+        combo_row(c, "工坊赏金-通关挑战 (TODO·限时见悬赏竞技页)", "parrot.workshop.bounty_limit", ws.get("bounty_limit", "限30分钟"),
                   [f"限{n}分钟" for n in (30, 40, 50, 60, 90)], width=16)
-        combo_row(c, "雪落多人限时", "parrot.snow_detail.multi_limit", snow.get("multi_limit", "限时90分钟"),
+        combo_row(c, "雪落多人限时 (TODO)", "parrot.snow_detail.multi_limit", snow.get("multi_limit", "限时90分钟"),
                   [f"限时{n}分钟" for n in (10, 20, 30, 40, 50, 60, 70, 80, 90, 120, 150, 180)], width=16)
-        combo_row(c, "雪落单人模式", "parrot.snow_detail.single_mode", snow.get("single_mode", "完成每日任务"),
+        combo_row(c, "雪落单人模式 (TODO)", "parrot.snow_detail.single_mode", snow.get("single_mode", "完成每日任务"),
                   ["闯关拿狂雪头像(一键挂机)", "完成每日任务"], width=26)
 
         # ---- 决斗页签补充 ----
@@ -2505,21 +2505,21 @@ class Nmd3AssistantGUI(tk.Tk):
         cl = sub("clan")
         c = card("家族 · 深渊卡牌/家族对战细项", "卡牌时机下拉与鹦鹉逐项一致；实际装备动作 TODO(待实机验证卡牌按钮)。")
         checks(c, [
-            ("parrot.clan.card_pct_enabled", "装备百分比伤害卡牌", cl.get("card_pct_enabled", True)),
-            ("parrot.clan.card_normal_enabled", "装备普通卡牌", cl.get("card_normal_enabled", True)),
-            ("parrot.clan.chest_screenshot", "箱子奖励截图", cl.get("chest_screenshot", True)),
-            ("parrot.clan.team_chest", "混团本参战箱子", cl.get("team_chest", True)),
+            ("parrot.clan.card_pct_enabled", "装备百分比伤害卡牌 (TODO)", cl.get("card_pct_enabled", True)),
+            ("parrot.clan.card_normal_enabled", "装备普通卡牌 (TODO)", cl.get("card_normal_enabled", True)),
+            ("parrot.clan.chest_screenshot", "箱子奖励截图 (TODO)", cl.get("chest_screenshot", True)),
+            ("parrot.clan.team_chest", "混团本参战箱子 (TODO·实际开关见家族页)", cl.get("team_chest", True)),
             ("parrot.clan.prep_sss", "备战SSS(忍阶任务) (TODO)", cl.get("prep_sss", False)),
             ("parrot.clan.clan_league", "家族联赛 (TODO·禁止勾选)", cl.get("clan_league", False)),
         ])
         times = [f"20:{m:02d}后" for m in range(0, 60, 5)]
-        combo_row(c, "百分比卡牌装备时间", "parrot.clan.card_pct_time", cl.get("card_pct_time", "20:35后"), times, width=14)
-        combo_row(c, "普通卡牌装备时间", "parrot.clan.card_normal_time", cl.get("card_normal_time", "20:15后"), times, width=14)
-        combo_row(c, "BOSS血条比例装备卡牌时机", "parrot.clan.boss_hp_timing", cl.get("boss_hp_timing", "满血才装备"),
+        combo_row(c, "百分比卡牌装备时间 (TODO)", "parrot.clan.card_pct_time", cl.get("card_pct_time", "20:35后"), times, width=14)
+        combo_row(c, "普通卡牌装备时间 (TODO)", "parrot.clan.card_normal_time", cl.get("card_normal_time", "20:15后"), times, width=14)
+        combo_row(c, "BOSS血条比例装备卡牌时机 (TODO)", "parrot.clan.boss_hp_timing", cl.get("boss_hp_timing", "满血才装备"),
                   ["满血才装备"] + [f">={n}%血条才装备" for n in (70, 60, 50, 40, 30, 20, 10)], width=22)
-        combo_row(c, "扔卡牌时机", "parrot.clan.throw_timing", cl.get("throw_timing", "开局就扔"),
+        combo_row(c, "扔卡牌时机 (TODO)", "parrot.clan.throw_timing", cl.get("throw_timing", "开局就扔"),
                   ["开局就扔", "忍术开完后再扔"], width=18)
-        combo_row(c, "卡牌装备方式", "parrot.clan.equip_method", cl.get("equip_method", "逐张卡牌装备(装备过程耗费6秒)"),
+        combo_row(c, "卡牌装备方式 (TODO)", "parrot.clan.equip_method", cl.get("equip_method", "逐张卡牌装备(装备过程耗费6秒)"),
                   ["逐张卡牌装备(装备过程耗费6秒)", "一键装配(请提前把废弃的卡牌上锁)"], width=36)
         note(c, "已实现：备战副本/深渊挑战/房间超时自动退出/队长自动退出/家族对战巡逻领箱+自动参加一场团队战。")
 
@@ -2531,7 +2531,7 @@ class Nmd3AssistantGUI(tk.Tk):
         combo_row(c, "继续快捷键 (TODO)", "parrot.settings.resume_key", st.get("resume_key", "音量+键"), keys, width=16)
         combo_row(c, "版本回退 (TODO)", "parrot.settings.version_rollback", st.get("version_rollback", ""),
                   [""] + [f"6.1.{n}" for n in range(315, 320)], width=16)
-        combo_row(c, "地区挂机时长", "parrot.settings.region_hangup_duration", st.get("region_hangup_duration", "30分钟"),
+        combo_row(c, "地区挂机时长 (TODO·实际时长见地区页)", "parrot.settings.region_hangup_duration", st.get("region_hangup_duration", "30分钟"),
                   [f"{n}分钟" for n in (30, 40, 50, 60, 90)], width=14)
         checks(c, [
             ("parrot.settings.data_stats_overlay", "数据统计悬浮窗 (TODO)", st.get("data_stats_overlay", True)),

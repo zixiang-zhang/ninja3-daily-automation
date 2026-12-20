@@ -32,3 +32,21 @@
 日常定时/单次细项、神秘商店三区、悬赏（含 SS+ 星级/帮打/清理普通 S）、竞技场、
 3V3 领奖与匹配护栏、地区挂机与季节开关、家族备战/深渊防卡房/家族战巡逻领箱、
 顶号重登/闪退重启/卡屏重启、配置模板管理、抗干扰 checkpoint/看门狗/页面自愈。
+
+## 全代码扫描补充（2026-12-21，423 叶子键逐键查消费方）
+- `parrot.*` 整组 120 叶子任务侧零读取（即上表全部 TODO 项），GUI 标签已逐项标注。
+- 地区季节细项 21 死键 TODO：镜界百器 accept_invite/solo_mode_enabled/solo_mode_policy；
+  异鬼 use_cards_*/clear_own_yigui 整组（清理自己异鬼未实现）；拟态 do_daily_tasks；
+  天权 accept_invite/claim_free_supply；幽狱 accept_invite/deck；
+  海音 rescue_mode/card_throw_timing/accept_invite/tower_*（幻音塔爬塔未实现）。
+  注：accept_invite 与已实现的自动拒绝邀请方向相反，勾了也不会接受。
+- 3V3 四下拉 TODO：device_profile/card_group/task_count/time_limit 改了无作用；
+  claim_rewards_only 无 GUI 无消费（语义由 auto_match_enabled 承担）。
+- 预留/兼容键（无影响）：emulator.expected_width/height、village_trial.allow_manual_combat_idle、
+  daily.summon_free_shrine（已停用兼容旧配置）。
+- parity 四巡检任务缺口（待实机验证）：找不到入口报 ok 并写 checkpoint（当天不重试）；
+  领取/自动战斗计数无到账核验；入口词同词自证。补齐需各活动入口/主页/结算截图。
+- 已实现但回报虚高（待修核验强度）：工坊/周末/雪落领奖恒 ok、家族一站式关键词判定、
+  商店 free/SS not_found 报 ok、悬赏免费次数/200龙血未领满不降级、结算清理恒 True。
+- 死代码闲置函数若干（gift_codes.summary_counts、navigator.safe_tap_non_jade 等），
+  不影响运行，未删除（等用户决定）。
