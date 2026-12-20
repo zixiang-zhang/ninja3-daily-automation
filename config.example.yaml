@@ -215,6 +215,9 @@ clan:
   boss_claim_and_run: true
   prep_dungeon: true
   clan_war: true
+  clan_war_patrol_minutes: 120
+  clan_war_patrol_interval_sec: 20
+  clan_war_auto_join_team: true
   abyss_enabled: false
   abyss_auto_leave_if_leader: true
   abyss_auto_leave_timeout_sec: 90

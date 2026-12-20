@@ -253,6 +253,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "boss_claim_and_run": True,  # 家族首领奖励领取 / 可挑战时进图(idle占位)
         "prep_dungeon": True,  # 备战副本奖励领取 / 进图(idle占位)
         "clan_war": True,  # 家族战奖励领取 / 混团本参战箱子(到点开启时)
+        "clan_war_patrol_minutes": 120,  # 家族战巡逻等待上限(分钟, 0=只查一轮; 默认120覆盖20:00~全部结束约21:30, 全部结束提前退出)
+        "clan_war_patrol_interval_sec": 20,  # 家族战巡逻轮间隔(秒)
+        "clan_war_auto_join_team": True,  # 自动参加一场团队战解锁总结区参与奖励宝箱(仅团队战,只打一场)
         "abyss_enabled": False,  # 深渊挑战 (周五 20:00-21:00)
         "abyss_auto_leave_if_leader": True,
         "abyss_auto_leave_timeout_sec": 90,

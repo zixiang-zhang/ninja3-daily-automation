@@ -3956,3 +3956,187 @@ def test_2026_12_17_log_regressions():
         mine.save(rd / "3v3_鸦之巢_一速_我的.json")
         assert resolve_route("3v3", "鸦之巢", "speed", _pl.Path(td)).name.endswith("我的.json")
         assert resolve_route("3v3", "赤焰地", "speed", _pl.Path(td)) is None
+
+
+def test_clan_war_countdown_and_classification():
+    from nmd3.tasks.clan import ClanDailyTask
+
+    parse = ClanDailyTask._parse_clan_war_countdown
+    assert parse("剩余时间 9分钟38秒") == 578
+    assert parse("领取倒计时 2小时40分") == 9600
+    assert parse("准备阶段 3分43秒 后结束") == 223
+    assert parse("距离下场比赛开始还有 0秒") == 0
+    assert parse("查看战报") is None
+    assert parse("") is None
+
+    classify = ClanDailyTask._classify_clan_war_text
+    f = classify("主将战1 噩梦 石之穴 准备阶段 8秒 后结束 进入战场")
+    assert {"list", "preparing"} <= f and "finished" not in f
+    f = classify("王牌对战2 正在进行中 进入战场 下方有战场正在进行")
+    assert {"list", "running"} <= f
+    f = classify("团队战 提交成绩阶段 16秒 后结束")
+    assert "settling" in f
+    f = classify("终极头目战 敌方胜利 +5 剩余时间 5分钟14秒")
+    assert {"list", "finished", "chest_banner"} <= f
+    f = classify("云岫听澜 10 本场积分 家族战奖励 领取倒计时 2小时40分")
+    assert {"list", "summary"} <= f and "summary_claimed" not in f
+    f = classify("本场积分 奖励已领取")
+    assert {"summary", "summary_claimed"} <= f
+    assert "reward_popup" in classify("胜利奖励 风锤 x1 确定")
+    assert "reward_popup" in classify("参与奖励 家族币 x150 确定")
+    assert "list" not in classify("家族大厅 在线成员 家族商店")
+
+    done = ClanDailyTask._clan_war_round_done
+    assert done({"list", "finished", "summary", "summary_claimed"}, 0) is True
+    # 本轮刚领过宝箱要再巡一轮确认没漏（如终极单场宝箱）
+    assert done({"list", "finished", "summary"}, 1) is False
+    # 还有战斗未结束 / 总结区未出现都不能退出
+    assert done({"list", "running", "summary"}, 0) is False
+    assert done({"list", "finished"}, 0) is False
+    assert done({"list", "not_started"}, 0) is False
+
+
+def test_clan_war_chest_template_matching():
+    """三类宝箱模板（红/深棕/银灰总结）半分辨率灰度匹配真/负例。
+
+    合成图保证 fresh clone 也能测；今晚实拍截图在 fixture 目录存在时
+    额外验证（NMD3_FAMILY_WAR_FIXTURES 或 ~/workspace/adb-bridge/family-war）。
+    """
+    import numpy as np
+
+    from nmd3.tasks.clan import ClanDailyTask
+
+    task = ClanDailyTask.__new__(ClanDailyTask)
+
+    class _Vision:
+        templates_dir = BASE_DIR / "assets" / "templates"
+
+    class _Nav:
+        vision = _Vision()
+
+    task.nav = _Nav()
+    templates = task._clan_war_templates_gray_half()
+    assert set(templates) == set(ClanDailyTask.CLAN_WAR_CHEST_TEMPLATES)
+
+    # 合成正例：把红色宝箱模板原图贴回空白帧，应检出且坐标接近
+    red = imread_unicode(BASE_DIR / "assets" / "templates" / "clan_war_chest_red.png")
+    if red is None:
+        import base64
+
+        import cv2 as _cv2
+
+        raw = base64.b64decode(
+            (BASE_DIR / "assets" / "templates" / "clan_war_chest_red.png.b64").read_text()
+        )
+        red = _cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), _cv2.IMREAD_COLOR)
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    frame[380:380 + red.shape[0], 160:160 + red.shape[1]] = red
+    found = task._find_clan_war_chests(frame)
+    assert found and found[0][2] >= 0.80, found
+    assert abs(found[0][0] - (160 + red.shape[1] // 2)) <= 6
+    # 合成负例：空白帧无宝箱
+    assert task._find_clan_war_chests(np.zeros((720, 1280, 3), dtype=np.uint8)) == []
+
+    fixture_dir = _optional_fixture_dir("NMD3_FAMILY_WAR_FIXTURES") or (
+        Path.home() / "workspace" / "adb-bridge" / "family-war"
+    )
+    if not fixture_dir.exists():
+        return
+    positives = {
+        # 文件名: 期望宝箱中心近似坐标（2026-12-20 实测）
+        "20261220-203801.png": (217, 418),          # 主将战1 红色宝箱
+        "20261220-2055-team-chest.png": (215, 425),  # 团队战 深棕宝箱
+        "20261220-2119-final-chest.png": (557, 465),  # 总结区 银灰宝箱
+        "20261220-2121-ultimate-chest.png": (215, 580),  # 终极头目战
+        "20261220-205405-r5v2.png": None,             # 王牌对战2 先结束出箱
+        "20261220-211751-r12v8.png": None,            # 总结宝箱（巡逻视图）
+    }
+    for fname, expect_xy in positives.items():
+        img = imread_unicode(fixture_dir / fname)
+        if img is None:
+            continue
+        found = task._find_clan_war_chests(img)
+        assert found, f"{fname} 应检出宝箱"
+        assert found[0][2] >= ClanDailyTask.CLAN_WAR_CHEST_THRESHOLD
+        if expect_xy is not None:
+            assert any(
+                abs(c[0] - expect_xy[0]) <= 25 and abs(c[1] - expect_xy[1]) <= 25
+                for c in found
+            ), f"{fname} 宝箱坐标偏离 {expect_xy}: {found}"
+    # 负例：领取后验证图 + 奖励弹窗图都不应检出宝箱
+    for pattern in ("*verify*.png", "*reward*.png"):
+        for path in sorted(fixture_dir.glob(pattern)):
+            img = imread_unicode(path)
+            if img is None or img.shape[:2] != (720, 1280):
+                continue
+            assert task._find_clan_war_chests(img) == [], f"{path.name} 不应检出宝箱"
+
+
+def test_clan_war_schedule_and_team_join_logic():
+    """中国时区周六/日20:00时段判定 + 团队战可进入判定 + 只打一场。"""
+    from datetime import datetime, timezone
+
+    from nmd3.tasks.clan import ClanDailyTask
+
+    sched = ClanDailyTask._clan_war_schedule_state
+    # 2026-12-19 周六 / 12-20 周日 / 12-21 周一（Asia/Shanghai = UTC+8）
+    assert sched(datetime(2026, 12, 19, 11, 59, tzinfo=timezone.utc)) == ("before_start", 1)
+    assert sched(datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)) == ("active", 0)
+    assert sched(datetime(2026, 12, 20, 12, 30, tzinfo=timezone.utc)) == ("active", 0)  # 周日20:30晚启动
+    assert sched(datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc))[0] == "off_day"
+    # 本机时区无关：带其他时区的同一时刻结果一致
+    from zoneinfo import ZoneInfo
+    assert sched(datetime(2026, 12, 20, 21, 0, tzinfo=ZoneInfo("Asia/Tokyo")))[0] == "active"
+
+    class B:
+        def __init__(self, text, cx, cy):
+            self.text, self.cx, self.cy = text, cx, cy
+
+    find = ClanDailyTask._find_joinable_team_battle
+    # 团队战参战阶段 + 对齐的进入战场按钮 -> 可进
+    boxes = [B("团队战", 640, 180), B("参战阶段 3分钟 后结束", 640, 260),
+             B("全员参战", 640, 320), B("进入战场", 640, 385)]
+    assert find(boxes) == (640, 385, 180)
+    # 准备阶段也可进（团体战写法兼容）
+    boxes = [B("团体战", 640, 180), B("准备阶段 2分钟 后结束", 640, 260),
+             B("进入战场", 640, 385)]
+    assert find(boxes) is not None
+    # 其他场次准备中绝不进
+    boxes = [B("主将战1", 640, 180), B("准备阶段 8秒 后结束", 640, 260),
+             B("进入战场", 640, 385)]
+    assert find(boxes) is None
+    # 团队战提交成绩/已结束不可进
+    boxes = [B("团队战", 640, 180), B("提交成绩阶段 16秒 后结束", 640, 260),
+             B("进入战场", 640, 385)]
+    assert find(boxes) is None
+    boxes = [B("团队战", 640, 180), B("敌方胜利", 1100, 300), B("查看战报", 640, 385)]
+    assert find(boxes) is None
+    # 按钮与标题不对齐（属于下一张卡）不点
+    boxes = [B("团队战", 640, 100), B("参战阶段 3分钟 后结束", 640, 170),
+             B("主将战1", 640, 300), B("进入战场", 640, 500)]
+    assert find(boxes) is None
+    # 晚启动：第一场团队战已结束、第二场准备中 -> 选第二场
+    boxes = [B("团队战", 640, 90), B("我方胜利", 1100, 200), B("查看战报", 640, 285),
+             B("团队战", 640, 430), B("准备阶段 1分钟 后结束", 640, 510),
+             B("进入战场", 640, 635)]
+    assert find(boxes) == (640, 635, 430)
+    # 晚启动：第一场已结束、第二场未开始（灰按钮）-> 本轮不可进，等巡逻后续轮次
+    boxes = [B("团队战", 640, 90), B("查看战报", 640, 285),
+             B("团队战", 640, 430), B("20:46开始", 640, 635)]
+    assert find(boxes) is None
+
+    should = ClanDailyTask._clan_war_should_join
+    assert should(True, False, 0) is True
+    assert should(True, True, 0) is False   # 只打一场
+    assert should(True, False, 2) is False  # 失败重试上限
+    assert should(False, False, 0) is False  # 配置关闭绝不进战场
+
+    classify = ClanDailyTask._classify_clan_war_text
+    f = classify("团队战 参战阶段 16秒 后结束 全员参战 进入战场")
+    assert {"list", "preparing", "team_card"} <= f
+    f = classify("参与家族战即可领取 家族战奖励")
+    assert "not_participated_hint" in f
+    # 晚启动 20:30：第一场结束出箱 + 第二场未开始 -> 未全部结束，继续巡逻等待
+    f = classify("团队战 我方胜利 剩余时间 8分钟 查看战报 距离下场比赛开始还有 10分钟")
+    assert {"finished", "chest_banner", "not_started"} <= f
+    assert ClanDailyTask._clan_war_round_done(f, 0) is False
