@@ -1171,9 +1171,11 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
             app = run_gui.Nmd3AssistantGUI()
             app.withdraw()
             try:
-                assert len(app._pages) == 8, f"Expected 8 Desktop Studio GUI pages, got {list(app._pages.keys())}"
-                assert set(app._pages.keys()) == {"dashboard", "daily", "shop_summon", "combat_hubs", "region", "parrot", "history", "settings"}
-                # 鹦鹉全功能页: TODO 项默认关/下拉默认值与鹦鹉一致, 且保存往返不丢
+                assert len(app._pages) == 7, f"Expected 7 Desktop Studio GUI pages, got {list(app._pages.keys())}"
+                assert set(app._pages.keys()) == {"dashboard", "daily", "shop_summon", "combat_hubs", "region", "history", "settings"}
+                # 鹦鹉控件已按功能域分发进各页(无独立鹦鹉页): TODO 项默认关/下拉默认值一致, 保存往返不丢
+                assert len([k for k in app.vars if k.startswith("parrot.")]) == 120, [k for k in app.vars if k.startswith("parrot.")]
+                assert len([k for k in app.vars if k.startswith("parity.")]) == 21
                 assert app.vars["parrot.assembly_rotating.桌球忍者"].get() is False
                 assert app.vars["parrot.weekend_detail.luandou_goal"].get() == "获取3个普通积分箱子后结束任务"
                 assert app.vars["parrot.clan.card_pct_time"].get() == "20:35后"
