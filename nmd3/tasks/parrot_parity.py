@@ -360,14 +360,17 @@ class SafeEventTask(BaseTask):
 
 
 class JueshengXialuTask(SafeEventTask):
-    """决胜狭路：鹦鹉执行顺序中的活动项，本项目原先无对应模块。"""
+    """决胜狭路：鹦鹉决斗页签并列模块；入口在决斗场（MR3A 导航思路：
+    主页面→决斗场→决胜狭路卡，本项目按文字找入口自写实现，未用其源码/模板）。
+    2026-12-21 实机决斗场卡片为竞技场/3V3/赛事/天元赛/武道大会/单人训练，
+    当时无决胜狭路卡（时段/版本原因待开放验证），故决斗场优先、其余 hub 兜底。"""
 
     task_id = "juesheng_xialu"
     display_name = "决胜狭路(活动巡检领奖/可选自动战斗)"
     parity_key = "juesheng_xialu"
     entry_keywords = ("决胜狭路",)
     verify_keywords = ("决胜狭路", "狭路")
-    hubs = ("assembly", "activity", "top_limited", "duel")
+    hubs = ("duel", "assembly", "activity", "top_limited")
 
 
 class SnowRealmDailyTask(SafeEventTask):
