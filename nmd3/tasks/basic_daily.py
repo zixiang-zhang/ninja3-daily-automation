@@ -18,6 +18,10 @@ logger = logging.getLogger("nmd3.tasks.basic")
 class MailClaimTask(BaseTask):
     task_id = "mail_claim"
     display_name = "邮件一键领取与未读消红"
+    expectations = (
+        "一键领取带附件邮件并消未读红点，跳过无附件/过期邮件",
+        "领取后以邮件列表状态复核，不重复领取",
+    )
 
     # Left mail list row centers in 1280x720 (verified on exp_rd_mail_open.png)
     MAIL_ROW_YS = (172, 254, 336, 418, 500, 582)
@@ -91,6 +95,10 @@ class MailClaimTask(BaseTask):
 class DailySignInTask(BaseTask):
     task_id = "daily_signin"
     display_name = "活动每日签到"
+    expectations = (
+        "只领今日签到，今日已签则识别已完成直接退出",
+        "不点补签、不触发任何付费弹窗",
+    )
 
     # Exact 5-column x centers in 1280x720 (verified against e06_activity.png)
     COL_XS = [360, 560, 760, 960, 1160]
@@ -917,6 +925,10 @@ class BattlePassTask(BaseTask):
 class LimitedEventTask(BaseTask):
     task_id = "limited_event_claim"
     display_name = "顶部限时活动与累充每日免费领"
+    expectations = (
+        "累充只点「可领取」，永不点「立即充值」和 ¥ 礼包卡",
+        "限时活动只领免费奖励，付费项一律跳过",
+    )
 
     # Left sidebar tab y-centers inside the top limited-event hub (verified on exp_d4_top_event.png / exp_d5_xiuluo.png)
     SIDEBAR_SLOT_YS = (195, 297, 398, 498, 598)

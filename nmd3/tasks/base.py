@@ -793,6 +793,9 @@ class BaseTask(ABC):
     idempotent: bool = True
     # Shared Home-entry hub identifier ("assembly" / "duel" / "chat" / "") for seamless consecutive handoff
     hub_key: str = ""
+    # 单模块黑盒测试的预期清单（nmd3/core/module_harness.py 读取）。
+    # 新模块填上自己的预期即可自动进测试台；留空则用通用预期。
+    expectations: Tuple[str, ...] = ()
     # True for long-camping tasks exempt from the global watchdog
     # (safety.task_timeout_sec). Built-in campers are also exempt by task_id
     # below so their files need no change.

@@ -1,0 +1,181 @@
+"""单模块黑盒测试台的离线测试：注册表规格、verdict 映射、报告落盘、CLI。"""
+
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BASE_DIR))
+
+from nmd3.core.config import DEFAULT_CONFIG
+from nmd3.core.module_harness import (
+    exit_code_for,
+    format_report_text,
+    get_module_spec,
+    list_module_specs,
+    load_history,
+    record_user_verdict,
+    run_all_inspect,
+    run_module_test,
+)
+from nmd3.core.runner import TASK_CLASSES, get_task_registry
+from nmd3.tasks.base import TaskResult
+
+
+def _cfg():
+    return copy.deepcopy(DEFAULT_CONFIG)
+
+
+def test_specs_cover_whole_registry():
+    specs = list_module_specs()
+    assert len(specs) == len(get_task_registry())
+    assert {s["task_id"] for s in specs} == set(get_task_registry())
+    main_ids = [c.task_id for c in TASK_CLASSES]
+    assert [s["task_id"] for s in specs[: len(main_ids)]] == main_ids
+    aliases = [s for s in specs if s["is_alias"]]
+    assert {s["task_id"] for s in aliases} == set(get_task_registry()) - set(main_ids)
+    for spec in specs:
+        assert spec["display_name"] and spec["expectations"], spec
+
+
+def test_custom_expectations_present():
+    for task_id in ("mail_claim", "daily_signin", "summon_free", "bounty_daily",
+                    "mystery_shop", "limited_event_claim", "mode_3v3"):
+        assert get_module_spec(task_id)["has_custom_expectations"], task_id
+    assert get_module_spec("no_such_module") is None
+
+
+def test_unknown_module_is_error_report(tmp_path):
+    report = run_module_test("no_such_module", _cfg(), tmp_path)
+    assert report["verdict"] == "error"
+    assert exit_code_for(report["verdict"]) == 1
+    assert Path(report["report_path"]).exists()
+
+
+def test_inspect_report_structure_and_honest_label(tmp_path):
+    report = run_module_test("mail_claim", _cfg(), tmp_path, mode="inspect",
+                             expectation="领完邮件红点消失")
+    assert report["verdict"] == "pass"
+    assert "未实机验证" in report["summary"]
+    assert report["expectation"] == "领完邮件红点消失"
+    assert all(c["ok"] for c in report["checks"])
+    saved = json.loads(Path(report["report_path"]).read_text(encoding="utf-8"))
+    assert saved["task_id"] == "mail_claim" and saved["verdict"] == "pass"
+    history = load_history(tmp_path, _cfg())
+    assert history["mail_claim"]["verdict"] == "pass"
+    assert history["mail_claim"]["mode"] == "inspect"
+
+
+def test_dry_mode_never_claims_live(tmp_path):
+    report = run_module_test("daily_signin", _cfg(), tmp_path, mode="dry")
+    assert report["verdict"] == "pass"
+    assert "未实机验证" in report["summary"] and "未操作游戏" in report["summary"]
+
+
+def _fake_factory(result):
+    class _FakeRunner:
+        def __init__(self, cfg, base_dir, stop_check=None, pause_check=None):
+            self.cfg = cfg
+
+        def run_once(self, only_task_ids=None, mode_label=None):
+            assert only_task_ids and len(only_task_ids) == 1
+            return [result] if result is not None else []
+
+    return _FakeRunner
+
+
+def test_live_verdict_mapping(tmp_path):
+    cases = [
+        (TaskResult("邮件", "ok", "已领取 3 封，红点消失"), "pass"),
+        (TaskResult("邮件", "partial", "入口未找到，未核验"), "partial"),
+        (TaskResult("邮件", "skipped", "今日已完成"), "skipped"),
+        (TaskResult("邮件", "error", "未捕获异常"), "fail"),
+        (TaskResult("邮件", "ok", ""), "partial"),  # 成功无证据摘要 -> 降级
+        (None, "partial"),  # 无结果
+    ]
+    for result, verdict in cases:
+        report = run_module_test("mail_claim", _cfg(), tmp_path, mode="live",
+                                 runner_factory=_fake_factory(result))
+        assert report["verdict"] == verdict, (result, report)
+
+
+def test_live_captures_logs_and_passes_stop_check(tmp_path):
+    import logging
+
+    seen = {}
+
+    def factory(cfg, base_dir, stop_check=None, pause_check=None):
+        seen["stop_check"] = stop_check
+        seen["pause_check"] = pause_check
+
+        class _Runner:
+            def run_once(self, only_task_ids=None, mode_label=None):
+                seen["only_task_ids"] = only_task_ids
+                logging.getLogger("nmd3.fake").info("fake log line")
+                return [TaskResult("邮件", "ok", "已领取，红点消失")]
+
+        return _Runner()
+
+    streamed = []
+    report = run_module_test(
+        "mail_claim", _cfg(), tmp_path, mode="live", runner_factory=factory,
+        stop_check=lambda: False, pause_check=lambda: False,
+        on_log=streamed.append)
+    assert report["verdict"] == "pass"
+    assert seen["only_task_ids"] == ["mail_claim"]
+    assert seen["stop_check"] is not None and seen["pause_check"] is not None
+    assert any("fake log line" in line for line in report["logs"])
+    assert any("fake log line" in line for line in streamed)
+
+
+def test_live_exception_is_error_not_raised(tmp_path):
+    def boom(cfg, base_dir, stop_check=None, pause_check=None):
+        raise RuntimeError("adb 连不上")
+
+    report = run_module_test("mail_claim", _cfg(), tmp_path, mode="live",
+                             runner_factory=boom)
+    assert report["verdict"] == "error"
+    assert "adb 连不上" in report["summary"]
+
+
+def test_user_verdict_writeback(tmp_path):
+    report = run_module_test("mail_claim", _cfg(), tmp_path, mode="inspect")
+    entry = record_user_verdict(report, "不符合", "红点还在", tmp_path, _cfg())
+    assert entry["user_verdict"] == "不符合" and entry["user_note"] == "红点还在"
+    saved = json.loads(Path(report["report_path"]).read_text(encoding="utf-8"))
+    assert saved["user_verdict"] == "不符合"
+    assert "不符合" in format_report_text(report)
+    # 新跑一次后旧判定不沿用
+    run_module_test("mail_claim", _cfg(), tmp_path, mode="inspect")
+    assert load_history(tmp_path, _cfg())["mail_claim"]["user_verdict"] == ""
+
+
+def test_run_all_inspect_counts(tmp_path):
+    result = run_all_inspect(_cfg(), tmp_path)
+    assert result["total"] == len(get_task_registry())
+    assert sum(result["counts"].values()) == result["total"]
+    assert result["counts"].get("pass", 0) == result["total"]
+
+
+def test_exit_codes():
+    assert exit_code_for("pass") == 0
+    assert exit_code_for("partial") == 2 and exit_code_for("skipped") == 2
+    assert exit_code_for("fail") == 1 and exit_code_for("error") == 1
+
+
+def test_cli_test_inspect_exit_code(tmp_path):
+    proc = subprocess.run(
+        [sys.executable, str(BASE_DIR / "run_cli.py"), "--test", "mail_claim",
+         "--config", str(BASE_DIR / "config.example.yaml")],
+        capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "未实机验证" in proc.stdout
+    proc = subprocess.run(
+        [sys.executable, str(BASE_DIR / "run_cli.py"), "--test", "mail_claim",
+         "--daemon"],
+        capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 2

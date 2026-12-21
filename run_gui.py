@@ -39,6 +39,13 @@ from nmd3.core.config import (
 )
 from nmd3.core.history import HistoryStore
 from nmd3.core.instance_lock import AlreadyRunningError, InstanceLock
+from nmd3.core.module_harness import (
+    format_report_text,
+    list_module_specs,
+    load_history,
+    record_user_verdict,
+    run_module_test,
+)
 from nmd3.core.navigator import StopRequested
 from nmd3.core.runner import TASK_CLASSES, DailyRunner
 from nmd3.gui_widgets import (
@@ -123,6 +130,12 @@ class Nmd3AssistantGUI(tk.Tk):
         self._activity_bar: Optional[ActivityPillBar] = None
         self._pages: Dict[str, tk.Widget] = {}
         self._root_container: Optional[tk.Frame] = None
+        # 单模块黑盒测试台状态（主题重建界面时保留选中与上次报告）
+        self._test_selected_id: str = ""
+        self._test_mode_value: str = "inspect"
+        self._test_report: Optional[dict] = None
+        self._test_list_ids: List[str] = []
+        self._test_queue: queue.Queue = queue.Queue()  # worker -> UI 线程安全回传
 
         self._setup_logging()
         self._apply_ttk_theme()
@@ -808,6 +821,9 @@ class Nmd3AssistantGUI(tk.Tk):
                 ("history", "📜", "战果历史"),
                 ("settings", "⚙", "引擎设置"),
             ]),
+            ("调试", [
+                ("module_test", "🧪", "单模块测试"),
+            ]),
         ]
         self.sidebar = SidebarNav(main, nav_groups, t, on_select=self._switch_tab, width=146)
         self.sidebar.pack(side="left", fill="y", padx=(0, 10))
@@ -831,6 +847,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._build_page_region()
         self._build_page_history()
         self._build_page_settings()
+        self._build_page_module_test()
 
         if self._active_tab_key not in self._pages:
             self._active_tab_key = "dashboard"
@@ -928,6 +945,8 @@ class Nmd3AssistantGUI(tk.Tk):
                 frame.pack_forget()
         if key == "history":
             self._refresh_history_view()
+        if key == "module_test":
+            self._refresh_module_test_list()
 
     def _new_scroll_page(self, key: str) -> tk.Frame:
         sp = ScrollablePage(self.page_host, self.theme["bg"])
@@ -2818,6 +2837,261 @@ class Nmd3AssistantGUI(tk.Tk):
         )
         self.history_detail.pack(fill="both", expand=True)
 
+    # ==================== VIEW: 单模块黑盒测试台 ====================
+    # 注册表驱动：模块列表自动来自 list_module_specs()，新模块登记进
+    # TASK_CLASSES 就自动出现在这里，不用再加一站式按钮。
+
+    def _build_page_module_test(self) -> None:
+        page = self._new_scroll_page("module_test")
+        t = self.theme
+        card = SectionCard(
+            page, "单模块黑盒测试", self.icons, t,
+            tooltip="只测一个模块：离线检查不碰游戏，演练只出计划，实机单跑只跑这一个模块并出报告。")
+        card.pack(fill="x", pady=(0, 10))
+        body = card.body
+
+        top = tk.Frame(body, bg=t["surface"])
+        top.pack(fill="x", pady=(0, 6))
+        tk.Label(top, text="搜索", bg=t["surface"], fg=t["text"],
+                 font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        self._test_search_var = tk.StringVar()
+        search = tk.Entry(top, textvariable=self._test_search_var, width=22,
+                          font=(FONT_FAMILY, 9), relief="flat",
+                          highlightbackground=t["border"], highlightthickness=1)
+        search.pack(side="left", padx=(0, 14))
+        search.bind("<KeyRelease>", lambda _e: self._refresh_module_test_list())
+        self._test_mode_var = tk.StringVar(value=self._test_mode_value)
+        for value, label in (("inspect", "离线检查"), ("dry", "演练"), ("live", "实机单跑")):
+            tk.Radiobutton(top, text=label, value=value, variable=self._test_mode_var,
+                           bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9),
+                           activebackground=t["surface"],
+                           command=lambda: setattr(self, "_test_mode_value", self._test_mode_var.get())
+                           ).pack(side="left", padx=2)
+
+        list_wrap = tk.Frame(body, bg=t["surface"])
+        list_wrap.pack(fill="x", pady=(0, 6))
+        self._test_listbox = tk.Listbox(
+            list_wrap, height=9, font=(FONT_FAMILY, 9), relief="flat",
+            bg=t["surface_alt"], fg=t["text"], highlightbackground=t["border"],
+            highlightthickness=1, activestyle="none")
+        self._test_listbox.pack(side="left", fill="x", expand=True)
+        sb = ttk.Scrollbar(list_wrap, orient="vertical", command=self._test_listbox.yview)
+        sb.pack(side="right", fill="y")
+        self._test_listbox.configure(yscrollcommand=sb.set)
+        self._test_listbox.bind("<<ListboxSelect>>", self._on_module_test_select)
+
+        self._test_expect_label = tk.Label(
+            body, text="预期清单：", bg=t["surface"], fg=t["text_sub"],
+            font=(FONT_FAMILY, 8), anchor="w", justify="left", wraplength=560)
+        self._test_expect_label.pack(fill="x", pady=(0, 6))
+
+        exp_row = tk.Frame(body, bg=t["surface"])
+        exp_row.pack(fill="x", pady=(0, 6))
+        tk.Label(exp_row, text="我预期它应该", bg=t["surface"], fg=t["text"],
+                 font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        self._test_expect_var = tk.StringVar()
+        tk.Entry(exp_row, textvariable=self._test_expect_var, font=(FONT_FAMILY, 9),
+                 relief="flat", highlightbackground=t["border"], highlightthickness=1
+                 ).pack(side="left", fill="x", expand=True)
+
+        btn_row = tk.Frame(body, bg=t["surface"])
+        btn_row.pack(fill="x", pady=(0, 6))
+        self.btn_test_run = RoundedButton(btn_row, "▶ 开始测试", self._start_module_test,
+                                          self.icons, t, style="primary", width=104, height=30)
+        self.btn_test_run.pack(side="left", padx=(0, 6))
+        self.btn_test_stop = RoundedButton(btn_row, "■ 停止", self._stop_run,
+                                           self.icons, t, style="ghost", width=76, height=30)
+        self.btn_test_stop.pack(side="left", padx=(0, 6))
+        self.btn_test_stop.set_state("disabled")
+        RoundedButton(btn_row, "📋 复制报告", self._copy_module_test_report,
+                      self.icons, t, style="ghost", width=104, height=30).pack(side="left", padx=(0, 14))
+        RoundedButton(btn_row, "✓ 符合预期", lambda: self._judge_module_test("符合预期"),
+                      self.icons, t, style="success", width=104, height=30).pack(side="left", padx=(0, 6))
+        RoundedButton(btn_row, "✗ 不符合", lambda: self._judge_module_test("不符合"),
+                      self.icons, t, style="ghost", width=88, height=30).pack(side="left")
+
+        note_row = tk.Frame(body, bg=t["surface"])
+        note_row.pack(fill="x", pady=(0, 6))
+        tk.Label(note_row, text="判定备注", bg=t["surface"], fg=t["text"],
+                 font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        self._test_note_var = tk.StringVar()
+        tk.Entry(note_row, textvariable=self._test_note_var, font=(FONT_FAMILY, 9),
+                 relief="flat", highlightbackground=t["border"], highlightthickness=1
+                 ).pack(side="left", fill="x", expand=True)
+
+        self._test_result = scrolledtext.ScrolledText(
+            body, height=11, font=(FONT_FAMILY, 9), bg=t["surface_alt"], fg=t["text"],
+            relief="flat", highlightbackground=t["border"], highlightthickness=1,
+            state="disabled", padx=8, pady=6)
+        self._test_result.pack(fill="both", expand=True)
+        if self._test_report:
+            self._show_module_test_text(format_report_text(self._test_report))
+        self._refresh_module_test_list()
+
+    def _module_test_badge(self, task_id: str, history: dict) -> str:
+        entry = history.get(task_id) or {}
+        if not entry.get("verdict"):
+            return "○ 未测"
+        icon = {"pass": "✓", "fail": "✗", "error": "✗", "partial": "△",
+                "skipped": "○", "todo": "△"}.get(entry["verdict"], "○")
+        mode = {"inspect": "离线", "dry": "演练", "live": "实机"}.get(entry.get("mode", ""), "")
+        judge = {"符合预期": " ·符合", "不符合": " ·不符合"}.get(entry.get("user_verdict", ""), "")
+        return f"{icon}{mode}{judge}"
+
+    def _refresh_module_test_list(self) -> None:
+        if self.__dict__.get("_test_listbox") is None:
+            return
+        query = self._test_search_var.get().strip().lower()
+        history = load_history(BASE_DIR, self.cfg)
+        self._test_listbox.delete(0, "end")
+        self._test_list_ids = []
+        for spec in list_module_specs():
+            if query and query not in spec["display_name"].lower() \
+                    and query not in spec["task_id"].lower():
+                continue
+            alias = "（别名）" if spec["is_alias"] else ""
+            self._test_listbox.insert(
+                "end", f"{self._module_test_badge(spec['task_id'], history)}  "
+                       f"{spec['display_name']}{alias}  ·  {spec['task_id']}")
+            self._test_list_ids.append(spec["task_id"])
+        if self._test_selected_id in self._test_list_ids:
+            idx = self._test_list_ids.index(self._test_selected_id)
+            self._test_listbox.selection_set(idx)
+            self._test_listbox.see(idx)
+        elif self._test_list_ids:
+            self._test_listbox.selection_set(0)
+            self._test_selected_id = self._test_list_ids[0]
+        self._update_module_test_expectations()
+
+    def _update_module_test_expectations(self) -> None:
+        if self.__dict__.get("_test_expect_label") is None:
+            return
+        spec = next((s for s in list_module_specs()
+                     if s["task_id"] == self._test_selected_id), None)
+        if spec is None:
+            self._test_expect_label.configure(text="预期清单：先选一个模块")
+            return
+        lines = "\n".join(f"  · {e}" for e in spec["expectations"])
+        self._test_expect_label.configure(
+            text=f"预期清单（{spec['display_name']}）：\n{lines}")
+
+    def _on_module_test_select(self, _event=None) -> None:
+        sel = self._test_listbox.curselection()
+        if sel and sel[0] < len(self._test_list_ids):
+            self._test_selected_id = self._test_list_ids[sel[0]]
+            self._update_module_test_expectations()
+
+    def _show_module_test_text(self, text: str) -> None:
+        self._test_result.configure(state="normal")
+        self._test_result.delete("1.0", "end")
+        self._test_result.insert("end", text)
+        self._test_result.configure(state="disabled")
+
+    def _append_module_test_log(self, line: str) -> None:
+        # 在 worker 线程被调用：只入队，由 _poll_logs 在 UI 线程落字
+        self._test_queue.put(("log", line))
+
+    def _start_module_test(self) -> None:
+        if self.worker_thread and self.worker_thread.is_alive():
+            messagebox.showinfo("正在运行", "当前已有任务正在执行，请先停止后再测试。")
+            return
+        task_id = self._test_selected_id
+        if not task_id:
+            messagebox.showinfo("单模块测试", "先在列表里选一个模块。")
+            return
+        mode = self._test_mode_var.get()
+        self._test_mode_value = mode
+        if mode == "live" and not messagebox.askyesno(
+                "实机单跑确认",
+                f"将真实操作游戏，只单跑「{task_id}」这一个模块。\n"
+                "请确认模拟器已开、游戏在主界面附近。继续？"):
+            return
+        if not self._save_ui_to_config(silent=True):
+            return
+        if mode == "live":
+            try:
+                self._run_lock = InstanceLock(BASE_DIR).acquire()
+            except AlreadyRunningError as e:
+                messagebox.showwarning("已在运行", str(e))
+                return
+        run_cfg = copy.deepcopy(self.cfg)
+        expectation = self._test_expect_var.get().strip()
+        self.stop_event.clear()
+        self.pause_event.clear()
+        self.btn_test_run.set_state("disabled")
+        self.btn_test_stop.set_state("normal")
+        self.btn_start_once.set_state("disabled")
+        self.btn_start_daemon.set_state("disabled")
+        for qb in self._quick_buttons:
+            qb.set_state("disabled")
+        self.btn_stop.set_state("normal")
+        self.btn_stop.set_text("■ 停止")
+        if mode == "live":
+            self.btn_pause.set_state("normal")
+            self.btn_pause.set_text("⏸ 暂停")
+        self._show_module_test_text(f"▶ 正在测试 {task_id}（{mode}）…\n")
+
+        def _worker():
+            try:
+                report = run_module_test(
+                    task_id, run_cfg, BASE_DIR, mode=mode, expectation=expectation,
+                    stop_check=self.stop_event.is_set,
+                    pause_check=self.pause_event.is_set,
+                    on_log=self._append_module_test_log)
+            except Exception as exc:  # harness 本身不抛，这里只兜底
+                logging.getLogger("nmd3.gui").exception("单模块测试异常: %s", exc)
+                report = {"task_id": task_id, "display_name": task_id, "mode": mode,
+                          "mode_label": mode, "verdict": "error", "verdict_label": "异常",
+                          "duration_sec": 0, "summary": str(exc), "checks": [],
+                          "details": [], "expectation": expectation, "report_path": ""}
+            self._test_queue.put(("done", report))
+
+        self.worker_thread = threading.Thread(target=_worker, daemon=True)
+        self.worker_thread.start()
+
+    def _on_module_test_finished(self, report: dict) -> None:
+        if self._run_lock is not None:
+            self._run_lock.release()
+            self._run_lock = None
+        self._test_report = report
+        self.btn_test_run.set_state("normal")
+        self.btn_test_stop.set_state("disabled")
+        self.btn_start_once.set_state("normal")
+        self.btn_start_daemon.set_state("normal")
+        for qb in self._quick_buttons:
+            qb.set_state("normal")
+        self.btn_pause.set_state("disabled")
+        self.btn_pause.set_text("⏸ 暂停")
+        self.btn_stop.set_state("disabled")
+        text = format_report_text(report)
+        if report.get("logs"):
+            text += "\n\n--- 运行日志（尾部）---\n" + "\n".join(report["logs"][-40:])
+        self._show_module_test_text(text)
+        self._refresh_module_test_list()
+        status = {"pass": "ok", "partial": "partial", "skipped": "partial"}.get(
+            report.get("verdict"), "error")
+        self._show_completion_toast(
+            status, f"单模块测试：{report.get('verdict_label', '')}",
+            report.get("summary", "")[:180])
+
+    def _copy_module_test_report(self) -> None:
+        if not self._test_report:
+            messagebox.showinfo("单模块测试", "还没有测试报告，先跑一次测试。")
+            return
+        self.clipboard_clear()
+        self.clipboard_append(format_report_text(self._test_report))
+        self.update()
+        messagebox.showinfo("单模块测试", "报告已复制，发给 Muse 就能照着改。")
+
+    def _judge_module_test(self, user_verdict: str) -> None:
+        if not self._test_report:
+            messagebox.showinfo("单模块测试", "还没有测试报告，先跑一次测试再判定。")
+            return
+        record_user_verdict(self._test_report, user_verdict,
+                            self._test_note_var.get().strip(), BASE_DIR, self.cfg)
+        self._show_module_test_text(format_report_text(self._test_report))
+        self._refresh_module_test_list()
+
     # ==================== RIGHT PANEL: Live Preview + Task Flow + Console ====================
 
     def _build_right_panel(self, parent: tk.Frame) -> None:
@@ -3423,6 +3697,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self.btn_start_daemon.set_state("disabled")
         for qb in self._quick_buttons:
             qb.set_state("disabled")
+        if self.__dict__.get("btn_test_run") is not None:
+            self.btn_test_run.set_state("disabled")
         self.btn_pause.set_state("normal")
         self.btn_pause.set_text("⏸ 暂停")
         self.btn_stop.set_state("normal")
@@ -3481,6 +3757,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self.btn_start_daemon.set_state("normal")
         for qb in self._quick_buttons:
             qb.set_state("normal")
+        if self.__dict__.get("btn_test_run") is not None:
+            self.btn_test_run.set_state("normal")
         self.btn_pause.set_state("disabled")
         self.btn_pause.set_text("⏸ 暂停")
         self.btn_stop.set_state("disabled")
@@ -3547,6 +3825,18 @@ class Nmd3AssistantGUI(tk.Tk):
         logging.getLogger("nmd3.gui").warning("已发送停止信号，正在安全退出当前步骤...")
 
     def _poll_logs(self) -> None:
+        try:
+            while True:
+                kind, payload = self._test_queue.get_nowait()
+                if kind == "log" and self.__dict__.get("_test_result") is not None:
+                    self._test_result.configure(state="normal")
+                    self._test_result.insert("end", payload + "\n")
+                    self._test_result.see("end")
+                    self._test_result.configure(state="disabled")
+                elif kind == "done":
+                    self._on_module_test_finished(payload)
+        except queue.Empty:
+            pass
         try:
             for _ in range(200):  # bound per-tick work; daemon logging must not freeze the UI
                 level, msg = self.log_queue.get_nowait()

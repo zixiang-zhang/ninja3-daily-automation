@@ -152,6 +152,10 @@ class MysteryShopTask(BaseTask):
     idempotent = False  # spends currency; never replay whole task after an error
     task_id = "mystery_shop"
     display_name = "神秘商店忍币自动扫货"
+    expectations = (
+        "只买配置勾选的忍币区商品，未勾选的勾玉/龙玉项绝不购买",
+        "勾玉刷新次数严格按配置（默认 0 次不刷新）",
+    )
 
     # Exact 8-card layout in 1280x720 (verified against e07c_shop_mystery.png)
     # Each tuple: (card_roi, title_roi, count_roi, price_roi)
@@ -731,6 +735,10 @@ class SummonFreeTask(BaseTask):
     idempotent = False  # spends currency; never replay whole task after an error
     task_id = "summon_free"
     display_name = "召唤一站式(十日签到/咒印炼化/银钥匙)"
+    expectations = (
+        "只做免费炼化与配置档位内的银钥匙抽取，绝不花勾玉/龙玉召唤",
+        "十日签到仅在勾选时领取，不进入缘结神宫",
+    )
 
     def is_enabled(self) -> bool:
         d = self.cfg.get("daily", {})

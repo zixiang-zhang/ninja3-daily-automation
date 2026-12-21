@@ -20,6 +20,10 @@ class BountyDailyTask(BaseTask):
     task_id = "bounty_daily"
     display_name = "悬赏一站式(除SS+外全打满/全0秒退/200龙血)"
     hub_key = "assembly"
+    expectations = (
+        "勾选等级持续蹲至每日/S 次数归 0 并领 200 龙血，已全 0 直接秒退",
+        "清理自持普通 S 仅在勾选时经「我的召令悬赏」点 S 卡本身，绝不碰 SS/SS+ 卷轴",
+    )
 
     def required_squad_slot(self) -> int:
         sq = self.cfg.get("squad", {})

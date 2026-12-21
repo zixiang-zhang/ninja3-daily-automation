@@ -149,12 +149,27 @@ python run_cli.py --list-tasks
 # 单独执行一个或多个模块（可用来快速调试）
 python run_cli.py --task mail_claim --task mystery_shop --task beast_patrol
 
+# 单模块黑盒测试：只测一个模块并出报告（离线检查默认 / dry 演练 / live 实机单跑）
+python run_cli.py --test mail_claim --expect "领完邮件红点消失"
+python run_cli.py --test-all   # 离线扫全部模块
+
 # 启动 24 小时定时托管
 python run_cli.py --daemon
 
 # 运行完整离线单元测试与开关消融验证
 python tests/test_core.py
 ```
+
+---
+
+## 单模块黑盒测试台
+
+只测一个模块是否达到预期，不用跑全量日常，也不用每个模块再搞一站式：
+GUI 左侧「调试 → 单模块测试」页自动列出全部 28 个模块 + 3 个别名
+（注册表驱动，新模块登记进 `TASK_CLASSES` 就自动出现），可选
+离线检查（不碰游戏，默认）/ 演练 / 实机单跑，跑完出逐项 ✓/✗ 报告，
+可点「符合预期 / 不符合」并复制报告。离线通过会写明未实机验证，
+不冒充实机。详见 [docs/MODULE_TESTING.md](docs/MODULE_TESTING.md)。
 
 ---
 

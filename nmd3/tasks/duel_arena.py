@@ -1207,6 +1207,10 @@ class Mode3v3Task(BaseTask):
     task_id = "mode_3v3"
     display_name = "3V3奖励领取"
     hub_key = "duel"
+    expectations = (
+        "绝不进入排位；自动匹配仅在手动开启时走匹配模式",
+        "默认只领活动/赛季充电站奖励",
+    )
 
     # (keyword in task row, target) from the 每日任务 panel (2026-12-17 screenshot)
     DAILY_TARGETS = (

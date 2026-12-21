@@ -32,6 +32,52 @@ def setup_logging(log_dir: Path, level_name: str = "INFO") -> None:
     )
 
 
+def _run_module_test_cli(args, cfg) -> int:
+    """单模块黑盒测试 CLI：inspect/dry 不连 ADB、不写 checkpoint；
+    live 与正常运行一样先拿 InstanceLock 再实机单跑这一个模块。"""
+    from nmd3.core.module_harness import (
+        exit_code_for,
+        format_report_text,
+        run_all_inspect,
+        run_module_test,
+    )
+
+    if args.test_all:
+        result = run_all_inspect(cfg, BASE_DIR)
+        print(f"单模块黑盒离线扫描：共 {result['total']} 个模块（未实机验证）")
+        for r in result["reports"]:
+            mark = "✓" if r["verdict"] == "pass" else "✗"
+            print(f"  {mark} {r['task_id']:<24} {r['display_name']}  [{r['verdict_label']}]")
+        counts = "，".join(f"{k}={v}" for k, v in sorted(result["counts"].items()))
+        print(f"汇总：{counts}")
+        return 0 if result["counts"].get("pass", 0) == result["total"] else 1
+
+    if args.mode != "live":
+        report = run_module_test(args.test, cfg, BASE_DIR, mode=args.mode,
+                                 expectation=args.expect)
+        print(format_report_text(report))
+        return exit_code_for(report["verdict"])
+
+    log_dir = BASE_DIR / cfg.get("logging", {}).get("log_dir", "logs")
+    setup_logging(log_dir, cfg.get("logging", {}).get("level", "INFO"))
+    try:
+        lock = InstanceLock(BASE_DIR).acquire()
+    except AlreadyRunningError as e:
+        print(f"[错误] {e}")
+        return 3
+    try:
+        report = run_module_test(args.test, cfg, BASE_DIR, mode="live",
+                                 expectation=args.expect,
+                                 on_log=lambda line: print(line, flush=True))
+    except KeyboardInterrupt:
+        print("收到 Ctrl+C，安全退出。")
+        return 0
+    finally:
+        lock.release()
+    print(format_report_text(report))
+    return exit_code_for(report["verdict"])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="忍者必须死3 雷电模拟器全自动日常助手 (CLI)")
     parser.add_argument("--config", default=str(BASE_DIR / "config.yaml"), help="配置文件路径")
@@ -40,6 +86,11 @@ def main() -> int:
     parser.add_argument("--task", action="append", help="仅运行指定 task_id (可多次指定)")
     parser.add_argument("--list-tasks", action="store_true", help="列出所有可用模块 ID")
     parser.add_argument("--dry-run", action="store_true", help="只校验配置并列出将运行模块，不连接 ADB/不写 checkpoint")
+    parser.add_argument("--test", metavar="TASK_ID", help="单模块黑盒测试：只测这一个模块并出报告")
+    parser.add_argument("--test-all", action="store_true", help="单模块黑盒测试：离线扫全部模块并出汇总表")
+    parser.add_argument("--mode", choices=["inspect", "dry", "live"], default="inspect",
+                        help="黑盒测试模式：inspect 离线检查(默认) / dry 演练 / live 实机单跑")
+    parser.add_argument("--expect", default="", help="我预期它应该…（写进测试报告）")
     args = parser.parse_args()
 
     # 参数互斥检查必须在任何文件/锁/Runner 副作用之前。
@@ -48,6 +99,12 @@ def main() -> int:
         return 2
     if args.daemon and args.once:
         print("[错误] --daemon 与 --once 不能同时使用。")
+        return 2
+    if (args.test or args.test_all) and (args.daemon or args.once or args.task):
+        print("[错误] --test/--test-all 是单模块黑盒测试，不能与 --daemon/--once/--task 同时使用。")
+        return 2
+    if args.test and args.test_all:
+        print("[错误] --test 与 --test-all 不能同时使用。")
         return 2
     if args.list_tasks:
         print("可用任务模块:")
@@ -71,6 +128,8 @@ def main() -> int:
             return 2
 
     cfg = load_config(config_path)
+    if args.test or args.test_all:
+        return _run_module_test_cli(args, cfg)
     if args.dry_run:
         print("[dry-run] 配置加载成功，将运行模块（不连接 ADB、不写 checkpoint/历史）:")
         for cls in TASK_CLASSES:
