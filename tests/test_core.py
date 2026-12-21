@@ -158,7 +158,7 @@ def test_win_ocr_accuracy():
 def test_all_tasks_instantiable():
     from nmd3.core.runner import TASK_CLASSES, get_task_registry
 
-    assert len(TASK_CLASSES) == 29  # +极刃血影/武道大会/家族联赛巡检(2026-12-21)
+    assert len(TASK_CLASSES) == 28  # +武道大会/家族联赛巡检(2026-12-21)
     reg = get_task_registry()
     assert "shop_all" in reg
     assert "shenlong_contract" in reg
@@ -1212,7 +1212,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 app.vars["parrot.assembly_rotating.桌球忍者"].set(True)
                 app.vars["parrot.rotating_detail.须弥幻境.daily_mode"].set("做除大千伤害外任务（无1勾忍宗小号）")
                 app.vars["parrot.seasonal_detail.藏宝图.matrix_凡品_云之国"].set(False)
-                app.vars["parrot.region_shout.content_3"].set("测试喊话")
+                app.vars["region.auto_shout_text"].set("测试喊话")
                 app.vars["parrot.duel.wudao_guess_screenshot"].set(True)
                 app.vars["parrot.duel.quiz_mode"].set("全部选A")
                 app.vars["parity.snow_realm_daily.mode_single"].set(True)
@@ -1222,7 +1222,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert reloaded["parrot"]["assembly_rotating"]["桌球忍者"] is True
                 assert reloaded["parrot"]["rotating_detail"]["须弥幻境"]["daily_mode"] == "做除大千伤害外任务（无1勾忍宗小号）"
                 assert reloaded["parrot"]["seasonal_detail"]["藏宝图"]["matrix_凡品_云之国"] is False
-                assert reloaded["parrot"]["region_shout"]["content_3"] == "测试喊话"
+                assert reloaded["region"]["auto_shout_text"] == "测试喊话"
                 assert reloaded["parrot"]["duel"]["wudao_guess_screenshot"] is True
                 assert reloaded["parrot"]["duel"]["quiz_mode"] == "全部选A"
                 assert reloaded["parity"]["snow_realm_daily"]["modes"] == ["single", "multi"]
@@ -4815,12 +4815,11 @@ def test_seasonal_accept_invite_and_solo_mode():
 
 
 def test_parity_new_tasks_enable_switches():
-    """极刃/武道/家族联赛巡检开关复用鹦鹉复现配置，默认关。"""
+    """武道/家族联赛巡检开关复用鹦鹉复现配置，默认关。"""
     from nmd3.tasks.parrot_parity import (
-        ClanLeagueTask, JirenXueyingSigninTask, WudaoDahuiTask)
+        ClanLeagueTask, WudaoDahuiTask)
 
     for cls, cfg in (
-        (JirenXueyingSigninTask, {"parrot": {"daily": {"jiren_xueying_signin": True}}}),
         (WudaoDahuiTask, {"parrot": {"duel": {"wudao_dahui": True}}}),
         (ClanLeagueTask, {"parrot": {"clan": {"clan_league": True}}}),
     ):

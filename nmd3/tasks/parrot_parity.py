@@ -1,11 +1,11 @@
 """Parrot-parity gap tasks: 决胜狭路 / 雪落每日任务 / 深渊卡牌时机
-/ 极刃血影签到 / 武道大会 / 家族联赛巡检.
+/ 武道大会 / 家族联赛巡检.
 
 2026-12-21 实机盘点（截图 ~/workspace/adb-bridge/explore-20261221/）：
 集会所仅 雪落忍界/四象探秘/悬赏令/创意工坊/忍村试炼/多人竞速(已结算)；
 活动页仅 每日签到/忍生纪念册；顶部限时活动左栏 雪寂寒芒现/雪临特惠/修罗之剑/
 猫太酬宾礼/雪原狼影/雪原剑客行；决斗场 竞技场/3v3/赛事/天元赛/武道大会/单人训练。
-故 决胜狭路/极刃血影 当前均无入口（活动未开放），防御式巡检；
+故 决胜狭路当前无入口（活动未开放），防御式巡检；
 武道大会入口存在但仅冠军展示页（无报名/战斗按钮）；家族大厅无家族联赛入口；
 雪落忍界入口与单人/多人页已实机确认。
 
@@ -501,26 +501,6 @@ class SnowRealmDailyTask(SafeEventTask):
         return played, settled_all
 
 
-class JirenXueyingSigninTask(SafeEventTask):
-    """极刃血影签到独立模块（鹦鹉日常单次项）。
-
-    2026-12-21 实机：活动页/顶部限时活动/集会所均无极刃血影入口（活动未开放），
-    防御式巡检：开放后按文字找入口，只扫免费签到/领取，绝不补签（补签在禁用词表）。
-    开关复用鹦鹉复现配置 parrot.daily.jiren_xueying_signin（默认关）。
-    """
-
-    task_id = "jiren_xueying_signin"
-    display_name = "极刃血影签到(活动巡检/只扫免费签到)"
-    parity_key = "jiren_xueying_signin"
-    entry_keywords = ("极刃血影签到", "极刃血影")
-    verify_keywords = ("极刃血影",)
-    hubs = ("activity", "top_limited", "assembly")
-
-    def is_enabled(self) -> bool:
-        daily = (self.cfg.get("parrot", {}) or {}).get("daily", {}) or {}
-        return bool(daily.get("jiren_xueying_signin", False)) or super().is_enabled()
-
-
 class WudaoDahuiTask(SafeEventTask):
     """武道大会巡检（鹦鹉决斗项，原禁止勾选）。
 
@@ -747,7 +727,6 @@ PARITY_TASK_CLASSES: List[type] = [
     JueshengXialuTask,
     SnowRealmDailyTask,
     AbyssCardTimingTask,
-    JirenXueyingSigninTask,
     WudaoDahuiTask,
     ClanLeagueTask,
 ]
@@ -757,7 +736,6 @@ __all__ = [
     "JueshengXialuTask",
     "SnowRealmDailyTask",
     "AbyssCardTimingTask",
-    "JirenXueyingSigninTask",
     "WudaoDahuiTask",
     "ClanLeagueTask",
     "abyss_card_decision",

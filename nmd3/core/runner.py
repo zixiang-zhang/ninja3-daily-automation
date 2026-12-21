@@ -41,7 +41,6 @@ from nmd3.tasks.shop_summon import (
 from nmd3.tasks.parrot_parity import (
     AbyssCardTimingTask,
     ClanLeagueTask,
-    JirenXueyingSigninTask,
     JueshengXialuTask,
     SnowRealmDailyTask,
     WudaoDahuiTask,
@@ -66,7 +65,6 @@ TASK_CLASSES: List[Type[BaseTask]] = [
     MaotaiGiftTask,
     SummonFreeTask,
     LimitedEventTask,
-    JirenXueyingSigninTask,
     RedeemCodeTask,
     NinjaCabinTrainingTask,
     BeastPatrolTask,
@@ -98,7 +96,7 @@ EXECUTION_ORDER_ALIASES = {
     "创意工坊": "workshop_daily", "周末活动": "weekend_event", "备战副本": "clan_daily",
     "单次操作": "daily_signin", "神秘商店": "shop_all", "竞技场": "arena_daily",
     "新版悬赏": "bounty_daily", "地区挂机": "region_hangup", "雪落忍界": "snow_realm_event",
-    "武道大会": "wudao_dahui", "家族联赛": "clan_league", "极刃血影签到": "jiren_xueying_signin",
+    "武道大会": "wudao_dahui", "家族联赛": "clan_league",
 }
 
 

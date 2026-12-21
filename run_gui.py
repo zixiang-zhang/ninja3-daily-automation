@@ -1092,7 +1092,7 @@ class Nmd3AssistantGUI(tk.Tk):
             "※ 无需设定全局总场次：家族BOSS / 首领 / 师徒 / 各类周期活动各自独立监测游戏每日上限，哪项打满只跳过哪项、继续蹭其余未满目标，全部达上限即收工；上方超时仅在「连续无匹配车」时触发且每次打完自动重置。",
         ).pack(fill="x", padx=4, pady=(2, 0))
 
-        # 2. Auto Shout（原模块补鹦鹉勾选展开细项：方式/间隔120/内容1-5/风险注文）
+        # 2. Auto Shout（间隔/单一喊话内容/风险注文）
         v_sh = self._get_bool_var("region.auto_shout_enabled", r.get("auto_shout_enabled", False))
         c2 = SectionCard(
             page,
@@ -1103,18 +1103,12 @@ class Nmd3AssistantGUI(tk.Tk):
             tooltip="地区挂机期间按设定间隔自动在地区频道发消息（支持中文，默认关闭）。",
         )
         c2.pack(fill="x", pady=(0, 10))
-        shout_par = self.cfg.get("parrot", {}).get("region_shout", {}) if isinstance(self.cfg.get("parrot"), dict) else {}
         srow = tk.Frame(c2.body, bg=t["surface"])
         srow.pack(fill="x", pady=(0, 4))
-        tk.Label(srow, text="喊话方式:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(4, 6))
-        self._make_combo(srow, self._get_str_var("parrot.region_shout.mode", str(shout_par.get("mode", "地区喊话"))), ["地区喊话"], width=12).pack(side="left", padx=(0, 16))
         tk.Label(srow, text="喊话间隔(秒):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
         self._make_spin(srow, self._get_int_var("region.auto_shout_interval_sec", int(r.get("auto_shout_interval_sec", 120))), 30, 600, 15, 4).pack(side="left")
-        # 内容1 沿用已实现的 region.auto_shout_text；内容2-5 为鹦鹉细项 TODO(轮换发送未接线)
-        shout_contents = [("喊话内容1(≤50字):", "region.auto_shout_text", str(r.get("auto_shout_text", "")))] + [
-            (f"喊话内容{i} (TODO·轮换未接线):", f"parrot.region_shout.content_{i}", str(shout_par.get(f"content_{i}", "")))
-            for i in range(2, 6)
-        ]
+        # 单一喊话内容沿用已实现的 region.auto_shout_text，任务侧只发送这一条
+        shout_contents = [("喊话内容(≤50字):", "region.auto_shout_text", str(r.get("auto_shout_text", "")))]
         for lbl, key, val in shout_contents:
             crow = tk.Frame(c2.body, bg=t["surface"])
             crow.pack(fill="x", pady=2)
@@ -1732,16 +1726,13 @@ class Nmd3AssistantGUI(tk.Tk):
             t,
             master_var=v_lim,
             on_master_toggle=_toggle_limited,
-            tooltip="集中收纳当前版本所有限时活动（顶部「刃间飘雪」活动中心及累充免费、主界面/活动内猫太酬宾礼、极刃血影签到）；雪落忍界在「悬赏竞技」雪落模块区块；下个版本换皮只需统一更新本组。",
+            tooltip="集中收纳当前版本所有限时活动（顶部「刃间飘雪」活动中心及累充免费、主界面/活动内猫太酬宾礼）；雪落忍界在「悬赏竞技」雪落模块区块；下个版本换皮只需统一更新本组。",
         )
         c4.pack(fill="x", pady=(0, 10))
         g4 = self._make_grid(c4.body, 2, t["surface"])
         self._add_circle(g4, c4, "daily.limited_event_claim", "顶部版本活动领奖 (当前: 刃间飘雪)", d["limited_event_claim"], 0, 0)
         self._add_circle(g4, c4, "daily.cum_recharge_daily", "活动累充每日免费奖励 (当前: 修罗之剑)", d.get("cum_recharge_daily", True), 0, 1)
         self._add_circle(g4, c4, "daily.maotai_daily_gift", "猫太酬宾礼 (主界面/活动内 · 龙玉买)", d.get("maotai_daily_gift", False), 1, 0)
-        # 极刃血影签到：原「日常·定时/单次/神秘商店」卡删除后整合进限时活动卡
-        jiren_par = self.cfg.get("parrot", {}).get("daily", {}) if isinstance(self.cfg.get("parrot"), dict) else {}
-        self._add_circle(g4, c4, "parrot.daily.jiren_xueying_signin", "极刃血影签到 (独立巡检·活动未开放时跳过)", bool(jiren_par.get("jiren_xueying_signin", False)), 1, 1)
         self._make_note(
             c4.body,
             "说明：集中收纳当前版本所有限时活动，后续版本换皮只需修改本区；总开关打开仅联动免费项，猫太酬宾礼需手动勾选（仅免费或龙玉充足时买，严禁真钱充值）。",
@@ -1929,7 +1920,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         g3 = self._make_grid(c3.body, 2, t["surface"])
         self._add_circle(g3, c3, "daily.summon_free_seal_refine", "咒印免费炼化 (金钥宝库)", d.get("summon_free_seal_refine", True), 0, 0)
-        self._add_circle(g3, c3, "daily.summon_10day_signin", "十日签到 (仅返场活动时勾选)", d["summon_10day_signin"], 0, 1)
+        self._add_circle(g3, c3, "daily.summon_10day_signin", "十日签到 (召唤页左下角，极刃·血影等返场活动期间勾选)", d["summon_10day_signin"], 0, 1)
         self._make_note(
             c3.body,
             "说明：白银武库需抽干银钥匙才会出现 4000/8000 忍币按钮；选「免费|4000」或「免费|4000|8000」时会自动清完银钥匙（≥10把走十连）再抽忍币，选「仅免费」则不动银钥匙。",

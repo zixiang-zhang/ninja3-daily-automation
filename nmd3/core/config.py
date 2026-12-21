@@ -48,7 +48,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             # 各细项开关在常规日常/商店召唤页各自生效。
             "timed_enabled": True,
             "single_enabled": True,
-            "jiren_xueying_signin": False,  # 极刃血影签到独立巡检(2026-12-21实机无入口/活动未开放，开放后只扫免费签到)
         },
         "assembly_rotating": {
             # 集会炒冷饭轮换活动总开关。鹦鹉「(禁止勾选)」只是文案标签，实机可勾选展开
@@ -121,16 +120,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
                 "clear_enabled": True,  # 清理逆袭悬赏(不支持金密令)
                 "clear_target": "逆袭A",
             },
-        },
-        "region_shout": {
-            # 自动喊话细项，挂地区活动页原「地区自动喊话」卡；总开关/内容1/间隔沿用
-            # region.auto_shout_enabled/auto_shout_text/auto_shout_interval_sec(已实现)。
-            # TODO(未实现): 方式/内容2-5 轮换发送未接线。
-            "mode": "地区喊话",
-            "content_2": "",
-            "content_3": "",
-            "content_4": "",
-            "content_5": "",
         },
         "weekend_detail": {
             # 周末活动细项(鹦鹉集会页)，目标下拉文字与鹦鹉逐项一致；任务侧 TODO 未按细项执行
@@ -271,7 +260,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "rank_auto_do_daily_quests": True,  # 自动前往完成忍阶每日任务(如竞技场跑酷/3V3开放时段)后再领声望与宝箱  # 忍阶声望 & 忍阶宝箱
         "battlepass_claim": True,  # 战令每日试炼进度奖励 + 试炼奖励一键领取
         "battlepass_mode": "all",  # "all" or "daily_only"
-        "limited_event_claim": True,  # 顶部限时活动 / 极刃血影 / 十日签到
+        "limited_event_claim": True,  # 顶部限时活动领奖
         "red_dot_sweep": True,  # 私聊祝福钱袋(支持向上翻页全领) + 家族红包 + 路过家族顺手进S/SS+/BOSS(绝不蹲守)
         "redeem_auto_fetch": True,  # 自动联网从官方 BWIKI 拉取每周/活动/长期有效兑换码并本地去重
         "redeem_include_permanent": True,  # 首次顺带尝试经典长期通用兑换码 (每码只试一次)

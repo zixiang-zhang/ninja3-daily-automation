@@ -364,7 +364,6 @@ parrot:
   daily:
     timed_enabled: true
     single_enabled: true
-    jiren_xueying_signin: false
   assembly_rotating:
     谁是大萌家: false
     棋道争锋: false
@@ -451,12 +450,6 @@ parrot:
       click_interval_ms: 20
       clear_enabled: true
       clear_target: 逆袭A
-  region_shout:
-    mode: 地区喊话
-    content_2: ''
-    content_3: ''
-    content_4: ''
-    content_5: ''
   weekend_detail:
     luandou_enabled: true
     luandou_goal: 获取3个普通积分箱子后结束任务
