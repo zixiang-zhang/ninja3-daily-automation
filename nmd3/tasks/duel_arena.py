@@ -702,7 +702,7 @@ class ArenaDailyTask(BaseTask):
             return f"今日问答已核验全部答完{chest_note}", True
         return f"问答未核验全部答完(本次仅答{answered}题{learn_note}{chest_note})", False
 
-    def _do_cat_lottery(self, draws: int, claim_chests: bool) -> str:
+    def _do_cat_lottery(self, claim_chests: bool) -> str:
         """竞技场商店猫猫抽奖: 200币抽1次 (verified layout 2026-12-17:
         blue 200抽1次 button ~(1026,322), coin balance bottom-right,
         一键领取 cumulative chests ~(1180,575)). Only runs when the user
@@ -726,12 +726,10 @@ class ArenaDailyTask(BaseTask):
 
         coins = read_coins(img)
         done = 0
-        # Spend ALL arena coins (user choice 2026-12-17): the configured
-        # `draws` count is deliberately IGNORED — draw until the balance is
-        # verified < 200. Prefer the 1000-coin 抽5次 button, fall back to
-        # 200-coin 抽1次 for the rest. Every draw is verified by the
-        # balance dropping; no drop = stop.
-        logger.info("[猫猫抽奖] 忽略配置的 draws=%d 次，按用户要求抽光竞技币（余额核验<200才算抽完）。", draws)
+        # Spend ALL arena coins (user choice 2026-12-17): draw until the
+        # balance is verified < 200. Prefer the 1000-coin 抽5次 button,
+        # fall back to 200-coin 抽1次. Every draw verified by balance drop.
+        logger.info("[猫猫抽奖] 按用户要求抽光竞技币（余额核验<200才算抽完）。")
         for _ in range(60):
             if coins < 200:
                 if coins >= 0:
@@ -1005,15 +1003,30 @@ class ArenaDailyTask(BaseTask):
         if not self.nav.enter_or_reuse_hub("duel", wait=1.5, expected_pages={"duel", "arena", "arena_quiz", "arena_shop"}):
             return TaskResult(self.display_name, "error", "无法进入决斗场")
 
-        # Open 竞技场 at (430, 400)
-        self.nav.tap(430, 400, wait=2.0)
-        # Clear any Monday weekly settlement / daily rank reward popup automatically
-        self.nav.dismiss_reward_popups(3)
-        logger.info("[竞技场一站式] 已进入竞技场大厅，开始逐项扫描：排行榜 → 周常挑战 → 老板娘问答 → 周常跑图...")
+        # Open 竞技场 at (430, 400) and VERIFY entry before any blind taps.
+        entered_arena = False
+        img = None
+        for _attempt in range(2):
+            self.nav.tap(430, 400, wait=2.0)
+            # Clear any Monday weekly settlement / daily rank reward popup
+            self.nav.dismiss_reward_popups(3)
+            img = self.nav.capture(check_drift=False)
+            page = self.nav.detect_page(img)
+            arena_txt = self.nav.vision.read_text_concat(img, roi=(60, 10, 1265, 500))
+            if page in ("arena", "arena_quiz", "arena_shop") or any(
+                    k in arena_txt for k in ("周常挑战", "当前排名奖励", "组别榜", "经典模式")):
+                entered_arena = True
+                break
+            logger.warning("[竞技场一站式] 点击竞技场卡后未核验进页(page=%s)，%s",
+                           page, "重试一次" if _attempt == 0 else "中止")
+        if not entered_arena:
+            self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
+            return TaskResult(self.display_name, "error",
+                              "未能进入竞技场大厅（进页未核验），已中止未盲点")
+        logger.info("[竞技场一站式] 已核验进入竞技场大厅，开始逐项扫描：排行榜 → 周常挑战 → 老板娘问答 → 周常跑图...")
 
         details = []
         has_unverified = False
-        img = self.nav.capture()
 
         # 1. Claim daily rank reward bar ('当前排名奖励 [宝箱] 现在点击领取!') anywhere in the leaderboard
         if a_cfg.get("claim_daily_rank_reward", True):
@@ -1034,8 +1047,9 @@ class ArenaDailyTask(BaseTask):
                     logger.info("[竞技场一站式] ① 排行榜每日奖励：已领取并核验！")
                     details.append("已领排行榜奖励")
                 else:
-                    logger.warning("[竞技场一站式] ① 排行榜每日奖励：点击后橙色领奖条仍在，请留意。")
-                    details.append("已尝试领排行榜奖励")
+                    logger.warning("[竞技场一站式] ① 排行榜每日奖励：点击后橙色领奖条仍在，未核验。")
+                    has_unverified = True
+                    details.append("排行榜奖励点击后仍在（未核验）")
             else:
                 logger.info("[竞技场一站式] ① 排行榜每日奖励：暂无待领奖励，跳过。")
 
@@ -1069,12 +1083,10 @@ class ArenaDailyTask(BaseTask):
 
         # 4. Cat Lottery (DEFAULT OFF — never spend Arena coins unless explicitly enabled!)
         if not a_cfg.get("cat_lottery_enabled", False):
-            logger.info("[竞技场一站式] ④ 竞技商店猫猫抽奖：未勾选，跳过（勾选后忽略draws=%d，抽光竞技币）。",
-                        int(a_cfg.get("cat_lottery_draws", 1)))
+            logger.info("[竞技场一站式] ④ 竞技商店猫猫抽奖：未勾选，跳过（勾选后抽光竞技币）。")
         if a_cfg.get("cat_lottery_enabled", False):
             logger.info("[竞技场一站式] ④ 竞技商店猫猫抽奖：开始执行（抽光竞技币）...")
             cat_msg = self._do_cat_lottery(
-                int(a_cfg.get("cat_lottery_draws", 1)),
                 bool(a_cfg.get("cat_lottery_claim_chests", False)),
             )
             details.append(cat_msg)
@@ -1220,12 +1232,6 @@ class Mode3v3Task(BaseTask):
             if m:
                 out[kw] = (int(m.group(1)), target)
         return out
-
-    @classmethod
-    def daily_complete(cls, progress: dict) -> bool:
-        if len(progress) < len(cls.DAILY_TARGETS):
-            return False
-        return all(cur >= tgt for cur, tgt in progress.values())
 
     # Top icon row on 3V3决斗场 main screen (2026-12-17 screenshot, 1280x720)
     TOP_ICONS = {
@@ -1672,7 +1678,10 @@ class Mode3v3Task(BaseTask):
         limit_min = self.parse_time_limit_minutes(m3.get("time_limit", "90分钟"))
         import time as _time
         deadline = _time.time() + limit_min * 60 if limit_min > 0 else None
-        max_matches = int(m3.get("max_matches", 8))
+        try:
+            max_matches = max(1, min(20, int(m3.get("max_matches", 8))))
+        except (TypeError, ValueError):
+            max_matches = 8
         played = 0
         while played < max_matches:
             if deadline is not None and _time.time() >= deadline:

@@ -612,46 +612,6 @@ class RankPrestigeTask(BaseTask):
         )
         player.play(t0=combat_started_at)
 
-    def _do_3v3_from_rank(self, tap_xy: Tuple[int, int], remaining: int) -> Tuple[int, str]:
-        """Attempt casual 3V3 matches ('匹配模式', NEVER '排位模式'!) for 忍阶每日任务 when 3V3 is open (11:00~23:00)."""
-        from datetime import datetime
-
-        now_h = datetime.now().hour
-        if not (11 <= now_h < 23):
-            return 0, "3V3未开放(11:00~23:00)"
-
-        logger.info("[忍阶每日任务] 当前在3V3开放时段，点击前往「匹配模式」完成 %d 场3V3（绝不动排位分）...", remaining)
-        self.nav.clear_expected_pages()
-        self.nav.tap(tap_xy[0], tap_xy[1], wait=2.2)
-        self.nav.dismiss_reward_popups(2)
-        done = 0
-        for r in range(max(1, min(remaining, 3))):
-            img = self.nav.capture(check_drift=False)
-            if "下次开启时间" in self.nav.vision.read_text_concat(img, roi=(540, 535, 1020, 708)):
-                return done, "3V3当前未开放"
-            # STRICTLY tap '匹配模式' (775, 492) — NEVER touch '排位模式' on the right!
-            m_btn = self.nav.vision.find_text(img, ["匹配模式", "开始匹配", "快速匹配"], roi=(560, 420, 960, 580))
-            if not m_btn:
-                v3_txt = read_zones_safe(self.nav.vision, img, ((40, 15, 520, 125), (520, 400, 1245, 610)))
-                if any(k in v3_txt for k in ("3V3决斗场", "排位模式", "卡包商店")):
-                    self.nav.tap(775, 492, wait=2.0)
-                else:
-                    break
-            else:
-                self.nav.tap(m_btn.cx, m_btn.cy, wait=2.0)
-            # In match lobby ('单人匹配' at 652, 676) -> tap 单人匹配 / 开始匹配 / 确认 / 准备!
-            for _ in range(15):
-                chk = self.nav.capture(check_drift=False)
-                if self.nav.tap_text(["单人匹配", "开始匹配", "确认", "接受", "准备"], roi=(380, 420, 1220, 715), wait=1.5, img=chk):
-                    continue
-                if self.nav.detect_page(chk) not in ("duel", "mode_3v3", "home"):
-                    break
-                self.nav.sleep(2.0)
-            self._replay_3v3_route_if_selected()
-            self.combat.run_until_settled(mode="auto", max_seconds=240, label=f"忍阶每日-3V3第{r + 1}场")
-            done += 1
-        return done, f"已参与3V3匹配 {done}场"
-
     def claim_only_return_pass(self) -> Tuple[int, List[str]]:
         """Lightweight post-daily return visit to 忍阶「下一忍阶」:
         claims any daily/main quest cards that turned green during subsequent modules (Bounty/VillageTrial/Workshop/etc.)
@@ -1026,7 +986,9 @@ class LimitedEventTask(BaseTask):
             self.nav.tap(545, 52, wait=1.3)
             img = self.nav.capture(check_drift=False)
             if self.nav.is_home(img):
-                return TaskResult(self.display_name, "ok", "顶部限时活动当前未打开额外页，已跳过")
+                # 横幅点不开：partial 不写 checkpoint，下次重试（不假装已巡检）。
+                return TaskResult(self.display_name, "partial",
+                                  "顶部限时活动横幅未能打开，未核验完成，下次重试")
 
         self.nav.set_expected_pages({"limited_event", "maotai"})
         details: List[str] = []
@@ -1062,10 +1024,8 @@ class LimitedEventTask(BaseTask):
                 target_slots = [sy for sy in red_slots
                                 if not any(skip in labels.get(sy, "") for skip in ("特惠", "猫太"))]
             if not target_slots:
-                logger.info("[累充每日] 侧栏无累充页签且无红点，今日无可领，跳过巡检（页签=%s）。",
-                            list(labels.values()))
-                cum_checked = True
-                details.append("累充页签无红点，今日无可领免费奖励")
+                logger.info("[累充每日] 侧栏未找到累充页签（页签=%s），未核验。", list(labels.values()))
+                details.append("累充页未找到（未核验）")
             for sy in target_slots:
                 if any(skip in labels.get(sy, "") for skip in ("特惠", "猫太")):
                     continue
@@ -1082,6 +1042,7 @@ class LimitedEventTask(BaseTask):
                                want_cum, list(labels.values()))
 
         # Step 2: General safe free claim scan on top limited-event screen (only when limited_event_claim=True!)
+        limited_unverified = 0
         if want_limited:
             for _ in range(4):
                 cur = self.nav.capture()
@@ -1114,17 +1075,34 @@ class LimitedEventTask(BaseTask):
                         continue
                     self.nav.tap(b.cx, b.cy, wait=1.1)
                     self.nav.dismiss_reward_popups(2)
+                    # 领取计数加核验：同位置按钮消失或出现已领取才计数；
+                    # 按钮原样还在不计数、不反复点，标未核验。
+                    after = self.nav.capture()
+                    still = [x for x in self.nav.vision.find_all_text(
+                        after, ["免费领取", "点击领取", "一键领取", "领取", "签到"],
+                        roi=(190, 90, 1265, 705))
+                        if abs(x.cx - b.cx) <= 60 and abs(x.cy - b.cy) <= 40
+                        and not any(k in x.text for k in ("已领取", "已签到"))]
+                    after_txt = self.nav.vision.read_text_concat(after, roi=(190, 90, 1265, 705))
+                    if still and not any(k in after_txt for k in ("已领取", "领取成功", "已签到")):
+                        logger.warning("[限时活动] 点击领取后按钮仍在原位，未核验到账，停止重复点击")
+                        limited_unverified += 1
+                        clicked = True
+                        break
                     claimed_limited += 1
                     clicked = True
                     break
-                if not clicked:
+                if not clicked or limited_unverified:
                     break
-            details.append(f"限时活动巡检领取 {claimed_limited} 项")
-        elif want_cum and not cum_checked:
-            details.append("当前活动未检测到累充免费栏，已安全跳过")
+            details.append(f"限时活动巡检领取 {claimed_limited} 项（已核验）")
+            if limited_unverified:
+                details.append(f"{limited_unverified} 次限时活动领取点击未核验到账")
+        if want_cum and not cum_checked and not any("累充页未找到" in d for d in details):
+            details.append("累充页未找到（未核验）")
 
         self.nav.return_home()
-        status = "partial" if cum_unverified else "ok"
+        status = "partial" if (cum_unverified or limited_unverified
+                                or (want_cum and not cum_checked)) else "ok"
         return TaskResult(self.display_name, status, "；".join(details) if details else "限时活动巡检完成", details=details)
 
 

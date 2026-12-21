@@ -430,10 +430,6 @@ class VisionEngine:
             self._ocr_backend = _get_shared_ocr_backend(self.ocr_backend_pref)
         return self._ocr_backend
 
-    def _get_win_ocr(self):
-        """Backward-compatible alias returning the active shared OCR backend."""
-        return self._get_ocr_backend()
-
     @property
     def active_ocr_name(self) -> str:
         return str(getattr(self._get_ocr_backend(), "backend_name", "unknown"))
@@ -714,14 +710,6 @@ class VisionEngine:
         sub, _, _ = crop(img, roi)
         hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
         mask = cv2.inRange(hsv, np.array([5, 210, 210]), np.array([18, 255, 255]))
-        return int(cv2.countNonZero(mask)) >= min_pixels
-
-    @staticmethod
-    def has_yellow_checkmark(img: np.ndarray, roi: ROI, min_pixels: int = 45) -> bool:
-        """Detect golden/yellow checkmark circle on claimed sign-in or sent friend icons."""
-        sub, _, _ = crop(img, roi)
-        hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, np.array([20, 150, 175]), np.array([34, 255, 255]))
         return int(cv2.countNonZero(mask)) >= min_pixels
 
     @staticmethod

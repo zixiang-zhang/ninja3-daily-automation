@@ -22,8 +22,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "auto_launch_game": True,
         "game_package": "",  # 留空 = 自动识别官服/小米/B站/TapTap/华为等渠道包名
         "game_activity": "",  # 留空 = 自动解析启动入口
-        "expected_width": 1280,
-        "expected_height": 720,
     },
     "parity": {
         # 鹦鹉脚本对照补齐项（默认关，未实机验证入口时只巡检免费领取）
@@ -46,8 +44,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "daily": {
             # 定时/单次总开关仅保留配置兼容(无功能语义)，GUI 已按用户要求去掉控件，
             # 各细项开关在常规日常/商店召唤页各自生效。
-            "timed_enabled": True,
-            "single_enabled": True,
         },
         "assembly_rotating": {
             # 集会炒冷饭轮换活动总开关。鹦鹉「(禁止勾选)」只是文案标签，实机可勾选展开
@@ -137,14 +133,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "workshop": {
             "challenge_10_enabled": False,  # 工坊挑战-跑10局(本期已结束，鹦鹉灰显真禁用) TODO
             # 工坊赏金限时保留兼容；GUI 唯一控件为 assembly.workshop_daily.bounty_challenge_minutes
-            "bounty_limit": "限30分钟",
         },
         "snow_detail": {
-            # multi/single_enabled 保留兼容；GUI 唯一开关为 parity.snow_realm_daily 的
             # mode_multi/mode_single(雪落忍界模块区块内)，此处只留两个下拉细项。
-            "multi_enabled": True,
             "multi_limit": "限时90分钟",
-            "single_enabled": True,
             "single_mode": "完成每日任务",
         },
         "duel": {
@@ -171,7 +163,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "equip_method": "逐张卡牌装备(装备过程耗费6秒)",
             "chest_screenshot": True,  # 家族对战箱子奖励截图
             # 混团本参战箱子保留兼容；GUI 唯一开关为 clan.clan_war_auto_join_team(家族战自动参加一场团队战)
-            "team_chest": True,
             "prep_sss": False,  # TODO(未实现): 备战SSS(忍阶任务，高配云手机/电脑)，独立功能
             "prep_sss_task": "拯救神木[三段跳忍者]",  # 备战SSS单选任务(5选1)
             "prep_sss_limit_minutes": 240,  # 备战SSS任务限时(分钟)
@@ -196,14 +187,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "雪落忍界位置": {"enabled": False, "slot": 2},
             "藏宝图位置": {"enabled": False, "slot": 1},
             "决胜狭路位置": {"enabled": False, "slot": 1},
-            "备战副本位置": {"enabled": False, "slot": 6},
-            "新版悬赏位置": {"enabled": False, "slot": 2},
         },
         "relay_extra": {
             # 设置页忍者接力补齐项，TODO 未接线；slot2="无"表示无第二接力
             "深渊挑战接力": {"enabled": False, "slot1": "位置1", "slot2": "位置1"},
             "异鬼活动接力": {"enabled": False, "slot1": "位置1", "slot2": "无"},
-            "新版悬赏接力": {"enabled": True, "slot1": "位置1", "slot2": "无"},
             "逆袭悬赏接力": {"enabled": True, "slot1": "位置1", "slot2": "无"},
             "首领BOSS接力": {"enabled": False, "slot1": "位置1", "slot2": "无"},
             "家族BOSS接力": {"enabled": False, "slot1": "位置1", "slot2": "无"},
@@ -274,7 +262,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "cum_recharge_daily": True,  # 累充每日奖励(免费领取)
         # Summon & Shop
         "summon_free_silver": True,  # 白银武库每日免费+清银钥匙+忍币抽 (免费|4000|8000)
-        "summon_free_shrine": False,  # (已停用) 缘结神宫无需进入，仅保留兼容旧配置
         "summon_free_seal_refine": True,  # 金钥宝库 → 咒印炼化每日免费1次 (严格跳过60勾玉)
         "summon_10day_signin": False,  # 返场活动十日签到 (仅返场活动开启时按需勾选，未勾不执行)
         "daily_silver_key_policy": "free_4000_8000",  # "free_only"(仅免费不动钥匙), "free_4000"(清钥匙+4000), "free_4000_8000"(清钥匙+4000+8000)
@@ -359,7 +346,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "enabled": True,
             # Priority list of 6 resource slots, matching highest BOSS floor with remaining attempts
             "resource_priority": ["忍币", "随机纹石", "忍币", "随机纹石", "锤子", "锤子"],
-            "allow_manual_combat_idle": False,  # 忍村试炼仅扫荡，绝不进入战斗
         },
     },
     "assembly": {
@@ -375,13 +361,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "camp_ss_plus_minutes": 0,  # 0=不限时一直蹲到本周 SS+ 归 0；>0 可手动限时(分钟)
             "max_daily_runs": 0,  # 0=不设人工上限，打到当日剩余次数归 0 为止
             "target_grades": ["A", "S", "SS+"],
-            "ss_plus_allowed_stars": [1, 2, 3, 4, 5],  # SS+ 星级区间(鹦鹉双下拉 1星-5星，选项1~6星)展开
             "ss_plus_min_star": 1,
             "ss_plus_max_star": 5,
             "team_mode": "quick_join",  # quick_join (快捷加入陌生人队伍) / create_room (自己创建队伍邀请族员好友)
             "helper_enabled": False,  # 悬赏帮打工具人开关 (尾置无限帮打，期间定时穿插日常巡检)
             "helper_grades": ["A"],  # 自由勾选要无限帮打的悬赏难度: D / C / B / A / S / SS+
-            "helper_mode": "A",  # 兼容旧配置字段 ("A" / "ABCD" / "ABCDS" 等)
             "helper_max_runs": 0,  # 0=无限帮打直至手动停止或次日重置
             "clear_own_s_bounty": False,  # 清理自己背包里的普通S召令悬赏
             "save_settlement_screenshots": True,  # 保存悬赏结算截图至 logs/rewards
@@ -415,7 +399,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "claim_weekly_challenge": True,  # 周常挑战已完成的奖励
             "boss_lady_quiz": True,  # 老板娘问答自动答题 (内置题库 + 10题全答完核验 + 领箱)
             "cat_lottery_enabled": False,  # 竞技场商店猫猫抽奖 (默认关闭，不花竞技币)
-            "cat_lottery_draws": 1,
             "cat_lottery_claim_chests": False,
             "run_arena_enabled": True,  # 参加竞技场 (+5试炼点/首次进组/忍阶声望/清周常)
             "run_until_weekly_done": True,  # 自动循环跑图直至右侧3项「周常挑战」全部完成并领奖 (已3/3则跳过跑图)
@@ -645,6 +628,21 @@ def load_config(path: str | Path) -> Dict[str, Any]:
         user_cfg = yaml.safe_load(f) or {}
     if not isinstance(user_cfg, dict):
         raise ValueError(f"配置文件格式错误（顶层应为映射）: {cfg_path}")
+    # 已删除任务/死键：旧 config/预设里残留的直接清掉，避免误导排查。
+    for dotted in ("parity.daily_yulingfu", "parity.ninshu_qiwen",
+                   "parrot.daily.jiren_xueying_signin", "parrot.region_shout",
+                   "parrot.daily.timed_enabled", "parrot.daily.single_enabled",
+                   "parrot.workshop.bounty_limit", "parrot.clan.team_chest",
+                   "daily.summon_free_shrine", "emulator.expected_width",
+                   "emulator.expected_height"):
+        node = user_cfg
+        parts = dotted.split(".")
+        for part in parts[:-1]:
+            node = node.get(part) if isinstance(node, dict) else None
+            if node is None:
+                break
+        if isinstance(node, dict):
+            node.pop(parts[-1], None)
     merged = deep_merge(DEFAULT_CONFIG, user_cfg)
     return _coerce_like(DEFAULT_CONFIG, merged, "config")
 

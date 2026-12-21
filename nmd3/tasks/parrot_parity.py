@@ -44,8 +44,8 @@ FORBIDDEN_WORDS = (
 )
 # 已领/不可领等状态词：不是可点按钮。
 DONE_WORDS = ("已领取", "己领取", "已领", "不可领取", "未领取", "已完成", "已签到", "已开启", "未开启", "前往")
-CLAIM_WORDS = ("一键领取", "免费领取", "点击领取", "全部领取", "领取奖励", "可领取", "领取", "签到")
-START_WORDS = ("开始挑战", "单人挑战", "开始匹配", "立即挑战", "开始游戏", "进入挑战", "开始")
+CLAIM_WORDS = ("一键领取", "免费领取", "点击领取", "全部领取", "领取奖励", "可领取", "领取")
+START_WORDS = ("开始挑战", "单人挑战", "开始匹配", "立即挑战", "开始游戏", "进入挑战")
 # 进页验证时扫的紧裁剪区域（顶/中/底），避免全屏 OCR。
 VERIFY_ROIS = ((40, 10, 1245, 220), (200, 220, 1080, 560), (40, 560, 1245, 718))
 
@@ -71,6 +71,9 @@ class SafeEventTask(BaseTask):
     hubs: Tuple[str, ...] = ("activity", "assembly")
     # True 表示本任务的入口/页面尚未实机核验，结果里必须如实标注。
     unverified: bool = True
+    # 实际进入的 hub（兜底 hub 与 hub_key 不同时收尾按实际 hub 处理，见 _finish）。
+    _entered_hub: str = ""
+    _page_drifted: bool = False
 
     # ---------- 配置 ----------
     def parity_cfg(self) -> Dict[str, Any]:
@@ -95,6 +98,10 @@ class SafeEventTask(BaseTask):
     @property
     def auto_combat(self) -> bool:
         return self._cfg_bool("auto_combat", False)
+
+    def _claim_allowed(self) -> Tuple[bool, str]:
+        """领取细项开关钩子：子类（如武道大会）覆写接线 GUI 细项。"""
+        return True, ""
 
     # ---------- 付费/排位/SS+ 护栏 ----------
     extra_forbidden: Tuple[str, ...] = ()
@@ -126,16 +133,26 @@ class SafeEventTask(BaseTask):
                 "duel", wait=1.5, expected_pages={"duel", "mode_3v3"}))
         if hub == "clan":
             return bool(self.nav.goto_home_entry(
-                "clan", wait=2.0, expected_pages={"clan", "clan_prep", "profile"}))
+                "clan", wait=2.0, expected_pages={"clan", "clan_prep"}))
         if hub == "top_limited":
             if not self.nav.return_home():
                 return False
             self.nav.tap(505, 52, wait=1.3, check_drift=False)  # 顶部限时活动横幅（同 LimitedEventTask）
             img = self.nav.capture(check_drift=False)
-            if self.nav.is_home(img):
-                return False
-            self.nav.set_expected_pages({"limited_event", "maotai", "activity"})
-            return True
+            # 收紧打开判定：非主界面不等于限时活动页（可能误入任意页），
+            # 须分类为 limited_event/maotai，或强文案组合（活动时间+剩余/限时/特惠）。
+            page = self.nav.detect_page(img)
+            if page in ("limited_event", "maotai"):
+                self.nav.set_expected_pages({"limited_event", "maotai"})
+                return True
+            txt = self._page_text(img)
+            if page != "home" and "活动时间" in txt and any(
+                    k in txt for k in ("剩余", "限时", "特惠")):
+                self.nav.set_expected_pages({"limited_event", "maotai"})
+                return True
+            logger.warning("[%s] 顶部限时活动横幅点击后未核验进入限时活动页(page=%s)",
+                           self.display_name, page)
+            return False
         logger.warning("[%s] 未知入口大厅 %s，跳过", self.display_name, hub)
         return False
 
@@ -182,9 +199,15 @@ class SafeEventTask(BaseTask):
 
     def _enter_event(self) -> Tuple[str, List[str]]:
         """返回 (state, details)：entered / absent（各大厅均无入口，活动未开）/
-        unverified（点了入口但进页验证失败）/ hub_error（大厅都进不去）。"""
+        unverified（点了入口但进页验证失败）/ hub_error（大厅都进不去）。
+
+        某 hub 点入口后验证失败不直接放弃：回主界面继续试剩余 hub，
+        全部试完仍失败才报 unverified。"""
         details: List[str] = []
         hub_opened = False
+        saw_unverified = False
+        self._entered_hub = ""
+        self._page_drifted = False
         for hub in self.hubs:
             self.nav.check_control()
             if not self._open_hub(hub):
@@ -195,16 +218,28 @@ class SafeEventTask(BaseTask):
             if box is None:
                 details.append(f"{hub}内未找到「{'/'.join(self.entry_keywords)}」入口")
                 continue
+            # 点击前用新帧复核入口仍在（防手动切页/弹窗后按旧坐标盲点）。
+            fresh_box = self._find_entry_box(self.nav.capture(check_drift=False))
+            if fresh_box is None:
+                details.append(f"{hub}内入口点击前复核消失，跳过该入口")
+                continue
+            box = fresh_box
             logger.info("[%s] 在 %s 找到入口「%s」(%d,%d)，进入并验证页面...",
                         self.display_name, hub, box.text, box.cx, box.cy)
             self.nav.clear_expected_pages()  # 活动页不在已知页面表内，靠关键词验证而非漂移守卫
             self.nav.tap(box.cx, box.cy, wait=2.0, check_drift=False)
             self.nav.dismiss_reward_popups(2)
             if self._verify_page():
+                self._entered_hub = hub
                 return "entered", details
-            logger.warning("[%s] 点击入口后未验证到目标页关键词 %s，按未知页恢复回主界面",
-                           self.display_name, self.verify_keywords)
-            self.nav.return_home(max_steps=10)
+            saw_unverified = True
+            logger.warning("[%s] 在 %s 点击入口后未验证到目标页关键词 %s，回主界面继续试剩余入口",
+                           self.display_name, hub, self.verify_keywords)
+            details.append(f"{hub}入口点击后进页验证失败")
+            if not self.nav.return_home(max_steps=10):
+                details.append("验证失败后未能回主界面，停止尝试剩余入口")
+                break
+        if saw_unverified:
             return "unverified", details
         return ("absent" if hub_opened else "hub_error"), details
 
@@ -218,6 +253,12 @@ class SafeEventTask(BaseTask):
         paid_popup = False
         for _ in range(max(1, min(10, max_rounds))):
             self.nav.check_control()
+            # 抗干扰：每轮领取前复核仍在目标活动页；被手动切页/弹窗打断
+            # 后不符即停并标未核验，绝不清漂移守卫后按旧页盲点。
+            if not self._verify_page():
+                logger.warning("[%s] 领取前页面复核不符（已离开目标活动页），停止领取扫描", self.display_name)
+                self._page_drifted = True
+                return claimed, paid_popup, unverified + 1
             cur = self.nav.capture(check_drift=False)
             txt = self._page_text(cur)
             if any(k in txt for k in ("购买饭团", "饭团不足", "确认购买", "是否消耗", "龙玉充值")):
@@ -253,10 +294,14 @@ class SafeEventTask(BaseTask):
         claimed, paid, unverified = self._claim_free_rewards()
         if paid or unverified:
             return claimed, paid, unverified
+        if not self._verify_page():
+            self._page_drifted = True
+            return claimed, paid, unverified + 1
         # 奖励列表可能在下方：下滑一屏再扫，然后滑回顶部。
         self.nav.swipe(750, 560, 750, 260, ms=600, wait=0.8, check_drift=False)
         more, paid, unverified = self._claim_free_rewards()
-        self.nav.swipe(750, 260, 750, 560, ms=600, wait=0.8, check_drift=False)
+        if not self._page_drifted:
+            self.nav.swipe(750, 260, 750, 560, ms=600, wait=0.8, check_drift=False)
         return claimed + more, paid, unverified
 
     # ---------- 可选自动战斗（默认关） ----------
@@ -270,6 +315,12 @@ class SafeEventTask(BaseTask):
         all_settled = True
         for idx in range(max_matches):
             self.nav.check_control()
+            # 抗干扰：每局开战前复核仍在目标活动页，不符停打标未结算。
+            if not self._verify_page():
+                logger.warning("[%s] 开战前页面复核不符（已离开目标活动页），停止自动战斗", self.display_name)
+                self._page_drifted = True
+                all_settled = False
+                break
             cur = self.nav.capture(check_drift=False)
             start = None
             for kw in START_WORDS:
@@ -311,9 +362,14 @@ class SafeEventTask(BaseTask):
         if self.unverified:
             details.append("入口/页面未经实机核验（按文字定位+关键词验证）")
         self.nav.clear_expected_pages()
-        # 与相邻集会所任务无缝衔接时只退回集会所大厅，否则回主界面。
+        # stay 只在实际进入的 hub 与 hub_key 一致时成立：兜底 hub
+        # （如决胜狭路经集会所/活动页进入）离开时回主界面并取消 stay，
+        # 避免 base/runner 误以为还留在决斗场衔接。
+        stay = bool(self.stay_in_hub and self.hub_key and self._entered_hub == self.hub_key)
+        if self.stay_in_hub and not stay:
+            self.stay_in_hub = False
         exited = (self.nav.exit_to_hub_or_home(self.hub_key, True)
-                  if (self.stay_in_hub and self.hub_key) else self.nav.return_home(max_steps=10))
+                  if stay else self.nav.return_home(max_steps=10))
         if not exited and status == "ok":
             status = "partial"
             details.append("收尾未能返回主界面")
@@ -330,7 +386,13 @@ class SafeEventTask(BaseTask):
         if state == "unverified":
             return self._finish("partial", details + ["已点击入口但进页验证失败，已恢复回主界面，未做任何领取/战斗"])
 
-        claimed, paid_popup, claim_unverified = self._claim_with_scroll()
+        claim_allowed, claim_note = self._claim_allowed()
+        if claim_allowed:
+            claimed, paid_popup, claim_unverified = self._claim_with_scroll()
+        else:
+            claimed, paid_popup, claim_unverified = 0, False, 0
+            if claim_note:
+                details.append(claim_note)
         if claimed:
             details.append(f"领取免费奖励 {claimed} 项（已核验）")
         played, settled = self._try_auto_combat(self.display_name)
@@ -342,20 +404,29 @@ class SafeEventTask(BaseTask):
             paid_popup = paid_popup or paid2
             claim_unverified += unv2
         elif not self.auto_combat:
-            details.append("自动战斗未开启（parity 配置），仅巡检领奖")
+            details.append("自动战斗未开启/已禁用，仅巡检领奖")
 
         status = "ok"
         if claim_unverified:
             status = "partial"
-            details.append(f"{claim_unverified} 次领取点击未核验到账")
+            details.append(f"{claim_unverified} 次领取/页面复核未核验")
+        if self._page_drifted:
+            status = "partial"
+            details.append("巡检途中页面偏离目标活动页，已停止盲点")
         if paid_popup:
             status = "partial"
             details.append("途中撞到付费弹窗已拒绝，未完成全部巡检")
-        if played and not settled:
+        if self.auto_combat and not settled:
+            # 开了自动战斗却一局未结算（含 played==0 没找到开始按钮）：
+            # 与雪落版对齐报 partial，不写 checkpoint。
             status = "partial"
-            details.append("自动战斗未正常结算（超时/付费弹窗已取消）")
+            details.append("自动战斗未正常结算（未开局/超时/付费弹窗已取消）")
         if not claimed and not played and not paid_popup:
             details.append("已进页核验，暂无可领免费奖励")
+            if self.unverified:
+                # 未实机核验的巡逻无领取/战斗证据：partial 不写 checkpoint。
+                status = "partial"
+                details.append("入口未经实机核验且无领取证据，未核验完成，下次重试")
         return self._finish(status, details)
 
 
@@ -369,8 +440,9 @@ class JueshengXialuTask(SafeEventTask):
     display_name = "决胜狭路(活动巡检领奖/可选自动战斗)"
     parity_key = "juesheng_xialu"
     entry_keywords = ("决胜狭路",)
-    verify_keywords = ("决胜狭路", "狭路")
+    verify_keywords = ("决胜狭路",)
     hubs = ("duel", "assembly", "activity", "top_limited")
+    hub_key = "duel"
 
 
 class SnowRealmDailyTask(SafeEventTask):
@@ -383,8 +455,8 @@ class SnowRealmDailyTask(SafeEventTask):
     task_id = "snow_realm_daily"
     display_name = "雪落忍界单人/多人每日任务"
     parity_key = "snow_realm_daily"
-    entry_keywords = ("雪落忍界", "雪落")
-    verify_keywords = ("雪落忍界", "雪落", "单人模式", "多人模式")
+    entry_keywords = ("雪落忍界",)
+    verify_keywords = ("雪落忍界", "单人模式", "多人模式")
     hubs = ("assembly",)
     hub_key = "assembly"
     # 2026-12-21 实机：集会所「雪落忍界」卡 -> 单人模式/多人模式页（活动剩余9天23小时，
@@ -435,6 +507,11 @@ class SnowRealmDailyTask(SafeEventTask):
             if time.time() >= deadline:
                 details.append("已达雪落每日任务总时长上限，停止")
                 break
+            if not self._verify_page():
+                details.append(f"进{mode_label}模式前页面复核不符，已停止该模式")
+                self._page_drifted = True
+                all_settled = False
+                break
             cur = self.nav.capture(check_drift=False)
             box = self.nav.vision.find_text(cur, mode_kw, roi=(60, 120, 1245, 700))
             if box is None or self._text_forbidden(box.text):
@@ -471,6 +548,11 @@ class SnowRealmDailyTask(SafeEventTask):
             if time.time() >= deadline:
                 break
             self.nav.check_control()
+            if not self._verify_page():
+                logger.warning("[雪落每日] %s模式开战前页面复核不符，停止", mode_label)
+                self._page_drifted = True
+                settled_all = False
+                break
             cur = self.nav.capture(check_drift=False)
             start = None
             for kw in START_WORDS:
@@ -522,9 +604,20 @@ class WudaoDahuiTask(SafeEventTask):
     hub_key = "duel"
     extra_forbidden = ("报名", "参赛", "开始匹配", "切磋")
 
+    @property
+    def auto_combat(self) -> bool:
+        return False  # 武道大会只巡检领奖，禁用自动战斗（不报名不匹配）
+
     def is_enabled(self) -> bool:
+        # 只认鹦鹉 GUI 键 parrot.duel.wudao_dahui（删双开关源）。
         duel = (self.cfg.get("parrot", {}) or {}).get("duel", {}) or {}
-        return bool(duel.get("wudao_dahui", False)) or super().is_enabled()
+        return bool(duel.get("wudao_dahui", False))
+
+    def _claim_allowed(self) -> Tuple[bool, str]:
+        duel = (self.cfg.get("parrot", {}) or {}).get("duel", {}) or {}
+        if bool(duel.get("wudao_claim_rewards", True)):
+            return True, ""
+        return False, "武道大会领取细项（领取参赛奖励和头像）未勾选，跳过领取扫描"
 
 
 class ClanLeagueTask(SafeEventTask):
@@ -538,14 +631,19 @@ class ClanLeagueTask(SafeEventTask):
     task_id = "clan_league"
     display_name = "家族联赛(巡检领奖)"
     parity_key = "clan_league"
-    entry_keywords = ("家族联赛", "联赛")
-    verify_keywords = ("家族联赛", "联赛")
+    entry_keywords = ("家族联赛",)
+    verify_keywords = ("家族联赛",)
     hubs = ("clan",)
     extra_forbidden = ("报名", "参赛", "开始匹配")
 
+    @property
+    def auto_combat(self) -> bool:
+        return False  # 家族联赛只巡检领奖，禁用自动战斗（不报名不匹配）
+
     def is_enabled(self) -> bool:
+        # 只认鹦鹉 GUI 键 parrot.clan.clan_league（删双开关源）。
         clan = (self.cfg.get("parrot", {}) or {}).get("clan", {}) or {}
-        return bool(clan.get("clan_league", False)) or super().is_enabled()
+        return bool(clan.get("clan_league", False))
 
 
 # ---------- 深渊卡牌时机判定层（纯逻辑，离线可测） ----------
@@ -651,12 +749,12 @@ class AbyssCardTimingTask(BaseTask):
     判定逻辑见 ``abyss_card_decision``（百分比/普通卡时钟门槛、BOSS 血条阈值、
     扔卡时机、装备方式、距结束<=15分钟不装百分比卡），已接入 clan.py
     周五深渊流程（一键装配，待实机验证）。本独立任务只按当前时间输出判定
-    计划并返回 partial，不单独进游戏点击，避免与 clan 流程重复装配。
+    计划，判定输出成功即 ok；不单独进游戏点击，避免与 clan 流程重复装配。
     TODO(未实现): 逐张装备点选方式与战斗内扔卡按钮缺实机截图（见判定层注释）。
     """
 
     task_id = "abyss_card_timing"
-    display_name = "深渊卡牌装备时机(配置校验/未实机核验占位)"
+    display_name = "深渊卡牌装备时机(配置校验/判定计划)"
     parity_key = "abyss_card_timing"
 
     TIMING_ALIASES = {
@@ -667,12 +765,9 @@ class AbyssCardTimingTask(BaseTask):
     }
 
     def parity_cfg(self) -> Dict[str, Any]:
+        # 只认 parity.abyss_card_timing（删 clan.abyss_card_timing 兜底源）。
         parity = self.cfg.get("parity", {}) if isinstance(self.cfg, dict) else {}
-        cfg = _as_dict(parity.get(self.parity_key)) if isinstance(parity, dict) else {}
-        if not cfg:  # 兼容主控把配置放 clan.abyss_card_timing 的写法
-            clan = self.cfg.get("clan", {}) if isinstance(self.cfg, dict) else {}
-            cfg = _as_dict(clan.get("abyss_card_timing")) if isinstance(clan, dict) else {}
-        return cfg
+        return _as_dict(parity.get(self.parity_key)) if isinstance(parity, dict) else {}
 
     def is_enabled(self) -> bool:
         return bool(self.parity_cfg().get("enabled", False))
@@ -686,19 +781,6 @@ class AbyssCardTimingTask(BaseTask):
             return max(0, min(600, int(self.parity_cfg().get("delay_seconds", 0))))
         except (TypeError, ValueError):
             return 0
-
-    def should_equip_now(self, elapsed_sec: float, boss_seen: bool, already_equipped: bool = False) -> bool:
-        """纯逻辑判定（供 clan 深渊循环接入）：到时机且未装备过才返回 True。"""
-        if already_equipped or not self.is_enabled():
-            return False
-        timing = self.timing()
-        if timing == "never":
-            return False
-        if timing == "immediate":
-            return True
-        if timing == "boss":
-            return bool(boss_seen)
-        return elapsed_sec >= self.delay_seconds()  # delay
 
     def run(self) -> TaskResult:
         from datetime import datetime as _dt
@@ -723,7 +805,7 @@ class AbyssCardTimingTask(BaseTask):
             + (f"（{'；'.join(plan['reasons'])}）" if plan["reasons"] else ""),
             "实际一键装配已接入家族深渊周五流程（待实机验证）；逐张装备/战斗内扔卡仍 TODO（缺实机截图）",
         ]
-        return TaskResult(self.display_name, "partial", "；".join(details), details=details)
+        return TaskResult(self.display_name, "ok", "；".join(details), details=details)
 
 # 供主控注册到 runner.TASK_CLASSES 时直接引用（本文件不自行注册）。
 PARITY_TASK_CLASSES: List[type] = [

@@ -740,14 +740,20 @@ class SummonFreeTask(BaseTask):
             or d.get("summon_10day_signin", False)
         )
 
-    def _claim_10day_signin(self) -> int:
-        # Clean ROI (215, 600, 340, 715) sits cleanly right of the divider separating '兑换商店' and '十日签到'
-        # so OCR never merges them into '兑商店十日签到' (which shifted cx onto the divider line!).
-        # Retry once after 0.6s in case the Summon entry banner is still finishing its fade-in animation.
+    def _claim_10day_signin(self) -> Tuple[str, int]:
+        """十日签到：返回 (state, claimed)，state ∈
+        absent（无入口，活动未开）/ already（今日已签，已核验）/
+        claimed（本次领取并核验）/ unverified（点了但未核验/弹窗关不掉）。
+
+        今日位由已签对勾推算：已签须为前缀，今日=第一个未签位；只点该位，
+        绝不扫「第一张亮卡」误点未来日卡。点前查该卡邻域补签/勾玉文案，
+        有则放弃。领取核验带点击前基线（对勾/亮度/奖励文案）。
+        """
+        # 入口只认「十日签到」（不用裸「签到」，防误点其它签到入口）。
         btn = None
         for attempt in range(2):
             img = self.nav.capture()
-            btn = self.nav.vision.find_text(img, ["十日签到", "签到"], roi=(215, 600, 340, 715))
+            btn = self.nav.vision.find_text(img, ["十日签到"], roi=(215, 600, 340, 715))
             if not btn:
                 btn = self.nav.vision.find_text(img, ["十日签到"], roi=(130, 600, 340, 715))
             if btn:
@@ -755,51 +761,82 @@ class SummonFreeTask(BaseTask):
             if attempt == 0:
                 self.nav.sleep(0.6)
         if not btn:
-            return 0
+            return "absent", 0
         tap_x = max(264, btn.cx) if getattr(btn, "x1", 215) < 210 else btn.cx
-        self.nav.tap(tap_x, 652, wait=1.25)
+        self.nav.tap(tap_x, btn.cy, wait=1.25)
         pop = self.nav.capture()
-        if not self.nav.vision.has_text(pop, ["签到", "连续登录", "限定十抽", "十日"], roi=(100, 20, 1050, 300)):
-            return 0
+        if not self.nav.vision.has_text(pop, ["连续登录", "限定十抽", "十日"], roi=(100, 20, 1050, 300)):
+            return "unverified", 0
 
-        # 5x2 card grid (verified against x06_10day.png)
         cols = [245, 440, 635, 830, 1025]
         rows = [370, 560]
-        claimed = 0
-        tapped_first_bright = False
-        for ry in rows:
-            for cx in cols:
-                # Claimed cards are dimmed (lower mean brightness on the top label bar)
-                bar_roi = (cx - 75, ry - 82, cx + 75, ry - 48)
-                # Claimed cards ALSO display a bright white checkmark circle at bottom-right (cx+28..cx+88, ry+35..ry+92)
-                chk_roi = (cx + 28, ry + 35, cx + 88, ry + 92)
-                bright_before = self.nav.vision.mean_brightness(pop, bar_roi)
-                if bright_before > 135:  # First bright un-dimmed card (today's reward or next future day)
-                    self.nav.tap(cx, ry, wait=1.1)
-                    after_tap = self.nav.adb.screencap()
-                    got_reward = self.nav.vision.has_text(after_tap, ["恭喜获得", "获得奖励", "签到成功"], roi=(320, 20, 960, 220))
-                    self.nav.dismiss_reward_popups(2)
-                    # Dismiss any item-preview tooltip cleanly by tapping outer dark area if still showing
-                    pop = self.nav.capture()
-                    sub_chk = pop[chk_roi[1] : chk_roi[3], chk_roi[0] : chk_roi[2]]
-                    has_check_circle = (
-                        int((sub_chk[:, :, 0] > 215).sum()) >= 550 if sub_chk.size > 0 else False
-                    )
-                    # Only count as claimed if reward popped OR the white checkmark circle appeared on this card!
-                    if got_reward or has_check_circle:
-                        claimed += 1
-                    tapped_first_bright = True
-                    break
-            if tapped_first_bright:
-                break
+        cards = [(cx, ry) for ry in rows for cx in cols]
 
-        # Close 10-day popup by tapping far-left outer dark margin (35, 360) and verify closed
-        for _ in range(3):
-            self.nav.tap(35, 360, wait=0.8)
-            chk = self.nav.capture()
-            if not self.nav.vision.has_text(chk, ["连续登录", "限定十抽", "结神符"], roi=(150, 100, 1100, 650)):
-                break
-        return claimed
+        def _has_check(frame, cx, ry) -> bool:
+            sub = frame[ry + 35:ry + 92, cx + 28:cx + 88]
+            return int((sub[:, :, 0] > 215).sum()) >= 550 if sub.size > 0 else False
+
+        def _close_popup() -> bool:
+            for _ in range(3):
+                self.nav.tap(35, 360, wait=0.8)
+                chk = self.nav.capture()
+                if not self.nav.vision.has_text(chk, ["连续登录", "限定十抽", "结神符"], roi=(150, 100, 1100, 650)):
+                    return True
+            return False
+
+        checked = [_has_check(pop, cx, ry) for cx, ry in cards]
+        signed = 0
+        while signed < len(cards) and checked[signed]:
+            signed += 1
+        if any(checked[signed:]):
+            # 已签不是前缀（对勾识别异常/跳签）：不推算今日位，放弃盲点。
+            logger.warning("[十日签到] 已签对勾非前缀 %s，未核验放弃。", checked)
+            _close_popup()
+            return "unverified", 0
+        if signed >= len(cards):
+            return ("already", 0) if _close_popup() else ("unverified", 0)
+
+        cx, ry = cards[signed]  # 今日位 = 第一个未签位
+        bar_roi = (cx - 75, ry - 82, cx + 75, ry - 48)
+        bright_before = self.nav.vision.mean_brightness(pop, bar_roi)
+        if bright_before <= 135:
+            # 今日位未亮（未来日锁定态）：说明今日已签在已签前缀内，不点未来卡。
+            return ("already", 0) if _close_popup() else ("unverified", 0)
+
+        card_txt = self.nav.vision.read_text_concat(
+            pop, roi=(max(0, cx - 95), max(0, ry - 95), min(1280, cx + 95), min(720, ry + 100)))
+        if any(k in card_txt for k in ("补签", "勾玉", "消耗", "¥", "￥")):
+            logger.warning("[十日签到] 今日位邻域含补签/付费文案(%s)，放弃点击。", card_txt[:40])
+            _close_popup()
+            return "unverified", 0
+
+        # 点击前基线：该卡无对勾、奖励文案未出现。
+        reward_before = self.nav.vision.has_text(
+            pop, ["恭喜获得", "获得奖励", "签到成功"], roi=(320, 20, 960, 220))
+        self.nav.tap(cx, ry, wait=1.1)
+        after_tap = self.nav.adb.screencap()
+        after_txt = self.nav.vision.read_text_concat(after_tap, roi=(240, 120, 1040, 620))
+        if any(k in after_txt for k in ("补签", "是否消耗", "确认购买", "勾玉不足")) and not any(
+                k in after_txt for k in ("恭喜获得", "获得奖励", "签到成功")):
+            logger.warning("[十日签到] 点击后出现补签/消耗确认，取消并放弃。")
+            self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160, 420, 900, 718),
+                              wait=0.9, img=after_tap, check_drift=False)
+            _close_popup()
+            return "unverified", 0
+        got_reward = (not reward_before) and self.nav.vision.has_text(
+            after_tap, ["恭喜获得", "获得奖励", "签到成功"], roi=(320, 20, 960, 220))
+        self.nav.dismiss_reward_popups(2)
+        pop = self.nav.capture()
+        has_check_now = _has_check(pop, cx, ry)
+        bright_after = self.nav.vision.mean_brightness(pop, bar_roi)
+        dimmed = bright_after <= 135 and bright_before - bright_after >= 20
+        claimed = 1 if (got_reward or has_check_now or dimmed) else 0
+        closed = _close_popup()
+        if claimed and closed:
+            return "claimed", claimed
+        if claimed and not closed:
+            return "unverified", claimed
+        return "unverified", 0
 
     def _dismiss_summon_result(self) -> bool:
         """Dismiss summon animation & result screen safely (NEVER touches top-right + recharge icons or 再抽!).
@@ -1029,13 +1066,21 @@ class SummonFreeTask(BaseTask):
         d = self.cfg.get("daily", {})
         details = []
 
+        partial_parts = []
         if d.get("summon_10day_signin", False):
-            c = self._claim_10day_signin()
-            if c > 0:
-                logger.info("[召唤一站式] ① 十日签到(返场)：已领取 %d 项！", c)
-                details.append(f"十日签到领取{c}次")
+            signin_state, c = self._claim_10day_signin()
+            if signin_state == "claimed":
+                logger.info("[召唤一站式] ① 十日签到(返场)：已领取 %d 项（已核验）！", c)
+                details.append(f"十日签到领取{c}次（已核验）")
+            elif signin_state == "already":
+                logger.info("[召唤一站式] ① 十日签到(返场)：今日已签（已核验），跳过。")
+                details.append("十日签到今日已签（已核验）")
+            elif signin_state == "absent":
+                logger.info("[召唤一站式] ① 十日签到(返场)：无入口（活动未开），跳过。")
+                details.append("十日签到无入口（活动未开）")
             else:
-                logger.info("[召唤一站式] ① 十日签到(返场)：当前无返场签到入口或今日已领，直接跳过。")
+                logger.warning("[召唤一站式] ① 十日签到(返场)：未核验完成，下次重试。")
+                partial_parts.append(f"十日签到未核验完成（已核验领取{c}次）" if c else "十日签到未核验完成")
         else:
             logger.info("[召唤一站式] ① 十日签到(返场)：未勾选，跳过。")
 
@@ -1070,7 +1115,11 @@ class SummonFreeTask(BaseTask):
 
         self.nav.return_home()
         if failed_parts:
-            return TaskResult(self.display_name, "error", "；".join(failed_parts + details), details=details + failed_parts)
+            return TaskResult(self.display_name, "error", "；".join(failed_parts + partial_parts + details),
+                              details=details + partial_parts + failed_parts)
+        if partial_parts:
+            return TaskResult(self.display_name, "partial", "；".join(partial_parts + details),
+                              details=details + partial_parts)
         summary_s = "、".join(details) if details else "已核验今日召唤免费/忍币次数均已用完，直接退出"
         logger.info("[召唤一站式] ✓ 全部检查完成：%s", summary_s)
         return TaskResult(self.display_name, "ok", summary_s, details=details)

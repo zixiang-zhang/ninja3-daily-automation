@@ -50,6 +50,49 @@ from nmd3.tasks.weekend_events import WeekendEventTask
 
 logger = logging.getLogger("nmd3.runner")
 
+# own_s_wait_team_sec 配置无定义时的合理默认（自持 S 等队秒数）。
+OWN_S_WAIT_TEAM_SEC_DEFAULT = 240
+
+
+def _clamp_int(value, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def clamp_runtime_config(cfg: dict) -> dict:
+    """配置钳制（原地）：手改 YAML 的极端值不得让巡逻/工坊/3V3 无上限跑。
+
+    家族战巡逻 0~240 分钟、工坊赏金 0~90 分钟/单局 30~600 秒、
+    3V3 max_matches 1~20、自持 S 等队默认 240 秒（60~900）。
+    """
+    if not isinstance(cfg, dict):
+        return cfg
+    clan = cfg.get("clan")
+    if isinstance(clan, dict) and "clan_war_patrol_minutes" in clan:
+        clan["clan_war_patrol_minutes"] = _clamp_int(clan.get("clan_war_patrol_minutes"), 120, 0, 240)
+    assembly = cfg.get("assembly")
+    if isinstance(assembly, dict):
+        workshop = assembly.get("workshop_daily")
+        if isinstance(workshop, dict):
+            if "bounty_challenge_minutes" in workshop:
+                workshop["bounty_challenge_minutes"] = _clamp_int(
+                    workshop.get("bounty_challenge_minutes"), 0, 0, 90)
+            if "max_run_seconds" in workshop:
+                workshop["max_run_seconds"] = _clamp_int(workshop.get("max_run_seconds"), 90, 30, 600)
+        bounty = assembly.get("bounty")
+        if isinstance(bounty, dict):
+            bounty["own_s_wait_team_sec"] = _clamp_int(
+                bounty.get("own_s_wait_team_sec", OWN_S_WAIT_TEAM_SEC_DEFAULT),
+                OWN_S_WAIT_TEAM_SEC_DEFAULT, 60, 900)
+    duel = cfg.get("duel")
+    if isinstance(duel, dict):
+        mode_3v3 = duel.get("mode_3v3")
+        if isinstance(mode_3v3, dict) and "max_matches" in mode_3v3:
+            mode_3v3["max_matches"] = _clamp_int(mode_3v3.get("max_matches"), 8, 1, 20)
+    return cfg
+
 # Optimal execution order (ALL same-entrance hubs grouped contiguously + rice-ball earners BEFORE spenders!):
 # 1. Rice-ball Earners: Mail / Sign-in / Friends(+15) / Shop(1 visit) / Maotai / Summon(1 visit) / Limited Events / Redeem ->
 # 2. Cabin & Patrol / Clan(1 visit) ->
@@ -73,13 +116,13 @@ TASK_CLASSES: List[Type[BaseTask]] = [
     ArenaDailyTask,
     Mode3v3Task,
     WudaoDahuiTask,
+    JueshengXialuTask,
     RankPrestigeTask,
     BountyDailyTask,
     VillageTrialTask,
     WorkshopDailyTask,
     SnowRealmEventTask,
     SnowRealmDailyTask,
-    JueshengXialuTask,
     AbyssCardTimingTask,
     WeekendEventTask,
     BattlePassTask,
@@ -145,7 +188,7 @@ class DailyRunner:
         on_screenshot: Optional[Callable[[np.ndarray], None]] = None,
         on_history_saved: Optional[Callable[[dict], None]] = None,
     ):
-        self.cfg = cfg
+        self.cfg = clamp_runtime_config(cfg)
         self.base_dir = Path(base_dir)
         self.templates_dir = self.base_dir / "assets" / "templates"
         self.log_dir = self.base_dir / cfg.get("logging", {}).get("log_dir", "logs")

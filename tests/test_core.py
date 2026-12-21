@@ -318,8 +318,8 @@ def test_call_bounty_plus_and_jade_ocr():
         assert "部分 1 项" in detail_txt and "△ T2" in detail_txt
 
     # 5. Verify SS+ 1~6 star config parser & limited_event vs maotai page classifier
-    assert BountyDailyTask._get_allowed_ss_stars({"ss_plus_allowed_stars": [1, 2, 3, 4]}) == {1, 2, 3, 4}
-    assert BountyDailyTask._get_allowed_ss_stars({"ss_plus_allowed_stars": []}) == set()
+    assert BountyDailyTask._get_allowed_ss_stars({"ss_plus_min_star": 1, "ss_plus_max_star": 4}) == {1, 2, 3, 4}
+    assert BountyDailyTask._get_allowed_ss_stars({"ss_plus_min_star": 5, "ss_plus_max_star": 4}) == set()
     assert BountyDailyTask._get_allowed_ss_stars({"ss_plus_min_star": 2, "ss_plus_max_star": 6}) == {2, 3, 4, 5, 6}
     from nmd3.core.navigator import GameNavigator
 
@@ -812,7 +812,7 @@ def test_all_toggles_on_off_isolation():
         "家族BOSS",
     )
     cfg_star = copy.deepcopy(DEFAULT_CONFIG)
-    cfg_star["assembly"]["bounty"]["ss_plus_allowed_stars"] = [1, 2, 3, 4]
+    cfg_star["assembly"]["bounty"]["ss_plus_max_star"] = 4
     assert match_clan_opportunistic_card("SS+级悬赏令 5星 队伍人数：1/5", cfg_star) is None
 
     # Real Clan Chat screenshots: exact 2-card segmentation + 0 false-positive red envelopes + gray expired guard
@@ -1057,10 +1057,11 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     assert b_task._run_daily_bounties({"team_mode": "call_only", "target_grades": ["A", "S"]}) == (0, None)
     assert b_task._run_daily_bounties({"team_mode": "quick_join", "target_grades": ["S", "SS+"]}) == (0, None)
     assert b_task._try_snatch_call_bounty({"target_grades": ["A"]}) == (True, "")
-    assert b_task._try_snatch_call_bounty({"target_grades": ["SS+"], "ss_plus_allowed_stars": []}) == (True, "")
+    assert b_task._try_snatch_call_bounty({"target_grades": ["SS+"], "ss_plus_min_star": 5, "ss_plus_max_star": 4}) == (True, "")
 
     c_nostar = copy.deepcopy(DEFAULT_CONFIG)
-    c_nostar["assembly"]["bounty"]["ss_plus_allowed_stars"] = []
+    c_nostar["assembly"]["bounty"]["ss_plus_min_star"] = 5
+    c_nostar["assembly"]["bounty"]["ss_plus_max_star"] = 4
     assert CallBountyCampTask(fnav, c_nostar).is_enabled() is False
     c_noss = copy.deepcopy(DEFAULT_CONFIG)
     c_noss["assembly"]["bounty"]["target_grades"] = ["A", "S"]
@@ -1187,13 +1188,15 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert len(app._pages) == 7, f"Expected 7 Desktop Studio GUI pages, got {list(app._pages.keys())}"
                 assert set(app._pages.keys()) == {"dashboard", "daily", "shop_summon", "combat_hubs", "region", "history", "settings"}
                 # 鹦鹉控件已按功能域分发进各页(无独立鹦鹉页): TODO 项默认关/下拉默认值一致, 保存往返不丢
-                assert len([k for k in app.vars if k.startswith("parrot.")]) == 191, [k for k in app.vars if k.startswith("parrot.")]
+                assert len([k for k in app.vars if k.startswith("parrot.")]) == 185, [k for k in app.vars if k.startswith("parrot.")]
                 # 去重删除的控件不再出现(配置键保留兼容)：定时/单次总开关、雪落多人/单人重复开关、
                 # 工坊赏金重复下拉、混团本参战箱子重复开关
                 for _gone in ("parrot.daily.timed_enabled", "parrot.daily.single_enabled",
                               "parrot.snow_detail.multi_enabled", "parrot.snow_detail.single_enabled",
-                              "parrot.workshop.bounty_limit", "parrot.clan.team_chest"):
+                              "parrot.workshop.bounty_limit", "parrot.clan.team_chest",
+                              "parrot.daily.jiren_xueying_signin"):
                     assert _gone not in app.vars, _gone
+                assert not any(k.startswith(("parrot.region_shout.", "parity.daily_yulingfu.", "parity.ninshu_qiwen.")) for k in app.vars)
                 # 勾选展开细项默认值与鹦鹉一致
                 assert app.vars["assembly.bounty.ss_plus_min_star_label"].get() == "1星"
                 assert app.vars["assembly.bounty.ss_plus_max_star_label"].get() == "5星"
@@ -1203,7 +1206,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert app.vars["parrot.clan.prep_sss_task"].get() == "拯救神木[三段跳忍者]"
                 assert app.vars["parrot.clan.prep_sss_limit_minutes"].get() == 240
                 assert app.vars["region.auto_shout_interval_sec"].get() == 120
-                assert len([k for k in app.vars if k.startswith("parity.")]) == 21
+                assert len([k for k in app.vars if k.startswith("parity.")]) == 13
                 assert app.vars["parrot.assembly_rotating.桌球忍者"].get() is False
                 assert app.vars["parrot.weekend_detail.luandou_goal"].get() == "获取3个普通积分箱子后结束任务"
                 assert app.vars["parrot.clan.card_pct_time"].get() == "20:35后"
@@ -1329,7 +1332,6 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert reloaded["assembly"]["bounty"]["target_grades"] == []
                 assert reloaded["assembly"]["bounty"]["ss_plus_min_star"] == 2
                 assert reloaded["assembly"]["bounty"]["ss_plus_max_star"] == 5
-                assert reloaded["assembly"]["bounty"]["ss_plus_allowed_stars"] == [2, 3, 4, 5]
                 assert reloaded["daily"]["beast_patrol"]["duration_hours"] == 8
                 assert reloaded["daily"]["beast_patrol"]["extra_food"] is True
                 assert reloaded["assembly"]["bounty"]["team_mode"] == "create_room"
@@ -4627,7 +4629,7 @@ def test_no_inflated_success_reporting():
 
     box = NS(text="领取", cx=640, cy=400, x1=600, y1=380, x2=680, y2=420)
 
-    def _parity_task(after_boxes, after_txt=""):
+    def _parity_task(after_boxes, after_txt="决胜狭路"):
         task = JueshengXialuTask.__new__(JueshengXialuTask)
         task.cfg = {"parity": {"juesheng_xialu": {"enabled": True}}}
         state = {"tapped": False}

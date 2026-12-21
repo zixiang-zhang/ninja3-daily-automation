@@ -138,11 +138,6 @@ class CombatAdapter:
         return False
 
     @staticmethod
-    def _has_white_ready_ring(img: np.ndarray, cx: int, cy: int, radius: int = 44) -> bool:
-        """Backward-compatible wrapper pointing to 8-octant calibrated skill readiness detector."""
-        return CombatAdapter.is_skill_slot_ready(img, cx, cy)
-
-    @staticmethod
     def has_boss_hp_bar(img: np.ndarray) -> bool:
         """Detect exposed top-center BOSS HP bar (x=440..830, y=60..86) in <0.4ms.
         Filters out teal/cyan/blue map skies (H in [78..126]) and verifies vertical contrast against
@@ -261,11 +256,6 @@ class CombatAdapter:
     def is_ultimate_ready(cls, img: np.ndarray) -> bool:
         """Detect TRUE 100% charged Ultimate orb at (76, 330) OR top-left (63, 67)."""
         return cls.detect_ultimate_ready_xy(img, is_bounty=False) is not None
-
-    @classmethod
-    def _is_ultimate_bright(cls, img: np.ndarray) -> bool:
-        """Backward-compatible alias pointing to calibrated 100% Ultimate ring detector."""
-        return cls.is_ultimate_ready(img)
 
     @classmethod
     def detect_ult_sub_orbs(cls, img: np.ndarray) -> List[Tuple[int, int]]:

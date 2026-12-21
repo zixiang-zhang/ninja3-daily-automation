@@ -462,14 +462,16 @@ def match_clan_opportunistic_card(card_text: str, cfg: Dict) -> Optional[Tuple[s
                 grade = "A"
 
             if grade == "SS+" and "SS+" in allowed_grades:
-                # Honor user's SS+ 1~6 star filter (explicit empty list [] strictly disables SS+)
-                allowed_stars_raw = bcfg.get("ss_plus_allowed_stars")
-                if isinstance(allowed_stars_raw, (list, tuple, set)):
-                    allowed_stars = {int(s) for s in allowed_stars_raw if 1 <= int(s) <= 6}
-                else:
-                    lo = int(bcfg.get("ss_plus_min_star", 1))
-                    hi = int(bcfg.get("ss_plus_max_star", 6))
-                    allowed_stars = set(range(min(lo, hi), max(lo, hi) + 1))
+                # SS+ 星级只读 min/max（删 ss_plus_allowed_stars 双源）
+                try:
+                    lo = max(1, min(6, int(bcfg.get("ss_plus_min_star", 1))))
+                except (TypeError, ValueError):
+                    lo = 1
+                try:
+                    hi = min(6, int(bcfg.get("ss_plus_max_star", 5)))
+                except (TypeError, ValueError):
+                    hi = max(lo, 5)
+                allowed_stars = set(range(lo, hi + 1))
                 if not allowed_stars:
                     return None
                 m_star = re.search(r"([1-6])\s*星", txt)
@@ -725,6 +727,7 @@ class RegionHangupTask(BaseTask):
     hub_key = "chat"
     idempotent = False  # joins fights / shouts; never replay whole task after an error
     _region_filter_confirmed = False
+    _region_name = ""
 
     # Calibrated 1280x720 coordinates verified on exp_chat_1_open.png, exp_chat_2_region.png, exp_chat_f1/f2/f3
     TAB_PRIVATE = (92, 38)
@@ -820,6 +823,9 @@ class RegionHangupTask(BaseTask):
         if not self.nav.enter_or_reuse_hub("chat", wait=1.25, expected_pages={"chat"}):
             return False, ""
         self.nav.human_pause(0.35, 0.65)
+        # 点页签前先确认当前确在 chat 页（被切页后不按坐标盲点）。
+        if self.nav.detect_page(self.nav.capture(check_drift=False)) != "chat":
+            return False, ""
 
         # Tap 4th top tab (province-agnostic fixed coordinates!), then verify.
         self._region_filter_confirmed = False
@@ -828,19 +834,30 @@ class RegionHangupTask(BaseTask):
         img = self.nav.capture(check_drift=False)
         if self.nav.detect_page(img) != "chat":
             return False, ""
-        region_name = self.nav.vision.read_text_concat(img, roi=(555, 16, 725, 58)) or "地区频道"
+        region_name = (self.nav.vision.read_text_concat(img, roi=(555, 16, 725, 58)) or "").strip()
+        self._region_name = region_name
         self._region_filter_confirmed = self._ensure_region_filter_activity_only()
-        return True, region_name
+        return True, region_name or "地区频道"
 
-    def _confirm_region_channel(self) -> bool:
-        """Re-tap the region tab and verify we are on the chat page with a
-        region (province) tab label; False means do not shout/join blind."""
+    # 地区页签特征词：省/市/自治区/特别行政区/地区（私聊/家族/竞技场等不算）
+    _REGION_LABEL_CUES = ("省", "市", "自治区", "特别行政区", "地区")
+
+    def _confirm_region_channel(self, region_name: str = "") -> bool:
+        """确认当前为地区频道：点页签前先确认 chat 页，点后页签名须含
+        地区特征词或与已知 region_name 比对一致；否则不喊话/不盲加入。"""
+        if self.nav.detect_page(self.nav.capture(check_drift=False)) != "chat":
+            return False
         self.nav.tap(*self.TAB_REGION, wait=0.9, jitter=8)
         img = self.nav.capture(check_drift=False)
         if self.nav.detect_page(img) != "chat":
             return False
-        label = (self.nav.vision.read_text_concat(img, roi=(555, 16, 725, 58)) or "").strip()
-        return bool(label) and not any(k in label for k in ("私聊", "家族", "竞技场", "好友"))
+        label = re.sub(r"\s+", "", self.nav.vision.read_text_concat(img, roi=(555, 16, 725, 58)) or "")
+        if not label or any(k in label for k in ("私聊", "家族", "竞技场", "好友", "世界", "综合")):
+            return False
+        known = re.sub(r"\s+", "", region_name or self._region_name or "")
+        if known and known != "地区频道" and (known in label or label in known):
+            return True
+        return any(cue in label for cue in self._REGION_LABEL_CUES)
 
     @staticmethod
     def extract_chat_cards(img: np.ndarray, vision) -> List[ChatCard]:
@@ -930,17 +947,26 @@ class RegionHangupTask(BaseTask):
     def _extract_chat_cards(self, img: np.ndarray) -> List[ChatCard]:
         return self.extract_chat_cards(img, self.nav.vision)
 
-    def _maybe_send_shout(self, text: str) -> bool:
+    _SHOUT_BLOCK_WORDS = ("发送失败", "内容违规", "敏感词", "发送过于频繁", "过于频繁",
+                          "请稍后再试", "稍后再发送", "禁言", "已被拦截", "消息未发送", "发送间隔")
+
+    def _maybe_send_shout(self, text: str, region_name: str = "") -> bool:
         """Send an optional region shout naturally using Unicode input.
 
         Only after re-confirming the region channel; unconfirmed = no shout.
+        发送后核验：无拦截 toast，且（频道出现该条新消息 或 输入框已清空）；
+        输入框仍留有原文/出现拦截文案 = 失败，不虚报成功。
         """
         msg = (text or "").strip()[:50]
         if not msg:
             return False
-        if not self._confirm_region_channel():
+        if not self._confirm_region_channel(region_name):
             logger.warning("[地区挂机] 无法确认当前为地区频道，跳过本次自动喊话。")
             return False
+        snippet = re.sub(r"\s+", "", msg)[:12]
+        before_txt = re.sub(r"\s+", "", self.nav.vision.read_text_concat(
+            self.nav.capture(check_drift=False), roi=(95, 85, 725, 645)) or "")
+        before_count = before_txt.count(snippet) if snippet else 0
         logger.info("[地区挂机] 发送地区自动喊话: %s", msg)
         self.nav.tap(*self.INPUT_CHAT_BOX, wait=0.8, jitter=8)
         self.nav.adb.clear_focused_text(50)
@@ -952,7 +978,26 @@ class RegionHangupTask(BaseTask):
         self.nav.tap(*self.IME_BAR_CONFIRM, wait=0.55, jitter=8)
         self.nav.human_pause(0.4, 0.75)
         self.nav.tap(*self.BTN_CHAT_SEND, wait=0.9, jitter=6)
-        return True
+        self.nav.human_pause(0.5, 0.8)
+        after = self.nav.capture(check_drift=False)
+        after_all = re.sub(r"\s+", "", self.nav.vision.read_text_concat(
+            after, roi=(60, 60, 980, 718)) or "")
+        blocked = next((w for w in self._SHOUT_BLOCK_WORDS if w in after_all), "")
+        if blocked:
+            logger.warning("[地区挂机] 喊话被拦截/未发送（%s），记失败。", blocked)
+            return False
+        pane_txt = re.sub(r"\s+", "", self.nav.vision.read_text_concat(
+            after, roi=(95, 85, 725, 645)) or "")
+        appeared = bool(snippet) and pane_txt.count(snippet) > before_count
+        input_txt = re.sub(r"\s+", "", self.nav.vision.read_text_concat(
+            after, roi=(90, 650, 560, 715)) or "")
+        input_cleared = (snippet not in input_txt) if snippet else True
+        if appeared or input_cleared:
+            logger.info("[地区挂机] 喊话已核验发送（频道出现=%s，输入框清空=%s）。",
+                        appeared, input_cleared)
+            return True
+        logger.warning("[地区挂机] 喊话发送后输入框仍留原文且频道未出现，记失败。")
+        return False
 
     @staticmethod
     def _find_green_ready_button(img: np.ndarray) -> Optional[Tuple[int, int]]:
@@ -1108,7 +1153,10 @@ class RegionHangupTask(BaseTask):
         watch_clan = bool(rcfg.get("watch_clan_chat", True)) and bool(rcfg.get("clan_boss", True))
         shout_enabled = bool(rcfg.get("auto_shout_enabled", False))
         shout_text = str(rcfg.get("auto_shout_text", "")).strip()
-        shout_interval = max(30, int(rcfg.get("auto_shout_interval_sec", 90)))
+        try:
+            shout_interval = max(30, min(3600, int(rcfg.get("auto_shout_interval_sec", 120))))
+        except (TypeError, ValueError):
+            shout_interval = 120  # 间隔兜底 120 秒（鹦鹉默认）
 
         enabled_cats = self._collect_enabled_categories(rcfg)
         if not enabled_cats and not (shout_enabled and shout_text):
@@ -1130,7 +1178,15 @@ class RegionHangupTask(BaseTask):
         )
 
         last_activity_ts = time.time()
-        last_shout_ts = 0.0
+        # 首条喊话等满一个间隔再发（不进频道就立即刷屏）。
+        last_shout_ts = time.time()
+        shout_ok = 0
+        shout_fail = 0
+        shout_only = bool(shout_enabled and shout_text and not enabled_cats)
+        # shout-only 时长语义：总条数上限（时长/间隔），成功重置活动计时；
+        # 不限时(0)也封顶 30 条防无限刷屏。有巡逻目标时喊话不重置巡逻计时。
+        shout_cap = (max(1, (idle_timeout_min * 60) // shout_interval)
+                     if idle_timeout_min > 0 else 30) if shout_only else 0
         last_clan_peek_ts = time.time()
         tried_cards: Dict[str, float] = {}  # signature -> expiry timestamp
         completed_runs: List[str] = []
@@ -1139,6 +1195,8 @@ class RegionHangupTask(BaseTask):
         scans = 0
 
         def _should_continue() -> bool:
+            if shout_only and shout_ok >= shout_cap:
+                return False
             if enabled_cats and enabled_cats.issubset(exhausted_cats):
                 return False
             if max_runs > 0 and len(completed_runs) >= max_runs:
@@ -1163,7 +1221,13 @@ class RegionHangupTask(BaseTask):
 
                 # Optional periodic auto-shout in Region Chat
                 if shout_enabled and shout_text and (now - last_shout_ts >= shout_interval):
-                    sent = self._maybe_send_shout(shout_text)
+                    sent = self._maybe_send_shout(shout_text, region_name)
+                    if sent:
+                        shout_ok += 1
+                        if shout_only:
+                            last_activity_ts = time.time()
+                    else:
+                        shout_fail += 1
                     last_shout_ts = time.time() if sent else time.time() - shout_interval + 30.0
                     cur = self.nav.capture(check_drift=False)
 
@@ -1221,6 +1285,8 @@ class RegionHangupTask(BaseTask):
                 # grab any unclaimed 忍币/勾玉红包, and if an active not-full 家族悬赏/家族BOSS is visible, join it!
                 if watch_clan and ("clan_boss" not in exhausted_cats) and (now - last_clan_peek_ts >= 25.0) and _should_continue():
                     last_clan_peek_ts = now
+                    if self.nav.detect_page(self.nav.capture(check_drift=False)) != "chat":
+                        continue
                     self.nav.tap(*self.TAB_CLAN, wait=1.0, jitter=8)
                     clan_img = self.nav.capture(check_drift=False)
                     # 1) Opportunistic Clan red envelopes
@@ -1251,7 +1317,7 @@ class RegionHangupTask(BaseTask):
                                     exhausted_cats.add("clan_boss")
                             break
                     if _should_continue() and self.nav.detect_page(self.nav.capture(check_drift=False)) == "chat":
-                        self.nav.tap(*self.TAB_REGION, wait=0.9, jitter=8)
+                        self.nav.tap(*self.TAB_REGION, wait=0.9, jitter=8)  # 已确认 chat 页再点页签
 
                 # Natural polling cadence (~2.5s ~ 3.8s between scans)
                 self.nav.human_pause(2.5, 3.8)
@@ -1268,9 +1334,21 @@ class RegionHangupTask(BaseTask):
             details.append(f"顺手领家族红包 {clan_envelopes_claimed} 个")
         if completed_runs:
             details.append(f"蹭车/参战完成 {len(completed_runs)} 场: {'、'.join(completed_runs)}")
-        else:
+        elif not shout_only:
             details.append(f"巡逻扫描 {scans} 次（当前时段未刷出可加入的首领/活动招募卡片）")
+        if shout_enabled and shout_text:
+            if shout_only:
+                details.append(f"仅喊话模式：成功 {shout_ok} 条/失败 {shout_fail} 条（总条数上限 {shout_cap} 条，间隔 {shout_interval} 秒，首条等满间隔）")
+            else:
+                details.append(f"地区喊话成功 {shout_ok} 条/失败 {shout_fail} 条")
+            if shout_ok == 0 and shout_fail == 0:
+                details.append("未到首条喊话间隔，未发送")
         if cap_notes:
             details.extend(cap_notes)
 
-        return TaskResult(self.display_name, "ok", "；".join(details), details=details)
+        status = "ok"
+        if shout_enabled and shout_text and shout_ok == 0 and (shout_fail > 0 or shout_only):
+            # 喊话全失败（或仅喊话模式一条未发）：partial 不写 checkpoint。
+            status = "partial"
+            details.append("地区喊话未核验成功任何一条，下次重试")
+        return TaskResult(self.display_name, status, "；".join(details), details=details)

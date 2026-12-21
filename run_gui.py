@@ -1108,8 +1108,7 @@ class Nmd3AssistantGUI(tk.Tk):
         tk.Label(srow, text="喊话间隔(秒):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
         self._make_spin(srow, self._get_int_var("region.auto_shout_interval_sec", int(r.get("auto_shout_interval_sec", 120))), 30, 600, 15, 4).pack(side="left")
         # 单一喊话内容沿用已实现的 region.auto_shout_text，任务侧只发送这一条
-        shout_contents = [("喊话内容(≤50字):", "region.auto_shout_text", str(r.get("auto_shout_text", "")))]
-        for lbl, key, val in shout_contents:
+        for lbl, key, val in [("喊话内容(≤50字):", "region.auto_shout_text", str(r.get("auto_shout_text", "")))]:
             crow = tk.Frame(c2.body, bg=t["surface"])
             crow.pack(fill="x", pady=2)
             tk.Label(crow, text=lbl, bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), width=22, anchor="w").pack(side="left", padx=(4, 6))
@@ -1281,7 +1280,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         yg_r2 = tk.Frame(p_yg, bg=t["surface"])
         yg_r2.pack(fill="x", pady=(0, 5))
-        _reg(t_yg, ev_vars["异鬼活动"], CircleToggle(yg_r2, "地区使用卡牌", self._get_bool_var("region.seasonal_configs.异鬼活动.use_cards_enabled", bool(yg.get("use_cards_enabled", False))), self.icons, t)).pack(side="left", padx=(2, 8))
+        _reg(t_yg, ev_vars["异鬼活动"], CircleToggle(yg_r2, "地区使用卡牌 (TODO)", self._get_bool_var("region.seasonal_configs.异鬼活动.use_cards_enabled", bool(yg.get("use_cards_enabled", False))), self.icons, t)).pack(side="left", padx=(2, 8))
         self._make_combo(yg_r2, self._get_str_var("region.seasonal_configs.异鬼活动.card_count", str(yg.get("card_count", "5张"))), ["1张", "2张", "3张", "4张", "5张"], width=6).pack(side="left", padx=(0, 8))
         self._make_combo(
             yg_r2,
@@ -1297,7 +1296,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         yg_r4 = tk.Frame(p_yg, bg=t["surface"])
         yg_r4.pack(fill="x", pady=(0, 4))
-        _reg(t_yg, ev_vars["异鬼活动"], CircleToggle(yg_r4, "清理异鬼", self._get_bool_var("region.seasonal_configs.异鬼活动.clear_own_yigui", bool(yg.get("clear_own_yigui", False))), self.icons, t)).pack(side="left", padx=(2, 8))
+        _reg(t_yg, ev_vars["异鬼活动"], CircleToggle(yg_r4, "清理异鬼 (TODO)", self._get_bool_var("region.seasonal_configs.异鬼活动.clear_own_yigui", bool(yg.get("clear_own_yigui", False))), self.icons, t)).pack(side="left", padx=(2, 8))
         self._make_combo(yg_r4, self._get_str_var("region.seasonal_configs.异鬼活动.clear_difficulty", str(yg.get("clear_difficulty", "普通"))), ["普通", "普通", "特殊"], width=6).pack(side="left", padx=(0, 6))
         self._make_combo(yg_r4, self._get_str_var("region.seasonal_configs.异鬼活动.clear_rank_limit", str(yg.get("clear_rank_limit", "最高忍阶限制"))), ["上忍忍阶限制", "最高忍阶限制"], width=10).pack(side="left", padx=(0, 6))
         self._make_combo(yg_r4, self._get_str_var("region.seasonal_configs.异鬼活动.clear_card_policy", str(yg.get("clear_card_policy", "不用卡牌"))), ["不用卡牌", "使用卡牌"], width=9).pack(side="left")
@@ -1333,7 +1332,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         tq_r2 = tk.Frame(p_tq, bg=t["surface"])
         tq_r2.pack(fill="x", pady=(0, 4))
-        _reg(t_tq, ev_vars["天权演武"], CircleToggle(tq_r2, "免费领取补给", self._get_bool_var("region.seasonal_configs.天权演武.claim_free_supply", bool(tq.get("claim_free_supply", True))), self.icons, t)).pack(side="left", padx=(2, 18))
+        _reg(t_tq, ev_vars["天权演武"], CircleToggle(tq_r2, "免费领取补给 (TODO)", self._get_bool_var("region.seasonal_configs.天权演武.claim_free_supply", bool(tq.get("claim_free_supply", True))), self.icons, t)).pack(side="left", padx=(2, 18))
         _reg(t_tq, ev_vars["天权演武"], CircleToggle(tq_r2, "同意邀请（一般建议关闭）", self._get_bool_var("region.seasonal_configs.天权演武.accept_invite", bool(tq.get("accept_invite", False))), self.icons, t)).pack(side="left")
         _add_tip(p_tq, "• 需先手动进天权演武选阵营过完引导才会在地区出标签；挑战成功才有额外击杀奖励，建议勾选「不打枯竭」。", "red")
 
@@ -1824,7 +1823,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         buy_items = ms.get("buy_items", {})
         jade_buy_items = ms.get("jade_buy_items", {})
-        ninbi_order = ["属性石", "悬赏令", "悬赏奖册", "宝物", "锤子", "外观券", "银钥匙", "金钥匙", "复活人偶", "神龙之血", "图卷"]
+        ninbi_order = ["属性石", "悬赏令", "悬赏奖册", "宝物", "锤子", "外观券", "银钥匙", "金钥匙", "复活人偶", "神龙之血", "图卷", "碎片"]
         rice_order = ["经验点", "鱼子酱", "肥美羊腿", "炭烧牛排", "牛奶"]
 
         DashedDivider(c2.body, t, "常规道具（逐件独立选择：忍币 / 勾玉）")
@@ -1880,13 +1879,13 @@ class Nmd3AssistantGUI(tk.Tk):
         ).pack(fill="x", padx=6, pady=(6, 0))
 
         # ----- Card 3: 召唤一站式 (不含缘结神宫) -----
+        # 主开关只开免费项；十日签到是返场活动项，保持手动勾选
         sum_keys = [
             "daily.summon_free_seal_refine",
             "daily.summon_free_silver",
-            "daily.summon_10day_signin",
         ]
         v_sum = tk.BooleanVar(
-            value=any([d.get("summon_free_seal_refine", True), d["summon_free_silver"], d["summon_10day_signin"]])
+            value=any([d.get("summon_free_seal_refine", True), d["summon_free_silver"]])
         )
 
         def _toggle_sum(val: bool) -> None:
@@ -2233,7 +2232,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self._make_spin(pj, self._get_int_var("clan.pray_jade_count", int(c.get("pray_jade_count", 0))), 0, 4, 1, 4).pack(side="left")
         self._add_circle(g_cl, c4, "clan.boss_claim_and_run", "家族首领领奖 / 自动参战", c["boss_claim_and_run"], 1, 0)
         self._add_circle(g_cl, c4, "clan.prep_dungeon", "备战副本领奖 / 参战", c["prep_dungeon"], 1, 1)
-        self._add_circle(g_cl, c4, "clan.clan_war", "家族战开放日自动领宝箱", c["clan_war"], 2, 0, columnspan=2)
+        self._add_circle(g_cl, c4, "clan.clan_war", "家族战领宝箱", c["clan_war"], 2, 0)
+        self._add_circle(g_cl, c4, "clan.clan_war_auto_join_team", "家族战自动打一场团队战(领特殊宝箱)", c.get("clan_war_auto_join_team", True), 2, 1)
 
         # 5. 深渊挑战
         v_ab = self._get_bool_var("clan.abyss_enabled", c.get("abyss_enabled", False))
@@ -2248,6 +2248,8 @@ class Nmd3AssistantGUI(tk.Tk):
         c5.pack(fill="x", pady=(0, 10))
         ab_row = tk.Frame(c5.body, bg=t["surface"])
         ab_row.pack(fill="x")
+        c5.register_toggle(
+            CircleToggle(ab_row, "深渊一键装配卡牌", self._get_bool_var("clan.abyss_card_equip_enabled", c.get("abyss_card_equip_enabled", True)), self.icons, t)).pack(side="left", padx=(8, 16))
         c5.register_toggle(
             CircleToggle(ab_row, "作为队长时自动退房防卡死", self._get_bool_var("clan.abyss_auto_leave_if_leader", c.get("abyss_auto_leave_if_leader", True)), self.icons, t)
         ).pack(side="left", padx=(8, 16))
@@ -2593,7 +2595,7 @@ class Nmd3AssistantGUI(tk.Tk):
                       [f"限时{n}分钟" for n in (10, 20, 30, 40, 50, 60, 70, 80, 90, 120, 150, 180)], width=16)
             combo_row(c, "单人模式方式 (TODO)", "parrot.snow_detail.single_mode", snow.get("single_mode", "完成每日任务"),
                       ["闯关拿狂雪头像（一键挂机）", "完成每日任务"], width=26)
-            spin_row(c, "雪落每模式最多局数", "parity.snow_realm_daily.max_matches_per_mode", snow_p.get("max_matches_per_mode", 1), 1, 20)
+            spin_row(c, "雪落每模式最多局数", "parity.snow_realm_daily.max_matches_per_mode", snow_p.get("max_matches_per_mode", 1), 1, 10)
             spin_row(c, "雪落总时长上限(分钟)", "parity.snow_realm_daily.max_total_minutes", snow_p.get("max_total_minutes", 15), 1, 90)
             note(c, "功能说明：完成多人模式每日任务；单人拿完奖励自动切换只打每日任务；多人房间有空位延迟准备避免3/4人就开，超过60秒抢不到队伍自己创建。")
 
@@ -2662,11 +2664,11 @@ class Nmd3AssistantGUI(tk.Tk):
             c = card("决胜狭路 (决斗场·待实机验证)", "入口在决斗场横滑卡片，开放每日10~14、18~22，时段外无入口；完成每日任务=巡检总开关，无限打=自动战斗。")
             checks(c, [
                 ("parity.juesheng_xialu.enabled", "完成每日任务 (待实机验证)", js.get("enabled", False)),
-                ("parity.juesheng_xialu.auto_combat", "无限打（高段位难赢且扣分）", js.get("auto_combat", False)),
+                ("parity.juesheng_xialu.auto_combat", "自动战斗（高段位难赢且扣分）", js.get("auto_combat", False)),
             ], cols=2)
             spin_row(c, "决胜狭路最多局数", "parity.juesheng_xialu.max_matches", js.get("max_matches", 1), 1, 10)
-            spin_row(c, "决胜狭路最长秒数", "parity.juesheng_xialu.max_run_seconds", js.get("max_run_seconds", 180), 30, 1800)
-            note(c, "决胜狭路开放时间：每日10~14、18~22（时段外决斗场无此卡，待开放时实机验证入口）；自己号非高配的建议手动选。")
+            spin_row(c, "决胜狭路最长秒数", "parity.juesheng_xialu.max_run_seconds", js.get("max_run_seconds", 180), 30, 600)
+            note(c, "开放每日10~14、18~22；号不强的建议手动打。")
             # 武道大会勾选展开细项
             c = card("武道大会 (决斗场·TODO·细项未接线)", "入口在决斗场横滑卡片「忍界第一武道大会」（2026-12-21实机确认，休赛期为冠军展示页）；巡检只扫免费领取，细项未接线。")
             checks(c, [
@@ -2676,7 +2678,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 ("parrot.duel.wudao_claim_rewards", "领取参赛奖励和头像 (TODO)", du.get("wudao_claim_rewards", True)),
                 ("parrot.duel.wudao_guess_screenshot", "武道会竞猜奖励截图 (TODO)", du.get("wudao_guess_screenshot", False)),
             ], cols=2)
-            note(c, "注：武道会期间会被强制更换出战忍者，任务完成后若未设置好小队/装备会带着破烂装备做其他任务。已实现：每日排行榜奖励/难度模式/周常挑战/免费祝福/接力/3V3滑步匹配。")
+            note(c, "注：武道会会强制换出战忍者，赛后记得换回小队/装备。")
 
         if "clan_abyss" in sections:
             # 鹦鹉家族页签层级: 深渊挑战(主开关) -> 卡牌装备子选项
@@ -2744,7 +2746,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
             sq = sub("squad_extra")
             c = card("设置 · 小队更换补齐 (TODO)", "现有6项小队位置在引擎设置页已实现；以下为鹦鹉多出的位置项，TODO 未接线。")
-            for name in ("逆袭悬赏位置", "武道会位置", "深渊军团位置", "雪落忍界位置", "藏宝图位置", "决胜狭路位置", "备战副本位置", "新版悬赏位置"):
+            for name in ("逆袭悬赏位置", "武道会位置", "深渊军团位置", "雪落忍界位置", "藏宝图位置", "决胜狭路位置"):
                 item = sq.get(name, {}) if isinstance(sq.get(name), dict) else {}
                 row = tk.Frame(c.body, bg=t["surface"])
                 row.pack(fill="x", padx=8, pady=2)
@@ -2753,7 +2755,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
             rl = sub("relay_extra")
             c = card("设置 · 忍者接力补齐 (TODO)", "鹦鹉设置页全部接力项；现有悬赏/竞技场/地区接力槽位已实现，以下 TODO 未接线。")
-            for name in ("深渊挑战接力", "异鬼活动接力", "新版悬赏接力", "逆袭悬赏接力", "首领BOSS接力", "家族BOSS接力", "师徒BOSS接力", "深渊军团接力", "幽狱永镇接力", "拟态特训接力", "天权演武接力", "海音长鸣接力", "镜界百器暗镜接力", "藏宝图接力", "雪落忍界接力"):
+            for name in ("深渊挑战接力", "异鬼活动接力", "逆袭悬赏接力", "首领BOSS接力", "家族BOSS接力", "师徒BOSS接力", "深渊军团接力", "幽狱永镇接力", "拟态特训接力", "天权演武接力", "海音长鸣接力", "镜界百器暗镜接力", "藏宝图接力", "雪落忍界接力"):
                 item = rl.get(name, {}) if isinstance(rl.get(name), dict) else {}
                 row = tk.Frame(c.body, bg=t["surface"])
                 row.pack(fill="x", padx=8, pady=2)
@@ -2935,7 +2937,6 @@ class Nmd3AssistantGUI(tk.Tk):
         ]
         if any(f"assembly.bounty.helper_grade_{g}" in self.vars for g in ("D", "C", "B", "A", "S", "SS+")):
             self.cfg["assembly"]["bounty"]["helper_grades"] = helper_grades
-            self.cfg["assembly"]["bounty"]["helper_mode"] = "".join(helper_grades) or "A"
 
         # SS+ 双下拉区间 -> min/max + allowed_stars 展开(任务侧沿用三键)
         if "assembly.bounty.ss_plus_min_star_label" in self.vars and "assembly.bounty.ss_plus_max_star_label" in self.vars:
@@ -2947,7 +2948,6 @@ class Nmd3AssistantGUI(tk.Tk):
             hi = max(lo, _star_of(self.vars["assembly.bounty.ss_plus_max_star_label"], 5))
             self.cfg["assembly"]["bounty"]["ss_plus_min_star"] = lo
             self.cfg["assembly"]["bounty"]["ss_plus_max_star"] = hi
-            self.cfg["assembly"]["bounty"]["ss_plus_allowed_stars"] = list(range(lo, hi + 1))
 
         # Collect multi-select difficulties for 镜界百器 / 天权演武 / 海音长鸣 & sync seasonal_events flags!
         for ev_multi in ("镜界百器", "天权演武", "海音长鸣"):

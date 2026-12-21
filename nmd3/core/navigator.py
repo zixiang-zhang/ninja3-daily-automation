@@ -777,15 +777,6 @@ class GameNavigator:
         self.tap(box.cx, box.cy, wait=wait, check_drift=check_drift)
         return True
 
-    def safe_tap_non_jade(self, img: np.ndarray, btn_roi: ROI, wait: float = 1.0) -> bool:
-        if not self.vision.is_safe_non_jade_roi(img, btn_roi, strict_no_jade=self.strict_no_jade):
-            logger.warning("[安全拦截] 区域 %s 检测到勾玉或人民币价格，已拒绝点击！", btn_roi)
-            return False
-        cx = (btn_roi[0] + btn_roi[2]) // 2
-        cy = (btn_roi[1] + btn_roi[3]) // 2
-        self.tap(cx, cy, wait=wait)
-        return True
-
     def wait_stable(self, timeout: float = 4.0, interval: float = 0.45, diff_thresh: float = 1.8) -> np.ndarray:
         prev = self.capture(handle_interrupts=False, check_drift=False)
         eff_interval = max(0.18, interval * self._speed_cfg["wait_mult"])

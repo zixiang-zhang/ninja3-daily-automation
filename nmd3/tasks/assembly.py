@@ -102,33 +102,46 @@ class BountyDailyTask(BaseTask):
 
     @staticmethod
     def parse_helper_grades(b_cfg: dict) -> List[str]:
-        """Parse 悬赏帮打工具人 target grades (supports multi-select helper_grades [D/C/B/A/S/SS+] and legacy helper_mode)."""
+        """Parse 悬赏帮打工具人 target grades.
+
+        helper_grades 在场时只读它（list 或旧格式字符串如 "ABCD"/"A"），
+        不再被 helper_mode 的 off/缺失否决；helper_grades 缺失时才回退
+        解析旧 helper_mode（保留旧格式兼容）。
+        """
         valid_order = ("D", "C", "B", "A", "S", "SS+")
         if "helper_enabled" in b_cfg and not bool(b_cfg.get("helper_enabled", False)):
             return []
         raw_list = b_cfg.get("helper_grades")
-        if isinstance(raw_list, list):
+        if isinstance(raw_list, (list, tuple, set)):
             picked = {str(g).strip().upper() for g in raw_list}
-            # When helper_enabled is explicitly True, honor exact list (empty list = nothing checked -> [])
-            if bool(b_cfg.get("helper_enabled", False)):
-                return [g for g in valid_order if g in picked]
-            # Legacy dict without helper_enabled: only use helper_grades if helper_mode isn't 'off'
-            raw_m = str(b_cfg.get("helper_mode", "off")).strip().upper()
-            if raw_m in ("", "OFF", "NONE", "FALSE"):
-                return []
             return [g for g in valid_order if g in picked]
-
+        if isinstance(raw_list, str) and raw_list.strip():
+            return BountyDailyTask._parse_helper_mode_grades(raw_list, b_cfg)
         raw_mode = str(b_cfg.get("helper_mode", "off")).strip().upper()
         if raw_mode in ("", "OFF", "NONE", "FALSE"):
             return ["A"] if bool(b_cfg.get("helper_enabled", False)) else []
-        if "ABCDS" in raw_mode:
+        return BountyDailyTask._parse_helper_mode_grades(raw_mode, b_cfg)
+
+    @staticmethod
+    def _parse_helper_mode_grades(raw_mode: str, b_cfg: dict) -> List[str]:
+        mode = str(raw_mode or "").strip().upper()
+        if mode in ("", "OFF", "NONE", "FALSE"):
+            return ["A"] if bool(b_cfg.get("helper_enabled", False)) else []
+        if "ABCDS" in mode:
             return ["D", "C", "B", "A", "S"]
-        if "ABCD" in raw_mode:
+        if "ABCD" in mode:
             return ["D", "C", "B", "A"]
-        if "无限帮打A" in raw_mode:
+        if "无限帮打A" in mode:
             return ["A"]
-        if raw_mode in ("D", "C", "B", "A", "S", "SS+"):
-            return [raw_mode]
+        if mode in ("D", "C", "B", "A", "S", "SS+"):
+            return [mode]
+        # 旧格式自由组合如 "AS"/"DCA"：逐字取有效等级（SS+ 需整体出现）
+        picked = {g for g in ("D", "C", "B", "A", "S") if g in mode}
+        if "SS+" in mode:
+            picked.add("SS+")
+            picked.discard("S") if mode.replace("SS+", "").find("S") < 0 else None
+        if picked:
+            return [g for g in ("D", "C", "B", "A", "S", "SS+") if g in picked]
         return ["A"] if bool(b_cfg.get("helper_enabled", False)) else []
 
     def _open_invite_drawer(self, room_img) -> bool:
@@ -959,11 +972,15 @@ class BountyDailyTask(BaseTask):
 
     @staticmethod
     def _get_allowed_ss_stars(b_cfg: dict) -> set[int]:
-        raw = b_cfg.get("ss_plus_allowed_stars")
-        if isinstance(raw, list):
-            return {int(s) for s in raw if 1 <= int(s) <= 6}
-        lo = max(1, min(6, int(b_cfg.get("ss_plus_min_star", 1))))
-        hi = max(lo, min(6, int(b_cfg.get("ss_plus_max_star", 6))))
+        # SS+ 星级只读 min/max（删 ss_plus_allowed_stars 双源）
+        try:
+            lo = max(1, min(6, int(b_cfg.get("ss_plus_min_star", 1))))
+        except (TypeError, ValueError):
+            lo = 1
+        try:
+            hi = min(6, int(b_cfg.get("ss_plus_max_star", 5)))  # min>max = 不打SS+
+        except (TypeError, ValueError):
+            hi = max(lo, 5)
         return set(range(lo, hi + 1))
 
     def _try_snatch_call_bounty(

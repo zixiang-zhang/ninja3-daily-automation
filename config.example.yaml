@@ -6,8 +6,6 @@ emulator:
   auto_launch_game: true
   game_package: ''
   game_activity: ''
-  expected_width: 1280
-  expected_height: 720
 safety:
   strict_no_rmb: true
   auto_reject_invite: true
@@ -58,7 +56,6 @@ daily:
   maotai_daily_gift: false
   cum_recharge_daily: true
   summon_free_silver: true
-  summon_free_shrine: false
   summon_free_seal_refine: true
   summon_10day_signin: false
   daily_silver_key_policy: free_4000_8000
@@ -138,7 +135,6 @@ daily:
     - 随机纹石
     - 锤子
     - 锤子
-    allow_manual_combat_idle: false
 assembly:
   bounty:
     enabled: true
@@ -155,19 +151,12 @@ assembly:
     - A
     - S
     - SS+
-    ss_plus_allowed_stars:
-    - 1
-    - 2
-    - 3
-    - 4
-    - 5
     ss_plus_min_star: 1
     ss_plus_max_star: 5
     team_mode: quick_join
     helper_enabled: false
     helper_grades:
     - A
-    helper_mode: A
     helper_max_runs: 0
     clear_own_s_bounty: false
     save_settlement_screenshots: true
@@ -196,7 +185,6 @@ duel:
     claim_weekly_challenge: true
     boss_lady_quiz: true
     cat_lottery_enabled: false
-    cat_lottery_draws: 1
     cat_lottery_claim_chests: false
     run_arena_enabled: true
     run_until_weekly_done: true
@@ -361,9 +349,7 @@ parrot:
     clear_storage_cloud: false
     authorize_channel_install: false
     clear_screenshots: false
-  daily:
-    timed_enabled: true
-    single_enabled: true
+  daily: {}
   assembly_rotating:
     谁是大萌家: false
     棋道争锋: false
@@ -463,11 +449,8 @@ parrot:
     taofa_guizu_enabled: true
   workshop:
     challenge_10_enabled: false
-    bounty_limit: 限30分钟
   snow_detail:
-    multi_enabled: true
     multi_limit: 限时90分钟
-    single_enabled: true
     single_mode: 完成每日任务
   duel:
     quiz_mode: 随机选择
@@ -490,7 +473,6 @@ parrot:
     throw_timing: 开局就扔
     equip_method: 逐张卡牌装备(装备过程耗费6秒)
     chest_screenshot: true
-    team_chest: true
     prep_sss: false
     prep_sss_task: 拯救神木[三段跳忍者]
     prep_sss_limit_minutes: 240
@@ -524,12 +506,6 @@ parrot:
     决胜狭路位置:
       enabled: false
       slot: 1
-    备战副本位置:
-      enabled: false
-      slot: 6
-    新版悬赏位置:
-      enabled: false
-      slot: 2
   relay_extra:
     深渊挑战接力:
       enabled: false
@@ -537,10 +513,6 @@ parrot:
       slot2: 位置1
     异鬼活动接力:
       enabled: false
-      slot1: 位置1
-      slot2: 无
-    新版悬赏接力:
-      enabled: true
       slot1: 位置1
       slot2: 无
     逆袭悬赏接力:
