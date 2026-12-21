@@ -89,6 +89,20 @@ def run_doctor(cfg: Optional[dict] = None, base_dir: str | Path = ".") -> Dict[s
     checks.append(_check("日志目录可写", writable, str(log_dir),
                          "检查目录权限/磁盘空间"))
 
+    try:
+        from nmd3.core.page_graph import graph_summary, validate_graph
+        problems = validate_graph()
+        summary = graph_summary()
+        checks.append(_check(
+            "页面图完整", not problems,
+            f"{summary['pages']} 页 / {summary['edges']} 边"
+            f"（{summary['verified_edges']} 已验证），"
+            f"主界面可达 {summary['reachable_from_home']} 页"
+            + (f"；问题: {problems}" if problems else ""),
+            "修复 page_graph.py 里未登记/越界的边"))
+    except Exception as exc:  # 页面图坏了不拖垮自检
+        checks.append(_check("页面图完整", False, str(exc), "检查 page_graph.py"))
+
     lock_file = base / "logs" / "instance.lock"
     checks.append(_check(
         "无残留实例锁提示", True,

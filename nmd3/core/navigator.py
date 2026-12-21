@@ -1417,6 +1417,40 @@ class GameNavigator:
                 logger.info("[入口重试] 点击 %s 后仍在主界面，重试一次...", entry_key)
         return False
 
+    def navigate_via_graph(self, target: str, max_steps: int = 6) -> bool:
+        """页面图导航：识别当前页 -> BFS 最短路径 -> 逐步点、逐步验证。
+
+        任何一步落点与图不一致就停下返回 False，交回旧逻辑
+        （return_home / goto_home_entry），绝不按图盲点到底。
+        """
+        from nmd3.core.page_graph import PAGES, shortest_path
+
+        if target not in PAGES:
+            logger.error("[页面图] 未登记的目标页面: %s", target)
+            return False
+        img = self.capture(handle_interrupts=True, check_drift=False)
+        current = self.detect_page(img)
+        path = shortest_path(current, target)
+        if path is None:
+            logger.warning("[页面图] %s -> %s 无登记路径", current, target)
+            return False
+        if len(path) > max_steps:
+            logger.warning("[页面图] 路径过长(%d 步)，放弃", len(path))
+            return False
+        for edge in path:
+            logger.info("[页面图] %s -> %s：%s", edge.src, edge.dst, edge.label)
+            self.tap(edge.x, edge.y, wait=1.4, check_drift=False)
+            landed = self.detect_page(
+                self.capture(handle_interrupts=True, check_drift=False))
+            if landed == "unknown":
+                landed = self.detect_page(self.wait_stable(timeout=2.2, interval=0.30))
+            if landed != edge.dst:
+                logger.warning(
+                    "[页面图] 期望落到 %s，实际 %s，停下交回旧逻辑",
+                    edge.dst, landed)
+                return False
+        return True
+
     def enter_or_reuse_hub(
         self,
         hub_entry: str,
