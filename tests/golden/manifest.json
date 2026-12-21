@@ -4,7 +4,8 @@
    "name": "bounty_hall",
    "file": "bounty_hall.jpg.b64",
    "expect": {
-    "bounty_hall": true
+    "bounty_hall": true,
+    "page": "bounty"
    },
    "note": "2026-12-21 实机截图"
   },
@@ -12,9 +13,64 @@
    "name": "assembly",
    "file": "assembly.jpg.b64",
    "expect": {
-    "bounty_hall": false
+    "bounty_hall": false,
+    "page": "assembly"
    },
    "note": "2026-12-21 实机截图（854x480 放大到 1280x720）"
+  },
+  {
+   "name": "home",
+   "file": "home.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "home"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "shop",
+   "file": "shop.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "shop"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "summon",
+   "file": "summon.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "summon"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "duel",
+   "file": "duel.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "duel"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "clan",
+   "file": "clan.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "clan"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "mail",
+   "file": "mail.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "mail"
+   },
+   "note": "2026-12-22 实机探索截图"
   }
  ]
 }

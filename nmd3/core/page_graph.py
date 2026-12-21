@@ -90,6 +90,8 @@ _HOME_ENTRIES: List[Tuple[str, int, int]] = [
     ("duel", 1115, 610),
 ]
 
+_VERIFIED_RETURNS = {"assembly", "shop", "summon", "duel", "clan", "mail"}
+
 EDGES: List[Edge] = [
     Edge("home", dst, x, y, f"主界面点「{PAGES[dst]}」入口", verified=True)
     for dst, x, y in _HOME_ENTRIES
@@ -97,13 +99,17 @@ EDGES: List[Edge] = [
     # 集会所 -> 悬赏大厅：2026-12-21 实机验证（点 (1090,400) 进入）
     Edge("assembly", "bounty", 1090, 400, "集会所点悬赏令入口", verified=True),
     # 返回边：多数二级页面左上角返回箭头 (60,52) 回上一级/主界面。
-    # 未逐条实机验证，navigate 时每步都用 detect_page 核对落点，
-    # 对不上立刻停下交回 return_home，不会盲点。
+    # 2026-12-22 实机探索逐条验证了 assembly/shop/summon/duel/
+    # clan/mail -> home 与 bounty -> assembly；其余仍未验证。
+    # navigate 时每步都用 detect_page 核对落点，对不上立刻停下
+    # 交回 return_home，不会盲点。
     *[
-        Edge(dst, "home", 60, 52, f"「{PAGES[dst]}」左上角返回")
+        Edge(dst, "home", 60, 52, f"「{PAGES[dst]}」左上角返回",
+             verified=dst in _VERIFIED_RETURNS)
         for dst, _, _ in _HOME_ENTRIES
     ],
-    Edge("bounty", "assembly", 60, 52, "悬赏大厅左上角返回集会所"),
+    Edge("bounty", "assembly", 60, 52, "悬赏大厅左上角返回集会所",
+         verified=True),
 ]
 
 

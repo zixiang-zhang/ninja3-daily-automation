@@ -20,6 +20,7 @@ BASE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE_DIR))
 GOLDEN_DIR = BASE_DIR / "tests" / "golden"
 
+from nmd3.core.navigator import GameNavigator
 from nmd3.core.vision import RapidOcrBackend, VisionEngine
 
 # 无可用 OCR 后端（非 Windows 且未装 RapidOCR）时跳过，不假装通过
@@ -50,3 +51,10 @@ def test_golden_bounty_hall_recognition(case):
     task = object.__new__(BountyDailyTask)
     task.nav = SimpleNamespace(vision=vision)
     assert task._is_bounty_hall(img) is case["expect"]["bounty_hall"], case["name"]
+    expected_page = case["expect"].get("page")
+    if expected_page:
+        nav = object.__new__(GameNavigator)
+        nav.vision = vision
+        nav.cfg = {}
+        nav.safety = {}
+        assert nav.detect_page(img) == expected_page, case["name"]
