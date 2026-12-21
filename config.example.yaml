@@ -339,16 +339,6 @@ parity:
     auto_combat: false
     max_matches: 1
     max_run_seconds: 180
-  daily_yulingfu:
-    enabled: false
-    auto_combat: false
-    max_matches: 1
-    max_run_seconds: 180
-  ninshu_qiwen:
-    enabled: false
-    auto_combat: false
-    max_matches: 1
-    max_run_seconds: 180
   snow_realm_daily:
     enabled: false
     auto_combat: false

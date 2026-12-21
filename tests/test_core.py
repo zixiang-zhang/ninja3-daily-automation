@@ -158,7 +158,7 @@ def test_win_ocr_accuracy():
 def test_all_tasks_instantiable():
     from nmd3.core.runner import TASK_CLASSES, get_task_registry
 
-    assert len(TASK_CLASSES) == 31  # +极刃血影/武道大会/家族联赛巡检(2026-12-21)
+    assert len(TASK_CLASSES) == 29  # +极刃血影/武道大会/家族联赛巡检(2026-12-21)
     reg = get_task_registry()
     assert "shop_all" in reg
     assert "shenlong_contract" in reg

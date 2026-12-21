@@ -1557,20 +1557,6 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g1, c1, "daily.friend_list_extra_send", "好友列表补送饭团", d["friend_list_extra_send"], 1, 0)
         self._add_circle(g1, c1, "daily.red_dot_sweep", "私聊钱袋与家族红包", d.get("red_dot_sweep", True), 1, 1, columnspan=2)
 
-        # 每日御灵符/忍书奇闻：原「对照补齐任务」卡删除后整合进常规日常此处(控件不丢)
-        DashedDivider(c1.body, t, "每日御灵符 / 忍书奇闻（待实机验证，自动战斗默认关）")
-        parity_cfg = self.cfg.get("parity", {}) if isinstance(self.cfg.get("parity"), dict) else {}
-        for key_name, label in (("daily_yulingfu", "每日御灵符"), ("ninshu_qiwen", "忍书奇闻")):
-            item = parity_cfg.get(key_name, {}) if isinstance(parity_cfg.get(key_name), dict) else {}
-            prow = tk.Frame(c1.body, bg=t["surface"])
-            prow.pack(fill="x", pady=3)
-            c1.register_toggle(CircleToggle(prow, f"{label} (待实机验证)", self._get_bool_var(f"parity.{key_name}.enabled", bool(item.get("enabled", False))), self.icons, t)).pack(side="left", padx=(6, 14))
-            c1.register_toggle(CircleToggle(prow, f"{label}自动战斗", self._get_bool_var(f"parity.{key_name}.auto_combat", bool(item.get("auto_combat", False))), self.icons, t)).pack(side="left", padx=(0, 14))
-            tk.Label(prow, text="最多局数:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-            self._make_spin(prow, self._get_int_var(f"parity.{key_name}.max_matches", int(item.get("max_matches", 1))), 1, 10, width=4).pack(side="left", padx=(0, 12))
-            tk.Label(prow, text="最长秒数:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-            self._make_spin(prow, self._get_int_var(f"parity.{key_name}.max_run_seconds", int(item.get("max_run_seconds", 180))), 30, 1800, 30, 5).pack(side="left")
-
         # ----- Card 2: 战令 · 忍阶与兑换码 -----
         prog_keys = [
             "daily.battlepass_claim",
@@ -2506,7 +2492,7 @@ class Nmd3AssistantGUI(tk.Tk):
         """鹦鹉控件按功能域整合进现有模块(不再设独立鹦鹉页/对照补齐卡)：
         verify/settings->引擎设置；weekend/workshop/snow/duel/clan 细项挂悬赏竞技
         对应原模块卡内；rotating 9个完全没有的炒冷饭模块各自成区块；
-        御灵符/忍书在常规日常、极刃血影在限时活动卡、地区细项在地区活动页原模块内。
+        极刃血影在限时活动卡、地区细项在地区活动页原模块内。
         未实现项绑定 parrot.*/parity.* 配置并在标签标注 TODO，勾选只保存不触发游戏操作。
         下拉选项文字/顺序/默认值与鹦鹉实机逐项一致(见 docs/鹦鹉UI全清单.md)。"""
         parents = parents or {}

@@ -1,11 +1,11 @@
-"""Parrot-parity gap tasks: 决胜狭路 / 每日御灵符 / 忍书奇闻 / 雪落每日任务 / 深渊卡牌时机
+"""Parrot-parity gap tasks: 决胜狭路 / 雪落每日任务 / 深渊卡牌时机
 / 极刃血影签到 / 武道大会 / 家族联赛巡检.
 
 2026-12-21 实机盘点（截图 ~/workspace/adb-bridge/explore-20261221/）：
 集会所仅 雪落忍界/四象探秘/悬赏令/创意工坊/忍村试炼/多人竞速(已结算)；
 活动页仅 每日签到/忍生纪念册；顶部限时活动左栏 雪寂寒芒现/雪临特惠/修罗之剑/
 猫太酬宾礼/雪原狼影/雪原剑客行；决斗场 竞技场/3v3/赛事/天元赛/武道大会/单人训练。
-故 决胜狭路/御灵符/忍书奇闻/极刃血影 当前均无入口（活动未开放），防御式巡检；
+故 决胜狭路/极刃血影 当前均无入口（活动未开放），防御式巡检；
 武道大会入口存在但仅冠军展示页（无报名/战斗按钮）；家族大厅无家族联赛入口；
 雪落忍界入口与单人/多人页已实机确认。
 
@@ -18,8 +18,6 @@
 
     parity:
       juesheng_xialu:    {enabled: false, auto_combat: false, max_matches: 1, max_run_seconds: 180}
-      daily_yulingfu:    {enabled: false, auto_combat: false, max_matches: 1, max_run_seconds: 180}
-      ninshu_qiwen:      {enabled: false, auto_combat: false, max_matches: 1, max_run_seconds: 180}
       snow_realm_daily:  {enabled: false, auto_combat: false, modes: [single, multi],
                           max_matches_per_mode: 1, max_run_seconds: 240, max_total_minutes: 15}
       abyss_card_timing: {enabled: false, timing: boss, delay_seconds: 0}
@@ -370,28 +368,6 @@ class JueshengXialuTask(SafeEventTask):
     entry_keywords = ("决胜狭路",)
     verify_keywords = ("决胜狭路", "狭路")
     hubs = ("assembly", "activity", "top_limited", "duel")
-
-
-class DailyYulingfuTask(SafeEventTask):
-    """每日御灵符：鹦鹉单次项，本项目原先无对应模块。只领免费，绝不买符。"""
-
-    task_id = "daily_yulingfu"
-    display_name = "每日御灵符(免费领取巡检)"
-    parity_key = "daily_yulingfu"
-    entry_keywords = ("每日御灵符", "御灵符")
-    verify_keywords = ("御灵符",)
-    hubs = ("activity", "top_limited", "assembly")
-
-
-class NinshuQiwenTask(SafeEventTask):
-    """忍书奇闻：鹦鹉单次项，本项目原先无对应模块。"""
-
-    task_id = "ninshu_qiwen"
-    display_name = "忍书奇闻(活动巡检领奖/可选自动战斗)"
-    parity_key = "ninshu_qiwen"
-    entry_keywords = ("忍书奇闻",)
-    verify_keywords = ("忍书奇闻", "奇闻")
-    hubs = ("activity", "top_limited", "assembly")
 
 
 class SnowRealmDailyTask(SafeEventTask):
@@ -769,8 +745,6 @@ class AbyssCardTimingTask(BaseTask):
 # 供主控注册到 runner.TASK_CLASSES 时直接引用（本文件不自行注册）。
 PARITY_TASK_CLASSES: List[type] = [
     JueshengXialuTask,
-    DailyYulingfuTask,
-    NinshuQiwenTask,
     SnowRealmDailyTask,
     AbyssCardTimingTask,
     JirenXueyingSigninTask,
@@ -781,8 +755,6 @@ PARITY_TASK_CLASSES: List[type] = [
 __all__ = [
     "SafeEventTask",
     "JueshengXialuTask",
-    "DailyYulingfuTask",
-    "NinshuQiwenTask",
     "SnowRealmDailyTask",
     "AbyssCardTimingTask",
     "JirenXueyingSigninTask",
