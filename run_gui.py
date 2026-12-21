@@ -2483,7 +2483,7 @@ class Nmd3AssistantGUI(tk.Tk):
         """鹦鹉控件按功能域整合进现有模块(不再设独立鹦鹉页/对照补齐卡)：
         verify/settings->引擎设置；weekend/workshop/snow/duel/clan 细项挂悬赏竞技
         对应原模块卡内；rotating 9个完全没有的炒冷饭模块各自成区块；
-        极刃血影在限时活动卡、地区细项在地区活动页原模块内。
+        决胜狭路/武道大会为决斗场并列模块各自独立成卡；地区细项在地区活动页原模块内。
         未实现项绑定 parrot.*/parity.* 配置并在标签标注 TODO，勾选只保存不触发游戏操作。
         下拉选项文字/顺序/默认值与鹦鹉实机逐项一致(见 docs/鹦鹉UI全清单.md)。"""
         parents = parents or {}
@@ -2654,19 +2654,21 @@ class Nmd3AssistantGUI(tk.Tk):
                 spin_row(c, f"跳跃间隔{i} (TODO)", f"parrot.duel.jump_interval_{i}", du.get(f"jump_interval_{i}", (400, 400, 2300, 0)[i - 1]), 0, 5000)
             combo_row(c, "免费接力第二槽 (TODO)", "parrot.duel.relay_second", du.get("relay_second", "无"),
                       ["无", "位置1", "位置2"], width=14)
-            # 决胜狭路：原对照补齐卡删除后整合进竞技场卡；完成每日任务=parity总开关，无限打=自动战斗(合并只留一份)
+            # 决胜狭路/武道大会：鹦鹉决斗页签与竞技场/3V3并列的独立模块，游戏入口同在决斗场
+            # 横滑卡片（武道大会2026-12-21实机确认；决胜狭路时段外无卡，待开放验证），
+            # 故各自独立成卡挂悬赏竞技页，不塞进竞技场一站式。
             par_cfg = cfg.get("parity", {}) if isinstance(cfg.get("parity"), dict) else {}
             js = par_cfg.get("juesheng_xialu", {}) if isinstance(par_cfg.get("juesheng_xialu"), dict) else {}
-            c = card("决胜狭路细项 (待实机验证)", parent=parents.get("arena"))
+            c = card("决胜狭路 (决斗场·待实机验证)", "入口在决斗场横滑卡片，开放每日10~14、18~22，时段外无入口；完成每日任务=巡检总开关，无限打=自动战斗。")
             checks(c, [
                 ("parity.juesheng_xialu.enabled", "完成每日任务 (待实机验证)", js.get("enabled", False)),
                 ("parity.juesheng_xialu.auto_combat", "无限打（高段位难赢且扣分）", js.get("auto_combat", False)),
             ], cols=2)
             spin_row(c, "决胜狭路最多局数", "parity.juesheng_xialu.max_matches", js.get("max_matches", 1), 1, 10)
             spin_row(c, "决胜狭路最长秒数", "parity.juesheng_xialu.max_run_seconds", js.get("max_run_seconds", 180), 30, 1800)
-            note(c, "决胜狭路开放时间：每日10~14、18~22；自己号非高配的建议手动选。")
+            note(c, "决胜狭路开放时间：每日10~14、18~22（时段外决斗场无此卡，待开放时实机验证入口）；自己号非高配的建议手动选。")
             # 武道大会勾选展开细项
-            c = card("武道大会细项 (TODO·细项未接线)", parent=parents.get("arena"))
+            c = card("武道大会 (决斗场·TODO·细项未接线)", "入口在决斗场横滑卡片「忍界第一武道大会」（2026-12-21实机确认，休赛期为冠军展示页）；巡检只扫免费领取，细项未接线。")
             checks(c, [
                 ("parrot.duel.wudao_dahui", "武道大会巡检 (休赛期只扫免费领取)", du.get("wudao_dahui", False)),
                 ("parrot.duel.wudao_points", "武道会积分赛 (TODO)", du.get("wudao_points", True)),
