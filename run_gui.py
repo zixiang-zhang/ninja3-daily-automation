@@ -17,6 +17,7 @@ import queue
 import sys
 import threading
 import tkinter as tk
+from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox, scrolledtext, simpledialog, ttk
 from typing import Dict, List, Optional, Tuple
@@ -2948,6 +2949,16 @@ class Nmd3AssistantGUI(tk.Tk):
             self._show_module_test_text(format_report_text(self._test_report))
         self._refresh_module_test_list()
 
+    # 徽章结论有效期：超过 7 天没复测视为过期（游戏更新/OCR 抽风都可能让旧结论失效）
+    _TEST_BADGE_STALE_DAYS = 7
+
+    def _module_test_badge_age_days(self, entry: dict):
+        try:
+            finished = datetime.fromisoformat(str(entry.get("finished_at", "")))
+        except ValueError:
+            return None
+        return (datetime.now() - finished).total_seconds() / 86400
+
     def _module_test_badge(self, task_id: str, history: dict) -> str:
         # 运行期间显示本次状态（待测/运行中/本次结果），不拿上次的✓/✗冒充
         if task_id in self._test_live_status:
@@ -2959,7 +2970,21 @@ class Nmd3AssistantGUI(tk.Tk):
                 "skipped": "○", "todo": "△"}.get(entry["verdict"], "○")
         mode = {"inspect": "离线", "dry": "演练", "live": "实机"}.get(entry.get("mode", ""), "")
         judge = {"符合预期": " ·符合", "不符合": " ·不符合"}.get(entry.get("user_verdict", ""), "")
-        return f"{icon}{mode}{judge}"
+        # 徽章是「上次结论」不是永久保证：带日期，过期明说
+        age = self._module_test_badge_age_days(entry)
+        date = ""
+        stale = ""
+        if age is not None:
+            try:
+                date = " " + datetime.fromisoformat(
+                    str(entry.get("finished_at", ""))).strftime("%m-%d")
+            except ValueError:
+                date = ""
+            if age > self._TEST_BADGE_STALE_DAYS:
+                # 过期：对号/叉号一律降为 ○，旧结论不再冒充当前状态
+                icon = "○"
+                stale = " 已失效"
+        return f"{icon}{mode}{date}{stale}{judge}"
 
     def _refresh_module_test_list(self) -> None:
         if self.__dict__.get("_test_listbox") is None:
@@ -2978,6 +3003,13 @@ class Nmd3AssistantGUI(tk.Tk):
                 "end", f"{box} {self._module_test_badge(spec['task_id'], history)}  "
                        f"{spec['display_name']}{alias}  ·  {spec['task_id']}")
             self._test_list_ids.append(spec["task_id"])
+            # 过期结论整行变灰：一眼看出这对号已经旧了
+            entry = history.get(spec["task_id"]) or {}
+            age = self._module_test_badge_age_days(entry) if entry.get("verdict") else None
+            if (age is not None and age > self._TEST_BADGE_STALE_DAYS
+                    and spec["task_id"] not in self._test_live_status):
+                self._test_listbox.itemconfig(
+                    "end", fg=self.theme.get("text_sub", "#888888"))
         if self._test_selected_id in self._test_list_ids:
             idx = self._test_list_ids.index(self._test_selected_id)
             self._test_listbox.selection_set(idx)
