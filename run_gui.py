@@ -40,10 +40,12 @@ from nmd3.core.config import (
 from nmd3.core.history import HistoryStore
 from nmd3.core.instance_lock import AlreadyRunningError, InstanceLock
 from nmd3.core.module_harness import (
+    format_batch_text,
     format_report_text,
     list_module_specs,
     load_history,
     record_user_verdict,
+    run_many_module_tests,
     run_module_test,
 )
 from nmd3.core.navigator import StopRequested
@@ -134,6 +136,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self._test_selected_id: str = ""
         self._test_mode_value: str = "inspect"
         self._test_report: Optional[dict] = None
+        self._test_batch: Optional[dict] = None  # 上次批量汇总（复制报告优先）
+        self._test_checked_ids: List[str] = []  # 勾选顺序即执行顺序
         self._test_list_ids: List[str] = []
         self._test_queue: queue.Queue = queue.Queue()  # worker -> UI 线程安全回传
 
@@ -2846,7 +2850,7 @@ class Nmd3AssistantGUI(tk.Tk):
         t = self.theme
         card = SectionCard(
             page, "单模块黑盒测试", self.icons, t,
-            tooltip="只测一个模块：离线检查不碰游戏，演练只出计划，实机单跑只跑这一个模块并出报告。")
+            tooltip="勾选要测的模块（点行首方框或双击行），按勾选顺序逐个测并汇总汇报；不勾选则只测当前选中模块。离线检查不碰游戏，实机模式真实操作游戏。")
         card.pack(fill="x", pady=(0, 10))
         body = card.body
 
@@ -2861,7 +2865,7 @@ class Nmd3AssistantGUI(tk.Tk):
         search.pack(side="left", padx=(0, 14))
         search.bind("<KeyRelease>", lambda _e: self._refresh_module_test_list())
         self._test_mode_var = tk.StringVar(value=self._test_mode_value)
-        for value, label in (("inspect", "离线检查"), ("dry", "演练"), ("live", "实机单跑")):
+        for value, label in (("inspect", "离线检查"), ("dry", "演练"), ("live", "实机测试")):
             tk.Radiobutton(top, text=label, value=value, variable=self._test_mode_var,
                            bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9),
                            activebackground=t["surface"],
@@ -2879,6 +2883,21 @@ class Nmd3AssistantGUI(tk.Tk):
         sb.pack(side="right", fill="y")
         self._test_listbox.configure(yscrollcommand=sb.set)
         self._test_listbox.bind("<<ListboxSelect>>", self._on_module_test_select)
+        self._test_listbox.bind("<Button-1>", self._on_module_test_click)
+        self._test_listbox.bind("<Double-Button-1>", self._on_module_test_double_click)
+
+        check_row = tk.Frame(body, bg=t["surface"])
+        check_row.pack(fill="x", pady=(0, 6))
+        RoundedButton(check_row, "☑ 全选", lambda: self._set_all_module_test_checked(True),
+                      self.icons, t, style="ghost", width=76, height=26).pack(side="left", padx=(0, 6))
+        RoundedButton(check_row, "☐ 清空", lambda: self._set_all_module_test_checked(False),
+                      self.icons, t, style="ghost", width=76, height=26).pack(side="left", padx=(0, 6))
+        RoundedButton(check_row, "勾选/取消当前", self._toggle_current_module_test_checked,
+                      self.icons, t, style="ghost", width=116, height=26).pack(side="left", padx=(0, 10))
+        self._test_checked_label = tk.Label(
+            check_row, text="", bg=t["surface"], fg=t["text_sub"],
+            font=(FONT_FAMILY, 8), anchor="w")
+        self._test_checked_label.pack(side="left", fill="x", expand=True)
 
         self._test_expect_label = tk.Label(
             body, text="预期清单：", bg=t["surface"], fg=t["text_sub"],
@@ -2950,8 +2969,9 @@ class Nmd3AssistantGUI(tk.Tk):
                     and query not in spec["task_id"].lower():
                 continue
             alias = "（别名）" if spec["is_alias"] else ""
+            box = "☑" if spec["task_id"] in self._test_checked_ids else "☐"
             self._test_listbox.insert(
-                "end", f"{self._module_test_badge(spec['task_id'], history)}  "
+                "end", f"{box} {self._module_test_badge(spec['task_id'], history)}  "
                        f"{spec['display_name']}{alias}  ·  {spec['task_id']}")
             self._test_list_ids.append(spec["task_id"])
         if self._test_selected_id in self._test_list_ids:
@@ -2962,6 +2982,57 @@ class Nmd3AssistantGUI(tk.Tk):
             self._test_listbox.selection_set(0)
             self._test_selected_id = self._test_list_ids[0]
         self._update_module_test_expectations()
+        self._update_module_test_checked_label()
+
+    def _update_module_test_checked_label(self) -> None:
+        if self.__dict__.get("_test_checked_label") is None:
+            return
+        n = len(self._test_checked_ids)
+        if n:
+            order = " → ".join(self._test_checked_ids)
+            self._test_checked_label.configure(
+                text=f"已勾选 {n} 个，按勾选顺序执行：{order}")
+        else:
+            self._test_checked_label.configure(
+                text="未勾选：只测当前选中模块（点行首方框/双击行可勾选多个）")
+
+    def _toggle_module_test_checked(self, task_id: str) -> None:
+        if task_id in self._test_checked_ids:
+            self._test_checked_ids.remove(task_id)
+        else:
+            self._test_checked_ids.append(task_id)
+        self._refresh_module_test_list()
+
+    def _toggle_current_module_test_checked(self) -> None:
+        if self._test_selected_id:
+            self._toggle_module_test_checked(self._test_selected_id)
+
+    def _set_all_module_test_checked(self, checked: bool) -> None:
+        # 全选只勾当前搜索结果里可见的模块，顺序为列表顺序
+        if checked:
+            for tid in self._test_list_ids:
+                if tid not in self._test_checked_ids:
+                    self._test_checked_ids.append(tid)
+        else:
+            self._test_checked_ids = []
+        self._refresh_module_test_list()
+
+    def _on_module_test_click(self, event) -> None:
+        # 点行首方框区域切换勾选，其余位置正常选中查看
+        if event.x <= 26:
+            idx = self._test_listbox.nearest(event.y)
+            if 0 <= idx < len(self._test_list_ids):
+                self._test_selected_id = self._test_list_ids[idx]
+                self._toggle_module_test_checked(self._test_list_ids[idx])
+                return "break"
+        return None
+
+    def _on_module_test_double_click(self, event) -> None:
+        idx = self._test_listbox.nearest(event.y)
+        if 0 <= idx < len(self._test_list_ids):
+            self._test_selected_id = self._test_list_ids[idx]
+            self._toggle_module_test_checked(self._test_list_ids[idx])
+        return "break"
 
     def _update_module_test_expectations(self) -> None:
         if self.__dict__.get("_test_expect_label") is None:
@@ -2995,15 +3066,19 @@ class Nmd3AssistantGUI(tk.Tk):
         if self.worker_thread and self.worker_thread.is_alive():
             messagebox.showinfo("正在运行", "当前已有任务正在执行，请先停止后再测试。")
             return
-        task_id = self._test_selected_id
-        if not task_id:
-            messagebox.showinfo("单模块测试", "先在列表里选一个模块。")
+        # 勾选了就按勾选顺序批量测；没勾选只测当前选中模块
+        task_ids = list(self._test_checked_ids) or (
+            [self._test_selected_id] if self._test_selected_id else [])
+        if not task_ids:
+            messagebox.showinfo("单模块测试", "先在列表里选一个模块，或勾选要测的模块。")
             return
         mode = self._test_mode_var.get()
         self._test_mode_value = mode
         if mode == "live" and not messagebox.askyesno(
-                "实机单跑确认",
-                f"将真实操作游戏，只单跑「{task_id}」这一个模块。\n"
+                "实机测试确认",
+                f"将真实操作游戏，按顺序实机测试 {len(task_ids)} 个模块：\n"
+                + " → ".join(task_ids)
+                + "\n资源类模块（召唤/商店等）勾选了就会真实消耗，请确认。\n"
                 "请确认模拟器已开、游戏在主界面附近。继续？"):
             return
         if not self._save_ui_to_config(silent=True):
@@ -3029,22 +3104,43 @@ class Nmd3AssistantGUI(tk.Tk):
         if mode == "live":
             self.btn_pause.set_state("normal")
             self.btn_pause.set_text("⏸ 暂停")
-        self._show_module_test_text(f"▶ 正在测试 {task_id}（{mode}）…\n")
+        self._show_module_test_text(
+            f"▶ 正在测试 {len(task_ids)} 个模块（{mode}）："
+            + " → ".join(task_ids) + "\n")
+
+        def _progress(i, total, tid, report):
+            if report is None:
+                self._test_queue.put(("log", f"▶ [{i}/{total}] 正在测试 {tid}…"))
+            else:
+                self._test_queue.put((
+                    "log", f"  [{i}/{total}] {tid}: {report['verdict_label']}"
+                    f"（{report['duration_sec']}s）{report['summary']}"))
 
         def _worker():
             try:
-                report = run_module_test(
-                    task_id, run_cfg, BASE_DIR, mode=mode, expectation=expectation,
-                    stop_check=self.stop_event.is_set,
-                    pause_check=self.pause_event.is_set,
-                    on_log=self._append_module_test_log)
+                if len(task_ids) == 1:
+                    payload = run_module_test(
+                        task_ids[0], run_cfg, BASE_DIR, mode=mode,
+                        expectation=expectation,
+                        stop_check=self.stop_event.is_set,
+                        pause_check=self.pause_event.is_set,
+                        on_log=self._append_module_test_log)
+                else:
+                    payload = run_many_module_tests(
+                        task_ids, run_cfg, BASE_DIR, mode=mode,
+                        expectation=expectation,
+                        stop_check=self.stop_event.is_set,
+                        pause_check=self.pause_event.is_set,
+                        on_log=self._append_module_test_log,
+                        on_progress=_progress)
             except Exception as exc:  # harness 本身不抛，这里只兜底
-                logging.getLogger("nmd3.gui").exception("单模块测试异常: %s", exc)
-                report = {"task_id": task_id, "display_name": task_id, "mode": mode,
-                          "mode_label": mode, "verdict": "error", "verdict_label": "异常",
-                          "duration_sec": 0, "summary": str(exc), "checks": [],
-                          "details": [], "expectation": expectation, "report_path": ""}
-            self._test_queue.put(("done", report))
+                logging.getLogger("nmd3.gui").exception("模块测试异常: %s", exc)
+                payload = {"task_id": task_ids[0], "display_name": task_ids[0],
+                           "mode": mode, "mode_label": mode, "verdict": "error",
+                           "verdict_label": "异常", "duration_sec": 0,
+                           "summary": str(exc), "checks": [], "details": [],
+                           "expectation": expectation, "report_path": ""}
+            self._test_queue.put(("done", payload))
 
         self.worker_thread = threading.Thread(target=_worker, daemon=True)
         self.worker_thread.start()
@@ -3053,7 +3149,16 @@ class Nmd3AssistantGUI(tk.Tk):
         if self._run_lock is not None:
             self._run_lock.release()
             self._run_lock = None
-        self._test_report = report
+        is_batch = isinstance(report, dict) and report.get("kind") == "batch"
+        if is_batch:
+            self._test_batch = report
+            # 判定按钮作用于当前选中模块在本次批量中的报告
+            self._test_report = next(
+                (r for r in report.get("reports", [])
+                 if r.get("task_id") == self._test_selected_id), None)
+        else:
+            self._test_batch = None
+            self._test_report = report
         self.btn_test_run.set_state("normal")
         self.btn_test_stop.set_state("disabled")
         self.btn_start_once.set_state("normal")
@@ -3063,6 +3168,20 @@ class Nmd3AssistantGUI(tk.Tk):
         self.btn_pause.set_state("disabled")
         self.btn_pause.set_text("⏸ 暂停")
         self.btn_stop.set_state("disabled")
+        if is_batch:
+            text = format_batch_text(report)
+            logs = [ln for r in report.get("reports", []) for ln in r.get("logs", [])]
+            if logs:
+                text += "\n\n--- 运行日志（尾部）---\n" + "\n".join(logs[-40:])
+            self._show_module_test_text(text)
+            self._refresh_module_test_list()
+            counts = report.get("counts", {})
+            status = "error" if (counts.get("fail") or counts.get("error")) else (
+                "ok" if counts.get("pass", 0) == report.get("total", 0) else "partial")
+            self._show_completion_toast(
+                status, f"批量测试完成：共 {report.get('total', 0)} 个",
+                format_batch_text(report).splitlines()[0][:180])
+            return
         text = format_report_text(report)
         if report.get("logs"):
             text += "\n\n--- 运行日志（尾部）---\n" + "\n".join(report["logs"][-40:])
@@ -3075,21 +3194,28 @@ class Nmd3AssistantGUI(tk.Tk):
             report.get("summary", "")[:180])
 
     def _copy_module_test_report(self) -> None:
-        if not self._test_report:
+        if not self._test_report and not self._test_batch:
             messagebox.showinfo("单模块测试", "还没有测试报告，先跑一次测试。")
             return
         self.clipboard_clear()
-        self.clipboard_append(format_report_text(self._test_report))
+        self.clipboard_append(
+            format_batch_text(self._test_batch) if self._test_batch
+            else format_report_text(self._test_report))
         self.update()
         messagebox.showinfo("单模块测试", "报告已复制，发给 Muse 就能照着改。")
 
     def _judge_module_test(self, user_verdict: str) -> None:
         if not self._test_report:
-            messagebox.showinfo("单模块测试", "还没有测试报告，先跑一次测试再判定。")
+            messagebox.showinfo(
+                "单模块测试",
+                "先跑一次测试再判定；批量测试后判定作用于当前选中模块。")
             return
         record_user_verdict(self._test_report, user_verdict,
                             self._test_note_var.get().strip(), BASE_DIR, self.cfg)
-        self._show_module_test_text(format_report_text(self._test_report))
+        if self._test_batch:
+            self._show_module_test_text(format_batch_text(self._test_batch))
+        else:
+            self._show_module_test_text(format_report_text(self._test_report))
         self._refresh_module_test_list()
 
     # ==================== RIGHT PANEL: Live Preview + Task Flow + Console ====================

@@ -14,12 +14,15 @@ sys.path.insert(0, str(BASE_DIR))
 from nmd3.core.config import DEFAULT_CONFIG
 from nmd3.core.module_harness import (
     exit_code_for,
+    exit_code_for_batch,
+    format_batch_text,
     format_report_text,
     get_module_spec,
     list_module_specs,
     load_history,
     record_user_verdict,
     run_all_inspect,
+    run_many_module_tests,
     run_module_test,
 )
 from nmd3.core.runner import TASK_CLASSES, get_task_registry
@@ -179,3 +182,62 @@ def test_cli_test_inspect_exit_code(tmp_path):
          "--daemon"],
         capture_output=True, text=True, timeout=60)
     assert proc.returncode == 2
+
+
+def test_batch_order_failure_continues_and_summary(tmp_path):
+    progress = []
+    batch = run_many_module_tests(
+        ["mail_claim", "no_such_module", "daily_signin"], _cfg(), tmp_path,
+        mode="inspect",
+        on_progress=lambda i, n, tid, r: progress.append((i, tid, r is not None)))
+    # 顺序执行、中间失败不中断后续
+    assert [r["task_id"] for r in batch["reports"]] == [
+        "mail_claim", "no_such_module", "daily_signin"]
+    assert batch["total"] == 3
+    assert batch["counts"] == {"pass": 2, "error": 1}
+    assert exit_code_for_batch(batch) == 1
+    assert [x[1] for x in progress if not x[2]] == [
+        "mail_claim", "no_such_module", "daily_signin"]
+    # 汇总落盘 + 文本含每模块一行
+    assert Path(batch["report_path"]).exists()
+    text = format_batch_text(batch)
+    assert "共 3 个模块" in text and "mail_claim" in text and "未通过" not in text.splitlines()[0]
+
+
+def test_batch_stop_marks_remaining_not_run(tmp_path):
+    calls = {"n": 0}
+
+    def stop_after_first():
+        calls["n"] += 1
+        return calls["n"] > 1
+
+    batch = run_many_module_tests(
+        ["mail_claim", "daily_signin", "summon_free"], _cfg(), tmp_path,
+        mode="inspect", stop_check=stop_after_first)
+    assert [r["verdict"] for r in batch["reports"]] == ["pass", "not_run", "not_run"]
+    assert exit_code_for_batch(batch) == 2
+    # not_run 不写 history，不覆盖上次结论
+    history = load_history(tmp_path, _cfg())
+    assert "daily_signin" not in history and "summon_free" not in history
+
+
+def test_batch_dedupes_and_exit_codes(tmp_path):
+    batch = run_many_module_tests(
+        ["mail_claim", "mail_claim"], _cfg(), tmp_path, mode="dry")
+    assert batch["total"] == 1 and exit_code_for_batch(batch) == 0
+
+
+def test_cli_test_multiple_modules(tmp_path):
+    proc = subprocess.run(
+        [sys.executable, str(BASE_DIR / "run_cli.py"),
+         "--test", "mail_claim,daily_signin",
+         "--config", str(BASE_DIR / "config.example.yaml")],
+        capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "批量测试汇总" in proc.stdout and "共 2 个模块" in proc.stdout
+    proc = subprocess.run(
+        [sys.executable, str(BASE_DIR / "run_cli.py"),
+         "--test", "mail_claim,no_such_module",
+         "--config", str(BASE_DIR / "config.example.yaml")],
+        capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 1, proc.stdout + proc.stderr

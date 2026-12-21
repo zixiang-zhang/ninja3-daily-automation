@@ -37,8 +37,11 @@ def _run_module_test_cli(args, cfg) -> int:
     live 与正常运行一样先拿 InstanceLock 再实机单跑这一个模块。"""
     from nmd3.core.module_harness import (
         exit_code_for,
+        exit_code_for_batch,
+        format_batch_text,
         format_report_text,
         run_all_inspect,
+        run_many_module_tests,
         run_module_test,
     )
 
@@ -52,11 +55,26 @@ def _run_module_test_cli(args, cfg) -> int:
         print(f"汇总：{counts}")
         return 0 if result["counts"].get("pass", 0) == result["total"] else 1
 
+    # --test 支持逗号分隔多模块：按书写顺序逐个测，最后汇总汇报
+    task_ids = [t.strip() for t in str(args.test).split(",") if t.strip()]
+
+    def _progress(i, total, task_id, report):
+        if report is None:
+            print(f"▶ [{i}/{total}] 正在测试 {task_id}…", flush=True)
+        else:
+            print(f"  [{i}/{total}] {task_id}: {report['verdict_label']}"
+                  f"（{report['duration_sec']}s）{report['summary']}", flush=True)
+
     if args.mode != "live":
-        report = run_module_test(args.test, cfg, BASE_DIR, mode=args.mode,
-                                 expectation=args.expect)
-        print(format_report_text(report))
-        return exit_code_for(report["verdict"])
+        if len(task_ids) == 1:
+            report = run_module_test(task_ids[0], cfg, BASE_DIR, mode=args.mode,
+                                     expectation=args.expect)
+            print(format_report_text(report))
+            return exit_code_for(report["verdict"])
+        batch = run_many_module_tests(task_ids, cfg, BASE_DIR, mode=args.mode,
+                                      expectation=args.expect, on_progress=_progress)
+        print(format_batch_text(batch))
+        return exit_code_for_batch(batch)
 
     log_dir = BASE_DIR / cfg.get("logging", {}).get("log_dir", "logs")
     setup_logging(log_dir, cfg.get("logging", {}).get("level", "INFO"))
@@ -66,16 +84,22 @@ def _run_module_test_cli(args, cfg) -> int:
         print(f"[错误] {e}")
         return 3
     try:
-        report = run_module_test(args.test, cfg, BASE_DIR, mode="live",
-                                 expectation=args.expect,
-                                 on_log=lambda line: print(line, flush=True))
+        if len(task_ids) == 1:
+            report = run_module_test(task_ids[0], cfg, BASE_DIR, mode="live",
+                                     expectation=args.expect,
+                                     on_log=lambda line: print(line, flush=True))
+            print(format_report_text(report))
+            return exit_code_for(report["verdict"])
+        batch = run_many_module_tests(
+            task_ids, cfg, BASE_DIR, mode="live", expectation=args.expect,
+            on_log=lambda line: print(line, flush=True), on_progress=_progress)
+        print(format_batch_text(batch))
+        return exit_code_for_batch(batch)
     except KeyboardInterrupt:
         print("收到 Ctrl+C，安全退出。")
         return 0
     finally:
         lock.release()
-    print(format_report_text(report))
-    return exit_code_for(report["verdict"])
 
 
 def main() -> int:
@@ -86,7 +110,8 @@ def main() -> int:
     parser.add_argument("--task", action="append", help="仅运行指定 task_id (可多次指定)")
     parser.add_argument("--list-tasks", action="store_true", help="列出所有可用模块 ID")
     parser.add_argument("--dry-run", action="store_true", help="只校验配置并列出将运行模块，不连接 ADB/不写 checkpoint")
-    parser.add_argument("--test", metavar="TASK_ID", help="单模块黑盒测试：只测这一个模块并出报告")
+    parser.add_argument("--test", metavar="TASK_ID[,TASK_ID...]",
+                        help="黑盒测试：测指定模块并出报告；逗号分隔多模块按书写顺序逐个测并汇总")
     parser.add_argument("--test-all", action="store_true", help="单模块黑盒测试：离线扫全部模块并出汇总表")
     parser.add_argument("--mode", choices=["inspect", "dry", "live"], default="inspect",
                         help="黑盒测试模式：inspect 离线检查(默认) / dry 演练 / live 实机单跑")

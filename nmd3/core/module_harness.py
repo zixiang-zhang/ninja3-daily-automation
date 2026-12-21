@@ -44,6 +44,7 @@ VERDICT_LABELS = {
     "skipped": "已跳过",
     "todo": "TODO 未实现",
     "error": "异常",
+    "not_run": "未执行",
 }
 # TaskResult.status -> harness verdict（如实映射，不美化）
 _STATUS_TO_VERDICT = {
@@ -371,6 +372,125 @@ def run_all_inspect(
     for r in reports:
         counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
     return {"total": len(reports), "counts": counts, "reports": reports}
+
+
+def run_many_module_tests(
+    task_ids: List[str],
+    cfg: Optional[dict] = None,
+    base_dir: str | Path = ".",
+    mode: str = "inspect",
+    expectation: str = "",
+    stop_check: Optional[Callable[[], bool]] = None,
+    pause_check: Optional[Callable[[], bool]] = None,
+    on_log: Optional[Callable[[str], None]] = None,
+    on_progress: Optional[Callable[[int, int, str, Optional[Dict[str, Any]]], None]] = None,
+    runner_factory: Optional[Callable[..., Any]] = None,
+    save_report: bool = True,
+) -> Dict[str, Any]:
+    """批量黑盒测试：按传入顺序（GUI 勾选顺序 / CLI 书写顺序）逐个执行。
+
+    隔离机制：每模块独立报告独立落盘；模块间靠各自防干扰逻辑回主页/
+    页面恢复（与全量日常串行一致），一般无冲突。某模块失败不中断
+    后续；stop 后剩余模块记 not_run（不写 history，不覆盖其上次结论）。
+    返回汇总：total/counts/reports/耗时，并落盘 batch 汇总 JSON。
+    """
+    ordered: List[str] = []
+    for tid in task_ids or []:
+        tid = str(tid).strip()
+        if tid and tid not in ordered:
+            ordered.append(tid)
+    started = datetime.now()
+    t0 = time.monotonic()
+    reports: List[Dict[str, Any]] = []
+    stopped = False
+    for idx, task_id in enumerate(ordered):
+        if stopped or (stop_check is not None and stop_check()):
+            stopped = True
+            spec = get_module_spec(task_id)
+            reports.append({
+                "task_id": task_id,
+                "display_name": spec["display_name"] if spec else task_id,
+                "mode": mode, "mode_label": MODE_LABELS.get(mode, mode),
+                "verdict": "not_run", "verdict_label": VERDICT_LABELS["not_run"],
+                "summary": "批量测试已停止，本模块未执行",
+                "duration_sec": 0.0, "checks": [], "details": [], "logs": [],
+                "expectation": expectation or "", "report_path": "",
+                "user_verdict": "", "user_note": "",
+            })
+            continue
+        if on_progress is not None:
+            on_progress(idx + 1, len(ordered), task_id, None)
+        report = run_module_test(
+            task_id, cfg, base_dir, mode=mode, expectation=expectation,
+            stop_check=stop_check, pause_check=pause_check, on_log=on_log,
+            runner_factory=runner_factory, save_report=save_report)
+        reports.append(report)
+        if on_progress is not None:
+            on_progress(idx + 1, len(ordered), task_id, report)
+    counts: Dict[str, int] = {}
+    for r in reports:
+        counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
+    batch: Dict[str, Any] = {
+        "kind": "batch",
+        "mode": mode,
+        "mode_label": MODE_LABELS.get(mode, mode),
+        "started_at": started.isoformat(timespec="seconds"),
+        "finished_at": datetime.now().isoformat(timespec="seconds"),
+        "duration_sec": round(time.monotonic() - t0, 2),
+        "total": len(reports),
+        "counts": counts,
+        "task_ids": ordered,
+        "reports": reports,
+        "report_path": "",
+    }
+    if save_report and reports:
+        try:
+            folder = report_dir(base_dir, cfg)
+            folder.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+            path = folder / f"batch_{mode}_{stamp}.json"
+            batch["report_path"] = str(path)
+            path.write_text(json.dumps(batch, ensure_ascii=False, indent=1),
+                            encoding="utf-8")
+        except OSError:
+            pass
+    return batch
+
+
+def exit_code_for_batch(batch: Dict[str, Any]) -> int:
+    """批量退出码：全 pass=0；有 partial/skipped/todo/not_run=2；
+    有 fail/error=1（与单模块语义一致地推广，fail 优先）。"""
+    counts = batch.get("counts", {}) if isinstance(batch, dict) else {}
+    if counts.get("fail") or counts.get("error"):
+        return 1
+    if any(counts.get(k) for k in ("partial", "skipped", "todo", "not_run")):
+        return 2
+    return 0
+
+
+def format_batch_text(batch: Dict[str, Any]) -> str:
+    """批量汇总汇报文本（GUI 结果区 / CLI 打印 / 复制共用）。"""
+    counts = batch.get("counts", {})
+    parts = [f"{VERDICT_LABELS.get(k, k)} {counts[k]}"
+             for k in ("pass", "partial", "skipped", "fail", "error", "todo", "not_run")
+             if counts.get(k)]
+    lines = [
+        f"批量测试汇总：共 {batch.get('total', 0)} 个模块"
+        f"（{batch.get('mode_label', batch.get('mode', ''))}），"
+        + ("，".join(parts) if parts else "无结果")
+        + f"，总耗时 {batch.get('duration_sec', 0)}s",
+    ]
+    icons = {"pass": "✓", "fail": "✗", "error": "✗", "partial": "△",
+             "skipped": "○", "todo": "△", "not_run": "－"}
+    for i, r in enumerate(batch.get("reports", []), 1):
+        lines.append(
+            f"  {i}. {icons.get(r.get('verdict'), '○')} "
+            f"{r.get('display_name') or r.get('task_id')}（{r.get('task_id')}）"
+            f"[{r.get('verdict_label', r.get('verdict'))} · {r.get('duration_sec', 0)}s] "
+            f"{r.get('summary', '')}")
+    if batch.get("report_path"):
+        lines.append(f"汇总文件：{batch['report_path']}")
+    return "\n".join(lines)
 
 
 def exit_code_for(verdict: str) -> int:
