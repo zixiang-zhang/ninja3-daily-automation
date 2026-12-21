@@ -212,6 +212,221 @@ def _check(name: str, expected: str, actual: str, ok: bool) -> Dict[str, Any]:
     return {"name": name, "expected": expected, "actual": actual, "ok": bool(ok)}
 
 
+
+# ----------------------------------------------------------------------
+# 模块子选项规格（生效摘要 + 临时改选项）
+# 每项: (config 点路径, 中文标签)。新模块有子选项时在这里加一行，
+# 即自动进入 GUI 摘要/临时编辑与报告记录；未登记的模块按当前配置测。
+# ----------------------------------------------------------------------
+
+_BOUNTY_OPTIONS = [
+    ("assembly.bounty.target_grades", "目标等级"),
+    ("assembly.bounty.clear_own_s_bounty", "清理自己普通S"),
+    ("assembly.bounty.camp_ss_plus_after_daily", "蹲SS+"),
+    ("assembly.bounty.join_call_bounty", "加入召令悬赏"),
+    ("assembly.bounty.claim_daily_200_blood", "领200龙血"),
+    ("assembly.bounty.buy_cd_books_ninbi", "忍币买CD奖册"),
+    ("assembly.bounty.ss_plus_min_star", "SS+最低星"),
+    ("assembly.bounty.ss_plus_max_star", "SS+最高星"),
+    ("assembly.bounty.team_mode", "组队方式"),
+]
+MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
+    "bounty_daily": _BOUNTY_OPTIONS,
+    "call_bounty_camp": _BOUNTY_OPTIONS,
+    "summon_free": [
+        ("daily.summon_free_silver", "免费银钥匙"),
+        ("daily.summon_free_seal_refine", "免费咒印炼化"),
+        ("daily.summon_10day_signin", "十日签到"),
+        ("daily.daily_silver_key_policy", "银钥匙策略"),
+    ],
+    "shop_all": [
+        ("daily.limit_shop_free_claim", "限购商店免费"),
+        ("daily.limit_shop_ss_scroll_blood", "SS卷轴龙血"),
+        ("daily.maotai_daily_gift", "猫太礼包(龙玉)"),
+    ],
+    "mystery_shop": [
+        ("daily.mystery_shop.jade_refresh_count", "勾玉刷新次数"),
+        ("daily.mystery_shop.max_buy_per_slot", "每格最多买"),
+    ],
+    "bounty_shop_books": [
+        ("assembly.bounty.buy_cd_books_ninbi", "忍币买CD奖册"),
+    ],
+    "arena_daily": [
+        ("duel.arena.run_arena_enabled", "跑竞技场"),
+        ("duel.arena.boss_lady_quiz", "老板娘答题"),
+        ("duel.arena.cat_lottery_enabled", "猫猫抽奖"),
+        ("duel.arena.claim_daily_rank_reward", "领段位奖励"),
+        ("duel.arena.difficulty", "难度"),
+        ("duel.arena.run_count", "局数"),
+        ("duel.arena.allow_paid_relay", "付费接力"),
+    ],
+    "mode_3v3": [
+        ("duel.mode_3v3.difficulty", "难度"),
+        ("duel.mode_3v3.claim_rewards_only", "只领奖"),
+        ("duel.mode_3v3.auto_match_enabled", "自动匹配"),
+        ("duel.mode_3v3.max_matches", "最多局数"),
+    ],
+    "clan_daily": [
+        ("clan.pray_free", "免费祈福"),
+        ("clan.pray_jade_count", "勾玉祈福次数"),
+        ("clan.boss_claim_and_run", "家族BOSS"),
+        ("clan.clan_war", "家族战"),
+        ("clan.clan_war_auto_join_team", "自动进团体战"),
+        ("clan.abyss_enabled", "深渊"),
+    ],
+    "clan_league": [
+        ("parrot.clan.clan_league", "家族联赛"),
+        ("parrot.clan.league_team_chest", "联赛团体宝箱"),
+    ],
+    "region_hangup": [
+        ("region.duration_minutes", "挂机分钟"),
+        ("region.clan_boss", "家族BOSS"),
+        ("region.mentor_boss", "师徒BOSS"),
+        ("region.story_boss", "首领BOSS"),
+        ("region.weekend_ghost_hunt", "讨伐鬼族"),
+    ],
+    "battlepass_claim": [
+        ("daily.battlepass_mode", "战令模式"),
+    ],
+    "redeem_codes": [
+        ("daily.redeem_auto_fetch", "自动抓码"),
+        ("daily.redeem_include_permanent", "含常驻码"),
+        ("daily.redeem_auto_claim_mail", "自动领邮件"),
+    ],
+    "beast_patrol": [
+        ("daily.beast_patrol.location", "巡逻地点"),
+        ("daily.beast_patrol.duration_hours", "巡逻小时"),
+        ("daily.beast_patrol.extra_food", "额外口粮"),
+    ],
+    "workshop_daily": [
+        ("assembly.workshop_daily.bounty_challenge_minutes", "悬赏挑战分钟"),
+        ("assembly.workshop_daily.max_run_seconds", "最长秒数"),
+    ],
+    "weekend_event": [
+        ("assembly.weekend_events.auto_play_matches", "自动打比赛"),
+        ("assembly.weekend_events.max_matches", "最多局数"),
+    ],
+    "limited_event_claim": [
+        ("daily.cum_recharge_daily", "累充免费奖励"),
+    ],
+    "rank_prestige_claim": [
+        ("daily.rank_auto_do_daily_quests", "自动做每日任务"),
+    ],
+    "juesheng_xialu": [
+        ("parity.juesheng_xialu.auto_combat", "自动战斗"),
+        ("parity.juesheng_xialu.max_matches", "最多局数"),
+    ],
+    "snow_realm_daily": [
+        ("parity.snow_realm_daily.auto_combat", "自动战斗"),
+        ("parity.snow_realm_daily.max_matches_per_mode", "每模式局数"),
+    ],
+    "abyss_card_timing": [
+        ("parity.abyss_card_timing.timing", "扔卡时机"),
+        ("parity.abyss_card_timing.delay_seconds", "延迟秒"),
+    ],
+    "wudao_dahui": [
+        ("parrot.duel.wudao_points", "武道积分"),
+        ("parrot.duel.wudao_guess", "武道竞猜"),
+        ("parrot.duel.wudao_claim_rewards", "领武道奖励"),
+    ],
+}
+# 临时改到这些路径且值非零/为真时，实机确认必须醒目提示（花资源护栏）
+SPEND_OPTION_HINTS = ("jade", "勾玉", "paid", "付费", "龙玉", "maotai")
+
+
+def get_cfg_path(cfg: dict, path: str, default=None):
+    cur = cfg
+    for part in str(path).split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return default
+        cur = cur[part]
+    return cur
+
+
+def set_cfg_path(cfg: dict, path: str, value) -> None:
+    parts = str(path).split(".")
+    cur = cfg
+    for part in parts[:-1]:
+        nxt = cur.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[part] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
+
+
+def apply_overrides(cfg: dict, overrides: Optional[dict]) -> dict:
+    """返回应用临时覆盖后的配置深拷贝；原 cfg 不被污染，绝不写文件。"""
+    out = copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
+    for path, value in (overrides or {}).items():
+        set_cfg_path(out, str(path), copy.deepcopy(value))
+    return out
+
+
+def _format_option_value(value) -> str:
+    if isinstance(value, bool):
+        return "开" if value else "关"
+    if isinstance(value, (list, tuple)):
+        return "/".join(str(v) for v in value) or "（空）"
+    return str(value)
+
+
+def options_summary(task_id: str, cfg: dict,
+                    overrides: Optional[dict] = None) -> List[Dict[str, Any]]:
+    """模块生效选项清单：标签/生效值/是否临时改动/原值。"""
+    overrides = overrides or {}
+    rows = []
+    for path, label in MODULE_OPTION_SPECS.get(task_id, []):
+        original = get_cfg_path(cfg, path)
+        overridden = path in overrides
+        value = overrides[path] if overridden else original
+        rows.append({
+            "path": path, "label": label, "value": value,
+            "value_text": _format_option_value(value),
+            "overridden": overridden,
+            "original": original,
+            "original_text": _format_option_value(original),
+        })
+    return rows
+
+
+def format_options_text(rows: List[Dict[str, Any]]) -> str:
+    if not rows:
+        return "无子选项，按当前配置测"
+    parts = []
+    for r in rows:
+        if r["overridden"]:
+            parts.append(f"{r['label']}={r['value_text']}（临时，原{r['original_text']}）")
+        else:
+            parts.append(f"{r['label']}={r['value_text']}")
+    return "，".join(parts)
+
+
+def spend_override_warnings(overrides: Optional[dict]) -> List[str]:
+    """临时改动里涉及花资源的项（实机确认醒目提示用）。"""
+    out = []
+    for path, value in (overrides or {}).items():
+        if any(h in str(path) for h in SPEND_OPTION_HINTS) and value not in (0, False, "", None):
+            out.append(f"{path} 临时改为 {value}（涉及花资源）")
+    return out
+
+
+def parse_override_value(text: str):
+    """CLI --set 值解析：true/false、整数、[a,b] 列表，其余按字符串。"""
+    t = str(text).strip()
+    if t.lower() in ("true", "yes", "on"):
+        return True
+    if t.lower() in ("false", "no", "off"):
+        return False
+    if t.startswith("[") and t.endswith("]"):
+        inner = t[1:-1].strip()
+        return [x.strip() for x in inner.split(",") if x.strip()] if inner else []
+    try:
+        return int(t)
+    except ValueError:
+        return t
+
+
 def run_module_test(
     task_id: str,
     cfg: Optional[dict] = None,
@@ -223,11 +438,20 @@ def run_module_test(
     on_log: Optional[Callable[[str], None]] = None,
     runner_factory: Optional[Callable[..., Any]] = None,
     save_report: bool = True,
+    overrides: Optional[dict] = None,
 ) -> Dict[str, Any]:
-    """在黑盒里测单个模块，返回结构化报告（未知模块/异常也不抛）。"""
+    """在黑盒里测单个模块，返回结构化报告（未知模块/异常也不抛）。
+
+    overrides 为临时选项覆盖（config 点路径 -> 值）：只应用到本次
+    测试的配置副本，绝不写回配置文件；报告记录生效选项与改动。
+    """
     started = datetime.now()
     t0 = time.monotonic()
     cfg = cfg if isinstance(cfg, dict) else {}
+    overrides = dict(overrides or {})
+    option_rows = options_summary(task_id, cfg, overrides)
+    if overrides:
+        cfg = apply_overrides(cfg, overrides)
     report: Dict[str, Any] = {
         "task_id": task_id,
         "display_name": "",
@@ -247,6 +471,9 @@ def run_module_test(
         "user_verdict": "",
         "user_note": "",
         "report_path": "",
+        "options": option_rows,
+        "options_text": format_options_text(option_rows),
+        "overrides": overrides,
     }
 
     def finish(verdict: str, summary: str) -> Dict[str, Any]:
@@ -386,6 +613,7 @@ def run_many_module_tests(
     on_progress: Optional[Callable[[int, int, str, Optional[Dict[str, Any]]], None]] = None,
     runner_factory: Optional[Callable[..., Any]] = None,
     save_report: bool = True,
+    overrides_by_task: Optional[Dict[str, dict]] = None,
 ) -> Dict[str, Any]:
     """批量黑盒测试：按传入顺序（GUI 勾选顺序 / CLI 书写顺序）逐个执行。
 
@@ -423,7 +651,8 @@ def run_many_module_tests(
         report = run_module_test(
             task_id, cfg, base_dir, mode=mode, expectation=expectation,
             stop_check=stop_check, pause_check=pause_check, on_log=on_log,
-            runner_factory=runner_factory, save_report=save_report)
+            runner_factory=runner_factory, save_report=save_report,
+            overrides=(overrides_by_task or {}).get(task_id))
         reports.append(report)
         if on_progress is not None:
             on_progress(idx + 1, len(ordered), task_id, report)
@@ -511,6 +740,8 @@ def format_report_text(report: Dict[str, Any]) -> str:
         f"结论：{report.get('verdict_label', report.get('verdict'))}  "
         f"耗时：{report.get('duration_sec', 0)}s",
     ]
+    if report.get("options_text"):
+        lines.append(f"生效选项：{report['options_text']}")
     if report.get("expectation"):
         lines.append(f"我预期它应该：{report['expectation']}")
     lines.append(f"摘要：{report.get('summary', '')}")

@@ -22,8 +22,14 @@ from nmd3.core.module_harness import (
     load_history,
     record_user_verdict,
     run_all_inspect,
+    apply_overrides,
+    format_options_text,
+    get_cfg_path,
+    options_summary,
+    parse_override_value,
     run_many_module_tests,
     run_module_test,
+    spend_override_warnings,
 )
 from nmd3.core.runner import TASK_CLASSES, get_task_registry
 from nmd3.tasks.base import TaskResult
@@ -241,3 +247,46 @@ def test_cli_test_multiple_modules(tmp_path):
          "--config", str(BASE_DIR / "config.example.yaml")],
         capture_output=True, text=True, timeout=120)
     assert proc.returncode == 1, proc.stdout + proc.stderr
+
+
+def test_options_summary_and_temporary_overrides(tmp_path):
+    cfg = _cfg()
+    rows = options_summary("bounty_daily", cfg,
+                           {"assembly.bounty.clear_own_s_bounty": True})
+    text = format_options_text(rows)
+    assert "清理自己普通S=开（临时，原关）" in text
+    assert "无子选项" in format_options_text(options_summary("mail_claim", cfg))
+    # override 只进副本，原配置不污染
+    cfg2 = apply_overrides(cfg, {"assembly.bounty.clear_own_s_bounty": True})
+    assert get_cfg_path(cfg, "assembly.bounty.clear_own_s_bounty") is False
+    assert get_cfg_path(cfg2, "assembly.bounty.clear_own_s_bounty") is True
+    # 报告记录生效选项与临时改动
+    report = run_module_test(
+        "bounty_daily", cfg, tmp_path, mode="inspect",
+        overrides={"assembly.bounty.clear_own_s_bounty": True})
+    assert report["overrides"] == {"assembly.bounty.clear_own_s_bounty": True}
+    assert "临时" in report["options_text"]
+    assert "生效选项" in format_report_text(report)
+    assert get_cfg_path(cfg, "assembly.bounty.clear_own_s_bounty") is False
+
+
+def test_parse_override_value_and_spend_warnings():
+    assert parse_override_value("true") is True
+    assert parse_override_value("false") is False
+    assert parse_override_value("3") == 3
+    assert parse_override_value("[A,S]") == ["A", "S"]
+    assert parse_override_value("quick_join") == "quick_join"
+    assert spend_override_warnings(
+        {"daily.mystery_shop.jade_refresh_count": 2})
+    assert not spend_override_warnings(
+        {"daily.mystery_shop.jade_refresh_count": 0})
+
+
+def test_cli_set_temporary_override():
+    proc = subprocess.run(
+        [sys.executable, str(BASE_DIR / "run_cli.py"), "--test", "bounty_daily",
+         "--config", str(BASE_DIR / "config.example.yaml"),
+         "--set", "assembly.bounty.clear_own_s_bounty=true"],
+        capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "清理自己普通S=开（临时" in proc.stdout

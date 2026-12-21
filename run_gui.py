@@ -41,13 +41,20 @@ from nmd3.core.config import (
 from nmd3.core.history import HistoryStore
 from nmd3.core.instance_lock import AlreadyRunningError, InstanceLock
 from nmd3.core.module_harness import (
+    MODULE_OPTION_SPECS,
     format_batch_text,
+    format_options_text,
     format_report_text,
+    get_cfg_path,
     list_module_specs,
     load_history,
+    options_summary,
+    parse_override_value,
     record_user_verdict,
     run_many_module_tests,
     run_module_test,
+    set_cfg_path,
+    spend_override_warnings,
 )
 from nmd3.core.navigator import StopRequested
 from nmd3.core.runner import TASK_CLASSES, DailyRunner
@@ -140,6 +147,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self._test_batch: Optional[dict] = None  # 上次批量汇总（复制报告优先）
         self._test_checked_ids: List[str] = []  # 勾选顺序即执行顺序
         self._test_live_status: Dict[str, str] = {}  # 运行中徽章（待测/运行中/本次结果）
+        self._test_overrides: Dict[str, dict] = {}  # task_id -> {路径: 临时值}，不写配置
+        self._test_options_rendered_for: str = "" 
         self._test_list_ids: List[str] = []
         self._test_queue: queue.Queue = queue.Queue()  # worker -> UI 线程安全回传
 
@@ -2906,6 +2915,24 @@ class Nmd3AssistantGUI(tk.Tk):
             font=(FONT_FAMILY, 8), anchor="w", justify="left", wraplength=560)
         self._test_expect_label.pack(fill="x", pady=(0, 6))
 
+        self._test_options_label = tk.Label(
+            body, text="", bg=t["surface"], fg=t["text_sub"],
+            font=(FONT_FAMILY, 8), anchor="w", justify="left", wraplength=560)
+        self._test_options_label.pack(fill="x", pady=(0, 4))
+        opt_head = tk.Frame(body, bg=t["surface"])
+        opt_head.pack(fill="x", pady=(0, 2))
+        tk.Label(opt_head, text="临时改选项（只对本次测试生效，不改日常配置）",
+                 bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 8)).pack(side="left")
+        RoundedButton(opt_head, "恢复原选项", self._clear_module_test_overrides,
+                      self.icons, t, style="ghost", width=92, height=24).pack(side="right")
+        self._test_options_frame = tk.Frame(body, bg=t["surface"])
+        self._test_options_frame.pack(fill="x", pady=(0, 2))
+        self._test_overrides_overview = tk.Label(
+            body, text="", bg=t["surface"], fg=t["accent"],
+            font=(FONT_FAMILY, 8), anchor="w", justify="left", wraplength=560)
+        self._test_overrides_overview.pack(fill="x", pady=(0, 6))
+        self._test_options_rendered_for = ""
+
         exp_row = tk.Frame(body, bg=t["surface"])
         exp_row.pack(fill="x", pady=(0, 6))
         tk.Label(exp_row, text="我预期它应该", bg=t["surface"], fg=t["text"],
@@ -3081,6 +3108,113 @@ class Nmd3AssistantGUI(tk.Tk):
         lines = "\n".join(f"  · {e}" for e in spec["expectations"])
         self._test_expect_label.configure(
             text=f"预期清单（{spec['display_name']}）：\n{lines}")
+        self._render_module_test_options()
+        self._update_module_test_options_summary()
+
+
+    def _effective_test_cfg(self) -> dict:
+        """当前界面选项组成的配置（摘要/原值以界面为准，开始时也会存盘）。"""
+        cfg = copy.deepcopy(self.cfg)
+        for task_specs in MODULE_OPTION_SPECS.values():
+            for path, _label in task_specs:
+                if path in self.vars:
+                    try:
+                        set_cfg_path(cfg, path, self.vars[path].get())
+                    except Exception:
+                        pass
+        return cfg
+
+    def _update_module_test_options_summary(self) -> None:
+        if self.__dict__.get("_test_options_label") is None:
+            return
+        tid = self._test_selected_id
+        rows = options_summary(tid, self._effective_test_cfg(),
+                               self._test_overrides.get(tid))
+        self._test_options_label.configure(
+            text=f"生效选项：{format_options_text(rows)}")
+        # 总览：哪些模块有临时改动（切走再回来也能一眼看到）
+        if self.__dict__.get("_test_overrides_overview") is not None:
+            names = {sp["task_id"]: sp["display_name"]
+                     for sp in list_module_specs()}
+            parts = [f"{names.get(t, t)}（{len(ov)}项）"
+                     for t, ov in self._test_overrides.items() if ov]
+            self._test_overrides_overview.configure(
+                text=("已临时改参数：" + "、".join(parts)
+                      + "（点回该模块可查看/修改）") if parts else "")
+
+    def _render_module_test_options(self) -> None:
+        frame = self.__dict__.get("_test_options_frame")
+        if frame is None or self._test_options_rendered_for == self._test_selected_id:
+            return
+        self._test_options_rendered_for = self._test_selected_id
+        for child in frame.winfo_children():
+            child.destroy()
+        t = self.theme
+        tid = self._test_selected_id
+        specs = MODULE_OPTION_SPECS.get(tid, [])
+        if not specs:
+            tk.Label(frame, text="（该模块无子选项）", bg=t["surface"],
+                     fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(anchor="w")
+            return
+        cfg = self._effective_test_cfg()
+        overrides = self._test_overrides.get(tid, {})
+        for i, (path, label) in enumerate(specs):
+            row, col = divmod(i, 2)
+            cell = tk.Frame(frame, bg=t["surface"])
+            cell.grid(row=row, column=col, sticky="w", padx=(0, 14), pady=1)
+            original = get_cfg_path(cfg, path)
+            value = overrides.get(path, original)
+            if isinstance(original, bool):
+                var = tk.BooleanVar(value=bool(value))
+                tk.Checkbutton(
+                    cell, text=label, variable=var, bg=t["surface"], fg=t["text"],
+                    font=(FONT_FAMILY, 8), activebackground=t["surface"],
+                    command=lambda p=path, v=var: self._set_module_test_override(p, v.get())
+                ).pack(side="left")
+            else:
+                tk.Label(cell, text=label, bg=t["surface"], fg=t["text"],
+                         font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 3))
+                text = "/".join(str(x) for x in value) if isinstance(value, (list, tuple)) else str(value)
+                var = tk.StringVar(value=text)
+                entry = tk.Entry(cell, textvariable=var, width=14,
+                                 font=(FONT_FAMILY, 8), relief="flat",
+                                 highlightbackground=t["border"], highlightthickness=1)
+                entry.pack(side="left")
+                entry.bind("<FocusOut>", lambda _e, p=path, v=var, o=original:
+                           self._set_module_test_override_text(p, v.get(), o))
+                entry.bind("<Return>", lambda _e, p=path, v=var, o=original:
+                           self._set_module_test_override_text(p, v.get(), o))
+
+    def _set_module_test_override(self, path: str, value) -> None:
+        tid = self._test_selected_id
+        original = get_cfg_path(self._effective_test_cfg(), path)
+        bucket = self._test_overrides.setdefault(tid, {})
+        if value == original:
+            bucket.pop(path, None)
+        else:
+            bucket[path] = value
+        if not bucket:
+            self._test_overrides.pop(tid, None)
+        self._update_module_test_options_summary()
+
+    def _set_module_test_override_text(self, path: str, text: str, original) -> None:
+        text = text.strip()
+        if isinstance(original, (list, tuple)):
+            value = [x.strip() for x in text.replace("/", ",").split(",") if x.strip()]
+        elif isinstance(original, int):
+            try:
+                value = int(text)
+            except ValueError:
+                return
+        else:
+            value = parse_override_value(text) if text.lower() in ("true", "false") else text
+        self._set_module_test_override(path, value)
+
+    def _clear_module_test_overrides(self) -> None:
+        self._test_overrides.pop(self._test_selected_id, None)
+        self._test_options_rendered_for = ""
+        self._render_module_test_options()
+        self._update_module_test_options_summary()
 
     def _on_module_test_select(self, _event=None) -> None:
         sel = self._test_listbox.curselection()
@@ -3110,13 +3244,26 @@ class Nmd3AssistantGUI(tk.Tk):
             return
         mode = self._test_mode_var.get()
         self._test_mode_value = mode
-        if mode == "live" and not messagebox.askyesno(
-                "实机测试确认",
-                f"将真实操作游戏，按顺序实机测试 {len(task_ids)} 个模块：\n"
-                + " → ".join(task_ids)
-                + "\n资源类模块（召唤/商店等）勾选了就会真实消耗，请确认。\n"
-                "请确认模拟器已开、游戏在主界面附近。继续？"):
-            return
+        overrides_by_task = {tid: dict(self._test_overrides[tid])
+                             for tid in task_ids if self._test_overrides.get(tid)}
+        if mode == "live":
+            extra = ""
+            if overrides_by_task:
+                lines = []
+                for tid, ov in overrides_by_task.items():
+                    rows = options_summary(tid, self._effective_test_cfg(), ov)
+                    lines.append(f"{tid}: " + "，".join(
+                        f"{r['label']} {r['original_text']}→{r['value_text']}"
+                        for r in rows if r["overridden"]))
+                    lines.extend("⚠ " + w for w in spend_override_warnings(ov))
+                extra = "\n临时改选项（只对本次测试）：\n" + "\n".join(lines)
+            if not messagebox.askyesno(
+                    "实机测试确认",
+                    f"将真实操作游戏，按顺序实机测试 {len(task_ids)} 个模块：\n"
+                    + " → ".join(task_ids) + extra
+                    + "\n资源类模块（召唤/商店等）勾选了就会真实消耗，请确认。\n"
+                    "请确认模拟器已开、游戏在主界面附近。继续？"):
+                return
         if not self._save_ui_to_config(silent=True):
             return
         if mode == "live":
@@ -3165,7 +3312,8 @@ class Nmd3AssistantGUI(tk.Tk):
                         expectation=expectation,
                         stop_check=self.stop_event.is_set,
                         pause_check=self.pause_event.is_set,
-                        on_log=self._append_module_test_log)
+                        on_log=self._append_module_test_log,
+                        overrides=overrides_by_task.get(task_ids[0]))
                 else:
                     payload = run_many_module_tests(
                         task_ids, run_cfg, BASE_DIR, mode=mode,
@@ -3173,7 +3321,8 @@ class Nmd3AssistantGUI(tk.Tk):
                         stop_check=self.stop_event.is_set,
                         pause_check=self.pause_event.is_set,
                         on_log=self._append_module_test_log,
-                        on_progress=_progress)
+                        on_progress=_progress,
+                        overrides_by_task=overrides_by_task)
             except Exception as exc:  # harness 本身不抛，这里只兜底
                 logging.getLogger("nmd3.gui").exception("模块测试异常: %s", exc)
                 payload = {"task_id": task_ids[0], "display_name": task_ids[0],

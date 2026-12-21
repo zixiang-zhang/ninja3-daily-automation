@@ -41,8 +41,10 @@ def _run_module_test_cli(args, cfg) -> int:
         format_batch_text,
         format_report_text,
         run_all_inspect,
+        parse_override_value,
         run_many_module_tests,
         run_module_test,
+        spend_override_warnings,
     )
 
     if args.test_all:
@@ -57,6 +59,16 @@ def _run_module_test_cli(args, cfg) -> int:
 
     # --test 支持逗号分隔多模块：按书写顺序逐个测，最后汇总汇报
     task_ids = [t.strip() for t in str(args.test).split(",") if t.strip()]
+    # --set 路径=值：临时选项覆盖，只对本次测试生效，不写配置文件
+    overrides = {}
+    for item in (args.set or []):
+        if "=" not in item:
+            print(f"[错误] --set 格式应为 路径=值，收到: {item}")
+            return 2
+        path, _, value = item.partition("=")
+        overrides[path.strip()] = parse_override_value(value)
+    for warning in spend_override_warnings(overrides):
+        print(f"[注意] {warning}")
 
     def _progress(i, total, task_id, report):
         if report is None:
@@ -68,11 +80,13 @@ def _run_module_test_cli(args, cfg) -> int:
     if args.mode != "live":
         if len(task_ids) == 1:
             report = run_module_test(task_ids[0], cfg, BASE_DIR, mode=args.mode,
-                                     expectation=args.expect)
+                                     expectation=args.expect, overrides=overrides)
             print(format_report_text(report))
             return exit_code_for(report["verdict"])
-        batch = run_many_module_tests(task_ids, cfg, BASE_DIR, mode=args.mode,
-                                      expectation=args.expect, on_progress=_progress)
+        batch = run_many_module_tests(
+            task_ids, cfg, BASE_DIR, mode=args.mode, expectation=args.expect,
+            on_progress=_progress,
+            overrides_by_task={tid: overrides for tid in task_ids})
         print(format_batch_text(batch))
         return exit_code_for_batch(batch)
 
@@ -86,13 +100,14 @@ def _run_module_test_cli(args, cfg) -> int:
     try:
         if len(task_ids) == 1:
             report = run_module_test(task_ids[0], cfg, BASE_DIR, mode="live",
-                                     expectation=args.expect,
+                                     expectation=args.expect, overrides=overrides,
                                      on_log=lambda line: print(line, flush=True))
             print(format_report_text(report))
             return exit_code_for(report["verdict"])
         batch = run_many_module_tests(
             task_ids, cfg, BASE_DIR, mode="live", expectation=args.expect,
-            on_log=lambda line: print(line, flush=True), on_progress=_progress)
+            on_log=lambda line: print(line, flush=True), on_progress=_progress,
+            overrides_by_task={tid: overrides for tid in task_ids})
         print(format_batch_text(batch))
         return exit_code_for_batch(batch)
     except KeyboardInterrupt:
@@ -116,6 +131,9 @@ def main() -> int:
     parser.add_argument("--mode", choices=["inspect", "dry", "live"], default="inspect",
                         help="黑盒测试模式：inspect 离线检查(默认) / dry 演练 / live 实机单跑")
     parser.add_argument("--expect", default="", help="我预期它应该…（写进测试报告）")
+    parser.add_argument("--set", action="append", metavar="路径=值",
+                        help="临时选项覆盖（可多次）：只对本次测试生效，不写配置文件，"
+                             "如 --set assembly.bounty.clear_own_s_bounty=true")
     args = parser.parse_args()
 
     # 参数互斥检查必须在任何文件/锁/Runner 副作用之前。
