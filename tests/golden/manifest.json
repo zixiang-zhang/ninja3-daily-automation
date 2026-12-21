@@ -1,0 +1,20 @@
+{
+ "cases": [
+  {
+   "name": "bounty_hall",
+   "file": "bounty_hall.jpg.b64",
+   "expect": {
+    "bounty_hall": true
+   },
+   "note": "2026-12-21 实机截图"
+  },
+  {
+   "name": "assembly",
+   "file": "assembly.jpg.b64",
+   "expect": {
+    "bounty_hall": false
+   },
+   "note": "2026-12-21 实机截图（854x480 放大到 1280x720）"
+  }
+ ]
+}

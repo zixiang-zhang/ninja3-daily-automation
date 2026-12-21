@@ -427,6 +427,46 @@ def parse_override_value(text: str):
         return t
 
 
+
+def _save_failure_bundle(report: Dict[str, Any], base_dir, cfg) -> str:
+    """失败现场包：报告+摘要+日志+本次错误截图，打包到一个文件夹。
+
+    用户把文件夹路径/摘要发回来即可定位，不用再翻日志找现场。
+    """
+    import shutil
+
+    log_dir = Path(base_dir) / str(
+        (cfg.get("logging", {}) or {}).get("log_dir", "logs") or "logs")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    bundle = log_dir / "failure_bundles" / f"{stamp}_{report['task_id']}"
+    bundle.mkdir(parents=True, exist_ok=True)
+    (bundle / "report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+    (bundle / "summary.txt").write_text(
+        format_report_text(report), encoding="utf-8")
+    if report.get("logs"):
+        (bundle / "logs.txt").write_text(
+            "\n".join(report["logs"]), encoding="utf-8")
+    # 本次运行期间的错误截图（navigator save_shot errors/）
+    started_ts = 0.0
+    try:
+        started_ts = datetime.fromisoformat(report["started_at"]).timestamp()
+    except (KeyError, ValueError):
+        pass
+    errors_dir = log_dir / "errors"
+    if errors_dir.is_dir():
+        shots = sorted(
+            (f for f in errors_dir.glob("*.png")
+             if f.stat().st_mtime >= started_ts - 5),
+            key=lambda f: f.stat().st_mtime)[-5:]
+        for shot in shots:
+            try:
+                shutil.copy2(shot, bundle / shot.name)
+            except OSError:
+                pass
+    return str(bundle)
+
+
 def run_module_test(
     task_id: str,
     cfg: Optional[dict] = None,
@@ -471,6 +511,7 @@ def run_module_test(
         "user_verdict": "",
         "user_note": "",
         "report_path": "",
+        "bundle_path": "",
         "options": option_rows,
         "options_text": format_options_text(option_rows),
         "overrides": overrides,
@@ -487,6 +528,12 @@ def run_module_test(
                 _save_report(report, base_dir, cfg)
             except OSError as exc:  # 落盘失败不吞测试结论
                 report["details"].append(f"报告落盘失败: {exc}")
+            if verdict in ("fail", "error", "partial"):
+                try:
+                    report["bundle_path"] = _save_failure_bundle(
+                        report, base_dir, cfg)
+                except OSError:
+                    report["bundle_path"] = ""
         return report
 
     if mode not in MODES:
@@ -755,4 +802,6 @@ def format_report_text(report: Dict[str, Any]) -> str:
         lines.append(f"用户判定：{report['user_verdict']}{note}")
     if report.get("report_path"):
         lines.append(f"报告文件：{report['report_path']}")
+    if report.get("bundle_path"):
+        lines.append(f"失败现场包：{report['bundle_path']}（发给 Muse 定位）")
     return "\n".join(lines)
