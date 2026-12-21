@@ -2925,7 +2925,9 @@ class Nmd3AssistantGUI(tk.Tk):
                  bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 8)).pack(side="left")
         RoundedButton(opt_head, "恢复原选项", self._clear_module_test_overrides,
                       self.icons, t, style="ghost", width=92, height=24).pack(side="right")
-        self._test_options_frame = tk.Frame(body, bg=t["surface"])
+        self._test_options_frame = tk.Frame(
+            body, bg=t["surface_alt"], highlightbackground=t["border"],
+            highlightthickness=1, padx=12, pady=8)
         self._test_options_frame.pack(fill="x", pady=(0, 2))
         self._test_overrides_overview = tk.Label(
             body, text="", bg=t["surface"], fg=t["accent"],
@@ -3153,33 +3155,42 @@ class Nmd3AssistantGUI(tk.Tk):
         tid = self._test_selected_id
         specs = MODULE_OPTION_SPECS.get(tid, [])
         if not specs:
-            tk.Label(frame, text="（该模块无子选项）", bg=t["surface"],
-                     fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(anchor="w")
+            tk.Label(frame, text="该模块无子选项，按当前配置测", bg=t["surface_alt"],
+                     fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(anchor="w")
             return
         cfg = self._effective_test_cfg()
         overrides = self._test_overrides.get(tid, {})
         for i, (path, label) in enumerate(specs):
             row, col = divmod(i, 2)
-            cell = tk.Frame(frame, bg=t["surface"])
-            cell.grid(row=row, column=col, sticky="w", padx=(0, 14), pady=1)
+            cell = tk.Frame(frame, bg=t["surface_alt"])
+            cell.grid(row=row, column=col, sticky="w", padx=(0, 22), pady=3)
             original = get_cfg_path(cfg, path)
             value = overrides.get(path, original)
+            changed = path in overrides
+            mark = "  ●临时" if changed else ""
             if isinstance(original, bool):
                 var = tk.BooleanVar(value=bool(value))
-                tk.Checkbutton(
-                    cell, text=label, variable=var, bg=t["surface"], fg=t["text"],
-                    font=(FONT_FAMILY, 8), activebackground=t["surface"],
-                    command=lambda p=path, v=var: self._set_module_test_override(p, v.get())
-                ).pack(side="left")
+                toggle = CircleToggle(
+                    cell, label + mark, var, self.icons, t,
+                    bg_hex=t["surface_alt"], font_size=9,
+                    command=lambda p=path, v=var: self._set_module_test_override(p, v.get()))
+                toggle.pack(side="left")
+                if changed:
+                    toggle._txt_lbl.configure(fg=t["accent"])
             else:
-                tk.Label(cell, text=label, bg=t["surface"], fg=t["text"],
-                         font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 3))
+                tk.Label(cell, text=label, bg=t["surface_alt"], fg=t["text"],
+                         font=(FONT_FAMILY, 9), width=11, anchor="w").pack(side="left")
                 text = "/".join(str(x) for x in value) if isinstance(value, (list, tuple)) else str(value)
                 var = tk.StringVar(value=text)
-                entry = tk.Entry(cell, textvariable=var, width=14,
-                                 font=(FONT_FAMILY, 8), relief="flat",
-                                 highlightbackground=t["border"], highlightthickness=1)
+                entry = tk.Entry(
+                    cell, textvariable=var, width=15, font=(FONT_FAMILY, 9),
+                    relief="flat", bg=t["surface"], fg=t["text"],
+                    highlightbackground=t["accent"] if changed else t["border"],
+                    highlightthickness=1)
                 entry.pack(side="left")
+                if changed:
+                    tk.Label(cell, text="●临时", bg=t["surface_alt"], fg=t["accent"],
+                             font=(FONT_FAMILY, 8)).pack(side="left", padx=(4, 0))
                 entry.bind("<FocusOut>", lambda _e, p=path, v=var, o=original:
                            self._set_module_test_override_text(p, v.get(), o))
                 entry.bind("<Return>", lambda _e, p=path, v=var, o=original:
@@ -3195,6 +3206,8 @@ class Nmd3AssistantGUI(tk.Tk):
             bucket[path] = value
         if not bucket:
             self._test_overrides.pop(tid, None)
+        self._test_options_rendered_for = ""
+        self._render_module_test_options()
         self._update_module_test_options_summary()
 
     def _set_module_test_override_text(self, path: str, text: str, original) -> None:
