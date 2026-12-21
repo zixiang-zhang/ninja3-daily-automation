@@ -138,6 +138,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._test_report: Optional[dict] = None
         self._test_batch: Optional[dict] = None  # 上次批量汇总（复制报告优先）
         self._test_checked_ids: List[str] = []  # 勾选顺序即执行顺序
+        self._test_live_status: Dict[str, str] = {}  # 运行中徽章（待测/运行中/本次结果）
         self._test_list_ids: List[str] = []
         self._test_queue: queue.Queue = queue.Queue()  # worker -> UI 线程安全回传
 
@@ -2888,9 +2889,9 @@ class Nmd3AssistantGUI(tk.Tk):
 
         check_row = tk.Frame(body, bg=t["surface"])
         check_row.pack(fill="x", pady=(0, 6))
-        RoundedButton(check_row, "☑ 全选", lambda: self._set_all_module_test_checked(True),
+        RoundedButton(check_row, "全选", lambda: self._set_all_module_test_checked(True),
                       self.icons, t, style="ghost", width=76, height=26).pack(side="left", padx=(0, 6))
-        RoundedButton(check_row, "☐ 清空", lambda: self._set_all_module_test_checked(False),
+        RoundedButton(check_row, "清空", lambda: self._set_all_module_test_checked(False),
                       self.icons, t, style="ghost", width=76, height=26).pack(side="left", padx=(0, 6))
         RoundedButton(check_row, "勾选/取消当前", self._toggle_current_module_test_checked,
                       self.icons, t, style="ghost", width=116, height=26).pack(side="left", padx=(0, 10))
@@ -2948,6 +2949,9 @@ class Nmd3AssistantGUI(tk.Tk):
         self._refresh_module_test_list()
 
     def _module_test_badge(self, task_id: str, history: dict) -> str:
+        # 运行期间显示本次状态（待测/运行中/本次结果），不拿上次的✓/✗冒充
+        if task_id in self._test_live_status:
+            return self._test_live_status[task_id]
         entry = history.get(task_id) or {}
         if not entry.get("verdict"):
             return "○ 未测"
@@ -3008,7 +3012,7 @@ class Nmd3AssistantGUI(tk.Tk):
             self._toggle_module_test_checked(self._test_selected_id)
 
     def _set_all_module_test_checked(self, checked: bool) -> None:
-        # 全选只勾当前搜索结果里可见的模块，顺序为列表顺序
+        # 全选只勾当前搜索结果里可见的模块，顺序为列表顺序；清空取消全部勾选
         if checked:
             for tid in self._test_list_ids:
                 if tid not in self._test_checked_ids:
@@ -3104,11 +3108,16 @@ class Nmd3AssistantGUI(tk.Tk):
         if mode == "live":
             self.btn_pause.set_state("normal")
             self.btn_pause.set_text("⏸ 暂停")
+        self._test_live_status = {tid: "○ 待测" for tid in task_ids}
+        if len(task_ids) == 1:
+            self._test_live_status[task_ids[0]] = "⏳ 运行中"
+        self._refresh_module_test_list()
         self._show_module_test_text(
             f"▶ 正在测试 {len(task_ids)} 个模块（{mode}）："
             + " → ".join(task_ids) + "\n")
 
         def _progress(i, total, tid, report):
+            self._test_queue.put(("progress", (tid, report)))
             if report is None:
                 self._test_queue.put(("log", f"▶ [{i}/{total}] 正在测试 {tid}…"))
             else:
@@ -3149,6 +3158,7 @@ class Nmd3AssistantGUI(tk.Tk):
         if self._run_lock is not None:
             self._run_lock.release()
             self._run_lock = None
+        self._test_live_status = {}
         is_batch = isinstance(report, dict) and report.get("kind") == "batch"
         if is_batch:
             self._test_batch = report
@@ -3959,6 +3969,17 @@ class Nmd3AssistantGUI(tk.Tk):
                     self._test_result.insert("end", payload + "\n")
                     self._test_result.see("end")
                     self._test_result.configure(state="disabled")
+                elif kind == "progress":
+                    tid, rep = payload
+                    if rep is None:
+                        self._test_live_status[tid] = "⏳ 运行中"
+                    else:
+                        icon = {"pass": "✓", "fail": "✗", "error": "✗",
+                                "partial": "△", "skipped": "○",
+                                "todo": "△"}.get(rep.get("verdict"), "○")
+                        self._test_live_status[tid] = f"{icon} 本次{rep.get('verdict_label', '')}"
+                    if self.__dict__.get("_test_listbox") is not None:
+                        self._refresh_module_test_list()
                 elif kind == "done":
                     self._on_module_test_finished(payload)
         except queue.Empty:
