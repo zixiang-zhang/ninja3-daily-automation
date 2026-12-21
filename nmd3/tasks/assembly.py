@@ -41,11 +41,30 @@ class BountyDailyTask(BaseTask):
         return float(max(5, int(sched.get("daemon_poll_minutes", 15))) * 60)
 
     def _is_bounty_hall(self, img) -> bool:
-        """悬赏令 hall markers: BOTH 每日悬赏 and 召令悬赏 scrolls visible
-        (inside one scroll only its own title shows)."""
+        """悬赏令 hall markers: evidence from BOTH scrolls (inside one scroll
+        only its own side shows, so a single side never proves the hall).
+
+        Three independent pairs, any one pair passing proves the hall:
+        1. Plain-font count labels 今日奖励剩余次数 (left) + 剩余奖励次数
+           (right) — OCR-friendly, unlike the brush-calligraphy titles
+           (2026-12-21 live single-run: tapped into the hall correctly but
+           title OCR failed twice and the module aborted).
+        2. Calligraphy titles 每日悬赏 + 召令悬赏 via OCR (original check).
+        3. Calligraphy title templates cropped from the live hall screen.
+        """
+        vision = self.nav.vision
+        if (vision.has_text(img, ["今日奖励剩余次数"], roi=(80, 420, 620, 620))
+                and vision.has_text(img, ["剩余奖励次数"], roi=(680, 420, 1180, 620))):
+            return True
         roi = (150, 350, 1150, 650)
-        return (self.nav.vision.has_text(img, ["每日悬赏"], roi=roi)
-                and self.nav.vision.has_text(img, ["召令悬赏"], roi=roi))
+        # 召今悬赏: RapidOCR's stable misread of the brush 令 (live hall shot).
+        if (vision.has_text(img, ["每日悬赏"], roi=roi)
+                and vision.has_text(img, ["召令悬赏", "召今悬赏"], roi=roi)):
+            return True
+        return (vision.match_template(img, "bounty_hall_daily_title",
+                                      roi=(200, 450, 500, 600), threshold=0.82) is not None
+                and vision.match_template(img, "bounty_hall_call_title",
+                                          roi=(750, 450, 1050, 600), threshold=0.82) is not None)
 
     def _enter_bounty_hall(self):
         """Shared 集会所 -> 悬赏令 entry for all three callers (daily run,
@@ -81,7 +100,9 @@ class BountyDailyTask(BaseTask):
             hall_img = self.nav.wait_stable(timeout=2.2, interval=0.30)
             if self._is_bounty_hall(hall_img):
                 return hall_img
-            logger.warning("[悬赏令] 第%d次进悬赏令后未核验到大厅标志（每日悬赏/召令悬赏）。", attempt + 1)
+            seen = self.nav.vision.read_text_concat(hall_img, roi=(80, 400, 1180, 650))
+            logger.warning("[悬赏令] 第%d次进悬赏令后未核验到大厅标志（每日悬赏/召令悬赏），"
+                           "当前页 OCR: %s", attempt + 1, seen[:120] or "(无文字)")
         return None
 
     def _run_periodic_maintenance_and_reenter_bounty(self, reason: str, reopen_scroll: str = "") -> bool:

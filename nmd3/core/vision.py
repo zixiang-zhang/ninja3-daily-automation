@@ -650,6 +650,20 @@ class VisionEngine:
             return None
         path = self.templates_dir / (name if name.endswith(".png") else f"{name}.png")
         tpl = imread_unicode(path)
+        if tpl is None:
+            # 仓库里部分模板以 base64 文本存放（.png.b64，如家族战宝箱、
+            # 悬赏大厅标题），无 PNG 时解码加载，行为与 PNG 一致。
+            b64_path = path.with_suffix(".png.b64")
+            if b64_path.exists():
+                import base64
+
+                try:
+                    raw = base64.b64decode(b64_path.read_text(encoding="utf-8"))
+                    tpl = cv2.imdecode(
+                        np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+                except Exception:
+                    logger.warning("[vision] 模板 b64 解码失败: %s", b64_path.name)
+                    tpl = None
         if tpl is not None:
             self._template_cache[name] = tpl
         return tpl

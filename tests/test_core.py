@@ -4830,3 +4830,73 @@ def test_parity_new_tasks_enable_switches():
         assert task.is_enabled()
         task.cfg = {}
         assert not task.is_enabled()
+
+
+def test_bounty_hall_markers():
+    """大厅核验三路证据任一对成立；单侧证据（卷轴内部）不得误判大厅。
+
+    2026-12-21 实机单跑：正确点进大厅，但书法体标题 OCR 两次失败中止。
+    """
+    from types import SimpleNamespace
+
+    from nmd3.tasks.assembly import BountyDailyTask
+
+    def make_task(texts, templates=()):
+        class _Vision:
+            def has_text(self, img, keywords, roi=None):
+                return any(k in texts for k in keywords)
+
+            def match_template(self, img, name, roi=None, threshold=0.8):
+                return (0, 0, 0.9) if name in templates else None
+
+        task = BountyDailyTask.__new__(BountyDailyTask)
+        task.nav = SimpleNamespace(vision=_Vision())
+        task.cfg = {}
+        return task
+
+    # 普通字体次数标签左右齐全 -> 大厅（标题 OCR 全挂也认）
+    assert make_task({"今日奖励剩余次数", "剩余奖励次数"})._is_bounty_hall(None)
+    # 书法标题 OCR 齐全 -> 大厅
+    assert make_task({"每日悬赏", "召令悬赏"})._is_bounty_hall(None)
+    # 标题模板齐全 -> 大厅
+    assert make_task(set(), {"bounty_hall_daily_title",
+                             "bounty_hall_call_title"})._is_bounty_hall(None)
+    # 单侧证据不算大厅：每日卷轴内部 / 召令卷轴内部 / 集会所页
+    assert not make_task({"今日奖励剩余次数", "每日悬赏"})._is_bounty_hall(None)
+    assert not make_task({"剩余奖励次数", "召令悬赏"})._is_bounty_hall(None)
+    assert not make_task({"集会所", "悬赏令"})._is_bounty_hall(None)
+    assert not make_task(set())._is_bounty_hall(None)
+
+
+def test_template_b64_fallback(tmp_path):
+    """模板只有 .png.b64（base64 文本）时 _load_template 也能解码加载。
+
+    仓库经 snapshot 推送只能传 UTF-8 文本，悬赏大厅标题/家族战宝箱
+    模板因此以 .png.b64 存放；PNG 存在时仍优先读 PNG。
+    """
+    import base64
+
+    import cv2
+    import numpy as np
+
+    from nmd3.core.vision import VisionEngine
+
+    img = np.zeros((12, 20, 3), dtype=np.uint8)
+    img[:, :] = (10, 120, 200)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+    (tmp_path / "demo_tpl.png.b64").write_text(
+        base64.encodebytes(buf.tobytes()).decode(), encoding="utf-8")
+
+    v = VisionEngine(tmp_path)
+    tpl = v._load_template("demo_tpl")
+    assert tpl is not None and tpl.shape == img.shape
+    assert (tpl == img).all()
+    # 缓存命中返回同一对象；不存在的模板仍返回 None 不抛异常
+    assert v._load_template("demo_tpl") is tpl
+    assert v._load_template("no_such_tpl") is None
+    # 仓库自带的悬赏大厅标题模板（.png.b64）能真实加载
+    v_repo = VisionEngine(BASE_DIR / "assets" / "templates")
+    for name in ("bounty_hall_daily_title", "bounty_hall_call_title"):
+        tpl = v_repo._load_template(name)
+        assert tpl is not None and tpl.size > 0, name
