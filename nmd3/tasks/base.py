@@ -54,6 +54,7 @@ class CombatAdapter:
     # Canonical 1280x720 combat button coordinates (live-verified on Arena + Bounty frames)
     ULTIMATE_TOP_XY = (63, 67)   # Bounty / top-left HUD Ultimate orb (live-verified on Bounty screenshot!)
     ULTIMATE_XY = (76, 330)      # Arena / mid-left HUD Ultimate orb
+    ULTIMATE_MID_LOW_XY = (74, 376)  # Seasonal/Multiplayer Boss HUD Ultimate orb (live-verified on snow_07_battle.png!)
     ULT_SUB_ORBS = ((185, 250), (205, 405))
     FLIP_XY = (190, 622)
     PRIMARY_WEAPON_XY = (380, 622)
@@ -237,24 +238,29 @@ class CombatAdapter:
             return True
         # In Bounty, some skins/elements keep a full 360-degree (12/12) glowing gold/white ring when 100% charged
         # (whereas 85% charged in live screenshot only hits <=10/12 yellow sectors!)
-        if allow_full_gold and (w_sec + y_sec) >= 12 and (w_sec >= 6 or y_sec >= 12):
+        if allow_full_gold and (w_sec + y_sec) >= 12 and (w_sec >= 4 or y_sec >= 11):
             return True
         return False
 
     @classmethod
     def detect_ultimate_ready_xy(cls, img: np.ndarray, is_bounty: bool = False) -> Tuple[int, int] | None:
-        """Return exact (cx, cy) of a 100%-ready Ultimate orb, supporting BOTH:
+        """Return exact (cx, cy) of a 100%-ready Ultimate orb, supporting ALL 3 HUD layouts:
         - Top-left Bounty HUD orb at (63, 67)
         - Mid-left Arena HUD orb at (76, 330)
+        - Lower-mid-left Multiplayer/Seasonal Boss HUD orb at (74, 376)
         """
         if is_bounty:
             if cls._check_ult_ring_at(img, cls.ULTIMATE_TOP_XY[0], cls.ULTIMATE_TOP_XY[1], cls._ULT_TOP_SECTORS, allow_full_gold=True):
                 return cls.ULTIMATE_TOP_XY
+            if cls._check_ult_ring_at(img, cls.ULTIMATE_MID_LOW_XY[0], cls.ULTIMATE_MID_LOW_XY[1], cls._ULT_SECTORS, allow_full_gold=True):
+                return cls.ULTIMATE_MID_LOW_XY
             if cls._check_ult_ring_at(img, cls.ULTIMATE_XY[0], cls.ULTIMATE_XY[1], cls._ULT_SECTORS, allow_full_gold=True):
                 return cls.ULTIMATE_XY
             return None
         if cls._check_ult_ring_at(img, cls.ULTIMATE_XY[0], cls.ULTIMATE_XY[1], cls._ULT_SECTORS, allow_full_gold=False):
             return cls.ULTIMATE_XY
+        if cls._check_ult_ring_at(img, cls.ULTIMATE_MID_LOW_XY[0], cls.ULTIMATE_MID_LOW_XY[1], cls._ULT_SECTORS, allow_full_gold=False):
+            return cls.ULTIMATE_MID_LOW_XY
         if cls._check_ult_ring_at(img, cls.ULTIMATE_TOP_XY[0], cls.ULTIMATE_TOP_XY[1], cls._ULT_TOP_SECTORS, allow_full_gold=False):
             return cls.ULTIMATE_TOP_XY
         return None
@@ -451,7 +457,8 @@ class CombatAdapter:
                 # Active multi-stage Ult window: tap glowing sub-orbs (白虎/朱雀) or active Ult orb!
                 sub_hits = self.detect_ult_sub_orbs(img)
                 if sub_hits:
-                    sx_u, sy_u = sub_hits[tick % len(sub_hits)]
+                    # Boss/悬赏优先点高伤2式(如双椒22连招)，其余交替点
+                    sx_u, sy_u = sub_hits[-1] if (not is_arena and len(sub_hits) >= 2) else sub_hits[tick % len(sub_hits)]
                     self.nav.adb.tap(sx_u, sy_u, jitter=5, delay_after=0.05)
                 else:
                     self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.05)
