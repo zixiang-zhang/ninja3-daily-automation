@@ -67,3 +67,16 @@ def test_navigate_via_graph_stops_on_wrong_landing():
 def test_navigate_via_graph_unknown_target():
     nav, _ = _fake_navigator([])
     assert nav.navigate_via_graph("no_such_page") is False
+
+
+def test_secondary_edges_and_swipe():
+    assert [(e.src, e.dst) for e in shortest_path("home", "arena_shop")] == [
+        ("home", "duel"), ("duel", "arena"), ("arena", "arena_shop")]
+    workshop = shortest_path("home", "workshop")
+    assert workshop[-1].swipe == (900, 400, 250, 400)
+    assert [(e.src, e.dst) for e in shortest_path("clan_war", "bounty")] == [
+        ("clan_war", "clan_hub"), ("clan_hub", "home"),
+        ("home", "assembly"), ("assembly", "bounty")]
+    summary = graph_summary()
+    assert summary["verified_edges"] >= 55
+    assert summary["reachable_from_home"] >= 30

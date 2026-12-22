@@ -52,6 +52,7 @@ PAGES: Dict[str, str] = {
     "clan_boss": "家族首领",
     "clan_pray": "家族祈愿",
     "clan_prep": "家族备战",
+    "clan_hub": "家族子大厅",  # detect 仍返回 clan，图内单独建模
     "clan_war": "家族战",
     "limited_event": "限时活动",
     "snow_realm": "雪域",
@@ -76,6 +77,9 @@ class Edge(NamedTuple):
     y: int
     label: str
     verified: bool = False
+    # 复合动作：点之前先横滑 (x1,y1)->(x2,y2)，如集会所卡片定位。
+    # 集会所滚动位置每次进入都会重置，必须每次先滑，不能假设保持。
+    swipe: Optional[Tuple[int, int, int, int]] = None
 
 
 # 主界面入口边：坐标与 navigator.HOME_COORDS 一致，现有代码长期在用
@@ -90,26 +94,56 @@ _HOME_ENTRIES: List[Tuple[str, int, int]] = [
     ("duel", 1115, 610),
 ]
 
-_VERIFIED_RETURNS = {"assembly", "shop", "summon", "duel", "clan", "mail"}
+# 入口键 -> 实际落点页 id（2026-12-22 实机探索确认）
+ENTRY_PAGE = {"ninja": "ninja_gear", "weapon": "ninja_gear",
+              "treasure": "ninja_gear"}
+# 弹窗式页面返回靠右上角 X，不是左上角箭头
+_CLOSE_X_PAGES = {"activity", "chat"}
+# 2026-12-22 两轮实机探索验证过的返回边（maotai 动态入口未探索）
+_VERIFIED_RETURNS = {dst for dst, _, _ in _HOME_ENTRIES} - {"maotai"}
 
 EDGES: List[Edge] = [
-    Edge("home", dst, x, y, f"主界面点「{PAGES[dst]}」入口", verified=True)
+    Edge("home", ENTRY_PAGE.get(dst, dst), x, y,
+         f"主界面点「{PAGES[dst]}」入口", verified=True)
     for dst, x, y in _HOME_ENTRIES
 ] + [
-    # 集会所 -> 悬赏大厅：2026-12-21 实机验证（点 (1090,400) 进入）
-    Edge("assembly", "bounty", 1090, 400, "集会所点悬赏令入口", verified=True),
-    # 返回边：多数二级页面左上角返回箭头 (60,52) 回上一级/主界面。
-    # 2026-12-22 实机探索逐条验证了 assembly/shop/summon/duel/
-    # clan/mail -> home 与 bounty -> assembly；其余仍未验证。
-    # navigate 时每步都用 detect_page 核对落点，对不上立刻停下
-    # 交回 return_home，不会盲点。
+    # 返回边：多数页面左上角返回箭头 (60,52)；activity/chat 是
+    # 弹窗页，必须点右上角 X (1235,45)。2026-12-22 两轮实机
+    # 探索逐条验证（maotai 除外）。navigate 每步核对落点，
+    # 对不上停下交回 return_home，不盲点。
     *[
-        Edge(dst, "home", 60, 52, f"「{PAGES[dst]}」左上角返回",
+        Edge(ENTRY_PAGE.get(dst, dst), "home",
+             1235 if dst in _CLOSE_X_PAGES else 60,
+             45 if dst in _CLOSE_X_PAGES else 52,
+             f"「{PAGES[dst]}」{'右上角X关闭' if dst in _CLOSE_X_PAGES else '左上角返回'}",
              verified=dst in _VERIFIED_RETURNS)
         for dst, _, _ in _HOME_ENTRIES
+        if dst not in ("weapon", "treasure")  # 与 ninja 同页，避免重复边
     ],
-    Edge("bounty", "assembly", 60, 52, "悬赏大厅左上角返回集会所",
+    # 二级页面边（2026-12-22 实机探索逐条验证）
+    Edge("assembly", "bounty", 1090, 400, "集会所点悬赏令入口", verified=True),
+    Edge("bounty", "assembly", 60, 52, "悬赏大厅左上角返回集会所", verified=True),
+    Edge("assembly", "workshop", 404, 400, "集会所横滑后点创意工坊卡",
+         verified=True, swipe=(900, 400, 250, 400)),
+    Edge("workshop", "assembly", 60, 52, "工坊左上角返回集会所", verified=True),
+    Edge("assembly", "village_trial", 757, 400, "集会所横滑后点忍村试炼卡",
+         verified=True, swipe=(900, 400, 250, 400)),
+    Edge("village_trial", "assembly", 60, 52, "忍村试炼左上角返回集会所",
          verified=True),
+    Edge("duel", "arena", 385, 179, "决斗场点竞技场", verified=True),
+    Edge("arena", "duel", 60, 52, "竞技场左上角返回决斗场", verified=True),
+    Edge("arena", "arena_shop", 1216, 85, "竞技场右上角竞技商店", verified=True),
+    Edge("arena_shop", "arena", 60, 52, "竞技商店左上角返回竞技场", verified=True),
+    Edge("arena", "arena_quiz", 1088, 85, "竞技场点老板娘问答", verified=True),
+    Edge("arena_quiz", "arena", 60, 52, "问答左上角返回竞技场", verified=True),
+    Edge("clan", "clan_hub", 1078, 363, "家族大厅点备战副本气泡", verified=True),
+    Edge("clan_hub", "home", 60, 52, "家族子大厅左上角直接回主界面", verified=True),
+    Edge("clan_hub", "clan_boss", 224, 165, "子大厅点首领", verified=True),
+    Edge("clan_boss", "clan_hub", 60, 52, "家族首领左上角返回子大厅", verified=True),
+    Edge("clan_hub", "clan_war", 641, 291, "子大厅点家族战", verified=True),
+    Edge("clan_war", "clan_hub", 60, 52, "家族战左上角返回子大厅", verified=True),
+    Edge("clan", "clan_pray", 425, 470, "家族大厅点祈福水晶", verified=True),
+    Edge("clan_pray", "clan", 60, 52, "家族祈福左上角返回家族大厅", verified=True),
 ]
 
 
