@@ -335,9 +335,9 @@ parity:
     modes:
     - single
     - multi
-    max_matches_per_mode: 1
+    max_matches_per_mode: 10
     max_run_seconds: 240
-    max_total_minutes: 15
+    max_total_minutes: 30
   abyss_card_timing:
     enabled: false
     timing: boss

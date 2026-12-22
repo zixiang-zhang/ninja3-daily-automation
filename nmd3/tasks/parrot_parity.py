@@ -704,8 +704,13 @@ class SnowRealmDailyTask(SafeEventTask):
                 label=f"雪落多人第{played + 1}局",
             )
             self.nav.dismiss_reward_popups(2)
+            # 若仍停在「挑战结束 / 点击此处返回」结算页，主动点返回回到多人大厅以便下一轮重检伤害进度
+            post_img = self._capture_raw()
+            if self._dismiss_multi_settlement(post_img):
+                post_img = self._capture_raw()
             if settled:
                 played += 1
+                logger.info("[雪落多人] 第 %d 局结束，返回多人大厅复核今日累计伤害...", played)
             else:
                 self._exit_multi_room()
 

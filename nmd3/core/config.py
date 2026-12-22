@@ -26,7 +26,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "parity": {
         # 鹦鹉脚本对照补齐项（默认关，未实机验证入口时只巡检免费领取）
         "juesheng_xialu": {"enabled": False, "auto_combat": False, "max_matches": 1, "max_run_seconds": 180},
-        "snow_realm_daily": {"enabled": False, "auto_combat": False, "modes": ["single", "multi"], "max_matches_per_mode": 1, "max_run_seconds": 240, "max_total_minutes": 15},
+        "snow_realm_daily": {"enabled": False, "auto_combat": False, "modes": ["single", "multi"], "max_matches_per_mode": 10, "max_run_seconds": 240, "max_total_minutes": 30},
         "abyss_card_timing": {"enabled": False, "timing": "boss", "delay_seconds": 0},
     },
     "parrot": {
