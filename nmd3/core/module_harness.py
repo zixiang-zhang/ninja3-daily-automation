@@ -328,8 +328,6 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
         ("duel.arena.difficulty", "难度模式"),
         ("duel.arena.first_group_entry", "首次进组"),
         ("duel.arena.run_until_weekly_done", "清完周常挑战(3/3)"),
-        ("duel.arena.max_weekly_runs", "清周常上限(局)"),
-        ("duel.arena.extra_runs", "额外跑图(局)"),
         ("duel.arena.free_blessing", "免费祝福"),
         ("duel.arena.use_opening_sprint", "开场冲刺"),
         ("duel.arena.use_substitute_scroll", "替身卷轴"),
@@ -509,13 +507,11 @@ MODULE_OPTION_WIDGETS: Dict[str, Dict[str, Any]] = {
         "wide": True,
     },
     # 竞技场
-    "duel.arena.max_weekly_runs": {"kind": "int", "lo": 1, "hi": 30, "step": 1},
     "duel.arena.difficulty": {
         "kind": "choice",
         "choices": [("经典模式", "经典模式"), ("疾风模式", "疾风模式")],
         "width": 10,
     },
-    "duel.arena.extra_runs": {"kind": "int", "lo": 0, "hi": 30, "step": 1},
     "duel.arena.relay_slot": {"kind": "choice", "choices": _RELAY_12_CHOICES, "width": 9},
     "duel.arena.combat_mode": {"kind": "choice", "choices": _COMBAT_CHOICES, "width": 13},
     # 3V3

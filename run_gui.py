@@ -2203,7 +2203,7 @@ class Nmd3AssistantGUI(tk.Tk):
             self.icons,
             t,
             master_var=v_a,
-            tooltip="包含每日排行榜领奖、老板娘10题自学习问答、猫猫抽奖，以及按目标按需跑图（首次进组 / 清完周常3/3 / 可选额外局数），达标即停不白耗饭团；忍阶声望任务统一在「常规日常」管理。",
+            tooltip="包含每日排行榜领奖、老板娘10题自学习问答、猫猫抽奖，以及按目标自动跑图（首次进组 / 清完周常3/3），跑满为止；饭团不足自动暂退先做其他任务，饭团恢复后自动回来续跑。",
         )
         c2.pack(fill="x", pady=(0, 10))
 
@@ -2224,32 +2224,24 @@ class Nmd3AssistantGUI(tk.Tk):
             CircleToggle(shop_row, "猫猫领累计箱", self._get_bool_var("duel.arena.cat_lottery_claim_chests", a["cat_lottery_claim_chests"]), self.icons, t)
         ).pack(side="left")
 
-        # 自动跑图目标（按需触发，达标即停）
-        DashedDivider(c2.body, t, "自动跑图目标（按需跑图，达标即停）")
-        m_row = tk.Frame(c2.body, bg=t["surface"])
-        m_row.pack(fill="x", pady=(2, 2))
-        tk.Label(m_row, text="难度模式:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 4))
-        self._make_combo(m_row, self._get_str_var("duel.arena.difficulty", a.get("difficulty", "经典模式")), ["经典模式", "疾风模式"], width=9).pack(side="left", padx=(0, 14))
-        tk.Label(m_row, text="额外跑图(局):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-        self._make_spin(m_row, self._get_int_var("duel.arena.extra_runs", int(a.get("extra_runs", 0))), 0, 30, 1, 4).pack(side="left", padx=(0, 8))
-        tk.Label(m_row, text="(0=仅按下方目标跑)", bg=t["surface"], fg=t["text_muted"], font=(FONT_FAMILY, 8)).pack(side="left")
-
+        # 自动跑图（跑满为止，饭团不足先干其他事稍后续跑）
+        DashedDivider(c2.body, t, "自动跑图（跑满为止，饭团不足先做其他事稍后续跑）")
         wk_row = tk.Frame(c2.body, bg=t["surface"])
         wk_row.pack(fill="x", pady=(2, 2))
+        tk.Label(wk_row, text="难度模式:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 4))
+        self._make_combo(wk_row, self._get_str_var("duel.arena.difficulty", a.get("difficulty", "经典模式")), ["经典模式", "疾风模式"], width=9).pack(side="left", padx=(0, 14))
         c2.register_toggle(
             CircleToggle(wk_row, "首次进组 (未进组跑1局)", self._get_bool_var("duel.arena.first_group_entry", a.get("first_group_entry", True)), self.icons, t)
-        ).pack(side="left", padx=(8, 12))
+        ).pack(side="left", padx=(0, 14))
         c2.register_toggle(
             CircleToggle(
                 wk_row,
-                "清完周常 (3/3)",
+                "清完周常挑战 (3/3)",
                 self._get_bool_var("duel.arena.run_until_weekly_done", a.get("run_until_weekly_done", True)),
                 self.icons,
                 t,
             )
-        ).pack(side="left", padx=(0, 10))
-        tk.Label(wk_row, text="上限(局):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-        self._make_spin(wk_row, self._get_int_var("duel.arena.max_weekly_runs", int(a.get("max_weekly_runs", 20))), 1, 30, 1, 4).pack(side="left")
+        ).pack(side="left")
 
         DashedDivider(c2.body, t, "备战道具与接力")
         g_a2 = self._make_grid(c2.body, 3, t["surface"])

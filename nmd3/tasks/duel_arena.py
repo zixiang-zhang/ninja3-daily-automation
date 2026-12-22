@@ -283,7 +283,6 @@ class ArenaDailyTask(BaseTask):
             or a.get("cat_lottery_claim_chests", False)
             or a.get("first_group_entry", True)
             or a.get("run_until_weekly_done", True)
-            or int(a.get("extra_runs", 0) or 0) > 0
             or a.get("run_arena_enabled", False)
         )
 
@@ -1123,13 +1122,20 @@ class ArenaDailyTask(BaseTask):
                 )
 
         # 3. Boss Lady Quiz (must finish ALL 10/10 questions, auto-learn, and verify completion!)
+        #    Skip re-entering on same-day rice-ball recovery retries if 10/10 was already verified today!
         if a_cfg.get("boss_lady_quiz", True):
-            logger.info("[竞技场一站式] ③ 老板娘每日问答：进入核验今日答题进度...")
-            quiz_msg, quiz_ok = self._do_boss_lady_quiz()
-            logger.info("[竞技场一站式] ③ 老板娘每日问答：%s", quiz_msg)
-            details.append(quiz_msg)
-            if not quiz_ok:
-                has_unverified = True
+            today_key = self._game_day()
+            if getattr(self.nav, "_arena_quiz_done_day", None) == today_key:
+                logger.info("[竞技场一站式] ③ 老板娘每日问答：今日已核验 10/10，饭团续跑直接跳过。")
+            else:
+                logger.info("[竞技场一站式] ③ 老板娘每日问答：进入核验今日答题进度...")
+                quiz_msg, quiz_ok = self._do_boss_lady_quiz()
+                logger.info("[竞技场一站式] ③ 老板娘每日问答：%s", quiz_msg)
+                details.append(quiz_msg)
+                if quiz_ok:
+                    setattr(self.nav, "_arena_quiz_done_day", today_key)
+                else:
+                    has_unverified = True
 
         # 4. Cat Lottery (DEFAULT OFF — never spend Arena coins unless explicitly enabled!)
         if not a_cfg.get("cat_lottery_enabled", False):
@@ -1143,21 +1149,19 @@ class ArenaDailyTask(BaseTask):
             if "未核验" in cat_msg:
                 has_unverified = True
 
-        # 5. Goal-driven Arena Running (按需跑图，达标即停):
+        # 5. Goal-driven Arena Running (按需跑图，跑满为止；饭团不足立即暂退做其他事，恢复后自动续跑!):
         #    ① 首次进组 (first_group_entry): only run 1 match if NOT yet in weekly group (skip if 当前排名奖励 visible!)
-        #    ② 清完周常挑战 (run_until_weekly_done): loop until 3/3 weekly challenges claimed (skip if already 3/3!)
-        #    ③ 额外跑图次数 (extra_runs, default 0): optional extra runs on top of checked goals
+        #    ② 清完周常挑战 (run_until_weekly_done): loop until ALL 3/3 weekly challenges claimed (no manual run cap!)
         #    (忍阶每日声望任务统一由「常规日常 → 忍阶声望与宝箱领取」管理，避免双开关重复)
         rice_ball_shortage = False
         first_group_on = bool(a_cfg.get("first_group_entry", True))
         run_until_weekly = bool(a_cfg.get("run_until_weekly_done", True))
-        extra_runs = max(0, min(30, int(a_cfg.get("extra_runs", 0) or 0)))
         difficulty = str(a_cfg.get("difficulty", "经典模式"))
         runs_done = 0
         stopped_reason = ""
         fatal_stop = False
 
-        if first_group_on or run_until_weekly or extra_runs > 0:
+        if first_group_on or run_until_weekly:
             lobby_img = self.nav.capture()
 
             # 5a. 首次进组: skip if already in group (orange 当前排名奖励 banner visible), else run 1 match
@@ -1178,7 +1182,7 @@ class ArenaDailyTask(BaseTask):
                                 details.append(f"周常领奖x{wc_fg}")
                     elif res_fg == "no_ticket":
                         rice_ball_shortage = True
-                        stopped_reason = "饭团不足暂退，待饭团恢复再来续跑"
+                        stopped_reason = "饭团不足暂退，先做其他任务待饭团恢复再来续跑"
                     elif res_fg == "jade_blocked":
                         fatal_stop = True
                         stopped_reason = "检测到勾玉拦截停止"
@@ -1186,9 +1190,9 @@ class ArenaDailyTask(BaseTask):
                         fatal_stop = True
                         stopped_reason = "首次进组未能正常开局/结算"
 
-            # 5b. 清完周常挑战 (3/3): skip if already 3/3, else loop until all 3 done & claimed
+            # 5b. 清完周常挑战 (3/3): run until all 3 done & claimed (only pauses on rice-ball shortage or abnormal safety fuse!)
             if run_until_weekly and not rice_ball_shortage and not fatal_stop:
-                max_runs = max(1, min(30, int(a_cfg.get("max_weekly_runs", 20))))
+                safety_fuse = 50  # Internal anti-hang circuit breaker only; normal flow runs until 3/3 or rice=0!
                 weekly_runs_done = 0
                 if not weekly_checked:
                     wc_pre, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
@@ -1198,8 +1202,8 @@ class ArenaDailyTask(BaseTask):
                 if weekly_done_now >= 3:
                     logger.info("[竞技场一站式] ⑤ 自动跑图：本周周常已满 3/3，直接跳过不消耗饭团！")
                 else:
-                    logger.info("[竞技场一站式] ⑤ 自动跑图：周常未满 (%d/3)，启动自动跑图清周常...", weekly_done_now)
-                    for r in range(max_runs):
+                    logger.info("[竞技场一站式] ⑤ 自动跑图：周常未满 (%d/3)，持续跑图直至跑满 3/3（饭团不足自动暂退稍后续跑）...", weekly_done_now)
+                    for r in range(safety_fuse):
                         wc_c, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
                         if wc_c:
                             details.append(f"周常领奖x{wc_c}")
@@ -1207,12 +1211,11 @@ class ArenaDailyTask(BaseTask):
                             break
                         priority_ult = any("忍术" in t or "大招" in t for t in weekly_incomplete)
                         logger.info(
-                            "[竞技场] 周常进度 %d/3 (未完成: %s%s)，启动第 %d/%d 局自动跑图...",
+                            "[竞技场] 周常进度 %d/3 (未完成: %s%s)，启动第 %d 局自动跑图...",
                             weekly_done_now,
                             "、".join(weekly_incomplete) or "进行中",
                             "，忍术优先" if priority_ult else "",
                             r + 1,
-                            max_runs,
                         )
                         res_run = self._run_one_arena_match(
                             a_cfg, difficulty, f"竞技场清周常第{r + 1}局", priority_ult=priority_ult
@@ -1222,7 +1225,7 @@ class ArenaDailyTask(BaseTask):
                             weekly_runs_done += 1
                         elif res_run == "no_ticket":
                             rice_ball_shortage = True
-                            stopped_reason = "饭团不足暂退，待饭团恢复再来续跑"
+                            stopped_reason = "饭团不足暂退，先做其他任务待饭团恢复再来续跑"
                             break
                         elif res_run == "jade_blocked":
                             fatal_stop = True
@@ -1252,34 +1255,6 @@ class ArenaDailyTask(BaseTask):
                     if stopped_reason:
                         note += f"({stopped_reason})"
                     details.append(note)
-
-            # 5c. 额外跑图 (extra_runs > 0, default 0 = no extra runs once goals met)
-            if extra_runs > 0 and not rice_ball_shortage and not fatal_stop:
-                extra_done = 0
-                logger.info("[竞技场一站式] ⑤ 额外跑图：按设定准备额外跑 %d 局 (%s)...", extra_runs, difficulty)
-                for r in range(extra_runs):
-                    res_run = self._run_one_arena_match(a_cfg, difficulty, f"竞技场额外第{r + 1}局")
-                    if res_run == "ok":
-                        runs_done += 1
-                        extra_done += 1
-                    elif res_run == "no_ticket":
-                        rice_ball_shortage = True
-                        stopped_reason = "饭团不足暂退"
-                        break
-                    else:
-                        break
-                if extra_done > 0:
-                    details.append(f"额外跑图x{extra_done}")
-                    if a_cfg.get("claim_weekly_challenge", True):
-                        wc_c3, _, _ = self._claim_weekly_panel_rewards()
-                        if wc_c3:
-                            details.append(f"周常领奖x{wc_c3}")
-                if extra_done < extra_runs:
-                    has_unverified = True
-                    if rice_ball_shortage:
-                        details.append(f"额外跑图剩余{extra_runs - extra_done}局待饭团恢复后补跑")
-                    else:
-                        details.append(f"额外跑图未跑满({extra_done}/{extra_runs}局，未核验)")
 
             if fatal_stop and stopped_reason and not any(stopped_reason in d for d in details):
                 has_unverified = True

@@ -213,6 +213,9 @@ class DailyRunner:
         setattr(self.nav, "_timed_maintenance_fn", self.run_timed_maintenance_pass)
         self._on_task_update = on_task_update
         self._on_history_saved = on_history_saved
+        # Tasks paused midway due to rice-ball shortage (e.g. arena_daily / rank_prestige_claim);
+        # automatically resumed whenever rice balls recover during tail camping maintenance OR 24h daemon polling!
+        self._pending_rice_ball_ids: List[str] = []
 
     # Lightweight timed tasks interleaved periodically during long-running SS+ / helper / region camping
     TIMED_MAINTENANCE_IDS: tuple = (
@@ -267,6 +270,42 @@ class DailyRunner:
                 logger.warning("[定时穿插] 模块 %s 异常已跳过，不影响继续蹲守: %s", tid, exc)
                 self.nav.return_home(max_steps=8)
         self.nav.return_home(max_steps=6)
+        # If any Arena / Rank task paused earlier due to rice-ball shortage, check whether rice balls
+        # recovered (from friend gifts / mail / natural regen) and resume them right away until done!
+        pending_rb = list(getattr(self, "_pending_rice_ball_ids", None) or [])
+        if pending_rb:
+            chk_img = self.nav.capture(handle_interrupts=False, check_drift=False)
+            cur_rb = self.vision.read_rice_balls(chk_img) if self.nav.is_home(chk_img) else None
+            if cur_rb is not None and cur_rb >= 1:
+                logger.info(
+                    "[饭团续跑] 蹲守穿插期间检测到饭团已恢复 (当前=%d)，自动续跑未完任务: %s",
+                    cur_rb,
+                    pending_rb,
+                )
+                still_pending: List[str] = []
+                for p_tid in pending_rb:
+                    self.nav.check_control()
+                    p_cls = reg.get(p_tid)
+                    if p_cls is None:
+                        continue
+                    p_task = p_cls(self.nav, self.cfg)
+                    if not self._safe_is_enabled(p_task):
+                        continue
+                    self._notify(p_cls.task_id, "running", "饭团恢复，自动续跑中...")
+                    try:
+                        p_res = p_task.execute(force=False)
+                        ran += 1
+                        self._notify(p_cls.task_id, p_res.status, f"[饭团恢复续跑] {p_res.summary}")
+                        if p_res.needs_rice_ball_retry:
+                            still_pending.append(p_tid)
+                    except (StopRequested, KickedOfflineError):
+                        raise
+                    except Exception as exc:
+                        logger.warning("[饭团续跑] 续跑模块 %s 异常已跳过: %s", p_tid, exc)
+                        still_pending.append(p_tid)
+                        self.nav.return_home(max_steps=8)
+                self._pending_rice_ball_ids = still_pending
+                self.nav.return_home(max_steps=6)
         logger.info("---------- [定时穿插] 定时巡检完成(执行 %d 项)，立即回到原界面继续蹲守！ ----------", ran)
         return ran
 
@@ -407,6 +446,42 @@ class DailyRunner:
                 # completed by Bounty / Village Trial / Workshop / Weekend / Battle Pass!
                 if not rank_return_claimed and cls.task_id in tail_task_ids:
                     _maybe_run_rank_return_claim("悬赏/试炼/战令等日常模块已执行完毕")
+                # Before entering long tail camping (地区挂机 / 尾置专蹲SS+), check if rice balls already recovered
+                # (e.g. from mail/friends/battlepass/natural regen) to resume paused Arena / Rank tasks right away!
+                if deferred_rice_ball and cls.task_id in ("region_hangup", "call_bounty_camp"):
+                    self.nav.return_home(max_steps=6)
+                    pre_img = self.nav.capture(handle_interrupts=False, check_drift=False)
+                    pre_rb = self.vision.read_rice_balls(pre_img) if self.nav.is_home(pre_img) else None
+                    if pre_rb is not None and pre_rb >= 1:
+                        logger.info(
+                            "[饭团调度] 进入尾置蹲守前检测到饭团已恢复 (当前=%d)，先续跑 %d 个未完任务！",
+                            pre_rb,
+                            len(deferred_rice_ball),
+                        )
+                        still_pre: List[tuple[int, Type[BaseTask]]] = []
+                        for r_idx, r_cls in deferred_rice_ball:
+                            self.nav.check_control()
+                            rt = r_cls(self.nav, self.cfg)
+                            self._notify(r_cls.task_id, "running", "饭团恢复，自动续跑中...")
+                            try:
+                                rr = rt.execute(force=False)
+                            except (StopRequested, KickedOfflineError):
+                                raise
+                            except Exception as exc:
+                                logger.warning("[饭团调度] 蹲守前续跑 %s 异常: %s", r_cls.task_id, exc)
+                                still_pre.append((r_idx, r_cls))
+                                self.nav.return_home(max_steps=8)
+                                continue
+                            prev_r = results[r_idx]
+                            rr.duration_sec = round(prev_r.duration_sec + rr.duration_sec, 1)
+                            rr.summary = f"[饭团恢复续跑] {rr.summary}"
+                            results[r_idx] = rr
+                            self._notify(r_cls.task_id, rr.status, rr.summary)
+                            if rr.needs_rice_ball_retry:
+                                still_pre.append((r_idx, r_cls))
+                            elif r_cls.task_id in self._pending_rice_ball_ids:
+                                self._pending_rice_ball_ids.remove(r_cls.task_id)
+                        deferred_rice_ball = still_pre
 
                 # Seamless single-entry hub handoff: if the next enabled task shares the exact same hub_key
                 # (e.g. 集会所 / 决斗场 / 聊天) and doesn't need a Home-screen squad switch, keep the hub open!
@@ -448,6 +523,8 @@ class DailyRunner:
                         task.display_name,
                     )
                     deferred_rice_ball.append((res_idx, cls))
+                    if cls.task_id not in self._pending_rice_ball_ids:
+                        self._pending_rice_ball_ids.append(cls.task_id)
 
                 # Pre-next-module Home integrity & cascade circuit breaker:
                 # If the just-finished module failed to exit back to Home (and wasn't staying cleanly in a hub),
@@ -500,7 +577,11 @@ class DailyRunner:
             # mail / friends / shop / battlepass / events or let natural regeneration tick!) finish, re-check Home
             # rice balls and circle back to finish any deferred Arena / Rank-Arena tasks!
             if deferred_rice_ball and not cascade_aborted:
-                for retry_round in range(2):
+                for retry_round in range(5):
+                    # Filter out tasks that were already finished during tail-camping timed maintenance!
+                    deferred_rice_ball = [
+                        (ri, c) for (ri, c) in deferred_rice_ball if c.task_id in self._pending_rice_ball_ids
+                    ]
                     if not deferred_rice_ball:
                         break
                     self.nav.return_home(max_steps=6)
@@ -541,6 +622,8 @@ class DailyRunner:
                         self._notify(cls.task_id, retry_res.status, retry_res.summary)
                         if retry_res.needs_rice_ball_retry:
                             still_deferred.append((res_idx, cls))
+                        elif cls.task_id in self._pending_rice_ball_ids:
+                            self._pending_rice_ball_ids.remove(cls.task_id)
                     deferred_rice_ball = still_deferred
                 if getattr(self.nav, "_pending_rank_quests", None):
                     _maybe_run_rank_return_claim("饭团恢复续跑完毕")

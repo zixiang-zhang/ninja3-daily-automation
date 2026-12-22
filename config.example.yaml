@@ -190,9 +190,7 @@ duel:
     cat_lottery_claim_chests: false
     first_group_entry: true
     run_until_weekly_done: true
-    max_weekly_runs: 20
     difficulty: 经典模式
-    extra_runs: 0
     free_blessing: true
     use_opening_sprint: false
     use_substitute_scroll: false

@@ -631,7 +631,6 @@ def test_all_toggles_on_off_isolation():
         "run_until_weekly_done",
     ):
         ar_empty["duel"]["arena"][k] = False
-    ar_empty["duel"]["arena"]["extra_runs"] = 0
     assert ArenaDailyTask(nav, ar_empty).is_enabled() is False
     for k in (
         "claim_daily_rank_reward",
@@ -644,9 +643,6 @@ def test_all_toggles_on_off_isolation():
         c_one = copy.deepcopy(ar_empty)
         c_one["duel"]["arena"][k] = True
         assert ArenaDailyTask(nav, c_one).is_enabled() is True, f"Arena failed to enable for {k}"
-    c_ex = copy.deepcopy(ar_empty)
-    c_ex["duel"]["arena"]["extra_runs"] = 2
-    assert ArenaDailyTask(nav, c_ex).is_enabled() is True, "Arena failed to enable for extra_runs=2"
 
     # 5. Verify Mode3v3 is controlled by duel.mode_3v3.enabled
     m3_cfg = copy.deepcopy(DEFAULT_CONFIG)
@@ -1305,8 +1301,8 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 app.vars["daily.limit_shop_free_claim"].set(False)
                 app.vars["daily.limit_shop_ss_scroll_blood"].set(True)
                 app.vars["daily.limit_shop_ss_scroll_count_label"].set("仅换1次")
+                app.vars["duel.arena.first_group_entry"].set(False)
                 app.vars["duel.arena.run_until_weekly_done"].set(False)
-                app.vars["duel.arena.max_weekly_runs"].set(15)
                 app.vars["safety.speed_profile_label"].set("极速(高配电脑)")
                 app.vars["safety.ocr_backend_label"].set("RapidOCR(高精度)")
                 app.vars["daily.mail_claim"].set(False)
@@ -1365,8 +1361,11 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert reloaded["daily"]["limit_shop_free_claim"] is False
                 assert reloaded["daily"]["limit_shop_ss_scroll_blood"] is True
                 assert reloaded["daily"]["limit_shop_ss_scroll_count"] == 1
+                assert reloaded["duel"]["arena"]["first_group_entry"] is False
                 assert reloaded["duel"]["arena"]["run_until_weekly_done"] is False
-                assert reloaded["duel"]["arena"]["max_weekly_runs"] == 15
+                assert "max_weekly_runs" not in reloaded["duel"]["arena"]
+                assert "extra_runs" not in reloaded["duel"]["arena"]
+                assert "safety.strict_no_rmb" not in app.vars
                 assert reloaded["safety"]["speed_profile"] == "fast"
                 assert reloaded["safety"]["ocr_backend"] == "rapidocr"
                 assert reloaded["daily"]["mail_claim"] is False
@@ -5382,6 +5381,7 @@ def test_cabin_confirm_and_beast_patrol_8h_extra_food():
 
 def test_pure_jade_reward_modal_and_arena_goal_logic(tmp_path):
     """Verify free jade '恭喜获得 ×10 勾玉' is NOT falsely blocked + Arena goal-driven config/group detection."""
+    import copy
     import numpy as np
     from nmd3.core.config import load_config
     from nmd3.core.navigator import GameNavigator
@@ -5396,22 +5396,79 @@ def test_pure_jade_reward_modal_and_arena_goal_logic(tmp_path):
     assert GameNavigator.is_pure_reward_modal("提示", "龙玉充值 一个龙玉 ¥6") is False
     assert GameNavigator.is_pure_reward_modal("", "×10 勾玉") is False
 
-    # 2. Legacy duel.arena.run_arena_enabled / run_count config migration
+    # 2. Legacy duel.arena.run_arena_enabled / run_count / max_weekly_runs / extra_runs config migration
     p1 = tmp_path / "legacy_off.yaml"
-    p1.write_text("duel:\n  arena:\n    run_arena_enabled: false\n", encoding="utf-8")
+    p1.write_text(
+        "duel:\n  arena:\n    run_arena_enabled: false\n    max_weekly_runs: 15\n    extra_runs: 2\n",
+        encoding="utf-8",
+    )
     c1 = load_config(p1)
     assert c1["duel"]["arena"]["first_group_entry"] is False
     assert c1["duel"]["arena"]["run_until_weekly_done"] is False
-    assert c1["duel"]["arena"]["extra_runs"] == 0
-    assert "rank_prestige_arena" not in c1["duel"]["arena"]
-    assert "run_arena_enabled" not in c1["duel"]["arena"] and "run_count" not in c1["duel"]["arena"]
+    for gone_k in ("run_arena_enabled", "run_count", "max_weekly_runs", "extra_runs", "rank_prestige_arena"):
+        assert gone_k not in c1["duel"]["arena"], gone_k
 
-    p2 = tmp_path / "legacy_fixed.yaml"
-    p2.write_text("duel:\n  arena:\n    run_arena_enabled: true\n    run_until_weekly_done: false\n    run_count: 3\n", encoding="utf-8")
-    c2 = load_config(p2)
-    assert c2["duel"]["arena"]["extra_runs"] == 3
+    # 3. Verify timed maintenance pass automatically resumes pending rice-ball tasks once rice balls recover!
+    from types import SimpleNamespace
+    from nmd3.core.runner import DailyRunner
+    from nmd3.tasks.base import TaskResult
 
-    # 3. Arena weekly group detection on real screenshot vs blank ungrouped screen
+    resumed_calls = []
+
+    class _FakeResumeArena:
+        task_id = "arena_daily"
+        display_name = "模拟竞技场续跑"
+
+        def __init__(self, nav, cfg):
+            self.nav = nav
+            self.cfg = cfg
+
+        def is_enabled(self):
+            return True
+
+        def execute(self, force=False):
+            resumed_calls.append(len(resumed_calls) + 1)
+            # First resume still runs out of rice balls -> stays pending; second resume finishes 3/3 -> clears pending!
+            still_short = len(resumed_calls) == 1
+            return TaskResult(
+                self.display_name,
+                "partial" if still_short else "ok",
+                "续跑中" if still_short else "周常3/3完成",
+                needs_rice_ball_retry=still_short,
+            )
+
+    import nmd3.core.runner as _runner_mod
+    orig_reg = _runner_mod.get_task_registry
+    try:
+        _runner_mod.get_task_registry = lambda: {"arena_daily": _FakeResumeArena}
+        runner = DailyRunner.__new__(DailyRunner)
+        runner.cfg = copy.deepcopy(DEFAULT_CONFIG)
+        runner.TIMED_MAINTENANCE_IDS = ()
+        runner._pending_rice_ball_ids = ["arena_daily"]
+        runner._on_task_update = None
+        runner.nav = SimpleNamespace(
+            clear_expected_pages=lambda: None,
+            return_home=lambda max_steps=6: True,
+            capture=lambda **kw: np.zeros((720, 1280, 3), dtype=np.uint8),
+            is_home=lambda _im: True,
+            check_control=lambda: None,
+        )
+        rb_seq = [0, 2, 3]
+        runner.vision = SimpleNamespace(read_rice_balls=lambda _im: rb_seq.pop(0))
+
+        # Pass 1: rice=0 -> does NOT resume yet, keeps arena_daily pending
+        runner.run_timed_maintenance_pass("测试饭团为0")
+        assert resumed_calls == [] and runner._pending_rice_ball_ids == ["arena_daily"]
+        # Pass 2: rice=2 -> resumes, still short -> keeps arena_daily pending
+        runner.run_timed_maintenance_pass("测试饭团恢复2")
+        assert resumed_calls == [1] and runner._pending_rice_ball_ids == ["arena_daily"]
+        # Pass 3: rice=3 -> resumes, finishes 3/3 -> clears pending list!
+        runner.run_timed_maintenance_pass("测试饭团恢复3")
+        assert resumed_calls == [1, 2] and runner._pending_rice_ball_ids == []
+    finally:
+        _runner_mod.get_task_registry = orig_reg
+
+    # 4. Arena weekly group detection on real screenshot vs blank ungrouped screen
     if SCRATCH_DIR:
         v = VisionEngine(BASE_DIR / "assets" / "templates")
         ar_p = SCRATCH_DIR / "exp_hub2_arena_inner.png"
