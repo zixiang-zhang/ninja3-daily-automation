@@ -290,3 +290,57 @@ def test_cli_set_temporary_override():
         capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "清理自己普通S=开（临时" in proc.stdout
+
+
+def test_audit_harness_and_cli_edge_cases(tmp_path):
+    # 1. SS+ min/max star override keeps ss_plus_allowed_stars strictly synced
+    cfg = _cfg()
+    cfg["assembly"]["bounty"]["ss_plus_allowed_stars"] = [1, 2, 3, 4, 5]
+    cfg2 = apply_overrides(cfg, {"assembly.bounty.ss_plus_min_star": 2, "assembly.bounty.ss_plus_max_star": 3})
+    assert cfg2["assembly"]["bounty"]["ss_plus_allowed_stars"] == [2, 3]
+
+    # 2. Live mode isolates checkpoint.json via safety._disable_checkpoint_write
+    seen_cfg = {}
+    def _factory(c, base_dir, stop_check=None, pause_check=None):
+        seen_cfg["flag"] = c.get("safety", {}).get("_disable_checkpoint_write")
+        class _R:
+            def run_once(self, only_task_ids=None, mode_label=None):
+                return [TaskResult("邮件", "ok", "已核验")]
+        return _R()
+    rep = run_module_test("mail_claim", _cfg(), tmp_path, mode="live", runner_factory=_factory)
+    assert rep["verdict"] == "pass" and seen_cfg["flag"] is True
+
+    # 3. Empty batch exits non-zero; spend warnings handle case-insensitivity & dragon blood / cat lottery
+    assert exit_code_for_batch({"total": 0, "counts": {}}) == 1
+    assert spend_override_warnings({"daily.limit_shop_ss_scroll_blood": True})
+    assert spend_override_warnings({"duel.arena.cat_lottery_enabled": True})
+    assert spend_override_warnings({"daily.daily_silver_key_policy": "FREE_4000"})
+
+    # 4. Empty --test or empty --set key rejected with exit code 2
+    p1 = subprocess.run([sys.executable, str(BASE_DIR / "run_cli.py"), "--test", ",,,"],
+                        capture_output=True, text=True, timeout=60)
+    assert p1.returncode == 2
+    p2 = subprocess.run([sys.executable, str(BASE_DIR / "run_cli.py"), "--test", "mail_claim", "--set", "=true"],
+                        capture_output=True, text=True, timeout=60)
+    assert p2.returncode == 2
+
+
+if __name__ == "__main__":
+    import inspect as _inspect
+    import tempfile as _tempfile
+
+    _tests = [
+        (name, fn)
+        for name, fn in list(globals().items())
+        if name.startswith("test_") and callable(fn)
+    ]
+    for _name, _fn in _tests:
+        _params = list(_inspect.signature(_fn).parameters)
+        if _params == ["tmp_path"]:
+            with _tempfile.TemporaryDirectory() as _td:
+                _fn(Path(_td))
+        elif not _params:
+            _fn()
+        else:
+            raise RuntimeError(f"Unsupported params for {_name}: {_params}")
+    print(f"ALL {len(_tests)} MODULE HARNESS TESTS PASSED!")

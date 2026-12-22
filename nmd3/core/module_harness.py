@@ -240,16 +240,18 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
         ("daily.daily_silver_key_policy", "银钥匙策略"),
     ],
     "shop_all": [
+        ("daily.shenlong_contract", "神龙契约"),
         ("daily.limit_shop_free_claim", "限购商店免费"),
         ("daily.limit_shop_ss_scroll_blood", "SS卷轴龙血"),
+        ("assembly.bounty.buy_cd_books_ninbi", "忍币买CD奖册"),
+        ("daily.mystery_shop.enabled", "神秘商店"),
+    ],
+    "maotai_daily_gift": [
         ("daily.maotai_daily_gift", "猫太礼包(龙玉)"),
     ],
     "mystery_shop": [
         ("daily.mystery_shop.jade_refresh_count", "勾玉刷新次数"),
         ("daily.mystery_shop.max_buy_per_slot", "每格最多买"),
-    ],
-    "bounty_shop_books": [
-        ("assembly.bounty.buy_cd_books_ninbi", "忍币买CD奖册"),
     ],
     "arena_daily": [
         ("duel.arena.run_arena_enabled", "跑竞技场"),
@@ -273,10 +275,6 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
         ("clan.clan_war", "家族战"),
         ("clan.clan_war_auto_join_team", "自动进团体战"),
         ("clan.abyss_enabled", "深渊"),
-    ],
-    "clan_league": [
-        ("parrot.clan.clan_league", "家族联赛"),
-        ("parrot.clan.league_team_chest", "联赛团体宝箱"),
     ],
     "region_hangup": [
         ("region.duration_minutes", "挂机分钟"),
@@ -325,13 +323,11 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
         ("parity.abyss_card_timing.delay_seconds", "延迟秒"),
     ],
     "wudao_dahui": [
-        ("parrot.duel.wudao_points", "武道积分"),
-        ("parrot.duel.wudao_guess", "武道竞猜"),
         ("parrot.duel.wudao_claim_rewards", "领武道奖励"),
     ],
 }
 # 临时改到这些路径且值非零/为真时，实机确认必须醒目提示（花资源护栏）
-SPEND_OPTION_HINTS = ("jade", "勾玉", "paid", "付费", "龙玉", "maotai")
+SPEND_OPTION_HINTS = ("jade", "勾玉", "paid", "付费", "龙玉", "maotai", "ss_scroll_blood", "cat_lottery", "extra_food")
 
 
 def get_cfg_path(cfg: dict, path: str, default=None):
@@ -358,8 +354,21 @@ def set_cfg_path(cfg: dict, path: str, value) -> None:
 def apply_overrides(cfg: dict, overrides: Optional[dict]) -> dict:
     """返回应用临时覆盖后的配置深拷贝；原 cfg 不被污染，绝不写文件。"""
     out = copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
-    for path, value in (overrides or {}).items():
+    ov = overrides or {}
+    for path, value in ov.items():
         set_cfg_path(out, str(path), copy.deepcopy(value))
+    # 覆盖 SS+ 最低/最高星时同步更新遗留 ss_plus_allowed_stars，避免旧配置压制新区间
+    if (
+        ("assembly.bounty.ss_plus_min_star" in ov or "assembly.bounty.ss_plus_max_star" in ov)
+        and "assembly.bounty.ss_plus_allowed_stars" not in ov
+    ):
+        b = out.get("assembly", {}).get("bounty")
+        if isinstance(b, dict):
+            lo = max(1, min(6, int(b.get("ss_plus_min_star", 1))))
+            hi = max(lo, min(6, int(b.get("ss_plus_max_star", 5))))
+            b["ss_plus_min_star"] = lo
+            b["ss_plus_max_star"] = hi
+            b["ss_plus_allowed_stars"] = list(range(lo, hi + 1))
     return out
 
 
@@ -406,7 +415,12 @@ def spend_override_warnings(overrides: Optional[dict]) -> List[str]:
     """临时改动里涉及花资源的项（实机确认醒目提示用）。"""
     out = []
     for path, value in (overrides or {}).items():
-        if any(h in str(path) for h in SPEND_OPTION_HINTS) and value not in (0, False, "", None):
+        p_low = str(path).lower()
+        if "silver_key_policy" in p_low:
+            if str(value).strip().lower() not in ("", "free_only"):
+                out.append(f"{path} 临时改为 {value}（涉及消耗银钥匙/忍币）")
+            continue
+        if any(h in p_low for h in SPEND_OPTION_HINTS) and value not in (0, False, "", None):
             out.append(f"{path} 临时改为 {value}（涉及花资源）")
     return out
 
@@ -551,7 +565,10 @@ def run_module_test(
         factory = runner_factory or (
             lambda c, b, stop_check=None, pause_check=None: DailyRunner(
                 c, b, stop_check=stop_check, pause_check=pause_check))
-        runner = factory(copy.deepcopy(cfg), base_dir,
+        live_cfg = copy.deepcopy(cfg)
+        # 黑盒单模块测试（尤其是带临时改选项时）不得污染生产 logs/checkpoint.json！
+        live_cfg.setdefault("safety", {})["_disable_checkpoint_write"] = True
+        runner = factory(live_cfg, base_dir,
                          stop_check=stop_check, pause_check=pause_check)
         results = runner.run_once(only_task_ids=[task_id], mode_label="单模块测试")
     except StopRequested:
@@ -688,8 +705,10 @@ def run_many_module_tests(
 
 def exit_code_for_batch(batch: Dict[str, Any]) -> int:
     """批量退出码：全 pass=0；有 partial/skipped/todo/not_run=2；
-    有 fail/error=1（与单模块语义一致地推广，fail 优先）。"""
-    counts = batch.get("counts", {}) if isinstance(batch, dict) else {}
+    有 fail/error 或空批次=1（与单模块语义一致地推广，fail 优先）。"""
+    if not isinstance(batch, dict) or int(batch.get("total", 0)) <= 0:
+        return 1
+    counts = batch.get("counts", {})
     if counts.get("fail") or counts.get("error"):
         return 1
     if any(counts.get(k) for k in ("partial", "skipped", "todo", "not_run")):

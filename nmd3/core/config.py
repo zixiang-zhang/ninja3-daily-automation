@@ -302,6 +302,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
                 "复活人偶": False,
                 "神龙之血": False,
                 "图卷": False,
+                "碎片": False,
             },
             # 26位主力忍者碎片按需勾玉购买列表 (默认全关；勾选哪位就只用勾玉买哪位碎片，无需额外解锁)
             "jade_ninja_fragments": {
@@ -368,6 +369,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "helper_grades": ["A"],  # 自由勾选要无限帮打的悬赏难度: D / C / B / A / S / SS+
             "helper_max_runs": 0,  # 0=无限帮打直至手动停止或次日重置
             "clear_own_s_bounty": False,  # 清理自己背包里的普通S召令悬赏
+            "own_s_wait_team_sec": 240,  # 清理自持普通S开房后等待队友的秒数上限
             "save_settlement_screenshots": True,  # 保存悬赏结算截图至 logs/rewards
             "relay_slot": 1,  # 悬赏接力槽位 (0=不接力, 1=位置1, 2=位置2)
             "combat_mode": "auto",  # "auto" (自动开大招/主副武器/连携/通灵兽/跳翻), "idle" (纯挂机)

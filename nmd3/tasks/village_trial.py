@@ -195,8 +195,11 @@ class VillageTrialTask(BaseTask):
                 img, entered = asm_img, True
                 break
             if page != "assembly":
-                logger.warning("[忍村试炼] 第%d次尝试时不在集会所（实际=%s），退回重试...", attempt + 1, page)
-                self.nav.tap(60, 52, wait=1.2, check_drift=False)
+                logger.warning("[忍村试炼] 第%d次尝试时不在集会所（实际=%s），尝试恢复集会所...", attempt + 1, page)
+                if page == "home":
+                    self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "village_trial"})
+                else:
+                    self.nav.tap(60, 52, wait=1.2, check_drift=False)
                 continue
             box = self.nav.vision.find_text(asm_img, "忍村试炼", roi=(200, 100, 1200, 620))
             workshop_visible = self.nav.vision.has_text(asm_img, ["创意工坊"], roi=(200, 100, 700, 620))
@@ -220,11 +223,13 @@ class VillageTrialTask(BaseTask):
             ):
                 entered = True
                 break
+            cur_pg = self.nav.detect_page(img)
             logger.warning(
                 "[忍村试炼] 第%d次点击未进入试炼（实际页面=%s），退回集会所重试...",
-                attempt + 1, self.nav.detect_page(img),
+                attempt + 1, cur_pg,
             )
-            self.nav.tap(60, 52, wait=1.2, check_drift=False)
+            if cur_pg not in ("assembly", "home"):
+                self.nav.tap(60, 52, wait=1.2, check_drift=False)
         if not entered or img is None:
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "error", "未能进入忍村试炼界面（3次尝试均未落点）")
@@ -323,7 +328,7 @@ class VillageTrialTask(BaseTask):
                             after_tap, (480, 460, 960, 600), min_pixels=60
                         ):
                             logger.warning("[安全保护] 饭团不足，取消购买并停止忍村试炼扫荡！")
-                            self.nav.tap(470, 528, wait=0.8)  # 取消
+                            self.nav.tap(470, 528, wait=0.8, check_drift=False)  # 取消
                             stop_out_of_rice = True
                             stop_note = "饭团不足停止"
                             break
@@ -388,7 +393,10 @@ class VillageTrialTask(BaseTask):
             if did_swipe_left and not stop_out_of_rice:
                 self.nav.swipe(1080, 360, 260, 360, ms=400, wait=0.7)
 
-        self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
+        exited = bool(self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub))
+        if not exited and self.stay_in_hub:
+            self.stay_in_hub = False
+            exited = bool(self.nav.return_home(max_steps=8))
         if swept_log:
             summary = "已扫荡并核验: " + "、".join(swept_log) + (f" ({stop_note})" if stop_note else "")
         elif stop_note:
@@ -397,4 +405,11 @@ class VillageTrialTask(BaseTask):
             summary = f"无可用扫荡关卡（已安全跳过 {skipped_unsweepable} 个未解锁扫荡关卡，绝不进图）"
         else:
             summary = "今日可扫荡试炼次数已用完或无匹配关卡"
+        if not exited:
+            return TaskResult(
+                self.display_name,
+                "partial",
+                f"{summary}；收尾未能退出回主界面",
+                details=swept_log + ([stop_note] if stop_note else []) + ["收尾未能退出回主界面"],
+            )
         return TaskResult(self.display_name, "ok", summary, details=swept_log + ([stop_note] if stop_note else []))

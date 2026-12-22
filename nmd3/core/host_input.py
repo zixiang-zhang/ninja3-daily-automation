@@ -60,12 +60,12 @@ def focus_ldplayer_window() -> None:
         raise RuntimeError("无法切换雷电模拟器到前台；请手动切到雷电窗口后重试。")
 
 
-def send_host_key_events(events: List[Tuple[int, int, int]]) -> None:
+def send_host_key_events(events: List[Tuple[int, int, int]], require_focus: bool = True) -> None:
     if not events:
         return
     if os.name != "nt":
         raise RuntimeError("雷电键盘回放只支持 Windows。")
-    if not is_ldplayer_foreground():
+    if require_focus and not is_ldplayer_foreground():
         focus_ldplayer_window()
 
     class KEYBDINPUT(ctypes.Structure):

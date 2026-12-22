@@ -189,9 +189,10 @@ class NinjaCabinTrainingTask(BaseTask):
 
         img = self.nav.capture()
         is_running, has_dot, timer_txt = self.read_cabin_training_status(img, self.nav.vision)
-        # Always snapshot the active/finished ninja headshot BEFORE claiming so we remember the exact character!
-        cur_portrait = self.extract_icon_portrait(img)
+        # Only snapshot/overwrite remembered ninja portrait when an active or finished character is shown!
+        # When cabin is completely idle (not is_running and not has_dot), preserve saved_portrait!
         saved_portrait, saved_frag = self._load_trained_ninja_memory()
+        cur_portrait = self.extract_icon_portrait(img) if (is_running or has_dot) else None
         if cur_portrait is not None:
             self._save_trained_ninja_memory(portrait=cur_portrait)
             target_portrait = cur_portrait
@@ -211,10 +212,15 @@ class NinjaCabinTrainingTask(BaseTask):
         claimed_frag_name = ""
 
         # Double safety check: NEVER cancel active training!
+        def _is_cancel_training_modal(txt: str) -> bool:
+            return "取消修炼" in txt or (
+                "修炼" in txt and any(k in txt for k in ("取消", "放弃", "中断", "终止", "正在"))
+            )
+
         mid_txt = self.nav.vision.read_text_concat(pop, roi=(200, 240, 1080, 460))
-        if "取消修炼" in mid_txt:
+        if _is_cancel_training_modal(mid_txt):
             logger.warning("[安全保护] 弹出取消修炼提示，立即点取消！")
-            self.nav.tap(470, 528, wait=0.8)
+            self.nav.tap(470, 528, wait=0.8, check_drift=False)
             self.nav.return_home()
             return TaskResult(self.display_name, "ok", "修炼进行中，已保护取消")
 
@@ -237,6 +243,12 @@ class NinjaCabinTrainingTask(BaseTask):
                 return TaskResult(self.display_name, "ok", f"修炼进行中({mid_timer})，无需操作")
             self.nav.tap(320, 650, wait=1.3)
             pop = self.nav.capture(handle_interrupts=False)
+            mid_txt2 = self.nav.vision.read_text_concat(pop, roi=(200, 240, 1080, 460))
+            if _is_cancel_training_modal(mid_txt2):
+                logger.warning("[安全保护] 二次点击弹出取消修炼提示，立即点取消！")
+                self.nav.tap(470, 528, wait=0.8, check_drift=False)
+                self.nav.return_home()
+                return TaskResult(self.display_name, "ok", "修炼进行中，已保护取消")
 
         # Explicitly match & re-select our previously trained ninja in the '选择忍者' bar (scrolls if needed!)
         if target_portrait is not None and self.is_dispatch_modal_open(pop, self.nav.vision):
@@ -285,9 +297,9 @@ class NinjaCabinTrainingTask(BaseTask):
                 check_txt = self.nav.vision.read_text_concat(check_pop, roi=(260, 210, 1020, 540))
                 if any(k in check_txt for k in ("饭团不足", "购买饭团", "体力不足")):
                     logger.info("[忍者小屋] 饭团不足(需5饭团)，自动点取消跳过开启新一轮修炼（绝不花勾玉买饭团）！")
-                    self.nav.tap(470, 528, wait=0.8)
+                    self.nav.tap(470, 528, wait=0.8, check_drift=False)
                     # Close the underlying 选择忍者 modal cleanly before returning home
-                    self.nav.tap(640, 300, wait=0.6)
+                    self.nav.tap(640, 300, wait=0.6, check_drift=False)
                     low_rice = True
                 else:
                     self.nav.dismiss_reward_popups(2)
@@ -428,7 +440,7 @@ class BeastPatrolTask(BaseTask):
                 found_loc = True
                 break
             if scroll_try < 2:
-                self.nav.swipe(500, 520, 500, 200, ms=400, wait=0.8)
+                self.nav.swipe(240, 520, 240, 200, ms=400, wait=0.8)
                 pop = self.nav.capture()
 
         if not found_loc:

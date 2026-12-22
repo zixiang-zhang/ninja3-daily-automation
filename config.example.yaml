@@ -93,6 +93,7 @@ daily:
       复活人偶: false
       神龙之血: false
       图卷: false
+      碎片: false
     jade_ninja_fragments:
       龙焰小黑: false
       雷兽阿力: false
@@ -159,6 +160,7 @@ assembly:
     - A
     helper_max_runs: 0
     clear_own_s_bounty: false
+    own_s_wait_team_sec: 240
     save_settlement_screenshots: true
     relay_slot: 1
     combat_mode: auto

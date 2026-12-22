@@ -95,7 +95,8 @@ def parse_touch_devices(getevent_output: str) -> list[TouchDevice]:
         mt_y = axes.get("ABS_MT_POSITION_Y")
         single_x = axes.get("ABS_X")
         single_y = axes.get("ABS_Y")
-        if mt_x and mt_y:
+        is_mt = bool(mt_x and mt_y)
+        if is_mt:
             x_range, y_range = mt_x, mt_y
         elif single_x and single_y and "BTN_TOUCH" in block:
             x_range, y_range = single_x, single_y
@@ -107,8 +108,8 @@ def parse_touch_devices(getevent_output: str) -> list[TouchDevice]:
             x_max=x_range[1],
             y_min=y_range[0],
             y_max=y_range[1],
-            x_code=53 if mt_x else 0,
-            y_code=54 if mt_y else 1,
+            x_code=53 if is_mt else 0,
+            y_code=54 if is_mt else 1,
         )
         devices.append(device)
     return devices

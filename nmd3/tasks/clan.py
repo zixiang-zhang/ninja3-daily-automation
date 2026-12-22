@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List
 
 import cv2
+import numpy as np
 
 from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.clan")
+CN_TZ = timezone(timedelta(hours=8))
 
 
 class ClanDailyTask(BaseTask):
@@ -176,15 +178,33 @@ class ClanDailyTask(BaseTask):
             msg = f"未能核验家族祈福状态({txt})"
 
         if allow_jade:
+            # Cap total daily prays at 1 (free) + extra_jade_prays (max 5/5) so re-runs/retries NEVER double-spend Jade!
+            target_total = min(5, 1 + min(extra_jade_prays, 4))
             jade_done = 0
             for _ in range(min(extra_jade_prays, 4)):
                 cur = self.nav.capture()
                 cur_txt = self.nav.vision.read_text_concat(cur, roi=area_roi)
-                if "5/5" in cur_txt:
+                m_cnt = re.search(r"([0-5])\s*/\s*5", cur_txt)
+                if not m_cnt:
+                    logger.warning("[家族祈福] 无法核验当前祈福次数(%s)，停止额外勾玉祈福防重复扣费。", cur_txt)
+                    msg += " + 额外勾玉祈福未核验已中止"
                     break
-                logger.info("[家族祈福] 按用户勾玉祈福配置执行第 %d/%d 次额外祈福...", jade_done + 1, extra_jade_prays)
+                cur_n = int(m_cnt.group(1))
+                if cur_n >= target_total:
+                    break
+                logger.info(
+                    "[家族祈福] 按用户勾玉祈福配置执行额外祈福 (当前 %d/5 -> 目标 %d/5)...",
+                    cur_n, target_total,
+                )
                 self.nav.tap(305, 650, wait=5.5)
                 self.nav.dismiss_reward_popups(4)
+                after_j = self.nav.capture()
+                after_j_txt = self.nav.vision.read_text_concat(after_j, roi=area_roi)
+                m_after = re.search(r"([0-5])\s*/\s*5", after_j_txt)
+                if m_after and int(m_after.group(1)) <= cur_n:
+                    logger.warning("[家族祈福] 勾玉祈福后次数未递增(%s)，停止继续点击。", after_j_txt)
+                    msg += " + 额外勾玉祈福未核验递增"
+                    break
                 jade_done += 1
             if jade_done:
                 msg += f" + 额外勾玉祈福{jade_done}次"
@@ -255,6 +275,7 @@ class ClanDailyTask(BaseTask):
             self.nav.tap(create_btn.cx, create_btn.cy, wait=2.5, check_drift=False)
             outcome = self._handle_clan_boss_room()
             self._safe_back_to_clan_hall(2)
+            self.nav.set_expected_pages({"clan", "clan_pray", "clan_boss", "clan_prep", "profile"})
             if outcome == "fought":
                 return "已参与家族首领(创建队伍自动战斗)"
             return f"家族首领创建队伍后{outcome}（未核验）"
@@ -322,11 +343,10 @@ class ClanDailyTask(BaseTask):
                 continue
             hud_check = getattr(self.combat, "_looks_like_active_combat_hud", None)
             if hud_check is not None and hud_check(img):
-                fought = True
                 unknown_streak = 0
                 logger.info("[家族首领] 已进入战斗，自动战斗打完...")
-                self.combat.run_until_settled(mode="auto", max_seconds=180,
-                                              label="家族首领")
+                if self.combat.run_until_settled(mode="auto", max_seconds=180, label="家族首领"):
+                    fought = True
                 continue
             if any(k in t for k in ("离开队伍", "等待", "准备", "队伍", "首领")):
                 unknown_streak = 0
@@ -608,13 +628,11 @@ class ClanDailyTask(BaseTask):
         显式换算 Asia/Shanghai，不假设本机时区。仅用于日志与决定是否等待
         团队战开始，绝不拦截领宝箱（总结奖励窗口延续到结束后约 3 小时）。
         """
-        from zoneinfo import ZoneInfo
-
         if now is None:
             now = datetime.now(timezone.utc)
         elif now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
-        cn = now.astimezone(ZoneInfo("Asia/Shanghai"))
+        cn = now.astimezone(CN_TZ)
         if cn.weekday() not in (5, 6):  # 周六=5, 周日=6
             return "off_day", None
         start = cn.replace(hour=20, minute=0, second=0, microsecond=0)
@@ -687,7 +705,13 @@ class ClanDailyTask(BaseTask):
         tdir = getattr(self.nav.vision, "templates_dir", None)
         if tdir is not None:
             for name in self.CLAN_WAR_CHEST_TEMPLATES:
-                tpl = cv2.imread(str(tdir / f"{name}.png"), cv2.IMREAD_GRAYSCALE)
+                png_path = tdir / f"{name}.png"
+                tpl = None
+                if png_path.exists():
+                    try:
+                        tpl = cv2.imdecode(np.fromfile(str(png_path), dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+                    except Exception:
+                        tpl = None
                 if tpl is None:
                     # 仓库里模板以 base64 文本存放（.png.b64），无 PNG 时解码加载
                     b64_path = tdir / f"{name}.png.b64"
@@ -696,7 +720,7 @@ class ClanDailyTask(BaseTask):
 
                         raw = base64.b64decode(b64_path.read_text())
                         tpl = cv2.imdecode(
-                            __import__("numpy").frombuffer(raw, dtype="uint8"),
+                            np.frombuffer(raw, dtype=np.uint8),
                             cv2.IMREAD_GRAYSCALE,
                         )
                 if tpl is not None:
@@ -830,8 +854,10 @@ class ClanDailyTask(BaseTask):
                 else:
                     self.nav.swipe(900, 260, 900, 380, ms=300, wait=0.8, check_drift=False)
                 img = self.nav.capture(handle_interrupts=False, check_drift=False)
-                flags |= self._read_clan_war_flags(img)
-                if "list" not in flags:
+                cur_flags = self._read_clan_war_flags(img)
+                flags |= cur_flags
+                if "list" not in cur_flags:
+                    flags.add("left_list")
                     break
                 continue
             attempted.append(chest)
@@ -841,9 +867,14 @@ class ClanDailyTask(BaseTask):
             elif outcome in ("unverified", "unknown_popup"):
                 unverified += 1
             img = self.nav.capture(handle_interrupts=False, check_drift=False)
-            flags |= self._read_clan_war_flags(img)
-            if outcome == "unknown_popup" or "list" not in flags:
+            cur_flags = self._read_clan_war_flags(img)
+            flags |= cur_flags
+            if outcome == "unknown_popup":
                 # 未识别弹窗未关闭前绝不再点/滑，避免点到弹窗按钮
+                flags.add("unknown_popup")
+                break
+            if "list" not in cur_flags:
+                flags.add("left_list")
                 break
         return claimed, flags, unverified
 
@@ -894,7 +925,10 @@ class ClanDailyTask(BaseTask):
                 flags |= f
                 if "list" in f:
                     saw_list = True
-                elif "reward_popup" not in f:
+                if "unknown_popup" in f or "left_list" in f:
+                    logger.warning("[家族战] 视图扫描遇到未识别弹窗或已离开列表页，立即停止本轮滑动！")
+                    return claimed, flags, unverified, saw_list
+                if "list" not in f and "reward_popup" not in f:
                     logger.info("[家族战] 当前不在家族战列表页，停止本轮巡逻只等待。")
                     return claimed, flags, unverified, saw_list
                 prev = img
@@ -911,6 +945,8 @@ class ClanDailyTask(BaseTask):
                     flags |= f
                     if "list" in f:
                         saw_list = True
+                    if "unknown_popup" in f or "left_list" in f:
+                        return claimed, flags, unverified, saw_list
                     break
         return claimed, flags, unverified, saw_list
 
@@ -1002,11 +1038,10 @@ class ClanDailyTask(BaseTask):
             hud_check = getattr(self.combat, "_looks_like_active_combat_hud", None)
             if hud_check is not None and hud_check(img):
                 entered_inside = True
-                entered_combat = True
                 unknown_streak = 0
                 logger.info("[家族战] 已进入团队战战斗，自动战斗打完...")
-                self.combat.run_until_settled(mode="auto", max_seconds=300,
-                                              label="家族战团队战")
+                if self.combat.run_until_settled(mode="auto", max_seconds=300, label="家族战团队战"):
+                    entered_combat = True
                 continue
             # 场内等待类画面（等待参战/提交成绩等）：只等不点
             if any(k in t for k in ("团队战", "团体战", "参战", "提交成绩",
@@ -1102,13 +1137,15 @@ class ClanDailyTask(BaseTask):
         join_unverified = False
         saw_not_participated_hint = False
 
-        def join_note() -> str:
+        def join_note(summary_claimed_ok: bool = False) -> str:
             if not auto_join:
                 return "（自动参战已关闭，特殊宝箱需自行参加一场战斗解锁）"
             if participated and not join_unverified:
                 return "（已自动参加一场团队战）"
             if participated:
                 return "（已自动参加一场团队战，未核验战斗/结算）"
+            if summary_claimed_ok and not saw_not_participated_hint:
+                return "（总结区奖励已核验领取，无需额外参战）"
             hint = "，且见「参与家族战即可领取」未参与提示" if saw_not_participated_hint else ""
             return f"（未参加团队战{hint}，总结区特殊宝箱可能因未参与不可领，未核验）"
 
@@ -1172,7 +1209,7 @@ class ClanDailyTask(BaseTask):
                 )
                 if total_unverified:
                     msg += f"（{total_unverified}个宝箱未核验）"
-                return msg + join_note()
+                return msg + join_note("summary_claimed" in flags)
             if saw_list:
                 not_list_since = None
             elif not_list_since is None:
@@ -1242,7 +1279,7 @@ class ClanDailyTask(BaseTask):
         if not bool(c_cfg.get("abyss_card_equip_enabled", True)):
             return "深渊卡牌装配已关闭(clan.abyss_card_equip_enabled)"
         from nmd3.tasks.parrot_parity import abyss_card_decision
-        now = datetime.now()
+        now = datetime.now(CN_TZ)
         plan = abyss_card_decision(
             self.cfg, now_minutes=now.hour * 60 + now.minute, phase="prebattle",
             minutes_until_abyss_end=21 * 60 - (now.hour * 60 + now.minute))
@@ -1255,18 +1292,17 @@ class ClanDailyTask(BaseTask):
         page_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 560, 125), (600, 10, 1265, 125)))
         if "深渊" not in page_txt:
             return "深渊卡牌装配未核验：不在深渊冒险页，跳过装配"
-        if not self.nav.tap_text("深渊卡牌", roi=(680, 10, 850, 125), wait=1.6, img=img):
+        if not self.nav.tap_text("深渊卡牌", roi=(680, 10, 850, 125), wait=1.6, img=img, check_drift=False):
             self.nav.tap(761, 52, wait=1.6, check_drift=False)
         pop = self.nav.capture(check_drift=False)
         pop_txt = read_zones_safe(self.nav.vision, pop, ((0, 90, 1280, 430),))
         if "一键装配" not in pop_txt and "未选择" not in pop_txt:
-            self.nav.tap(1215, 45, wait=0.8, check_drift=False)
             return "深渊卡牌弹窗未核验打开，跳过装配"
         empty_before = pop_txt.count("未选择")
         if empty_before == 0:
             self.nav.tap(1215, 45, wait=0.8, check_drift=False)
             return "深渊卡牌6槽位已装配（核验无未选择）"
-        if not self.nav.tap_text("一键装配", roi=(1040, 340, 1265, 430), wait=1.6, img=pop):
+        if not self.nav.tap_text("一键装配", roi=(1040, 340, 1265, 430), wait=1.6, img=pop, check_drift=False):
             self.nav.tap(1145, 385, wait=1.6, check_drift=False)
         after = self.nav.capture(check_drift=False)
         after_txt = read_zones_safe(self.nav.vision, after, ((0, 90, 1280, 430),))
@@ -1280,8 +1316,7 @@ class ClanDailyTask(BaseTask):
     def _do_abyss_friday(self, c_cfg: dict) -> str:
         """Friday 20:00-21:00 Clan Abyss helper with auto-leave-if-leader & idle-room timeout guard."""
         # 深渊时段按中国时区判定（与家族战一致），不依赖本机时区。
-        from zoneinfo import ZoneInfo
-        now = datetime.now(ZoneInfo("Asia/Shanghai"))
+        now = datetime.now(CN_TZ)
         if not (now.weekday() == 4 and now.hour == 20):
             return "非周五20:00深渊时段，跳过"
 
@@ -1291,18 +1326,33 @@ class ClanDailyTask(BaseTask):
         if not self._ensure_clan_right_room():
             return "深渊无法切入右侧大厅"
 
-        self.nav.tap(1150, 420, wait=1.8)
+        entered_abyss = False
+        img = None
+        for _ in range(2):
+            self.nav.tap(1150, 420, wait=1.8, check_drift=False)
+            img = self.nav.capture(check_drift=False)
+            if self._dismiss_stray_profile(img):
+                continue
+            ab_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 620, 130), (620, 460, 1140, 660)))
+            if "深渊" in ab_txt:
+                entered_abyss = True
+                break
+        if not entered_abyss or img is None:
+            self._safe_back_to_clan_hall(2)
+            return "深渊未能进入深渊冒险页(未核验)"
+
         # 深渊冒险页（2026-12-21 实机）：先按判定装配卡牌，再点深渊挑战 (860,568)
+        self.nav.clear_expected_pages()
         card_note = self._maybe_equip_abyss_cards(c_cfg)
         logger.info("[深渊挑战] %s", card_note)
-        img = self.nav.capture()
-        if not self.nav.tap_text("深渊挑战", roi=(640, 490, 1080, 640), wait=1.8, img=img):
-            self.nav.tap(860, 568, wait=1.8)
+        img = self.nav.capture(check_drift=False)
+        if not self.nav.tap_text("深渊挑战", roi=(640, 490, 1080, 640), wait=1.8, img=img, check_drift=False):
+            self.nav.tap(860, 568, wait=1.8, check_drift=False)
 
         leave_if_leader = bool(c_cfg.get("abyss_auto_leave_if_leader", True))
         room_timeout = max(30, int(c_cfg.get("abyss_auto_leave_timeout_sec", 90)))
-        cur = self.nav.capture()
-        if not self.nav.tap_text(["加入队伍", "快捷加入", "开始挑战", "进入"], roi=(200, 480, 1240, 715), wait=2.0, img=cur):
+        cur = self.nav.capture(check_drift=False)
+        if not self.nav.tap_text(["加入队伍", "快捷加入", "开始挑战", "进入"], roi=(200, 480, 1240, 715), wait=2.0, img=cur, check_drift=False):
             self._safe_back_to_clan_hall(2)
             return f"深渊当前无可加入队伍；{card_note}"
 
@@ -1314,11 +1364,22 @@ class ClanDailyTask(BaseTask):
             r_txt = read_zones_safe(self.nav.vision, r_img, ((20, 10, 520, 125), (20, 520, 1265, 718)))
             if leave_if_leader and any(k in r_txt for k in ("开始挑战", "开始战斗", "踢出")):
                 logger.info("[深渊挑战] 检测到成为队长，按防卡房策略退出房间...")
-                self.nav.tap_text(["离开队伍", "退出队伍"], roi=(20, 0, 420, 715), wait=1.0, img=r_img)
+                self.nav.tap_text(["离开队伍", "退出队伍"], roi=(20, 0, 420, 715), wait=1.0, img=r_img, check_drift=False)
+                cfm = self.nav.capture(check_drift=False)
+                if self.nav.vision.has_text(cfm, ["离开队伍", "确定退出", "确认离开", "解散"], roi=(320, 220, 960, 620)):
+                    self.nav.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1020, 640), wait=1.0, img=cfm, check_drift=False)
                 break
-            if "准备" in r_txt and "取消准备" not in r_txt and "已准备" not in r_txt:
-                self.nav.tap_text("准备", roi=(400, 500, 1260, 715), wait=0.8, img=r_img)
-            elif not any(k in r_txt for k in ("离开队伍", "取消准备", "等待", "深渊挑战")):
+            own_btn_txt = self.nav.vision.read_text_concat(r_img, roi=(840, 560, 1265, 715))
+            if "准备" in own_btn_txt and "取消准备" not in own_btn_txt and "已准备" not in own_btn_txt:
+                self.nav.tap_text("准备", roi=(840, 560, 1265, 715), wait=0.8, img=r_img, check_drift=False)
+            elif (
+                getattr(self.combat, "_looks_like_active_combat_hud", lambda _i: False)(r_img)
+                or self.nav.detect_page(r_img) in ("combat_relay", "combat_settle", "combat_result", "combat_pause")
+                or (
+                    not any(k in r_txt for k in ("离开队伍", "取消准备", "等待", "深渊挑战", "准备"))
+                    and self.nav.detect_page(r_img) == "unknown"
+                )
+            ):
                 settled = self.combat.run_until_settled(mode="auto", max_seconds=240, allow_free_relay=True, label="家族深渊")
                 if settled:
                     fought += 1

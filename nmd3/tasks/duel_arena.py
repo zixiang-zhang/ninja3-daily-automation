@@ -22,6 +22,7 @@ class ArenaDailyTask(BaseTask):
     task_id = "arena_daily"
     display_name = "竞技场一站式(结算/问答/清周常跑图)"
     hub_key = "duel"
+    idempotent = False
 
     def required_squad_slot(self) -> int:
         sq = self.cfg.get("squad", {})
@@ -487,12 +488,27 @@ class ArenaDailyTask(BaseTask):
         """Complete ALL daily Boss Lady Quiz questions (typically 10/10), auto-learn from green/red feedback,
         verify completion, and claim weekly chests. Returns (summary_msg, verified_complete).
         """
-        # Tap 老板娘问答 top-right at (1090, 58)
+        # Tap 老板娘问答 top-right at (1090, 58) and STRICTLY verify we left Arena lobby into quiz!
+        def _is_in_quiz(frame) -> bool:
+            if self.nav.detect_page(frame) == "arena_quiz":
+                return True
+            txt = self.nav.vision.read_text_concat(frame, roi=(40, 0, 1260, 700)) or ""
+            if any(k in txt for k in ("周常挑战", "经典模式", "组别榜")):
+                return False
+            if self._parse_question_number(txt) is not None:
+                return True
+            return any(
+                k in txt
+                for k in ("准备好了", "累计答对", "全部答完了", "开始答题", "进入问答", "明天再来", "问题已经")
+            )
+
         self.nav.tap(1090, 58, wait=1.6)
         img = self.nav.capture()
-        if not self.nav.vision.has_text(img, ["老板娘", "问答", "准备好了", "累计答对", "第"], roi=(40, 0, 1260, 700)):
+        if not _is_in_quiz(img):
             self.nav.tap(1090, 58, wait=1.6)
             img = self.nav.capture()
+        if not _is_in_quiz(img):
+            return "未能进入老板娘问答页面(未核验)", False
 
         answered = 0
         learned_new = 0
@@ -681,12 +697,13 @@ class ArenaDailyTask(BaseTask):
                 failed_slots.add(slot_idx)
 
         # Back to Arena main screen and STRICTLY verify we exited 老板娘问答 (1st tap may close chest tooltip!)
+        # NB: Do NOT match "老板娘问答" here — that's the quiz screen's own title header!
         exited_to_arena = False
         for _ in range(4):
             self.nav.tap(60, 52, wait=1.1, check_drift=False)
             cur_back = self.nav.capture(check_drift=False)
             if self.nav.detect_page(cur_back) == "arena" or self.nav.vision.has_text(
-                cur_back, ["周常挑战", "经典模式", "老板娘问答", "组别榜"], roi=(0, 50, 1280, 718)
+                cur_back, ["周常挑战", "经典模式", "组别榜"], roi=(0, 50, 1280, 718)
             ):
                 exited_to_arena = True
                 break
@@ -1097,7 +1114,7 @@ class ArenaDailyTask(BaseTask):
         #    or run fixed run_count matches when run_until_weekly_done=False!
         #    If 饭团不足 midway, cleanly exit with needs_rice_ball_retry=True so other tasks run & refill rice balls!
         rice_ball_shortage = False
-        if a_cfg.get("run_arena_enabled", False):
+        if a_cfg.get("run_arena_enabled", True):
             # Keep expected_pages={"duel", "arena", "arena_quiz", "arena_shop"} active across lobby & Prep!
             # CombatAdapter automatically clears & restores expected_pages around active gameplay.
             difficulty = str(a_cfg.get("difficulty", "经典模式"))
@@ -1137,6 +1154,9 @@ class ArenaDailyTask(BaseTask):
                             break
                         elif res_run == "jade_blocked":
                             stopped_reason = "检测到勾玉拦截停止"
+                            break
+                        elif res_run == "timeout":
+                            stopped_reason = "本局跑图未正常结算/超时"
                             break
                         else:
                             stopped_reason = "未能进入备战界面"
@@ -1207,6 +1227,7 @@ class Mode3v3Task(BaseTask):
     task_id = "mode_3v3"
     display_name = "3V3奖励领取"
     hub_key = "duel"
+    idempotent = False
     expectations = (
         "绝不进入排位；自动匹配仅在手动开启时走匹配模式",
         "默认只领活动/赛季充电站奖励",
@@ -1294,7 +1315,7 @@ class Mode3v3Task(BaseTask):
         note = ""
         if cur == want:
             note = f"卡组{want}已核验（当前卡组一致）"
-        elif self.nav.tap_text([f"卡组{want}"], roi=(0, 0, 1280, 300), wait=1.0, img=img):
+        elif self.nav.tap_text([f"卡组{want}"], roi=(0, 0, 1280, 300), wait=1.0, img=img, check_drift=False):
             after = self.nav.capture(check_drift=False)
             head2 = self.nav.vision.read_text_concat(after, roi=(70, 10, 260, 110))
             note = (f"卡组已切换为{want}（核验）" if str(want) in (head2 or "")
@@ -1321,7 +1342,7 @@ class Mode3v3Task(BaseTask):
 
     def _tap_top_icon(self, label: str) -> bool:
         img = self.nav.capture(check_drift=False)
-        if self.nav.tap_text([label], roi=(520, 40, 1280, 180), wait=1.4, img=img):
+        if self.nav.tap_text([label], roi=(520, 40, 1280, 180), wait=1.4, img=img, check_drift=False):
             return True
         xy = self.TOP_ICONS.get(label)
         if not xy:
@@ -1361,6 +1382,17 @@ class Mode3v3Task(BaseTask):
                     continue
                 self.nav.tap(b.cx, b.cy, wait=1.2, check_drift=False)
                 self.nav.dismiss_reward_popups(2)
+                after = self.nav.capture(check_drift=False)
+                still = [
+                    x for x in self.nav.vision.find_all_text(after, ["一键领取", "领取"], roi=(50, 100, 1230, 680))
+                    if abs(x.cx - b.cx) <= 60 and abs(x.cy - b.cy) <= 40
+                    and not any(bad in x.text for bad in ("已领取", "己领取", "已领", "不可领取", "未领取"))
+                ]
+                local_roi = (max(0, b.x1 - 55), max(0, b.y1 - 28), min(1280, b.x2 + 55), min(720, b.y2 + 28))
+                local_txt = self.nav.vision.read_text_concat(after, roi=local_roi)
+                if still and not any(k in local_txt for k in ("已领取", "己领取", "领取成功")):
+                    logger.warning("[3V3领奖] 点击「%s」后按钮仍在原位，未核验到账，停止重复点击。", b.text)
+                    break
                 claimed += 1
                 tapped = True
                 break
@@ -1390,19 +1422,26 @@ class Mode3v3Task(BaseTask):
         if f"当前选择:{want}" in txt.replace(" ", "") or f"当前选择：{want}" in txt:
             logger.info("[3V3] 当前难度已是「%s」。", want)
             return
-        if not self.nav.tap_text(["难度选择"], roi=(200, 620, 500, 720), wait=1.2, img=img):
+        if not self.nav.tap_text(["难度选择"], roi=(200, 620, 500, 720), wait=1.2, img=img, check_drift=False):
             self.nav.tap(285, 676, wait=1.2, check_drift=False)
         popup = self.nav.capture(check_drift=False)
         ptxt = self.nav.vision.read_text_concat(popup, roi=(350, 100, 900, 620))
         if want not in ptxt:
             logger.warning("[3V3] 难度弹窗里没找到「%s」，保持当前难度。", want)
-            self.nav.tap_text(["确定"], roi=(450, 600, 850, 720), wait=1.0, img=popup)
+            self.nav.tap_text(["确定"], roi=(450, 600, 850, 720), wait=1.0, img=popup, check_drift=False)
             return
         # Tap the difficulty row (left label), avoiding 无法选择 rows.
         btn = self.nav.vision.find_text(popup, [want], roi=(350, 120, 700, 620))
         if btn:
+            row_txt = self.nav.vision.read_text_concat(
+                popup, roi=(350, max(100, btn.cy - 35), 980, min(640, btn.cy + 35))
+            )
+            if "无法选择" in row_txt:
+                logger.warning("[3V3] 难度「%s」当前段位无法选择，保持当前难度。", want)
+                self.nav.tap_text(["确定"], roi=(450, 600, 850, 720), wait=1.0, img=popup, check_drift=False)
+                return
             self.nav.tap(640, btn.cy, wait=0.8, check_drift=False)
-        self.nav.tap_text(["确定"], roi=(450, 600, 850, 720), wait=1.2)
+        self.nav.tap_text(["确定"], roi=(450, 600, 850, 720), wait=1.2, check_drift=False)
         logger.info("[3V3] 已切换难度为「%s」。", want)
 
     # Ranked-confirmation wording: seeing any of these means we are NOT in
@@ -1418,7 +1457,7 @@ class Mode3v3Task(BaseTask):
     def _abort_ranked(self, keyword: str) -> bool:
         logger.warning("[3V3] 检测到排位确认相关文案「%s」，立即中止并退出（绝不打排位）。", keyword)
         img = self.nav.capture(check_drift=False)
-        if not self.nav.tap_text(["取消", "关闭", "返回"], roi=(200, 380, 1100, 718), wait=1.0, img=img):
+        if not self.nav.tap_text(["取消", "关闭", "返回"], roi=(200, 380, 1100, 718), wait=1.0, img=img, check_drift=False):
             self.nav.tap(60, 52, wait=1.0, check_drift=False)
         return False
 
@@ -1453,7 +1492,7 @@ class Mode3v3Task(BaseTask):
             return self._abort_ranked(ranked_kw)
         m_btn = self.nav.vision.find_text(img, ["匹配模式", "开始匹配", "快速匹配"], roi=(560, 420, 960, 580))
         if m_btn and "排位" not in m_btn.text:
-            self.nav.tap(m_btn.cx, m_btn.cy, wait=2.0)
+            self.nav.tap(m_btn.cx, m_btn.cy, wait=2.0, check_drift=False)
         elif self._is_3v3_main(img):
             # Blind tap on the 匹配模式 button — verified right after.
             self.nav.tap(*self.MATCH_MODE_XY, wait=2.0, check_drift=False)
@@ -1475,9 +1514,16 @@ class Mode3v3Task(BaseTask):
                 return self._abort_ranked(ranked_kw)
             if self._tap_match_loop_button(chk):
                 continue
-            if self.nav.detect_page(chk) not in ("duel", "mode_3v3", "home"):
+            page = self.nav.detect_page(chk)
+            if page == "home":
+                logger.warning("[3V3] 匹配等待期间已退回主界面，中止本场。")
+                return False
+            if page not in ("duel", "mode_3v3", "home"):
                 break
             self.nav.sleep(2.0)
+        else:
+            logger.warning("[3V3] 匹配超时未离开匹配大厅，中止本场。")
+            return False
         self._replay_route_if_selected()
         return self.combat.run_until_settled(mode="auto", max_seconds=300, label="3V3匹配")
 
@@ -1495,36 +1541,48 @@ class Mode3v3Task(BaseTask):
             map_name = ""
             difficulty = ""
             for _ in range(40):
+                self.nav.check_control()
                 frame = self.nav.capture(check_drift=False)
                 _txt = self.nav.vision.read_text_concat(frame)
-                map_name = detect_map_name(_txt)
-                difficulty = detect_difficulty(_txt)
+                map_name = detect_map_name(_txt) or map_name
+                difficulty = detect_difficulty(_txt) or difficulty
                 if map_name or self.combat._looks_like_active_combat_hud(frame):
                     break
                 self.nav.sleep(0.8)
+            if not difficulty:
+                difficulty = str(self.cfg.get("duel", {}).get("mode_3v3", {}).get("difficulty", "") or "").strip()
             _per_map = (self.cfg.get("duel", {}).get("route_map_styles", {}) or {}).get(f"{difficulty}-{map_name}", "默认跑法")
 
             _owner_pref = "default" if _per_map == "默认跑法" else ""
+            _style_map = {
+                "无伤": "no_damage", "no_damage": "no_damage",
+                "一速": "speed", "speed": "speed",
+                "金币": "coins", "coins": "coins",
+                "自定义": "custom", "custom": "custom",
+            }
             _named_route = None
-            if _per_map not in ("默认跑法", "无伤", "一速", "金币", "自定义"):
+            if _per_map not in ("默认跑法",) and _per_map not in _style_map:
                 from nmd3.core.route import Route as _R, list_routes as _lr
                 for _p in _lr("3v3"):
                     try:
                         _r = _R.load(_p)
                     except Exception:
                         continue
-                    if _r.name == _per_map and _r.difficulty == difficulty and _r.map_name == map_name:
+                    if (
+                        not _r.is_template
+                        and str(_r.segment or "").strip().lower() in ("", "first")
+                        and _r.name == _per_map
+                        and _r.difficulty == difficulty
+                        and _r.map_name == map_name
+                    ):
                         _named_route = _p
                         break
 
-            _style_cn = {"无伤": "no_damage", "一速": "speed", "金币": "coins", "自定义": "custom"}
-
-            if _per_map in _style_cn:
-
-                style = _style_cn[_per_map]
-
-            if _per_map not in _style_cn:
-                style = {"无伤": "no_damage", "一速": "speed", "金币": "coins"}.get(str(self.cfg.get("duel", {}).get("route_3v3_style", "") or ""), "")
+            if _per_map in _style_map:
+                style = _style_map[_per_map]
+            else:
+                raw_style = str(self.cfg.get("duel", {}).get("route_3v3_style", "") or "").strip()
+                style = _style_map.get(raw_style, "")
             resolved = _named_route or resolve_route("3v3", map_name, style, difficulty=difficulty, owner_pref=_owner_pref)
             if resolved is None:
                 logger.warning("[跑法] 地图「%s」暂无可用跑法，纯自动战斗。", map_name or "未识别")
@@ -1548,6 +1606,7 @@ class Mode3v3Task(BaseTask):
         deadline = _time.time() + 30
         combat_started_at = None
         while _time.time() < deadline:
+            self.nav.check_control()
             capture_started_at = _time.monotonic()
             img = self.nav.adb.screencap_fast()
             capture_finished_at = _time.monotonic()
@@ -1559,6 +1618,7 @@ class Mode3v3Task(BaseTask):
             return
 
         def should_stop() -> str:
+            self.nav.check_control()
             frame = self.nav.adb.screencap_fast()
             if route.stop_on_boss and self.combat.has_boss_hp_bar(frame):
                 return "boss"
@@ -1608,7 +1668,7 @@ class Mode3v3Task(BaseTask):
         if not self._tap_top_icon("个人数据"):
             return {}
         img = self.nav.capture(check_drift=False)
-        self.nav.tap_text(["信誉分"], roi=(400, 80, 1000, 220), wait=1.2, img=img)
+        self.nav.tap_text(["信誉分"], roi=(400, 80, 1000, 220), wait=1.2, img=img, check_drift=False)
         panel = self.nav.capture(check_drift=False)
         rep = self.parse_reputation(
             self.nav.vision.read_text_concat(panel), datetime.now().strftime("%m-%d"))
@@ -1619,7 +1679,8 @@ class Mode3v3Task(BaseTask):
                 rep["score"], rep["today_matches"], rep["today_passive"], rep["today_score_delta"])
             try:
                 import json as _json
-                log_path = Path("logs") / "3v3_reputation.json"
+                log_base = Path(getattr(self.nav, "log_dir", None) or "logs")
+                log_path = log_base / "3v3_reputation.json"
                 log_path.parent.mkdir(parents=True, exist_ok=True)
                 history = []
                 if log_path.exists():
@@ -1650,11 +1711,11 @@ class Mode3v3Task(BaseTask):
                     break
             if not entered and "下次开启时间" in self.nav.vision.read_text_concat(
                     img, roi=(540, 480, 1020, 708)):
-                self.nav.return_home()
+                self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
                 return TaskResult(self.display_name, "ok", "3V3当前未开放（点击未进入且显示下次开启时间），跳过")
             if not entered:
                 logger.warning("[3V3] 点击3V3卡片后未核验进入3V3主界面，中止（不报领取0项）。")
-                self.nav.return_home()
+                self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
                 return TaskResult(self.display_name, "error", "未能进入3V3主界面(未核验)，已中止")
         claimed = 0
         claim_unverified = False
@@ -1670,7 +1731,7 @@ class Mode3v3Task(BaseTask):
         # claim_rewards_only（仅领奖）与 auto_match_enabled 同时开时以仅领奖为准
         claim_only = bool(m3.get("claim_rewards_only", False))
         if not m3.get("auto_match_enabled", False) or claim_only:
-            self.nav.return_home()
+            self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
             status = "partial" if claim_unverified else "ok"
             suffix = "（部分领奖面板未核验打开）" if claim_unverified else ""
             why = "仅领奖模式" if claim_only and m3.get("auto_match_enabled", False) else "未开启自动匹配"
@@ -1708,7 +1769,7 @@ class Mode3v3Task(BaseTask):
         if rep.get("score") is not None:
             rep_txt = (f"；信誉分{rep['score']}，今日共{rep['today_matches']}场，"
                        f"消极{rep['today_passive']}场，信誉变化{rep['today_score_delta']:+d}")
-        self.nav.return_home()
+        self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
         # Empty progress = unread (None-like): never report 已打完.
         status = "ok" if (done and not claim_unverified) else "partial"
         progress_txt = "已全部完成" if done else (f"未全满 {progress}" if progress else "进度未核验")

@@ -146,7 +146,7 @@ def verify_route(route, cfg, base_dir, log, on_frame, stop_event=None) -> None:
             return
         log(f"验证线程异常: {exc}")
         try:
-            with open(base_dir / "logs" / "route_debug.log", "a", encoding="utf-8") as f:
+            with open(Path(base_dir) / "logs" / "route_debug.log", "a", encoding="utf-8") as f:
                 f.write(traceback.format_exc() + "\n")
         except OSError:
             pass
@@ -161,9 +161,13 @@ def _verify_route(route, cfg, base_dir, log, on_frame, stop_event, subprocess, s
     from nmd3.core.vision import VisionEngine
     from nmd3.tasks.base import CombatAdapter
 
+    base_path = Path(base_dir)
     emulator_cfg = cfg.get("emulator", {})
     hide = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    vision = VisionEngine()
+    vision = VisionEngine(
+        base_path / "assets" / "templates",
+        ocr_backend=str(cfg.get("safety", {}).get("ocr_backend", "auto")),
+    )
     adb_client = AdbClient(emulator_cfg, cfg.get("safety", {}))
     adb = adb_client.adb_path or shutil.which("adb") or "adb"
     serial = adb_client.connect()
@@ -223,6 +227,8 @@ def _run_verify_steps(
                 creationflags=hide,
             ).stdout
             img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR) if raw else None
+            if img is not None and hasattr(adb_client, "_normalize_frame"):
+                img = adb_client._normalize_frame(img, img.shape[1], img.shape[0])
         except (OSError, subprocess.SubprocessError):
             img = None
         if img is None:

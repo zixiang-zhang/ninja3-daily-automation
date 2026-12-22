@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -855,14 +856,23 @@ class GameNavigator:
             )
             if m_confirm:
                 top_txt = self.vision.read_text_concat(img, roi=(380, 30, 900, 180))
-                if any(k in top_txt for k in ("恭喜获得", "获得奖励", "奖励")):
-                    # The same yellow 确定 confirms purchases; a 奖励 title is
-                    # not proof this is a reward close. Check the modal body
-                    # for purchase wording first, and if present fall through
-                    # to the purchase/recharge guards below instead of tapping.
+                top_failed = bool(getattr(self.vision, "last_ocr_failed", False))
+                if (
+                    not top_failed
+                    and any(k in top_txt for k in ("恭喜获得", "获得奖励", "签到成功", "领取成功"))
+                    and not self.looks_like_purchase_dialog(top_txt)
+                ):
+                    # The same yellow 确定 confirms purchases; a reward title is
+                    # not proof this is a reward close. Check the modal body & currency icons
+                    # (and fail closed if OCR fails) before tapping.
                     modal_txt = self.vision.read_text_concat(img, roi=(250, 120, 1030, 620))
-                    if self.looks_like_purchase_dialog(modal_txt):
-                        logger.warning("[安全拦截] 奖励弹窗疑似购买/消耗确认(%s)，拒绝点确定，交下方护栏处理。",
+                    modal_failed = bool(getattr(self.vision, "last_ocr_failed", False))
+                    if (
+                        modal_failed
+                        or self.looks_like_purchase_dialog(modal_txt)
+                        or self.vision.has_paid_currency(img, (250, 120, 1030, 620), is_price_strip=False)
+                    ):
+                        logger.warning("[安全拦截] 奖励弹窗疑似购买/消耗确认或OCR失败(%s)，拒绝点确定，交下方护栏处理。",
                                        modal_txt[:40])
                     else:
                         logger.info("[弹窗] 自动关闭「恭喜获得」奖励弹窗。")
@@ -1302,13 +1312,18 @@ class GameNavigator:
     # not merely close a reward popup. Reward wording (恭喜获得 etc.) wins
     # only when none of these are present.
     PURCHASE_DIALOG_KEYWORDS = (
-        "购买饭团", "饭团不足", "是否消耗", "消耗勾玉", "消耗龙玉", "勾玉不足",
-        "龙玉不足", "补签", "购买次数", "确认购买", "是否购买", "充值",
+        "购买", "购买饭团", "饭团不足", "是否消耗", "消耗勾玉", "消耗龙玉", "勾玉不足",
+        "龙玉不足", "补签", "购买次数", "购买奖励次数", "确认购买", "是否购买", "充值",
+        "花费", "消费", "勾玉", "龙玉", "¥", "￥",
+        "取消修炼", "放弃修炼", "中断修炼",
     )
 
     @classmethod
     def looks_like_purchase_dialog(cls, txt: str) -> bool:
-        return any(k in (txt or "") for k in cls.PURCHASE_DIALOG_KEYWORDS)
+        s = txt or ""
+        if any(k in s for k in cls.PURCHASE_DIALOG_KEYWORDS):
+            return True
+        return re.search(r"\d+\s*元|元\s*购", s) is not None
 
     def dismiss_reward_popups(self, max_clicks: int = 4) -> None:
         saved_exp = self._expected_pages
@@ -1323,13 +1338,19 @@ class GameNavigator:
                 ):
                     break
                 # Yellow '确定' template alone is NOT proof of a reward popup:
-                # purchase confirmations use the same button. Read the modal
-                # text first and refuse to confirm anything that spends.
+                # purchase confirmations & cancel-training modals use the same button.
+                # Fail closed on OCR failure, purchase wording, paid currency icons, or missing reward cues!
                 m = self.vision.match_template(img, "btn_confirm_yellow", roi=(150, 570, 780, 712), threshold=0.80)
                 if m:
-                    modal_txt = self.vision.read_text_concat(img, roi=(250, 120, 1030, 620))
-                    if self.looks_like_purchase_dialog(modal_txt):
-                        logger.warning("[安全拦截] 黄色确定疑似购买/消耗确认框(%s)，拒绝点击，改点取消。",
+                    modal_txt = self.vision.read_text_concat(img, roi=(250, 30, 1030, 620))
+                    modal_failed = bool(getattr(self.vision, "last_ocr_failed", False))
+                    is_paid = (
+                        modal_failed
+                        or self.looks_like_purchase_dialog(modal_txt)
+                        or self.vision.has_paid_currency(img, (250, 120, 1030, 620), is_price_strip=False)
+                    )
+                    if is_paid:
+                        logger.warning("[安全拦截] 黄色确定疑似购买/消耗/取消修炼确认框或OCR失败(%s)，拒绝点击，改点取消。",
                                        modal_txt[:40])
                         if not self.tap_text(["取消", "关闭", "放弃"], roi=(250, 440, 900, 712),
                                              wait=0.7, img=img, check_drift=False):

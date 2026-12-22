@@ -591,27 +591,35 @@ class BountyDailyTask(BaseTask):
                 self.nav.sleep(0.15)
                 img = None
                 continue
-            if not in_room and self.nav.detect_page(img) not in ("bounty", "assembly", "home"):
+            p1 = self.nav.detect_page(img)
+            in_combat_candidate = (
+                p1 in ("unknown", "combat_relay", "combat_settle", "combat_result", "combat_pause")
+                or self.combat._looks_like_active_combat_hud(img)
+            )
+            if not in_room and in_combat_candidate:
                 # Confirm on a second frame so a transient toast/kick-back-to-bounty never triggers false combat start!
                 self.nav.sleep(0.35)
                 img2 = self._fast_cap()
+                p2 = self.nav.detect_page(img2)
                 if (
                     not (self._is_in_bounty_team_room(img2) or self._find_green_ready_button(img2) is not None)
-                    and self.nav.detect_page(img2) not in ("bounty", "assembly", "home")
+                    and (
+                        p2 in ("unknown", "combat_relay", "combat_settle", "combat_result", "combat_pause")
+                        or self.combat._looks_like_active_combat_hud(img2)
+                    )
                 ):
                     logger.info("[%s] 检测到悬赏战斗开始！", label)
                     b_cfg_now = self.cfg.get("assembly", {}).get("bounty", {})
                     eff_relay = int(b_cfg_now.get("relay_slot", relay_slot))
                     save_shot = bool(b_cfg_now.get("save_settlement_screenshots", True))
-                    self.combat.run_until_settled(
+                    return bool(self.combat.run_until_settled(
                         mode=combat_mode,
                         max_seconds=180,
                         allow_free_relay=(eff_relay > 0),
                         relay_slot=max(1, eff_relay),
                         label=label,
                         save_settlement=save_shot,
-                    )
-                    return True
+                    ))
                 img = img2
                 continue
 
@@ -717,6 +725,11 @@ class BountyDailyTask(BaseTask):
                 if self._run_periodic_maintenance_and_reenter_bounty("每日悬赏蹲守定时穿插", reopen_scroll="daily"):
                     last_maint_ts = time.time()
                     consecutive_no_room = 0
+                elif callable(getattr(self.nav, "_timed_maintenance_fn", None)):
+                    logger.warning("[悬赏令] 定时穿插后未核验回到悬赏令大厅，中止每日悬赏盲点。")
+                    break
+                else:
+                    last_maint_ts = time.time()
 
             img = self.nav.capture()
             # Make sure we are on the 每日悬赏 scroll board
@@ -1031,11 +1044,7 @@ class BountyDailyTask(BaseTask):
         star_desc = ",".join(f"{s}星" for s in sorted(allowed_stars)) if need_star_filter else "1~6星全选"
 
         hall = self.nav.capture()
-        call_txt = self.nav.vision.read_text_concat(hall, roi=(700, 485, 1140, 615))
-        m_s = re.search(r"(?<!S)S\s*[^/\d]{0,6}(\d+)", call_txt, re.IGNORECASE)
-        m_ss = re.search(r"SS\+?\s*[^/\d]{0,6}(\d+)", call_txt, re.IGNORECASE)
-        rem_s: Optional[int] = int(m_s.group(1)) if m_s else None
-        rem_ss: Optional[int] = int(m_ss.group(1)) if m_ss else None
+        _, rem_s, rem_ss = self.read_hall_remaining_counts(hall, self.nav.vision)
 
         # Only skip entering 召令悬赏 when OCR CONFIRMED 0 for every wanted grade!
         if ((not want_s_cfg) or rem_s == 0) and ((not want_ss_cfg) or rem_ss == 0):
@@ -1171,16 +1180,20 @@ class BountyDailyTask(BaseTask):
                     if not (need_s or need_ss):
                         logger.info("[召令悬赏] 目标额度已全部打完！(S=%d, SS+=%d)", eff_s, eff_ss)
                         break
-                    got_filter = self._set_call_filter(need_s, need_ss)
-                    if got_filter != (need_s, need_ss):
+                    # When SS+ star filtering is active AND both S & SS+ are needed, clear S first with SS+ unchecked
+                    # so 6★ SS+ cards cannot sneak past while S is also shown; once S reaches 0, switches to SS+-only + star filter.
+                    filter_s = need_s
+                    filter_ss = need_ss and not (need_s and need_star_filter)
+                    got_filter = self._set_call_filter(filter_s, filter_ss)
+                    if got_filter != (filter_s, filter_ss):
                         # Wrong grade filter = could snatch an unwanted grade.
                         logger.warning(
                             "[召令悬赏] 筛选与目标不一致 (实际S=%s,SS+=%s, 目标S=%s,SS+=%s)，中止本轮抢队。",
-                            got_filter[0], got_filter[1], need_s, need_ss)
-                        filter_failed = (got_filter[0], got_filter[1], need_s, need_ss)
+                            got_filter[0], got_filter[1], filter_s, filter_ss)
+                        filter_failed = (got_filter[0], got_filter[1], filter_s, filter_ss)
                         break
-                    cur_only_ss = need_ss and not need_s
-                    label = f"召令悬赏({'/'.join(g for g, ok in (('S', need_s), ('SS+', need_ss)) if ok)})"
+                    cur_only_ss = filter_ss and not filter_s
+                    label = f"召令悬赏({'/'.join(g for g, ok in (('S', filter_s), ('SS+', filter_ss)) if ok)})"
                     need_sync = False
                     refreshes_since_sync = 0
                     continue
@@ -1253,6 +1266,14 @@ class BountyDailyTask(BaseTask):
         max_refreshes: int = 4,
     ) -> int:
         """Run one S / SS+ call-bounty helper pass on the currently open 召令悬赏 scroll (ignores 0 remaining count!)."""
+        # Enforce SS+ star filter strictly even when both S and SS+ are enabled by splitting into S-only + SS+-only sub-passes!
+        if want_s and want_ss and allowed_stars != {1, 2, 3, 4, 5, 6}:
+            half_s = max(1, max_refreshes // 2)
+            half_ss = max(1, max_refreshes - half_s)
+            h_s = self._helper_call_snatch_pass(True, False, allowed_stars, combat_mode, max_refreshes=half_s)
+            if h_s > 0:
+                return h_s
+            return self._helper_call_snatch_pass(False, True, allowed_stars, combat_mode, max_refreshes=half_ss)
         need_star_filter = want_ss and (not want_s) and allowed_stars != {1, 2, 3, 4, 5, 6}
         lbl = f"帮打召令({'/'.join(g for g, ok in (('S', want_s), ('SS+', want_ss)) if ok)})"
         got_filter = self._set_call_filter(want_s, want_ss)
@@ -1341,6 +1362,7 @@ class BountyDailyTask(BaseTask):
         if want_call_help and not daily_help:
             self.nav.tap(920, 400, wait=0.4)
             self._wait_call_scroll_unrolled(timeout=6.0)
+            board_misses = 0
             while self._current_game_day() == start_day:
                 self.nav.check_control()
                 if max_help > 0 and helped >= max_help:
@@ -1348,14 +1370,30 @@ class BountyDailyTask(BaseTask):
                 if time.time() - last_maint_ts >= maint_interval:
                     if self._run_periodic_maintenance_and_reenter_bounty("悬赏帮打定时穿插巡检", reopen_scroll="call"):
                         last_maint_ts = time.time()
+                        board_misses = 0
                     elif callable(getattr(self.nav, "_timed_maintenance_fn", None)):
                         logger.warning("[悬赏帮打] 定时穿插后未核验回到悬赏令大厅，中止帮打盲点。")
                         break
                     else:
                         last_maint_ts = time.time()
-                if not self._is_call_scroll_fast(self._fast_cap()):
-                    self.nav.tap(920, 400, wait=0.4)
-                    self._wait_call_scroll_unrolled(timeout=5.0)
+                cur_chk = self._fast_cap()
+                if not self._is_call_scroll_fast(cur_chk):
+                    if self.nav.vision.has_text(cur_chk, ["每日悬赏", "召令悬赏"], roi=(150, 380, 1100, 620)):
+                        self.nav.tap(920, 400, wait=0.4)
+                        self._wait_call_scroll_unrolled(timeout=5.0)
+                    else:
+                        self.nav.capture(check_drift=False)
+                        if self._enter_bounty_hall() is not None:
+                            self.nav.tap(920, 400, wait=0.4)
+                            self._wait_call_scroll_unrolled(timeout=5.0)
+                    if not self._is_call_scroll_fast(self._fast_cap()):
+                        board_misses += 1
+                        if board_misses >= 3:
+                            logger.warning("[悬赏帮打] 连续多次未核验到召令悬赏列表，中止帮打循环防盲点。")
+                            break
+                        self.nav.sleep(1.5)
+                        continue
+                board_misses = 0
                 helped += self._helper_call_snatch_pass(
                     want_help_s, want_help_ss, allowed_stars, combat_mode, max_refreshes=8
                 )
@@ -1367,6 +1405,7 @@ class BountyDailyTask(BaseTask):
         all_daily_selected = set(daily_help) == {"D", "C", "B", "A"}
         self.nav.tap(360, 400, wait=2.6)
         rounds_since_call = 0
+        board_misses = 0
         while self._current_game_day() == start_day:
             self.nav.check_control()
             if max_help > 0 and helped >= max_help:
@@ -1374,25 +1413,46 @@ class BountyDailyTask(BaseTask):
             if time.time() - last_maint_ts >= maint_interval:
                 if self._run_periodic_maintenance_and_reenter_bounty("悬赏帮打定时穿插巡检", reopen_scroll="daily"):
                     last_maint_ts = time.time()
+                    board_misses = 0
                 elif callable(getattr(self.nav, "_timed_maintenance_fn", None)):
                     logger.warning("[悬赏帮打] 定时穿插后未核验回到悬赏令大厅，中止帮打盲点。")
                     break
                 else:
                     last_maint_ts = time.time()
 
+            # Ensure we are genuinely on 每日悬赏 board before tapping Quick Join / Refresh!
+            pre_img = self._fast_cap()
+            if not self._is_daily_board(pre_img):
+                if self.nav.vision.has_text(pre_img, ["每日悬赏", "召令悬赏"], roi=(150, 380, 1100, 620)):
+                    self.nav.tap(360, 400, wait=2.4)
+                else:
+                    self.nav.capture(check_drift=False)
+                    if self._enter_bounty_hall() is not None:
+                        self.nav.tap(360, 400, wait=2.4)
+                if not self._is_daily_board(self._fast_cap()):
+                    board_misses += 1
+                    if board_misses >= 3:
+                        logger.warning("[悬赏帮打] 连续多次未核验到每日悬赏列表，中止帮打循环防盲点。")
+                        break
+                    self.nav.sleep(1.5)
+                    continue
+            board_misses = 0
+
             # Mixed mode (daily + S/SS+): periodically peek 召令悬赏 scroll every 2 daily rounds
             if want_call_help and rounds_since_call >= 2:
                 rounds_since_call = 0
                 if self._is_daily_board(self._fast_cap()):
                     self.nav.tap(60, 52, wait=1.3)
-                self.nav.tap(920, 400, wait=0.4)
-                self._wait_call_scroll_unrolled(timeout=5.0)
-                helped += self._helper_call_snatch_pass(
-                    want_help_s, want_help_ss, allowed_stars, combat_mode, max_refreshes=4
-                )
-                if self._is_call_scroll_fast(self._fast_cap()):
-                    self.nav.tap(60, 52, wait=1.3)
-                self.nav.tap(360, 400, wait=2.4)
+                hall_chk = self._fast_cap()
+                if self.nav.vision.has_text(hall_chk, ["每日悬赏", "召令悬赏"], roi=(150, 380, 1100, 620)):
+                    self.nav.tap(920, 400, wait=0.4)
+                    self._wait_call_scroll_unrolled(timeout=5.0)
+                    helped += self._helper_call_snatch_pass(
+                        want_help_s, want_help_ss, allowed_stars, combat_mode, max_refreshes=4
+                    )
+                    if self._is_call_scroll_fast(self._fast_cap()):
+                        self.nav.tap(60, 52, wait=1.3)
+                    self.nav.tap(360, 400, wait=2.4)
                 continue
 
             joined_img = None
@@ -1603,16 +1663,34 @@ class BountyDailyTask(BaseTask):
         while time.time() - start < wait_team_sec:
             img = self._fast_cap()
             txt = read_zones_safe(self.nav.vision, img, ((40, 10, 760, 145), (20, 300, 1270, 718)))
-            # Combat already started (leader pressed start / auto-start)
-            if not any(k in txt for k in ("点击邀请好友", "至少需要", "开始挑战", "开始战斗", "队长", "出发", "队员未准备", "已准备")) \
-                    and self.nav.detect_page(img) not in ("bounty", "assembly", "home", "unknown"):
+            # Combat already started (leader pressed start / auto-start; active combat classifies as "unknown"!)
+            page = self.nav.detect_page(img)
+            in_leader_room = any(
+                k in txt for k in ("点击邀请好友", "至少需要", "开始挑战", "开始战斗", "队长", "出发", "队员未准备", "已准备", "离开队伍")
+            )
+            hud_check = getattr(self.combat, "_looks_like_active_combat_hud", None)
+            has_hud = bool(hud_check is not None and hud_check(img))
+            if not in_leader_room and (
+                has_hud or page in ("combat_relay", "combat_settle", "combat_result", "combat_pause") or page == "unknown"
+            ):
+                if page == "unknown" and not has_hud:
+                    self.nav.sleep(0.45)
+                    img2 = self._fast_cap()
+                    txt2 = read_zones_safe(self.nav.vision, img2, ((40, 10, 760, 145), (20, 300, 1270, 718)))
+                    p2 = self.nav.detect_page(img2)
+                    if (
+                        any(k in txt2 for k in ("点击邀请好友", "至少需要", "开始挑战", "开始战斗", "队长", "出发", "队员未准备", "已准备", "离开队伍"))
+                        or p2 in ("bounty", "assembly", "home", "chat", "clan", "shop", "mail")
+                        or self._is_call_scroll_fast(img2)
+                        or "寻找队伍" in txt2
+                    ):
+                        continue
                 logger.info("[自持S] 检测到悬赏战斗开始！")
-                self.combat.run_until_settled(
+                return bool(self.combat.run_until_settled(
                     mode=combat_mode, max_seconds=180,
                     allow_free_relay=(relay_slot > 0), relay_slot=max(1, relay_slot),
                     label="清理自持S悬赏",
-                )
-                return True
+                ))
             # Start button is green '出发' bottom-right, shown only when >=3
             # players AND everyone is 已准备; otherwise it reads 队员未准备 /
             # 队伍至少需要三人 (user screenshots 2026-12-17). Tap 出发 only.
@@ -1812,6 +1890,7 @@ class CallBountyCampTask(BaseTask):
         want_ss = self._wants_ss_camp(b_cfg)
         want_helper = self._wants_helper(b_cfg)
 
+        self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("bounty_slot", 0)))
         if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "bounty"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
@@ -1845,6 +1924,15 @@ class CallBountyCampTask(BaseTask):
 
         # Phase 2: Optional infinite 悬赏帮打工具人 (无限帮打A / ABCD / ABCDS) with periodic timed maintenance!
         if want_helper:
+            if want_ss:
+                # Re-verify we are still in Bounty Hall after Phase 1 before starting helper loop
+                chk_hall = self.nav.capture(check_drift=False)
+                if not self.nav.vision.has_text(chk_hall, ["每日悬赏", "召令悬赏"], roi=(150, 380, 1100, 620)):
+                    if helper._enter_bounty_hall() is None:
+                        ok_all = False
+                        details.append("悬赏帮打前未能核验回到悬赏令大厅，已跳过")
+                        self.nav.return_home()
+                        return TaskResult(self.display_name, "partial", "；".join(details), details=details)
             helped = helper._run_helper_bounties(b_cfg)
             mode_tag = "".join(BountyDailyTask.parse_helper_grades(b_cfg))
             details.append(f"悬赏帮打工具人({mode_tag})完成 {helped} 场")
@@ -1892,9 +1980,19 @@ class WorkshopDailyTask(BaseTask):
             self.nav.tap_text("工坊赏金", roi=(60, 50, 1220, 260), wait=1.4, img=inner, check_drift=False)
             while time.time() < deadline and runs_done < 20:
                 self.nav.check_control()
+                ws_cur = self.nav.capture(check_drift=False)
+                ws_cur_txt = read_zones_safe(self.nav.vision, ws_cur, ((40, 10, 1240, 250), (60, 560, 1245, 718)))
+                if not any(k in ws_cur_txt for k in ("地图作品", "工坊挑战", "工坊赏金", "随机匹配", "单人挑战")):
+                    logger.warning("[创意工坊] 未核验停留在创意工坊页面，停止继续盲点。")
+                    break
+                if "工坊赏金" in ws_cur_txt and "单人挑战" not in ws_cur_txt:
+                    self.nav.tap_text("工坊赏金", roi=(60, 50, 1220, 260), wait=1.0, img=ws_cur, check_drift=False)
                 self.nav.tap(490, 315, wait=1.4, check_drift=False)
                 detail = self.nav.capture(check_drift=False)
                 if not self.nav.tap_text(["单人挑战", "开始挑战", "开始"], roi=(760, 620, 1100, 718), wait=2.2, img=detail, check_drift=False):
+                    if not self.nav.vision.has_text(detail, ["地图", "作者", "通关", "挑战", "工坊"], roi=(100, 80, 1180, 680)):
+                        logger.warning("[创意工坊] 未检测到地图详情/开始按钮，停止本轮。")
+                        break
                     self.nav.tap(956, 682, wait=2.2, check_drift=False)
                 self.nav.clear_expected_pages()
                 settled = self.combat.run_until_settled(mode=combat_mode, max_seconds=max_run_sec, label=f"工坊赏金第{runs_done + 1}局")
@@ -1978,9 +2076,10 @@ class SnowRealmEventTask(BaseTask):
                     after = self.nav.capture()
                     still = [b for b in self.nav.vision.find_all_text(after, ["一键领取", "领取"], roi=(200, 140, 1180, 660))
                              if abs(b.cx - box.cx) <= 60 and abs(b.cy - box.cy) <= 40
-                             and not any(k in b.text for k in ("已领取", "己领取", "已领", "已完成"))]
-                    after_txt = self.nav.vision.read_text_concat(after, roi=(200, 140, 1180, 660))
-                    if still and not any(k in after_txt for k in ("已领取", "领取成功")):
+                             and not any(k in b.text for k in ("已领取", "己领取", "已领", "已完成", "不可领取", "未领取"))]
+                    local_roi = (max(0, box.x1 - 55), max(0, box.y1 - 28), min(1280, box.x2 + 55), min(720, box.y2 + 28))
+                    local_txt = self.nav.vision.read_text_concat(after, roi=local_roi)
+                    if still and not any(k in local_txt for k in ("已领取", "己领取", "领取成功")):
                         logger.warning("[雪落忍界] 点击领取后按钮仍在原位，未核验到账，停止重复点击")
                         claim_unverified += 1
                         tapped = True

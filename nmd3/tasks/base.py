@@ -75,7 +75,11 @@ class CombatAdapter:
         ("流派/秘卷", ACTIVE_SKILL_XY),
     )
 
-    LOBBY_PAGES = ("home", "bounty", "arena", "duel", "mode_3v3", "assembly", "clan", "clan_prep", "clan_boss", "rank", "workshop", "chat")
+    LOBBY_PAGES = (
+        "home", "bounty", "arena", "duel", "mode_3v3", "assembly",
+        "clan", "clan_prep", "clan_boss", "clan_war", "rank", "workshop",
+        "snow_realm", "chat",
+    )
 
     # Precomputed 8-octant outer-ring masks (35 <= r <= 48) + inner disc (r <= 28) — 55/55 (100%) accuracy
     # across dark night, snow, bamboo forest, blue sky clouds, orange temple wall, cherry blossoms & monochrome Ult!
@@ -588,7 +592,11 @@ class CombatAdapter:
                     self.nav.tap(640, 665, wait=1.2, check_drift=False)
                     continue
 
-                if any(k in s_txt for k in ("购买饭团", "饭团不足", "是否消耗", "消耗勾玉", "补签", "确认购买")):
+                is_paid_settle = (
+                    (hasattr(self.nav, "looks_like_purchase_dialog") and self.nav.looks_like_purchase_dialog(s_txt))
+                    or any(k in s_txt for k in ("购买饭团", "饭团不足", "是否消耗", "消耗勾玉", "消耗龙玉", "补签", "确认购买", "购买", "龙玉", "勾玉", "充值", "¥", "￥"))
+                )
+                if is_paid_settle:
                     logger.warning("[结算] 检测到购买/消耗确认框，拒绝点确定，改点取消/返回。")
                     self.nav.tap_text(["取消", "返回", "离开"], roi=(160, 460, 900, 718), wait=1.3, img=s_img, check_drift=False)
                     # 付费弹窗未确认已退出结算层，不得恒报清理成功。
@@ -632,6 +640,8 @@ class CombatAdapter:
         tick = 0
         dragon_tick = 0
         hud_first_seen_ts: float = 0.0
+        saw_combat_or_settle: bool = False
+        lobby_no_hud_ticks: int = 0
         ult_burst_until: float = 0.0
         ult_ready_since: float = 0.0
         last_any_weapon_ts: float = 0.0
@@ -648,11 +658,15 @@ class CombatAdapter:
             dragon_active = self.is_dragon_ride(img) if is_arena else False
             hud_active = dragon_active or self._looks_like_active_combat_hud(img)
             boss_exposed = False if dragon_active else self.has_boss_hp_bar(img)
-            if hud_active and hud_first_seen_ts == 0.0:
-                hud_first_seen_ts = now
+            if hud_active:
+                saw_combat_or_settle = True
+                lobby_no_hud_ticks = 0
+                if hud_first_seen_ts == 0.0:
+                    hud_first_seen_ts = now
 
             # Fast-path combat loop: check tight settlement/relay ROIs every 1.1s (Arena) / 1.6s (Bounty),
             # or immediately whenever HUD disappears (NEVER run full-screen OCR while actively fighting!)
+            cur_page = "unknown"
             need_ocr = (not hud_active) or (now - last_ocr_ts >= ocr_interval)
             if need_ocr:
                 last_ocr_ts = now
@@ -666,11 +680,19 @@ class CombatAdapter:
                     cur_page = self.nav.detect_page(img)
                 if cur_page in self.LOBBY_PAGES:
                     if not any(k in txt for k in ("恭喜获得", "点击空白处", "本局获得宝箱", "分享和收藏")):
-                        logger.info("[%s] 已自动回到页面 %s，战斗结束。", label, cur_page)
-                        return True
+                        if saw_combat_or_settle:
+                            logger.info("[%s] 已自动回到页面 %s，战斗结束。", label, cur_page)
+                            return True
+                        lobby_no_hud_ticks += 1
+                        if (lobby_no_hud_ticks >= 4 and (now - start) >= 3.5) or lobby_no_hud_ticks >= 8:
+                            logger.warning("[%s] 始终停留在页面 %s 且未检测到战斗 HUD/结算，判定未开局。", label, cur_page)
+                            return False
+                        self.nav.sleep(0.5)
+                        continue
 
                 # 2. Relay screen ('选择忍者接力'): exact measured slot Xs (445, 640, 835)!
                 if "选择忍者接力" in txt:
+                    saw_combat_or_settle = True
                     slot_idx = max(1, min(3, int(relay_slot))) - 1 if relay_slot > 0 else -1
                     relay_x = self.RELAY_SLOT_XS[slot_idx] if slot_idx >= 0 else 445
                     if relay_slot > 0 and allow_free_relay and "每日首次接力免费" in txt:
@@ -860,13 +882,18 @@ class BaseTask(ABC):
         from nmd3.core.resilience import CheckpointStore
 
         raw = str(self._safety_cfg().get("checkpoint_path", "logs/checkpoint.json") or "logs/checkpoint.json")
+        nav_log_dir = getattr(self.nav, "log_dir", None)
         path = Path(raw)
         if raw == "logs/checkpoint.json":
-            # 默认路径跟随 logging.log_dir（用户改了日志目录时 checkpoint 一起走；
-            # 显式填了其他 checkpoint_path 则严格按所填路径）。
-            log_dir = str((self.cfg.get("logging", {}) or {}).get("log_dir", "logs") or "logs")
-            if log_dir != "logs":
-                path = Path(log_dir) / "checkpoint.json"
+            # 默认路径跟随 nav.log_dir（跨 CWD 安全）或 logging.log_dir
+            if nav_log_dir is not None:
+                path = Path(nav_log_dir) / "checkpoint.json"
+            else:
+                log_dir = str((self.cfg.get("logging", {}) or {}).get("log_dir", "logs") or "logs")
+                if log_dir != "logs":
+                    path = Path(log_dir) / "checkpoint.json"
+        elif not path.is_absolute() and nav_log_dir is not None:
+            path = Path(nav_log_dir).parent / path
         return CheckpointStore(path)
 
     def _game_day(self, now: Optional[datetime] = None) -> date:
@@ -1007,8 +1034,8 @@ class BaseTask(ABC):
             if hasattr(self.nav, "clear_task_deadline"):
                 self.nav.clear_task_deadline()
 
-        if res.status == "ok":
-            # 只有最终 ok 才写 checkpoint（收尾门禁降级 partial 的不写）；
+        if res.status == "ok" and not bool(safety.get("_disable_checkpoint_write", False)):
+            # 只有最终 ok（且非黑盒测试台隔离运行）才写 checkpoint（收尾门禁降级 partial 的不写）；
             # 写失败只告警，不改变任务结果。
             try:
                 # 固定任务开始时的游戏日：跨 05:05 重置完成不得写进新一天。
@@ -1043,10 +1070,31 @@ class BaseTask(ABC):
             self.nav.clear_expected_pages()
             try:
                 res = self.run()
-                # Strict post-module Home exit gate: unless intentionally staying inside a shared hub
-                # (assembly / duel / chat) after a non-error result, verify we actually returned to Home!
-                # Prevents a stuck module (e.g. Battle Pass / Rank / Modal) from falsely reporting [OK]
-                # and causing cascaded '无法返回主界面' errors in subsequent modules.
+                # Strict post-module Home / Hub exit gate: if staying inside a shared hub, verify we ACTUALLY
+                # landed on self.hub_key (otherwise fall through to Home exit gate so broken hubs never leak!).
+                if (
+                    self.stay_in_hub
+                    and self.hub_key
+                    and res.status in ("ok", "partial")
+                    and hasattr(self.nav, "detect_page")
+                    and getattr(self.nav, "adb", None) is not None
+                ):
+                    self.nav.clear_expected_pages()
+                    hub_img = None
+                    if (
+                        getattr(self.nav, "_last_img", None) is not None
+                        and (time.time() - float(getattr(self.nav, "_last_capture_ts", 0.0))) < 0.8
+                    ):
+                        hub_img = self.nav._last_img
+                    elif hasattr(self.nav, "capture"):
+                        hub_img = self.nav.capture(handle_interrupts=False, check_drift=False)
+                    if hub_img is not None and self.nav.detect_page(hub_img) != self.hub_key:
+                        logger.warning(
+                            "[模块收尾核验] 模块「%s」预期留在共享入口(%s)但当前页为 %s，降级走主界面归位！",
+                            self.display_name, self.hub_key, self.nav.detect_page(hub_img),
+                        )
+                        self.stay_in_hub = False
+
                 need_home_gate = res.status != "skipped" and (not self.stay_in_hub or res.status == "error")
                 if need_home_gate and hasattr(self.nav, "is_home") and getattr(self.nav, "adb", None) is not None:
                     self.nav.clear_expected_pages()

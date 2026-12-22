@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -62,7 +63,7 @@ def _discover_ldplayer_dir(configured_dir: str = "") -> Optional[Path]:
                 "powershell",
                 "-NoProfile",
                 "-Command",
-                "Get-Process -Name dnplayer,dnmultiplayer -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path",
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Process -Name dnplayer,dnmultiplayer -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path",
             ],
             stderr=subprocess.DEVNULL,
             timeout=5.0,
@@ -135,7 +136,7 @@ def _discover_adb_binary(ld_dir: Optional[Path]) -> str:
                 "powershell",
                 "-NoProfile",
                 "-Command",
-                "Get-Process -Name MuMuPlayer,MuMuNxMain,Nox,MEmu,HD-Player -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path",
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Process -Name MuMuPlayer,MuMuNxMain,Nox,MEmu,HD-Player -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path",
             ],
             stderr=subprocess.DEVNULL,
             timeout=5.0,
@@ -222,7 +223,15 @@ class AdbClient:
         # was never confirmed (timeout/EOF): it may already have executed,
         # so callers must NOT blindly resend taps/swipes/keys.
         self._last_shell_unknown: bool = False
-        atexit.register(self.close_shell)
+        _self_ref = weakref.ref(self)
+
+        def _cleanup_shell_on_exit() -> None:
+            inst = _self_ref()
+            if inst is not None:
+                inst.close_shell()
+
+        self._atexit_cb = _cleanup_shell_on_exit
+        atexit.register(self._atexit_cb)
 
     def list_instances(self) -> List[EmulatorInstance]:
         if not self.ldconsole_path or not Path(self.ldconsole_path).exists():
@@ -466,7 +475,10 @@ class AdbClient:
             target = f"127.0.0.1:{port}"
             if target in candidates:
                 continue
-            r = self._run_adb(["connect", target], check=False, timeout=3.0)
+            try:
+                r = self._run_adb(["connect", target], check=False, timeout=3.0)
+            except Exception:
+                continue
             out = r.stdout.decode("utf-8", errors="replace")
             if "connected to" in out or "already connected" in out:
                 if self._device_has_game(target):
@@ -690,7 +702,7 @@ class AdbClient:
             raise RuntimeError(f"触控帧注入失败 ({device.path}): {result or 'ADB shell 未确认执行'}")
         self._track_touch_state(scaled, confirmed=True)
 
-    def _inject_host_keyboard_events(self, events) -> None:
+    def _inject_host_keyboard_events(self, events, require_focus: bool = True) -> None:
         if any(
             not is_host_keyboard_event(event_type, code) or value not in (0, 1)
             for event_type, code, value in events
@@ -699,9 +711,17 @@ class AdbClient:
         for _, virtual_key, value in events:
             if value:
                 self._active_host_keys.add(virtual_key)
-        send_host_key_events(events)
+        if require_focus:
+            send_host_key_events(events)
+        else:
+            try:
+                send_host_key_events(events, require_focus=False)
+            except TypeError:
+                send_host_key_events(events)
         for _, virtual_key, value in events:
-            if value == 0:
+            if value:
+                self._active_host_keys.add(virtual_key)
+            else:
                 self._active_host_keys.discard(virtual_key)
 
     def _track_touch_state(self, events, confirmed: bool) -> None:
@@ -735,18 +755,27 @@ class AdbClient:
             and not self._legacy_touch_active
         ):
             return
-        events = []
+        android_events = []
         for slot in sorted(self._active_touch_slots):
-            events.extend(((3, 47, slot), (3, 57, -1)))
+            android_events.extend(((3, 47, slot), (3, 57, -1)))
         for code in sorted(self._active_route_keys):
-            events.append((1, code, 0))
-        for virtual_key in sorted(self._active_host_keys):
-            events.append((HOST_KEY_EVENT, virtual_key, 0))
+            android_events.append((1, code, 0))
         if self._legacy_touch_active:
-            events.append((1, 330, 0))
-        if any(event_type != HOST_KEY_EVENT for event_type, _, _ in events):
-            events.append((0, 0, 0))
-        self._inject_touch_events(events)
+            android_events.append((1, 330, 0))
+        if android_events:
+            android_events.append((0, 0, 0))
+        host_events = [(HOST_KEY_EVENT, virtual_key, 0) for virtual_key in sorted(self._active_host_keys)]
+        android_err: Optional[Exception] = None
+        if android_events:
+            try:
+                self._inject_android_touch_events(android_events)
+            except Exception as exc:
+                android_err = exc
+        if host_events:
+            # Always send host KEYUP even if ADB failed or LDPlayer lost focus on Stop!
+            self._inject_host_keyboard_events(host_events, require_focus=False)
+        if android_err is not None:
+            raise android_err
 
     def _normalize_frame(self, img: np.ndarray, w: int, h: int) -> np.ndarray:
         self.actual_w, self.actual_h = w, h
@@ -983,7 +1012,12 @@ class AdbClient:
         old_clip: Optional[str] = None
         try:
             got = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Clipboard -Raw",
+                ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 check=False,
@@ -991,7 +1025,9 @@ class AdbClient:
                 creationflags=CREATE_NO_WINDOW,
             )
             if got.returncode == 0:
-                old_clip = got.stdout.decode("utf-8", errors="replace")
+                decoded = got.stdout.decode("utf-8", errors="replace")
+                if decoded:
+                    old_clip = decoded
             ps_val = val.replace("'", "''")
             set_res = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", f"Set-Clipboard -Value '{ps_val}'"],

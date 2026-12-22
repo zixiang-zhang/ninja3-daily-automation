@@ -22,6 +22,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import cv2
 import numpy as np
 
+from nmd3.core.navigator import KickedOfflineError, StopRequested
 from nmd3.tasks.base import BaseTask, CombatAdapter, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.region")
@@ -365,7 +366,7 @@ def claim_clan_red_envelope(nav, cx: int, cy: int, label: str = "家族红包") 
     # Ironclad guard: NEVER interact with the 发红包 send modal!
     if any(k in pop_txt for k in ("发红包", "红包数量", "当前拥有")):
         logger.warning("[家族红包] 误入发红包弹窗，立即安全退出（绝不发送）！")
-        nav.tap(640, 42, wait=0.7)
+        nav.tap(640, 42, wait=0.7, check_drift=False)
         if nav.detect_page(nav.adb.screencap()) != "chat":
             nav.adb.keyevent(4)
             nav.sleep(0.6)
@@ -383,7 +384,7 @@ def claim_clan_red_envelope(nav, cx: int, cy: int, label: str = "家族红包") 
         # Fallback if some special event red envelope has a separate '开'/'拆' confirmation button
         open_box = nav.vision.find_text(pop, ["开", "拆开", "拆", "抢红包", "立即领取"], roi=(420, 220, 860, 580))
         if open_box and "详情" not in open_box.text:
-            nav.tap(open_box.cx, open_box.cy, wait=0.95, jitter=6)
+            nav.tap(open_box.cx, open_box.cy, wait=0.95, jitter=6, check_drift=False)
             pop = nav.adb.screencap()
             parsed2 = parse_red_envelope_result_modal(pop, nav.vision)
             if parsed2 is not None:
@@ -713,7 +714,7 @@ def match_region_card(card_text: str, rcfg: Dict, allow_fallback: bool = False) 
                     return "story_boss", f"首领BOSS(Lv.{lv})"
                 return None
             # If card says 地区首领/首领讨伐 without explicit Lv number, accept only if min_lv <= 90
-            if any(k in txt for k in ("地区首领", "首领讨伐", "精英首领")):
+            if min_lv <= 90 and any(k in txt for k in ("地区首领", "首领讨伐", "精英首领")):
                 return "story_boss", "首领BOSS"
 
     return None
@@ -836,7 +837,12 @@ class RegionHangupTask(BaseTask):
             return False, ""
         region_name = (self.nav.vision.read_text_concat(img, roi=(555, 16, 725, 58)) or "").strip()
         self._region_name = region_name
-        self._region_filter_confirmed = self._ensure_region_filter_activity_only()
+        for _flt_try in range(3):
+            if self._ensure_region_filter_activity_only():
+                self._region_filter_confirmed = True
+                break
+            if _flt_try < 2:
+                self.nav.sleep(0.6)
         return True, region_name or "地区频道"
 
     # 地区页签特征词：省/市/自治区/特别行政区/地区（私聊/家族/竞技场等不算）
@@ -1044,7 +1050,11 @@ class RegionHangupTask(BaseTask):
                 "助战次数已满",
                 "奖励次数已用完",
                 "今日次数已达上限",
-                "今日奖励次数",
+                "今日奖励次数已用完",
+                "今日奖励次数已满",
+                "今日奖励次数已达上限",
+                "今日奖励次数不足",
+                "今日奖励次数为0",
                 "次数已用完",
                 "挑战次数不足",
                 "能量不足",
@@ -1081,7 +1091,7 @@ class RegionHangupTask(BaseTask):
             # Check if battle has actually started (UI overlays gone + combat indicators / boss HP / pause icon)
             if self._looks_like_in_combat(cur, txt):
                 logger.info("[组队房间] 「%s」已进入战斗，启动自动战斗适配器(%s)...", label, combat_mode)
-                combat.run_until_settled(
+                settled = combat.run_until_settled(
                     mode=combat_mode,
                     max_seconds=210,
                     allow_free_relay=(relay_slot > 0),
@@ -1090,7 +1100,9 @@ class RegionHangupTask(BaseTask):
                     save_settlement=save_settle,
                 )
                 self.nav.return_home()
-                return "completed", f"完成 {label} 战斗与结算"
+                if settled:
+                    return "completed", f"完成 {label} 战斗与结算"
+                return "unsettled", f"{label} 战斗未正常结算"
 
             # Press green 准备 button cleanly (NEVER click 取消准备 / 已准备 / 取消!)
             if not pressed_ready:
@@ -1117,9 +1129,11 @@ class RegionHangupTask(BaseTask):
 
     def _looks_like_in_combat(self, img: np.ndarray, full_txt: str) -> bool:
         """Detect transition from lobby/room into active combat stage."""
-        if any(k in full_txt for k in ("准备", "取消准备", "退出队伍", "开始战斗", "发送", "私聊", "50个字符")):
+        if any(k in full_txt for k in ("准备", "取消准备", "退出队伍", "离开队伍", "开始战斗", "发送", "私聊", "50个字符")):
             return False
         # Combat has pause icon top-left and/or dark HUD without lobby/home buttons
+        if getattr(self.combat, "_looks_like_active_combat_hud", lambda _i: False)(img):
+            return True
         if self.nav.vision.has_text(img, ["BOSS", "接力", "忍术", "得分", "距离", "伤害"], roi=(0, 0, 1280, 160)):
             return True
         page = self.nav.detect_page(img)
@@ -1166,6 +1180,18 @@ class RegionHangupTask(BaseTask):
         if not ok_open:
             return TaskResult(self.display_name, "error", "无法打开主界面聊天窗口")
 
+        if enabled_cats and not self._region_filter_confirmed:
+            self.nav.clear_expected_pages()
+            cur_end = self.nav.capture(check_drift=False)
+            if self.nav.detect_page(cur_end) == "chat":
+                self.nav.tap(*self.CLOSE_CHAT_EMPTY_SKY, wait=0.9, jitter=8, check_drift=False)
+            self.nav.return_home()
+            return TaskResult(
+                self.display_name,
+                "partial",
+                f"地区频道({region_name})筛选状态未核验(需3V3关/活动玩法开)，已中止避免误入或空转",
+            )
+
         exhausted_cats: Set[str] = set()
         timeout_desc = f"无车兜底 {idle_timeout_min} 分钟" if idle_timeout_min > 0 else "不限时直至全部打满"
         runs_desc = f"上限 {max_runs} 场" if max_runs > 0 else "按各类别自身上限自动停"
@@ -1205,6 +1231,7 @@ class RegionHangupTask(BaseTask):
                 return False
             return True
 
+        aborted_by_control = False
         try:
             while _should_continue():
                 self.nav.check_control()
@@ -1218,6 +1245,7 @@ class RegionHangupTask(BaseTask):
                     if not ok_reopen:
                         break
                     cur = self.nav.capture(check_drift=False)
+                self.nav.set_expected_pages({"chat"})
 
                 # Optional periodic auto-shout in Region Chat
                 if shout_enabled and shout_text and (now - last_shout_ts >= shout_interval):
@@ -1314,20 +1342,24 @@ class RegionHangupTask(BaseTask):
                             elif outcome == "cap_reached":
                                 cap_notes.append(note)
                                 if not match[0].startswith("clan_bounty"):
-                                    exhausted_cats.add("clan_boss")
+                                    exhausted_cats.add(match[0])
                             break
                     if _should_continue() and self.nav.detect_page(self.nav.capture(check_drift=False)) == "chat":
                         self.nav.tap(*self.TAB_REGION, wait=0.9, jitter=8)  # 已确认 chat 页再点页签
 
                 # Natural polling cadence (~2.5s ~ 3.8s between scans)
                 self.nav.human_pause(2.5, 3.8)
+        except (StopRequested, KickedOfflineError):
+            aborted_by_control = True
+            raise
         finally:
-            # Always close Chat drawer cleanly via safe blue sky & return Home
+            # Always close Chat drawer cleanly via safe blue sky & return Home (skip taps on Stop/Kick!)
             self.nav.clear_expected_pages()
-            cur_end = self.nav.capture(check_drift=False)
-            if self.nav.detect_page(cur_end) == "chat":
-                self.nav.tap(*self.CLOSE_CHAT_EMPTY_SKY, wait=0.9, jitter=8)
-            self.nav.return_home()
+            if not aborted_by_control:
+                cur_end = self.nav.capture(check_drift=False)
+                if self.nav.detect_page(cur_end) == "chat":
+                    self.nav.tap(*self.CLOSE_CHAT_EMPTY_SKY, wait=0.9, jitter=8, check_drift=False)
+                self.nav.return_home()
 
         details: List[str] = [f"地区频道: {region_name}（{'已屏蔽3V3，仅看活动玩法' if self._region_filter_confirmed else '筛选未确认，未加入地区卡片'}）"]
         if clan_envelopes_claimed:
@@ -1347,6 +1379,9 @@ class RegionHangupTask(BaseTask):
             details.extend(cap_notes)
 
         status = "ok"
+        if enabled_cats and not self._region_filter_confirmed:
+            status = "partial"
+            details.append("地区筛选未核验确认，下次重试")
         if shout_enabled and shout_text and shout_ok == 0 and (shout_fail > 0 or shout_only):
             # 喊话全失败（或仅喊话模式一条未发）：partial 不写 checkpoint。
             status = "partial"

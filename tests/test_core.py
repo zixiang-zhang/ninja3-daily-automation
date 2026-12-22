@@ -1185,10 +1185,11 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
             app = run_gui.Nmd3AssistantGUI()
             app.withdraw()
             try:
-                assert len(app._pages) == 7, f"Expected 7 Desktop Studio GUI pages, got {list(app._pages.keys())}"
-                assert set(app._pages.keys()) == {"dashboard", "daily", "shop_summon", "combat_hubs", "region", "history", "settings"}
+                assert len(app._pages) == 8, f"Expected 8 Desktop Studio GUI pages, got {list(app._pages.keys())}"
+                assert set(app._pages.keys()) == {"dashboard", "daily", "shop_summon", "combat_hubs", "region", "history", "settings", "module_test"}
                 # 鹦鹉控件已按功能域分发进各页(无独立鹦鹉页): TODO 项默认关/下拉默认值一致, 保存往返不丢
-                assert len([k for k in app.vars if k.startswith("parrot.")]) == 185, [k for k in app.vars if k.startswith("parrot.")]
+                # 178 = 185 - 7 (3e597e4 去除了与原生重复的 备战副本位置/新版悬赏位置/新版悬赏接力)
+                assert len([k for k in app.vars if k.startswith("parrot.")]) == 178, [k for k in app.vars if k.startswith("parrot.")]
                 # 去重删除的控件不再出现(配置键保留兼容)：定时/单次总开关、雪落多人/单人重复开关、
                 # 工坊赏金重复下拉、混团本参战箱子重复开关
                 for _gone in ("parrot.daily.timed_enabled", "parrot.daily.single_enabled",
@@ -1539,15 +1540,20 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     sp_adb = _SpeedMockAdb()
     sp_nav = GameNavigator(adb=sp_adb, vision=v, cfg=DEFAULT_CONFIG)
     sp_nav.set_expected_pages({"shop"})
+    # Unrecognized ('unknown') frame must NOT stamp drift-verified freshness: next tap MUST re-check!
+    sp_nav.capture(handle_interrupts=False, check_drift=True)
+    caps_unk = sp_adb.cap_calls
+    sp_nav.tap(500, 400, wait=0.0)
+    assert sp_adb.cap_calls == caps_unk + 1, "Unverified 'unknown' frame must NOT skip pre-action drift guard!"
+    # Positively verified expected page ('shop') stamps freshness: immediate tap skips redundant screencap!
+    sp_nav.detect_page = lambda _im: "shop"
     sp_nav.capture(handle_interrupts=False, check_drift=True)
     sp_nav.capture(handle_interrupts=False, check_drift=True)
-    sp_nav.capture(handle_interrupts=False, check_drift=True)
-    # 3 rapid captures -> is_game_foreground() must only be called ONCE (10s throttle!)
+    # Rapid captures -> is_game_foreground() must only be called ONCE (10s throttle!)
     assert sp_adb.fg_calls == 1, f"Expected throttled fg_calls=1, got {sp_adb.fg_calls}"
-    # Immediate tap right after drift-checked capture() (<0.50s) must NOT trigger redundant screencap_fast()
     caps_before = sp_adb.cap_calls
     sp_nav.tap(500, 400, wait=0.0)
-    assert sp_adb.cap_calls == caps_before, "Immediate post-capture tap should skip redundant drift screencap!"
+    assert sp_adb.cap_calls == caps_before, "Immediate post-capture tap on verified page should skip redundant drift screencap!"
     # Consecutive blind tap (without capture in between) MUST invalidate freshness and run drift guard!
     sp_nav.tap(510, 410, wait=0.0)
     assert sp_adb.cap_calls == caps_before + 1, "Consecutive blind tap MUST re-run pre-action drift guard!"
@@ -3884,33 +3890,6 @@ def test_pouch_no_clickthrough_to_send_and_cabin_no_rank_bounce():
     assert c_adb.state == "home"
 
 
-if __name__ == "__main__":
-    test_config_merge()
-    test_mystery_shop_matcher()
-    test_quiz_db_matching()
-    test_templates_exist()
-    test_win_ocr_accuracy()
-    test_all_tasks_instantiable()
-    test_ocr_normalization_and_page_classifier()
-    test_longyu_and_paid_currency_guards()
-    test_call_bounty_plus_and_jade_ocr()
-    test_gift_code_fetcher_and_ledger()
-    test_region_hangup_classifier_and_filter()
-    test_all_toggles_on_off_isolation()
-    test_subcontrols_daemon_and_gui_roundtrip_ablation()
-    test_shop_limit_dragon_blood_and_maotai()
-    test_safety_regressions()
-    test_gui_stop_completion_state()
-    test_route_verify_navigation_and_replay_actions()
-    test_route_verify_cancel_button()
-    test_bounty_combat_settlement_200blood_refresh_cap_and_log_fixes()
-    test_silver_key_drain_arena_rank_bar_quiz_chests_and_no_free_refresh()
-    test_combat_escape_rank_offpage_and_repeat_signin_fixes()
-    test_bp_exit_rank_green_return_claim_and_home_gate()
-    test_pouch_no_clickthrough_to_send_and_cabin_no_rank_bounce()
-    print("ALL OFFLINE UNIT & ABLATION TESTS PASSED!")
-
-
 def test_2026_12_17_log_regressions():
     """Regressions from the 2026-12-17 full-daily log + screenshots."""
     from nmd3.tasks.basic_daily import LimitedEventTask
@@ -4900,3 +4879,248 @@ def test_template_b64_fallback(tmp_path):
     for name in ("bounty_hall_daily_title", "bounty_hall_call_title"):
         tpl = v_repo._load_template(name)
         assert tpl is not None and tpl.size > 0, name
+
+
+def test_2026_12_22_full_repo_audit_regressions(tmp_path):
+    """Comprehensive regressions for the 2026-12-22 full-repo audit fixes."""
+    import copy
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    import numpy as np
+
+    from nmd3.core.config import DEFAULT_CONFIG
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.core.runner import DailyRunner
+    from nmd3.tasks.assembly import BountyDailyTask
+    from nmd3.tasks.base import CombatAdapter, BaseTask
+    from nmd3.tasks.clan import ClanDailyTask
+    from nmd3.tasks.duel_arena import ArenaDailyTask, Mode3v3Task
+    from nmd3.tasks.region_hangup import RegionHangupTask, match_region_card
+
+    # 1. Purchase dialog detection & OCR fail-closed in handle_global_popups / dismiss_reward_popups
+    assert GameNavigator.looks_like_purchase_dialog("是否花费100勾玉购买奖励次数？")
+    assert GameNavigator.looks_like_purchase_dialog("确认消费68元购买礼包？")
+    assert GameNavigator.looks_like_purchase_dialog("是否取消修炼当前忍者？")
+    assert not GameNavigator.looks_like_purchase_dialog("恭喜获得 忍币x5000")
+
+    class _FailOcrVision:
+        last_ocr_failed = True
+        def read_text_concat(self, img, roi=None): return ""
+        def find_text(self, img, kws, roi=None, exact=False): return None
+        def match_template(self, img, name, roi=None, threshold=0.8):
+            return (640, 520, 0.95) if name == "btn_confirm_yellow" else None
+        def has_paid_currency(self, img, roi=None, is_price_strip=False): return False
+        def has_text(self, img, kws, roi=None): return False
+
+    taps = []
+    fake_adb = SimpleNamespace(
+        screencap=lambda: np.zeros((720, 1280, 3), dtype=np.uint8),
+        screencap_fast=lambda: np.zeros((720, 1280, 3), dtype=np.uint8),
+        tap=lambda x, y, **kw: taps.append((x, y)),
+    )
+    cfg_fail = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_fail["logging"]["log_dir"] = str(tmp_path)
+    nav_fail = GameNavigator(fake_adb, _FailOcrVision(), cfg_fail)
+    nav_fail.sleep = lambda _s: None
+    nav_fail.handle_global_popups(np.zeros((720, 1280, 3), dtype=np.uint8))
+    nav_fail.dismiss_reward_popups(max_clicks=2)
+    assert (640, 520) not in taps, f"OCR failure must fail closed and NEVER click confirm button: {taps}"
+
+    # 2. CombatAdapter.run_until_settled must NOT return True when stuck on lobby without ever seeing combat HUD
+    class _LobbyNav:
+        def __init__(self):
+            self.expected_pages = {"bounty"}
+            self.vision = SimpleNamespace(
+                has_text=lambda img, kws, roi=None: False,
+                read_text_concat=lambda img, roi=None: "",
+                find_text=lambda img, kws, roi=None: None,
+            )
+            self.adb = SimpleNamespace(
+                screencap=lambda: np.zeros((720, 1280, 3), dtype=np.uint8),
+                screencap_fast=lambda: np.zeros((720, 1280, 3), dtype=np.uint8),
+                tap=lambda x, y, **kw: None,
+            )
+            self.strict_no_jade = True
+        def check_control(self): pass
+        def clear_expected_pages(self): self.expected_pages = None
+        def set_expected_pages(self, p): self.expected_pages = set(p)
+        def detect_page(self, img): return "bounty"
+        def sleep(self, _s): pass
+        def capture(self, **kw): return np.zeros((720, 1280, 3), dtype=np.uint8)
+        def save_shot(self, *a, **kw): pass
+
+    ca = CombatAdapter(_LobbyNav())
+    assert ca.run_until_settled(mode="auto", max_seconds=30, label="test") is False
+
+    # 3. Clan schedule uses fixed UTC+8 (no tzdata/ZoneInfo crash on Windows) & scan_view stops on unknown_popup
+    st_sat_before, mins_before = ClanDailyTask._clan_war_schedule_state(datetime(2026, 12, 19, 11, 30, tzinfo=timezone.utc))
+    assert st_sat_before == "before_start" and mins_before == 30
+    st_sat_active, mins_active = ClanDailyTask._clan_war_schedule_state(datetime(2026, 12, 19, 12, 5, tzinfo=timezone.utc))
+    assert st_sat_active == "active" and mins_active == 0
+
+    clan_t = ClanDailyTask.__new__(ClanDailyTask)
+    clan_t.cfg = copy.deepcopy(DEFAULT_CONFIG)
+    swipes = []
+    clan_t.nav = SimpleNamespace(
+        capture=lambda **kw: np.zeros((720, 1280, 3), dtype=np.uint8),
+        swipe=lambda *a, **kw: swipes.append(a),
+        vision=SimpleNamespace(screen_diff=lambda a, b, roi=None: 10.0),
+    )
+    clan_t._enter_clan_war_list = lambda: True
+    clan_t._clan_war_scan_view = lambda img: (0, {"list", "unknown_popup"}, 1)
+    c_cl, f_cl, u_cl, saw_l = clan_t._clan_war_patrol_round()
+    assert swipes == [], f"Patrol must NOT swipe over an unknown_popup! swipes={swipes}"
+    assert "unknown_popup" in f_cl and u_cl == 1
+
+    # 4. Region hangup: non-exhausted "今日奖励次数：3/5" must NOT trigger cap_reached, and min_lv > 90 rejects unnumbered boss
+    rcfg = copy.deepcopy(DEFAULT_CONFIG["region"])
+    rcfg["story_boss"] = True
+    rcfg["story_boss_min_level"] = 100
+    rcfg["story_boss_max_level"] = 130
+    assert match_region_card("地区首领讨伐 快来协助", rcfg) is None
+    rcfg["story_boss_min_level"] = 90
+    assert match_region_card("地区首领讨伐 快来协助", rcfg) == ("story_boss", "首领BOSS")
+
+    reg_t = RegionHangupTask.__new__(RegionHangupTask)
+    reg_t.cfg = copy.deepcopy(DEFAULT_CONFIG)
+    reg_t.nav = SimpleNamespace(
+        sleep=lambda _s: None,
+        check_control=lambda: None,
+        clear_expected_pages=lambda: None,
+        adb=SimpleNamespace(screencap_fast=lambda: np.zeros((720, 1280, 3), dtype=np.uint8)),
+        vision=SimpleNamespace(
+            read_text_concat=lambda img, roi=None: "今日奖励次数：3/5",
+            find_text=lambda *a, **kw: None,
+            has_text=lambda *a, **kw: False,
+        ),
+        detect_page=lambda img: "chat",
+        return_home=lambda: True,
+    )
+    outcome_ok, _ = reg_t._ready_and_fight_room("测试首领", rcfg)
+    assert outcome_ok != "cap_reached", "Non-exhausted '今日奖励次数：3/5' must not mark category exhausted!"
+
+    # 5. Daemon run_once(force=False) must NOT force-run a single user-disabled task
+    cfg_d = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_d["daily"]["ninja_cabin_training"] = False
+    dr = DailyRunner.__new__(DailyRunner)
+    dr.cfg = cfg_d
+    dr.base_dir = tmp_path
+    dr.log_dir = tmp_path
+    dr.stop_check = lambda: False
+    dr.pause_check = lambda: False
+    dr._on_task_update = None
+    dr._on_screenshot = None
+    dr._on_history_saved = None
+    dr._timed_maint_running = False
+    dr.prepare = lambda: None
+    dr.adb = SimpleNamespace(close_shell=lambda: None)
+    dr.vision = SimpleNamespace(read_home_resources=lambda _im: {})
+    dr.nav = SimpleNamespace(
+        _cd_books_verified_in_run=False,
+        _hub_handoff_key=None,
+        _timed_maintenance_fn=None,
+        check_control=lambda: None,
+        clear_expected_pages=lambda: None,
+        return_home=lambda max_steps=10: True,
+        capture=lambda **kw: np.zeros((720, 1280, 3), dtype=np.uint8),
+        is_home=lambda _im=None: True,
+        read_resources=lambda: {},
+        adb=dr.adb,
+        vision=dr.vision,
+    )
+    dr.history = SimpleNamespace(append_run=lambda *a, **kw: {})
+    ran_res = dr.run_once(only_task_ids=["ninja_cabin_training"], mode_label="定时轮询", force=False)
+    assert len(ran_res) == 1 and ran_res[0].status == "skipped", f"Daemon force=False must skip disabled task: {ran_res}"
+
+    # 6. BaseTask checkpoint isolation when safety._disable_checkpoint_write is True
+    cfg_nc = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_nc["safety"]["_disable_checkpoint_write"] = True
+    class _DummyTask(BaseTask):
+        task_id = "dummy_ckpt_test"
+        display_name = "Dummy"
+        def is_enabled(self) -> bool:
+            return True
+        def run(self):
+            from nmd3.tasks.base import TaskResult
+            return TaskResult(self.display_name, "ok", "已核验完成")
+
+    dt = _DummyTask(SimpleNamespace(log_dir=tmp_path, clear_expected_pages=lambda: None, return_home=lambda max_steps=10: True,
+                                    check_control=lambda: None, ensure_known_page=lambda: "home", is_home=lambda _im=None: True,
+                                    _hub_handoff_key=None, exit_to_hub_or_home=lambda *a, **kw: True,
+                                    detect_page=lambda _i: "home", capture=lambda **kw: None), cfg_nc)
+    dt.execute()
+    assert not (tmp_path / "checkpoint.json").exists(), "Testbench live mode must not pollute checkpoint.json!"
+
+    # 7. Mode3v3Task & ArenaDailyTask are non-idempotent + BountyDailyTask parse_call_counts handles SS+ before S
+    assert Mode3v3Task.idempotent is False and ArenaDailyTask.idempotent is False
+    assert BountyDailyTask.parse_call_counts("SS+悬赏：1  S悬赏：0") == (0, 1)
+
+    # 8. GUI SS+ star dropdown sync + batch selection sync + entry committer flush
+    import run_gui
+    from nmd3.core.config import load_config, save_config
+    tmp_cfg_path = tmp_path / "gui_audit_cfg.yaml"
+    tmp_cfg = copy.deepcopy(DEFAULT_CONFIG)
+    tmp_cfg["logging"]["log_dir"] = str(tmp_path)
+    tmp_cfg["assembly"]["bounty"]["ss_plus_allowed_stars"] = [1, 2, 3, 4, 5]
+    save_config(tmp_cfg, tmp_cfg_path)
+    orig_cfg_path = run_gui.CONFIG_PATH
+    try:
+        run_gui.CONFIG_PATH = tmp_cfg_path
+        app = run_gui.Nmd3AssistantGUI()
+        app.withdraw()
+        try:
+            app.vars["assembly.bounty.ss_plus_min_star_label"].set("2星")
+            app.vars["assembly.bounty.ss_plus_max_star_label"].set("4星")
+            assert app._save_ui_to_config(silent=True) is True
+            reloaded = load_config(tmp_cfg_path)
+            assert reloaded["assembly"]["bounty"]["ss_plus_min_star"] == 2
+            assert reloaded["assembly"]["bounty"]["ss_plus_max_star"] == 4
+            assert reloaded["assembly"]["bounty"]["ss_plus_allowed_stars"] == [2, 3, 4]
+            # Verify all 8 GUI pages fit comfortably within center pane (<= 670px)
+            app.update_idletasks()
+            for pg_key, pg in app._pages.items():
+                rw = getattr(pg, "inner", pg).winfo_reqwidth()
+                assert rw <= 670, f"GUI page '{pg_key}' overflows width: {rw}px > 670px"
+            # Verify batch test report syncs when selecting another module in listbox
+            app._test_batch = {"kind": "batch", "reports": [
+                {"task_id": "mail_claim", "verdict": "pass"},
+                {"task_id": "daily_signin", "verdict": "partial"},
+            ]}
+            idx_sign = app._test_list_ids.index("daily_signin")
+            app._test_listbox.selection_clear(0, "end")
+            app._test_listbox.selection_set(idx_sign)
+            app._on_module_test_select()
+            assert app._test_report is not None and app._test_report["task_id"] == "daily_signin"
+        finally:
+            app.destroy()
+            import logging as _logging
+            _root_lg = _logging.getLogger()
+            for _h in list(_root_lg.handlers):
+                _root_lg.removeHandler(_h)
+                try:
+                    _h.close()
+                except Exception:
+                    pass
+    finally:
+        run_gui.CONFIG_PATH = orig_cfg_path
+
+
+if __name__ == "__main__":
+    import inspect as _inspect
+    import tempfile as _tempfile
+
+    _tests = [
+        (name, fn)
+        for name, fn in list(globals().items())
+        if name.startswith("test_") and callable(fn)
+    ]
+    for _name, _fn in _tests:
+        _params = list(_inspect.signature(_fn).parameters)
+        if _params == ["tmp_path"]:
+            with _tempfile.TemporaryDirectory() as _td:
+                _fn(Path(_td))
+        elif not _params:
+            _fn()
+        else:
+            raise RuntimeError(f"Unsupported test fixture params for {_name}: {_params}")
+    print(f"ALL {len(_tests)} OFFLINE UNIT & ABLATION TESTS PASSED!")

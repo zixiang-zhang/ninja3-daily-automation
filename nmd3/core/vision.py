@@ -335,7 +335,7 @@ class WinOcrBackend:
             except Exception as e:
                 logger.warning("[OCR] 写入 worker 失败，重启 worker: %s", e)
                 self.last_failed = True
-                self.close()
+                self.close(force=True)
                 return []
             raw_line = self._readline_timeout(timeout=6.0)
             if raw_line is None:
@@ -343,16 +343,19 @@ class WinOcrBackend:
                 # instead of deadlocking the whole runner (Stop included).
                 logger.warning("[OCR] 识别超时(6s)，已重启 OCR worker。")
                 self.last_failed = True
-                self.close()
+                self.close(force=True)
                 return []
             line = raw_line.strip()
             if not line:
                 self.last_failed = True
+                self.close(force=True)
                 return []
             try:
                 raw_items = json.loads(line)
             except json.JSONDecodeError:
+                logger.warning("[OCR] worker 输出非 JSON，已重启以防帧错位。")
                 self.last_failed = True
+                self.close(force=True)
                 return []
 
             boxes: List[TextBox] = []
@@ -372,16 +375,31 @@ class WinOcrBackend:
                 )
             return boxes
 
-    def close(self) -> None:
-        if self._proc is not None and self._proc.poll() is None:
-            try:
-                if self._proc.stdin:
-                    self._proc.stdin.write("QUIT\n")
-                    self._proc.stdin.flush()
-                self._proc.wait(timeout=2.0)
-            except Exception:
-                self._proc.kill()
+    def close(self, force: bool = False) -> None:
+        proc = self._proc
         self._proc = None
+        if proc is not None:
+            if proc.poll() is None:
+                if not force:
+                    try:
+                        if proc.stdin:
+                            proc.stdin.write("QUIT\n")
+                            proc.stdin.flush()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
         for f in self._tmp_files:
             try:
                 if f.exists():

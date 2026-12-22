@@ -507,6 +507,10 @@ class RankPrestigeTask(BaseTask):
         already_prep = any(k in right_panel_txt for k in ("备战道具", "饭团选择", "开始游戏")) and not any(
             k in right_panel_txt for k in ("经典模式", "疾风模式", "周常挑战")
         )
+        if not already_prep and self.nav.detect_page(img) != "arena":
+            logger.warning("[忍阶每日任务] 点击前往后未进入竞技场界面(当前=%s)，取消执行避免盲点。", self.nav.detect_page(img))
+            return "not_started"
+        self.nav.set_expected_pages({"arena"})
         return ArenaDailyTask.run_single_arena_match(
             self.nav,
             self.combat,
@@ -630,6 +634,9 @@ class RankPrestigeTask(BaseTask):
             return 0, list(getattr(self.nav, "_pending_rank_quests", []))
         claimed = self._claim_all_ready_on_rank_page()
         final_img = self.nav.capture(check_drift=False)
+        if hasattr(self.nav, "detect_page") and self.nav.detect_page(final_img) != "rank":
+            self.nav.return_home()
+            return claimed, list(getattr(self.nav, "_pending_rank_quests", []))
         remaining_quests = self._read_active_daily_quests(final_img)
         rem_names = [q for q, _, _ in remaining_quests]
         pending_non_3v3 = [q for q in rem_names if "3V3" not in q.upper()]
@@ -731,6 +738,16 @@ class RankPrestigeTask(BaseTask):
 
         # Final strict check on 每日任务 completion (confirmed still on 下一忍阶)
         final_img = self.nav.capture(check_drift=False)
+        if hasattr(self.nav, "detect_page") and self.nav.detect_page(final_img) != "rank":
+            self.nav.return_home()
+            details.append("收尾复核时已偏离忍阶页，未核验每日任务")
+            return TaskResult(
+                self.display_name,
+                "partial",
+                "；".join(details),
+                details=details,
+                needs_rice_ball_retry=rice_ball_shortage,
+            )
         remaining_quests = self._read_active_daily_quests(final_img)
 
         self.nav.return_home()
@@ -791,7 +808,7 @@ class BattlePassTask(BaseTask):
             boxes = self.nav.vision.find_all_text(cur, ["一键领取", "点击领取", "领取"], roi=(300, 140, 1255, 690))
             hit = False
             for b in boxes:
-                if any(bad in b.text for bad in ("已领取", "己领取", "已完成", "前往", "解锁", "购买", "进阶")):
+                if any(bad in b.text for bad in ("已领取", "己领取", "不可领取", "未领取", "不可", "已完成", "前往", "解锁", "购买", "进阶")):
                     continue
                 b_roi = (max(0, b.x1 - 45), max(0, b.y1 - 18), min(1280, b.x2 + 45), min(720, b.y2 + 18))
                 if not self.nav.vision.is_safe_non_jade_roi(cur, b_roi, strict_no_jade=True):
@@ -844,7 +861,7 @@ class BattlePassTask(BaseTask):
         for _ in range(4):
             d_boxes = self.nav.vision.find_all_text(img, ["点击领取", "领取"], roi=(320, 150, 1250, 555))
             d_box = next(
-                (b for b in d_boxes if not any(bad in b.text for bad in ("已领取", "己领取", "已完成", "前往"))),
+                (b for b in d_boxes if not any(bad in b.text for bad in ("已领取", "己领取", "不可领取", "未领取", "不可", "已完成", "前往"))),
                 None,
             )
             if d_box:
@@ -919,6 +936,8 @@ class BattlePassTask(BaseTask):
         if not home_ok:
             details.append("未能退出战令回主界面")
             return TaskResult(self.display_name, "partial", "；".join(details), details=details)
+        if not m_prog:
+            return TaskResult(self.display_name, "partial", "；".join(details), details=details)
         return TaskResult(self.display_name, "ok", "；".join(details), details=details)
 
 
@@ -968,8 +987,12 @@ class LimitedEventTask(BaseTask):
             has_dot = self.nav.vision.has_red_dot(frame, dot_roi, min_pixels=25)
             if "已领取" in btn_txt and not has_dot:
                 return True, "累充每日免费奖励今日已领取"
-            if not (("可领取" in btn_txt or "免费领取" in btn_txt or "领取" in btn_txt or has_dot)
-                    and "立即充值" not in btn_txt):
+            if (
+                any(bad in btn_txt for bad in ("不可领取", "未达成", "立即充值", "充值", "购买", "¥", "￥"))
+                or re.search(r"\d+\s*元", btn_txt)
+            ) and not has_dot:
+                return True, "累充页今日无可领免费奖励"
+            if not ("可领取" in btn_txt or "免费领取" in btn_txt or has_dot or ("领取" in btn_txt and "已领" not in btn_txt)):
                 return True, "累充页今日无可领免费奖励"
             logger.info("[累充每日] 检测到累计充值页免费「可领取」按钮 (txt=%s, red_dot=%s)，安全领取...", btn_txt, has_dot)
             box = self.nav.vision.find_text(frame, ["可领取", "免费领取", "领取"], roi=btn_roi)
@@ -979,9 +1002,9 @@ class LimitedEventTask(BaseTask):
             after = self.nav.capture()
             after_txt = re.sub(r"\s+", "", self.nav.vision.read_text_concat(after, roi=btn_roi))
             after_dot = self.nav.vision.has_red_dot(after, dot_roi, min_pixels=25)
-            if "已领取" in after_txt or not after_dot:
+            if "已领取" in after_txt or (has_dot and not after_dot) or ("可领取" in btn_txt and "可领取" not in after_txt):
                 return True, "已领取累充每日免费奖励(已核验)"
-            logger.warning("[累充每日] 点击后「可领取」红点仍在，重试一次...")
+            logger.warning("[累充每日] 点击后「可领取」状态未变化，重试一次...")
         return True, "累充每日免费奖励点击后仍显示可领取(未核验)"
 
     def run(self) -> TaskResult:
@@ -1056,6 +1079,18 @@ class LimitedEventTask(BaseTask):
         # Step 2: General safe free claim scan on top limited-event screen (only when limited_event_claim=True!)
         limited_unverified = 0
         if want_limited:
+            # If Step 0/1 left us on the cum-recharge tab, hop to any non-paid red-dot sidebar tab so other free tabs aren't skipped!
+            cur_step2 = self.nav.capture()
+            cur_step2_txt = self.nav.vision.read_text_concat(cur_step2, roi=(250, 90, 1180, 700))
+            if self._is_cum_recharge_page(cur_step2_txt):
+                for sy in self.SIDEBAR_SLOT_YS:
+                    s_lbl = self.nav.vision.read_text_concat(cur_step2, roi=(15, sy - 42, 225, sy + 42))
+                    if any(skip in s_lbl for skip in ("修罗", "累充", "充值", "累积", "特惠", "猫太")):
+                        continue
+                    if self.nav.vision.has_red_dot_badge(cur_step2, (180, max(90, sy - 65), 245, min(700, sy + 15)), threshold=0.58):
+                        self.nav.tap(114, sy, wait=0.9)
+                        break
+
             for _ in range(4):
                 cur = self.nav.capture()
                 _cur_txt = self.nav.vision.read_text_concat(cur, roi=(250, 90, 1180, 700))
@@ -1080,23 +1115,22 @@ class LimitedEventTask(BaseTask):
                 )
                 clicked = False
                 for b in boxes:
-                    if any(bad in b.text for bad in ("已领取", "已签到", "购买", "充值", "累充", "首充", "龙玉", "勾玉", "解锁", "前往", "¥", "￥")):
+                    if any(bad in b.text for bad in ("已领取", "己领取", "已签到", "不可领取", "未领取", "购买", "充值", "累充", "首充", "龙玉", "勾玉", "解锁", "前往", "¥", "￥")):
                         continue
                     roi = (max(0, b.x1 - 90), max(0, b.y1 - 35), min(1280, b.x2 + 90), min(720, b.y2 + 35))
                     if not self.nav.vision.is_safe_non_jade_roi(cur, roi, strict_no_jade=self.nav.strict_no_jade):
                         continue
                     self.nav.tap(b.cx, b.cy, wait=1.1)
                     self.nav.dismiss_reward_popups(2)
-                    # 领取计数加核验：同位置按钮消失或出现已领取才计数；
-                    # 按钮原样还在不计数、不反复点，标未核验。
+                    # 领取计数加核验：只在被点按钮局部区域检查按钮消失或变为已领取/已签到，不被同页其他行"已领取"欺骗！
                     after = self.nav.capture()
+                    local_roi = (max(190, b.cx - 75), max(90, b.cy - 45), min(1265, b.cx + 75), min(705, b.cy + 45))
                     still = [x for x in self.nav.vision.find_all_text(
                         after, ["免费领取", "点击领取", "一键领取", "领取", "签到"],
-                        roi=(190, 90, 1265, 705))
-                        if abs(x.cx - b.cx) <= 60 and abs(x.cy - b.cy) <= 40
-                        and not any(k in x.text for k in ("已领取", "已签到"))]
-                    after_txt = self.nav.vision.read_text_concat(after, roi=(190, 90, 1265, 705))
-                    if still and not any(k in after_txt for k in ("已领取", "领取成功", "已签到")):
+                        roi=local_roi)
+                        if not any(k in x.text for k in ("已领取", "己领取", "已签到"))]
+                    local_txt = self.nav.vision.read_text_concat(after, roi=local_roi)
+                    if still and not any(k in local_txt for k in ("已领取", "己领取", "领取成功", "已签到")):
                         logger.warning("[限时活动] 点击领取后按钮仍在原位，未核验到账，停止重复点击")
                         limited_unverified += 1
                         clicked = True
@@ -1286,10 +1320,14 @@ class RedeemCodeTask(BaseTask):
         unknown_codes: List[str] = []
         details: List[str] = []
 
+        modal_failed = False
+        attempted = 0
         for idx, entry in enumerate(pending):
             if not self._ensure_redeem_modal_open():
                 logger.warning("[兑换码] 无法打开兑换码输入弹窗，终止后续输入。")
+                modal_failed = True
                 break
+            attempted += 1
 
             self.nav.human_pause(0.4, 0.75)
             logger.info("[兑换码] (%d/%d) 输入 [%s] %s ...", idx + 1, len(pending), entry.tag, entry.code)
@@ -1371,8 +1409,15 @@ class RedeemCodeTask(BaseTask):
         if skipped_cnt:
             details.append(f"台账跳过 {skipped_cnt} 个")
 
-        summary = "；".join(details) if details else f"已处理 {len(pending)} 个兑换码"
-        return TaskResult(self.display_name, "ok", summary, details=details)
+        if modal_failed and attempted == 0:
+            details.insert(0, "未能打开兑换码输入弹窗")
+            return TaskResult(self.display_name, "error", "；".join(details), details=details)
+        if modal_failed:
+            details.append("中途无法再次打开兑换码弹窗")
+        summary = "；".join(details) if details else f"已处理 {attempted} 个兑换码"
+        all_unknown = attempted > 0 and len(unknown_codes) == attempted and not ok_codes
+        final_st = "partial" if (modal_failed or all_unknown) else "ok"
+        return TaskResult(self.display_name, final_st, summary, details=details)
 
 
 class RedDotSweepTask(BaseTask):
@@ -1771,9 +1816,10 @@ class RedDotSweepTask(BaseTask):
                     logger.info("[家族顺手蹭车] 未进入战斗: %s", note)
                 break  # Only 1 opportunistic join; never camp in Clan Chat!
 
-        # Step 3: If still on 家族 chat, scroll UP 4 recent pages (up to 8 if envelopes found) for pushed-up red packets
-        clan_img = self.nav.capture()
+        # Step 3: If still on 家族 chat, restore drift guard and scroll UP 4 recent pages (up to 8 if envelopes found)
+        clan_img = self.nav.capture(check_drift=False)
         if self.nav.detect_page(clan_img) == "chat":
+            self.nav.set_expected_pages({"chat"})
             max_hist_pages = 4
             page_i = 0
             while page_i < max_hist_pages and page_i < 8:
@@ -1898,6 +1944,10 @@ class RedDotSweepTask(BaseTask):
                 if self.nav.detect_page(cur_end) == "chat":
                     logger.info("[私聊/家族] 后续立即执行地区频道挂机，保持聊天窗口开启无缝切往地区频道！")
                     self.nav.tap(275, 38, wait=0.45, jitter=6)
+                else:
+                    # Not in chat anymore (e.g. cap_reached popup / combat exit) -> fall back to Home!
+                    self.stay_in_hub = False
+                    self.nav.return_home()
             else:
                 cur_end = self.nav.capture(check_drift=False)
                 if self.nav.detect_page(cur_end) == "chat":

@@ -113,6 +113,7 @@ TASK_CLASSES: List[Type[BaseTask]] = [
     BeastPatrolTask,
     ClanDailyTask,
     ClanLeagueTask,
+    AbyssCardTimingTask,
     ArenaDailyTask,
     Mode3v3Task,
     WudaoDahuiTask,
@@ -122,9 +123,8 @@ TASK_CLASSES: List[Type[BaseTask]] = [
     VillageTrialTask,
     WorkshopDailyTask,
     SnowRealmEventTask,
-    SnowRealmDailyTask,
-    AbyssCardTimingTask,
     WeekendEventTask,
+    SnowRealmDailyTask,
     BattlePassTask,
     RedDotSweepTask,
     RegionHangupTask,
@@ -191,17 +191,17 @@ class DailyRunner:
         self.cfg = clamp_runtime_config(cfg)
         self.base_dir = Path(base_dir)
         self.templates_dir = self.base_dir / "assets" / "templates"
-        self.log_dir = self.base_dir / cfg.get("logging", {}).get("log_dir", "logs")
+        self.log_dir = self.base_dir / self.cfg.get("logging", {}).get("log_dir", "logs")
         self.history = HistoryStore(self.log_dir)
-        self.adb = AdbClient(cfg.get("emulator", {}), cfg.get("safety", {}))
+        self.adb = AdbClient(self.cfg.get("emulator", {}), self.cfg.get("safety", {}))
         self.vision = VisionEngine(
             self.templates_dir,
-            ocr_backend=str(cfg.get("safety", {}).get("ocr_backend", "auto")),
+            ocr_backend=str(self.cfg.get("safety", {}).get("ocr_backend", "auto")),
         )
         self.nav = GameNavigator(
             self.adb,
             self.vision,
-            cfg,
+            self.cfg,
             stop_check=stop_check,
             pause_check=pause_check,
             on_screenshot=on_screenshot,
@@ -303,7 +303,12 @@ class DailyRunner:
             pass
         return {}
 
-    def run_once(self, only_task_ids: Optional[List[str]] = None, mode_label: Optional[str] = None) -> List[TaskResult]:
+    def run_once(
+        self,
+        only_task_ids: Optional[List[str]] = None,
+        mode_label: Optional[str] = None,
+        force: Optional[bool] = None,
+    ) -> List[TaskResult]:
         started_at = datetime.now()
         self.prepare()
         setattr(self.nav, "_cd_books_verified_in_run", False)
@@ -340,7 +345,11 @@ class DailyRunner:
                                 " -> ".join(c.task_id for c in ordered_classes))
 
             task_instances = [cls(self.nav, self.cfg) for cls in ordered_classes]
-            force_single = target_set is not None and len(ordered_classes) == 1
+            force_single = (
+                bool(force)
+                if force is not None
+                else (target_set is not None and len(ordered_classes) == 1)
+            )
             deferred_rice_ball: List[tuple[int, Type[BaseTask]]] = []
             rank_res_idx: Optional[int] = None
             rank_ran_after_count = 0
@@ -636,6 +645,7 @@ class DailyRunner:
                             retry_results = self.run_once(
                                 only_task_ids=list(pending_rice_ball_ids),
                                 mode_label="24h饭团恢复续跑",
+                                force=False,
                             )
                             pending_rice_ball_ids = [
                                 name_to_id[r.name]
@@ -651,10 +661,10 @@ class DailyRunner:
                         run_ids = [dot_to_tasks[k] for k in active_dots if k in dot_to_tasks]
                         if run_ids:
                             logger.info("[智能红点巡检] 发现红点 %s，立即按需触发模块 %s...", active_dots, run_ids)
-                            self.run_once(only_task_ids=run_ids, mode_label="24h红点巡检")
+                            self.run_once(only_task_ids=run_ids, mode_label="24h红点巡检", force=False)
                     elif poll_cycle % 4 == 0:
                         logger.info("[定时调度] 定期复查忍者小屋碎片修炼...")
-                        self.run_once(only_task_ids=["ninja_cabin_training"], mode_label="24h定时巡检")
+                        self.run_once(only_task_ids=["ninja_cabin_training"], mode_label="24h定时巡检", force=False)
                     elif not pending_rice_ball_ids:
                         logger.info("[智能红点巡检] 主界面无新红点，本轮零打扰跳过。")
             except KickedOfflineError:

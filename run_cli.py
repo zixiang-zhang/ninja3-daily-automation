@@ -59,6 +59,9 @@ def _run_module_test_cli(args, cfg) -> int:
 
     # --test 支持逗号分隔多模块：按书写顺序逐个测，最后汇总汇报
     task_ids = [t.strip() for t in str(args.test).split(",") if t.strip()]
+    if not task_ids:
+        print("[错误] --test 至少需要指定一个有效的模块 ID（用 --list-tasks 查看可用模块）。")
+        return 2
     # --set 路径=值：临时选项覆盖，只对本次测试生效，不写配置文件
     overrides = {}
     for item in (args.set or []):
@@ -66,7 +69,11 @@ def _run_module_test_cli(args, cfg) -> int:
             print(f"[错误] --set 格式应为 路径=值，收到: {item}")
             return 2
         path, _, value = item.partition("=")
-        overrides[path.strip()] = parse_override_value(value)
+        path = path.strip()
+        if not path:
+            print(f"[错误] --set 路径不能为空，收到: {item}")
+            return 2
+        overrides[path] = parse_override_value(value)
     for warning in spend_override_warnings(overrides):
         print(f"[注意] {warning}")
 
@@ -175,10 +182,19 @@ def main() -> int:
         return _run_module_test_cli(args, cfg)
     if args.dry_run:
         print("[dry-run] 配置加载成功，将运行模块（不连接 ADB、不写 checkpoint/历史）:")
-        for cls in TASK_CLASSES:
-            if args.task and cls.task_id not in args.task:
-                continue
-            print(f"  {cls.task_id:<24} {cls.display_name}")
+        if args.task:
+            reg = get_task_registry()
+            seen_dry = set()
+            for tid in args.task:
+                cls = reg.get(tid)
+                if cls is not None and tid not in seen_dry:
+                    seen_dry.add(tid)
+                    print(f"  {tid:<24} {cls.display_name}")
+        else:
+            from nmd3.core.runner import order_task_classes
+
+            for cls in order_task_classes(TASK_CLASSES, cfg):
+                print(f"  {cls.task_id:<24} {cls.display_name}")
         return 0
     log_dir = BASE_DIR / cfg.get("logging", {}).get("log_dir", "logs")
     setup_logging(log_dir, cfg.get("logging", {}).get("level", "INFO"))

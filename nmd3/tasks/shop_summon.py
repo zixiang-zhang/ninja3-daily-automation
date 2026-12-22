@@ -100,6 +100,16 @@ class ShenlongContractTask(BaseTask):
 
         self.nav.tap(box.cx, box.cy + 40, wait=1.3)
         img = self.nav.capture()
+        if not self._is_contract_modal_open(img):
+            # Retry opening once in case the first tap was absorbed by animation
+            self.nav.tap(box.cx, box.cy + 40, wait=1.4)
+            img = self.nav.capture()
+        if not self._is_contract_modal_open(img):
+            if self.stay_in_shop:
+                self._close_contract_popup_stay_in_shop()
+            else:
+                self.nav.return_home()
+            return TaskResult(self.display_name, "error", "点击神龙契约卡片后未核验打开契约弹窗，无法确认状态")
         right_roi = (1020, 250, 1265, 500)
         right_txt = self.nav.vision.read_text_concat(img, roi=right_roi)
         left_txt = self.nav.vision.read_text_concat(img, roi=(30, 450, 280, 560))
@@ -123,15 +133,16 @@ class ShenlongContractTask(BaseTask):
                 self.nav.dismiss_reward_popups(2)
                 claimed = True
 
-        # Check 30-day milestone bag at (1210, 560) if red dot (reuse current frame if nothing clicked!)
-        if claimed:
-            img = self.nav.capture()
-        if self.nav.vision.has_red_dot_badge(img, (1150, 500, 1265, 610), threshold=0.58) or self.nav.vision.has_red_dot(
-            img, (1150, 500, 1265, 610)
-        ):
-            self.nav.tap(1210, 560, wait=1.2)
-            self.nav.dismiss_reward_popups(2)
-            claimed = True
+        # Check 30-day milestone bag at (1210, 560) ONLY when contract is confirmed owned!
+        if owned_strong:
+            if claimed:
+                img = self.nav.capture()
+            if self.nav.vision.has_red_dot_badge(img, (1150, 500, 1265, 610), threshold=0.58) or self.nav.vision.has_red_dot(
+                img, (1150, 500, 1265, 610)
+            ):
+                self.nav.tap(1210, 560, wait=1.2)
+                self.nav.dismiss_reward_popups(2)
+                claimed = True
 
         # Strict post-check: verify right panel now explicitly says 今日已领取 (reuse img if nothing clicked!)
         verify_img = self.nav.capture() if claimed else img
@@ -561,11 +572,11 @@ class BountyShopBooksTask(BaseTask):
         price_txt = self.nav.vision.read_text_concat(img, roi=price_roi)
         both_txt = f"{rem_txt} {price_txt}"
 
-        if any(k in both_txt for k in ("已购买", "己购买", "已售", "已买")) or re.search(r"剩余\s*0", both_txt):
+        if any(k in both_txt for k in ("已购买", "己购买", "已售", "已买")) or re.search(r"剩余[^\d]{0,4}0(?!\d)", both_txt):
             return "sold_out", 0
         if self.nav.vision.has_paid_currency(img, price_roi, is_price_strip=True):
             return "paid_blocked", 0
-        m = re.search(r"剩余\s*(\d+)", both_txt)
+        m = re.search(r"剩余[^\d]{0,4}(\d+)", both_txt)
         if m:
             rem = int(m.group(1))
             return ("sold_out", 0) if rem == 0 else ("buyable", rem)
@@ -879,8 +890,10 @@ class SummonFreeTask(BaseTask):
         logger.warning("[召唤] 结果页关闭未核验，停止后续抽取。")
         return False
 
-    def _try_free_seal_refine(self, initial_img=None) -> bool:
-        """Open 咒印炼化 from 金钥宝库 and perform daily 免费 炼化1次 ONLY (strictly blocks 勾玉!)."""
+    def _try_free_seal_refine(self, initial_img=None) -> str:
+        """Open 咒印炼化 from 金钥宝库 and perform daily 免费 炼化1次 ONLY (strictly blocks 勾玉!).
+        Returns state: 'refined' | 'already' | 'entry_failed' | 'aborted'.
+        """
         img = initial_img if initial_img is not None else self.nav.capture()
         if not self.nav.tap_text("咒印炼化", roi=(1110, 300, 1275, 460), wait=1.4, img=img):
             self.nav.tap(1208, 368, wait=1.4)
@@ -888,27 +901,50 @@ class SummonFreeTask(BaseTask):
         cur = self.nav.capture()
         seal_txt = read_zones_safe(self.nav.vision, cur, ((60, 10, 520, 125), (280, 580, 1200, 705)))
         if not any(k in seal_txt for k in ("咒印炼化", "勾玉炼化", "炼化1次")):
-            logger.info("[咒印炼化] 未能进入咒印炼化界面，跳过。")
-            return False
+            logger.warning("[咒印炼化] 未能进入咒印炼化界面。")
+            return "entry_failed"
 
         # Left single-refine button ROI around (290, 585, 585, 695), center (435, 635)
         btn_roi = (290, 585, 585, 695)
         btn_txt = self.nav.vision.read_text_concat(cur, roi=btn_roi)
-        refined = False
-        if "免费" in btn_txt and not self.nav.vision.has_paid_currency(cur, btn_roi, is_price_strip=False):
+        state = "already"
+        if (
+            "免费" in btn_txt
+            and not any(k in btn_txt for k in ("下次", "下免", "小时", "分钟", "后免费", "60", "勾玉"))
+            and not self.nav.vision.has_paid_currency(cur, btn_roi, is_price_strip=False)
+        ):
             logger.info("[咒印炼化] 检测到每日免费炼化 (%s)，执行免费炼化1次...", btn_txt)
             self.nav.tap(435, 635, wait=3.2)
             # Dismiss reward popup with check_drift=False so refined seal stats (攻击力/得分加成) NEVER trigger false ninja_gear drift!
+            aborted_paid = False
             for _ in range(5):
                 r_img = self.nav.capture(check_drift=False)
+                mid_txt = self.nav.vision.read_text_concat(r_img, roi=(220, 120, 1060, 620))
+                if (
+                    (hasattr(self.nav, "looks_like_purchase_dialog") and self.nav.looks_like_purchase_dialog(mid_txt))
+                    or any(k in mid_txt for k in ("消耗勾玉", "勾玉不足", "是否消耗", "龙玉", "充值"))
+                ):
+                    logger.warning("[安全拦截] 咒印炼化后出现付费/消耗弹窗(%s)，立即取消！", mid_txt[:40])
+                    self.nav.tap_text(["取消", "关闭", "放弃"], roi=(220, 440, 900, 712), wait=0.9, img=r_img, check_drift=False)
+                    aborted_paid = True
+                    break
                 if self.nav.vision.has_text(r_img, ["本周勾玉炼化", "炼化10次"], roi=(700, 100, 1265, 700)):
                     # Verify no confirm overlay (left or center) still sitting on screen
-                    if not self.nav.vision.match_template(r_img, "btn_confirm_yellow", roi=(120, 560, 780, 712), threshold=0.80):
+                    if not self.nav.vision.match_template(r_img, "btn_confirm_yellow", roi=(120, 560, 620, 712), threshold=0.80):
                         break
-                if self.nav.tap_text(["确定", "确认", "跳过", "继续"], roi=(100, 500, 780, 712), wait=1.1, img=r_img, check_drift=False):
+                if self.nav.tap_text(["确定", "确认", "跳过", "继续"], roi=(100, 500, 620, 712), wait=1.1, img=r_img, check_drift=False):
                     continue
                 self.nav.tap(160, 640, wait=1.0, check_drift=False)
-            refined = True
+            if aborted_paid:
+                state = "aborted"
+            else:
+                after_seal = self.nav.capture(check_drift=False)
+                after_btn = self.nav.vision.read_text_concat(after_seal, roi=btn_roi)
+                still_free = (
+                    "免费" in after_btn
+                    and not any(k in after_btn for k in ("下次", "下免", "小时", "分钟", "后免费", "60", "勾玉"))
+                )
+                state = "aborted" if still_free else "refined"
         else:
             logger.info("[咒印炼化] 今日免费炼化已用完或需勾玉 (按钮文字=%s)，安全跳过。", btn_txt)
 
@@ -926,7 +962,7 @@ class SummonFreeTask(BaseTask):
                 k in chk_txt for k in ("金钥宝库", "白银武库", "武器回收", "兑换商店", "召唤一次", "召唤十次", "每日首次免费")
             ):
                 break
-        return refined
+        return state
 
     @staticmethod
     def is_verified_silver_armory_screen(img, vision) -> bool:
@@ -947,6 +983,8 @@ class SummonFreeTask(BaseTask):
         policy = str(self.cfg.get("daily", {}).get("daily_silver_key_policy", "free_4000_8000"))
         want_ninbi = policy in ("free_4000", "free_4000_8000")
         done: List[str] = []
+        self._silver_aborted: bool = False
+        oneshot_attempts: Dict[str, int] = {}
         silver_keys_spent = 0
         btn_roi = (605, 610, 945, 702)
         btn10_roi = (955, 610, 1265, 702)
@@ -959,6 +997,7 @@ class SummonFreeTask(BaseTask):
             # 绝不点按钮，2026-12-20 全量审查）。
             if not self.is_verified_silver_armory_screen(img, self.nav.vision):
                 logger.warning("[安全拦截] 未确认停留在「白银武库」页签，停止抽取。")
+                self._silver_aborted = True
                 break
             btn_txt = self.nav.vision.read_text_concat(img, roi=btn_roi)
 
@@ -971,9 +1010,15 @@ class SummonFreeTask(BaseTask):
 
             # 1. Daily free draw (always allowed for all policies; strictly exclude countdown '下次免费：XX小时XX分'!)
             if "免费" in btn_txt and not any(k in btn_txt for k in ("下次", "下免", "小时", "分钟", "/", "4000", "8000")):
+                if oneshot_attempts.get("白银免费抽", 0) >= 2:
+                    logger.warning("[召唤] 白银免费抽按钮连续未变化，停止防死循环。")
+                    self._silver_aborted = True
+                    break
+                oneshot_attempts["白银免费抽"] = oneshot_attempts.get("白银免费抽", 0) + 1
                 logger.info("[召唤] 白银武库 执行「白银免费抽」 (按钮文字=%s)...", btn_txt)
                 self.nav.tap(775, 655, wait=3.2)
                 if not self._dismiss_summon_result():
+                    self._silver_aborted = True
                     break
                 done.append("白银免费抽")
                 continue
@@ -991,11 +1036,13 @@ class SummonFreeTask(BaseTask):
                     break
                 if not self.is_verified_silver_armory_screen(img, self.nav.vision):
                     logger.warning("[安全拦截] 未确认停留在「白银武库」页签，拒绝点击钥匙按钮(%s)！", btn_txt)
+                    self._silver_aborted = True
                     break
                 if last_key_count is not None and have_keys >= last_key_count:
                     stagnant_key_iters += 1
                     if stagnant_key_iters >= 2:
                         logger.warning("[召唤] 白银武库 银钥匙数量连续未减少(%d)，安全停止防死循环。", have_keys)
+                        self._silver_aborted = True
                         break
                 else:
                     stagnant_key_iters = 0
@@ -1018,12 +1065,14 @@ class SummonFreeTask(BaseTask):
                     logger.info("[召唤] 白银武库 持有银钥匙 %d 把(≥10)，先执行「银钥匙十连」以解锁忍币抽...", have_keys)
                     self.nav.tap(1110, 655, wait=3.5)
                     if not self._dismiss_summon_result():
+                        self._silver_aborted = True
                         break
                     silver_keys_spent += 10
                 else:
                     logger.info("[召唤] 白银武库 持有银钥匙 %d 把 (%s)，先抽干银钥匙以解锁忍币抽...", have_keys, btn_txt)
                     self.nav.tap(775, 655, wait=3.2)
                     if not self._dismiss_summon_result():
+                        self._silver_aborted = True
                         break
                     silver_keys_spent += 1
                 continue
@@ -1038,9 +1087,15 @@ class SummonFreeTask(BaseTask):
                 logger.info("[召唤] 白银武库 当前按钮(%s)不在策略(%s)范围内，停止。", btn_txt, policy)
                 break
 
+            if oneshot_attempts.get(label, 0) >= 2:
+                logger.warning("[召唤] %s 按钮连续未变化，停止防死循环。", label)
+                self._silver_aborted = True
+                break
+            oneshot_attempts[label] = oneshot_attempts.get(label, 0) + 1
             logger.info("[召唤] 白银武库 执行「%s」 (按钮文字=%s)...", label, btn_txt)
             self.nav.tap(775, 655, wait=3.2)
             if not self._dismiss_summon_result():
+                self._silver_aborted = True
                 break
             done.append(label)
 
@@ -1097,11 +1152,16 @@ class SummonFreeTask(BaseTask):
         if d.get("summon_free_seal_refine", True):
             img_gold = self._select_banner((130, 460), ["金钥宝库", "咒印炼化", "送水锤"], (750, 100, 1275, 620))
             if img_gold is not None:
-                if self._try_free_seal_refine(initial_img=img_gold):
+                seal_st = self._try_free_seal_refine(initial_img=img_gold)
+                if seal_st == "refined":
                     logger.info("[召唤一站式] ② 金钥宝库咒印炼化：免费炼化已完成×1！")
                     details.append("咒印免费炼化×1")
-                else:
+                elif seal_st == "already":
                     logger.info("[召唤一站式] ② 金钥宝库咒印炼化：今日免费次数已用完，跳过。")
+                elif seal_st == "entry_failed":
+                    partial_parts.append("未能进入咒印炼化界面")
+                else:
+                    partial_parts.append("咒印免费炼化未核验完成或已安全中止")
             else:
                 failed_parts.append("未能切入金钥宝库执行咒印炼化")
 
@@ -1118,6 +1178,8 @@ class SummonFreeTask(BaseTask):
                 else:
                     logger.info("[召唤一站式] ③ 白银武库：今日免费/忍币次数已用完，跳过。")
                 details.extend(silver_done)
+                if getattr(self, "_silver_aborted", False):
+                    partial_parts.append("白银武库抽取中途异常中止，未完全核验")
             else:
                 failed_parts.append("未能切入白银武库")
 
@@ -1171,10 +1233,10 @@ class MaotaiGiftTask(BaseTask):
             return TaskResult(self.display_name, "ok", "主界面当前未开启猫太酬宾礼限时活动，跳过")
 
         self.nav.tap(icon_xy[0], icon_xy[1], wait=1.6)
-        self.nav.set_expected_pages({"maotai", "recharge_popup"})
-        pop = self.nav.capture()
+        pop = self.nav.capture(check_drift=False)
         if hasattr(self.nav, "is_home") and self.nav.is_home(pop):
-            return TaskResult(self.display_name, "ok", "点击猫太酬宾礼后未打开活动弹窗，安全跳过")
+            return TaskResult(self.display_name, "partial", "点击猫太酬宾礼后未打开活动弹窗，未核验")
+        self.nav.set_expected_pages({"maotai", "recharge_popup"})
 
         btn_roi = (860, 475, 1135, 575)
         btn_txt = self.nav.vision.read_text_concat(pop, roi=btn_roi)
@@ -1203,17 +1265,28 @@ class MaotaiGiftTask(BaseTask):
         if is_longyu:
             logger.info("[猫太酬宾礼] 按勾选使用龙玉购买每日礼包 (%s)...", btn_txt)
             self.nav.tap(1012, 527, wait=1.3)
-            confirm = self.nav.capture()
+            # Capture raw screen before handle_global_popups so '龙玉充值' is NEVER swallowed before inspection!
+            has_live_adb = getattr(self.nav, "adb", None) is not None
+            confirm = self.nav.adb.screencap() if has_live_adb else self.nav.capture(check_drift=False)
             c_txt = self.nav.vision.read_text_concat(confirm, roi=(200, 90, 1080, 620))
             if any(k in c_txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉", "一大串龙玉", "余额不足", "龙玉不足")) or (
-                self.nav.strict_no_rmb and ("¥" in c_txt or "￥" in c_txt)
+                self.nav.strict_no_rmb and (
+                    "¥" in c_txt or "￥" in c_txt or self.nav.vision.has_rmb_symbol(confirm, roi=(200, 90, 1080, 620))
+                )
             ):
                 logger.warning("[猫太酬宾礼] 检测到龙玉不足/充值弹窗，立即取消保护真钱余额！")
                 self.nav.return_home()
                 return TaskResult(self.display_name, "ok", "当前龙玉不足，已自动拦截充值弹窗")
-            self.nav.tap_text(["确定", "确认", "购买"], roi=(460, 440, 960, 620), wait=1.4, img=confirm)
+            self.nav.tap_text(["确定", "确认"], roi=(460, 440, 960, 620), wait=1.4, img=confirm)
             self.nav.dismiss_reward_popups(3)
+            verified_bought = True
+            if has_live_adb:
+                after_mt = self.nav.capture(check_drift=False)
+                after_btn = self.nav.vision.read_text_concat(after_mt, roi=btn_roi)
+                verified_bought = ("已购买" in after_btn or "已领取" in after_btn) or ("购买" not in after_btn)
             self.nav.return_home()
+            if not verified_bought:
+                return TaskResult(self.display_name, "partial", "猫太酬宾礼点击龙玉购买后未核验已购买状态")
             return TaskResult(self.display_name, "ok", "已使用龙玉购买猫太酬宾礼")
 
         self.nav.return_home()
@@ -1382,7 +1455,13 @@ class ShopAllInOneTask(BaseTask):
                     if not self.nav.vision.has_paid_currency(pop, b_roi, is_price_strip=False):
                         self.nav.tap(btn.cx, btn.cy, wait=1.2)
                         self.nav.dismiss_reward_popups(3)
-                        return "已领取每周免费福利(1万忍币)"
+                        after = self.nav.capture()
+                        st_after = self.inspect_weekly_free_card(after, self.nav.vision)[0]
+                        if st_after == "sold_out":
+                            return "已领取每周免费福利(1万忍币，已核验售罄)"
+                        if st_after != "claimable":
+                            return "已领取每周免费福利(1万忍币)"
+                        return "每周免费福利点击后未核验领取"
                     logger.warning("[安全拦截] 每周免费福利确认框出现非免费标识，已取消！")
                     self.nav.tap(150, 150, wait=0.6)
                     return "每周免费福利拦截跳过（未核验领取）"

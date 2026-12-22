@@ -1074,6 +1074,16 @@ class MultiCheckDropdown(tk.Frame):
 
     def set_dimmed(self, dimmed: bool) -> None:
         self._dimmed = bool(dimmed)
+        if self._dimmed:
+            self._hovered = False
+            self.close_popup()
+        cur = "" if self._dimmed else "hand2"
+        if self.winfo_exists():
+            for w in (self, self._val_lbl, self._arrow_lbl):
+                try:
+                    w.configure(cursor=cur)
+                except Exception:
+                    pass
         self._refresh_summary()
 
     def selected_keys(self) -> List[str]:
@@ -1114,6 +1124,8 @@ class MultiCheckDropdown(tk.Frame):
                 pass
 
     def _on_enter(self, _e=None) -> None:
+        if self._dimmed:
+            return
         self._hovered = True
         self._refresh_summary()
 
@@ -1122,6 +1134,8 @@ class MultiCheckDropdown(tk.Frame):
         self._refresh_summary()
 
     def _toggle_popup(self, _e=None):
+        if self._dimmed:
+            return "break"
         if self._popup is not None and self._popup.winfo_exists():
             self.close_popup()
         else:
@@ -1129,6 +1143,8 @@ class MultiCheckDropdown(tk.Frame):
         return "break"
 
     def open_popup(self) -> None:
+        if self._dimmed:
+            return
         if self._popup is not None and self._popup.winfo_exists():
             return
         t = self.theme

@@ -58,7 +58,7 @@ class WeekendEventTask(BaseTask):
             if label and not self._verify_event_page(label):
                 logger.warning("[周末活动] 领取前页面复核不符（已离开活动页），停止领取扫描")
                 return claimed, unverified + 1
-            cur = self.nav.capture()
+            cur = self.nav.capture(check_drift=False)
             boxes = self.nav.vision.find_all_text(
                 cur, ["一键领取", "领取奖励", "全部领取", "领取", "开箱", "开启"], roi=(60, 80, 1240, 700)
             )
@@ -73,15 +73,16 @@ class WeekendEventTask(BaseTask):
                     continue
                 if not self.nav.vision.is_safe_non_jade_roi(cur, roi, strict_no_jade=self.nav.strict_no_jade):
                     continue
-                self.nav.tap(b.cx, b.cy, wait=1.1)
+                self.nav.tap(b.cx, b.cy, wait=1.1, check_drift=False)
                 self.nav.dismiss_reward_popups(3)
-                after = self.nav.capture()
+                after = self.nav.capture(check_drift=False)
                 still = [x for x in self.nav.vision.find_all_text(
                     after, ["一键领取", "领取奖励", "全部领取", "领取", "开箱", "开启"], roi=(60, 80, 1240, 700))
                     if abs(x.cx - b.cx) <= 60 and abs(x.cy - b.cy) <= 40
-                    and not any(k in x.text for k in ("已领取", "己领取", "已领"))]
-                after_txt = self.nav.vision.read_text_concat(after, roi=(60, 80, 1240, 700))
-                if still and not any(k in after_txt for k in ("已领取", "领取成功")):
+                    and not any(k in x.text for k in ("已领取", "己领取", "已领", "已开启", "已完成", "不可领取", "未领取"))]
+                local_roi = (max(0, b.x1 - 55), max(0, b.y1 - 28), min(1280, b.x2 + 55), min(720, b.y2 + 28))
+                local_txt = self.nav.vision.read_text_concat(after, roi=local_roi)
+                if still and not any(k in local_txt for k in ("已领取", "己领取", "已开启", "领取成功")):
                     logger.warning("[周末活动] 点击领取后按钮仍在原位，未核验到账，停止重复点击")
                     unverified += 1
                     return claimed, unverified
@@ -135,29 +136,44 @@ class WeekendEventTask(BaseTask):
             return TaskResult(self.display_name, "partial",
                               f"{label}点卡后未核验进入活动页，未做领取，下次重试")
 
+        # Rotating weekend event screens vary widely and may classify as other pages;
+        # clear expected_pages and rely on explicit _verify_event_page(label) guards!
+        self.nav.clear_expected_pages()
+
         details: List[str] = []
         claimed, claim_unverified = self._claim_visible_free_rewards(label)
 
         # Check common sub-buttons like 任务 / 奖励 / 排行奖励 inside weekend event screens
-        cur = self.nav.capture()
+        cur = self.nav.capture(check_drift=False)
         for sub_kw in ("任务", "奖励", "宝箱", "排行"):
+            if not self._verify_event_page(label):
+                break
             sub_box = self.nav.vision.find_text(cur, sub_kw, roi=(60, 20, 1265, 220))
             if sub_box and not any(bad in sub_box.text for bad in ("已领", "已领取", "购买", "充值", "勾玉", "龙玉")):
                 sub_roi = (max(0, sub_box.x1 - 30), max(0, sub_box.y1 - 25), min(1280, sub_box.x2 + 45), min(720, sub_box.y2 + 25))
                 if self.nav.vision.has_paid_currency(cur, sub_roi, is_price_strip=False):
                     continue
                 if self.nav.vision.has_red_dot(cur, sub_roi, min_pixels=18):
-                    self.nav.tap(sub_box.cx, sub_box.cy, wait=1.2)
+                    self.nav.tap(sub_box.cx, sub_box.cy, wait=1.2, check_drift=False)
                     if not self._verify_event_page(label):
                         logger.warning("[周末活动] 点「%s」子页后页面复核不符，跳过该子页领取", sub_kw)
                         claim_unverified += 1
-                        cur = self.nav.capture()
+                        cur = self.nav.capture(check_drift=False)
                         continue
                     more, unv = self._claim_visible_free_rewards(label)
                     claimed += more
                     claim_unverified += unv
-                    self.nav.tap(60, 52, wait=0.9)
-                    cur = self.nav.capture()
+                    # Close modal/sub-page cleanly; if closing returns to assembly/home, stop scanning!
+                    sub_after = self.nav.capture(check_drift=False)
+                    if self.nav.detect_page(sub_after) not in ("assembly", "home"):
+                        close_btn = self.nav.vision.find_text(sub_after, ["关闭", "返回"], roi=(1020, 40, 1265, 190))
+                        if close_btn:
+                            self.nav.tap(close_btn.cx, close_btn.cy, wait=0.9, check_drift=False)
+                        else:
+                            self.nav.tap(60, 52, wait=0.9, check_drift=False)
+                    cur = self.nav.capture(check_drift=False)
+                    if self.nav.detect_page(cur) in ("assembly", "home"):
+                        break
 
         if claimed > 0:
             details.append(f"{label}领取奖励 {claimed} 项（已核验）")
@@ -176,7 +192,7 @@ class WeekendEventTask(BaseTask):
                     details.append(f"{label}开局前页面复核不符，已停止自动打局")
                     claim_unverified += 1
                     break
-                cur = self.nav.capture()
+                cur = self.nav.capture(check_drift=False)
                 ranked_kw = self._ranked_confirm_keyword(cur)
                 if ranked_kw:
                     logger.warning("[周末活动] 检测到排位确认文案「%s」，中止自动打局（绝不打排位）", ranked_kw)
@@ -201,7 +217,7 @@ class WeekendEventTask(BaseTask):
                     claim_unverified += 1
                     break
                 logger.info("[周末活动] 启动「%s」第 %d/%d 局...", label, m_idx + 1, max_m)
-                self.nav.tap(start_box.cx, start_box.cy, wait=3.5)
+                self.nav.tap(start_box.cx, start_box.cy, wait=3.5, check_drift=False)
                 # 点开始后、进战斗前再查排位确认弹窗：有则取消，绝不确认。
                 post = self.nav.capture(check_drift=False)
                 ranked_kw = self._ranked_confirm_keyword(post)

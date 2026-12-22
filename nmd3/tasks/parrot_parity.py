@@ -1,7 +1,7 @@
 """Parrot-parity gap tasks: 决胜狭路 / 雪落每日任务 / 深渊卡牌时机
 / 武道大会 / 家族联赛巡检.
 
-2026-12-21 实机盘点（截图 ~/workspace/adb-bridge/explore-20261221/）：
+2026-12-21 实机盘点记录：
 集会所仅 雪落忍界/四象探秘/悬赏令/创意工坊/忍村试炼/多人竞速(已结算)；
 活动页仅 每日签到/忍生纪念册；顶部限时活动左栏 雪寂寒芒现/雪临特惠/修罗之剑/
 猫太酬宾礼/雪原狼影/雪原剑客行；决斗场 竞技场/3v3/赛事/天元赛/武道大会/单人训练。
@@ -189,8 +189,15 @@ class SafeEventTask(BaseTask):
                     return box
         return None
 
+    def _capture_raw(self):
+        """Capture without handle_global_popups swallowing paid/shortage popups (mock-safe)."""
+        try:
+            return self.nav.capture(handle_interrupts=False, check_drift=False)
+        except TypeError:
+            return self.nav.capture(check_drift=False)
+
     def _page_text(self, img=None) -> str:
-        img = img if img is not None else self.nav.capture(check_drift=False)
+        img = img if img is not None else self._capture_raw()
         return read_zones_safe(self.nav.vision, img, VERIFY_ROIS)
 
     def _verify_page(self) -> bool:
@@ -259,7 +266,7 @@ class SafeEventTask(BaseTask):
                 logger.warning("[%s] 领取前页面复核不符（已离开目标活动页），停止领取扫描", self.display_name)
                 self._page_drifted = True
                 return claimed, paid_popup, unverified + 1
-            cur = self.nav.capture(check_drift=False)
+            cur = self._capture_raw()
             txt = self._page_text(cur)
             if any(k in txt for k in ("购买饭团", "饭团不足", "确认购买", "是否消耗", "龙玉充值")):
                 logger.warning("[%s] 检测到购买/消耗弹窗，拒绝确认并停止领取扫描", self.display_name)
@@ -274,12 +281,12 @@ class SafeEventTask(BaseTask):
                 logger.info("[%s] 领取免费奖励「%s」(%d,%d)", self.display_name, box.text, box.cx, box.cy)
                 self.nav.tap(box.cx, box.cy, wait=1.1, check_drift=False)
                 self.nav.dismiss_reward_popups(3)
-                after = self.nav.capture(check_drift=False)
-                still = [b for b in self.nav.vision.find_all_text(after, list(CLAIM_WORDS), roi=(60, 80, 1245, 705))
-                         if abs(b.cx - box.cx) <= 60 and abs(b.cy - box.cy) <= 40
-                         and not any(w in b.text for w in DONE_WORDS)]
-                after_txt = self._page_text(after)
-                if still and not any(k in after_txt for k in ("已领取", "领取成功")):
+                after = self._capture_raw()
+                local_roi = (max(60, box.cx - 70), max(80, box.cy - 45), min(1245, box.cx + 70), min(705, box.cy + 45))
+                still = [b for b in self.nav.vision.find_all_text(after, list(CLAIM_WORDS), roi=local_roi)
+                         if not any(w in b.text for w in DONE_WORDS)]
+                local_txt = self.nav.vision.read_text_concat(after, roi=local_roi)
+                if still and not any(k in local_txt for k in ("已领取", "己领取", "领取成功")):
                     logger.warning("[%s] 点击领取后按钮仍在原位，未核验到账，停止重复点击", self.display_name)
                     unverified += 1
                     return claimed, paid_popup, unverified
@@ -335,11 +342,12 @@ class SafeEventTask(BaseTask):
                 break
             logger.info("[%s] 自动战斗第 %d/%d 局：点击「%s」", self.display_name, idx + 1, max_matches, start.text)
             self.nav.tap(start.cx, start.cy, wait=2.5, check_drift=False)
-            # 开战前若弹购买/饭团确认，立即取消，绝不确认。
-            pre_txt = self._page_text()
+            # 开战前若弹购买/饭团确认，立即取消，绝不确认（raw 截屏避免全局弹窗吞掉）。
+            pre_img = self._capture_raw()
+            pre_txt = self._page_text(pre_img)
             if any(k in pre_txt for k in ("购买饭团", "饭团不足", "确认购买", "是否消耗", "消耗勾玉", "龙玉")):
                 logger.warning("[%s] 开战前出现付费确认弹窗，已取消本局", self.display_name)
-                self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160, 420, 900, 718), wait=0.9, check_drift=False)
+                self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160, 420, 900, 718), wait=0.9, img=pre_img, check_drift=False)
                 all_settled = False
                 break
             self.nav.clear_expected_pages()
@@ -370,9 +378,14 @@ class SafeEventTask(BaseTask):
             self.stay_in_hub = False
         exited = (self.nav.exit_to_hub_or_home(self.hub_key, True)
                   if stay else self.nav.return_home(max_steps=10))
-        if not exited and status == "ok":
-            status = "partial"
-            details.append("收尾未能返回主界面")
+        if not exited and stay:
+            self.stay_in_hub = False
+            exited = bool(self.nav.return_home(max_steps=10))
+        if not exited:
+            if status == "ok":
+                status = "partial"
+            if "收尾未能返回主界面" not in details:
+                details.append("收尾未能返回主界面")
         return TaskResult(self.display_name, status, "；".join(details), details=details)
 
     def run(self) -> TaskResult:
@@ -475,8 +488,11 @@ class SnowRealmDailyTask(SafeEventTask):
 
     def _back_to_snow_home(self) -> bool:
         for _ in range(3):
+            cur = self._capture_raw()
+            if hasattr(self.nav, "detect_page") and self.nav.detect_page(cur) == "home":
+                return False
             if self._verify_page():
-                txt = self._page_text()
+                txt = self._page_text(cur)
                 if "单人模式" in txt or "多人模式" in txt:
                     return True
             self.nav.tap(60, 52, wait=1.0, check_drift=False)
@@ -506,6 +522,7 @@ class SnowRealmDailyTask(SafeEventTask):
         for mode_label, mode_kw in self._modes():
             if time.time() >= deadline:
                 details.append("已达雪落每日任务总时长上限，停止")
+                all_settled = False
                 break
             if not self._verify_page():
                 details.append(f"进{mode_label}模式前页面复核不符，已停止该模式")
@@ -546,6 +563,7 @@ class SnowRealmDailyTask(SafeEventTask):
         max_seconds = self._cfg_int("max_run_seconds", 240, 30, 600)
         for idx in range(max_matches):
             if time.time() >= deadline:
+                settled_all = False
                 break
             self.nav.check_control()
             if not self._verify_page():
@@ -566,10 +584,11 @@ class SnowRealmDailyTask(SafeEventTask):
                     settled_all = False
                 break
             self.nav.tap(start.cx, start.cy, wait=2.5, check_drift=False)
-            pre_txt = self._page_text()
+            pre_img = self._capture_raw()
+            pre_txt = self._page_text(pre_img)
             if any(k in pre_txt for k in ("购买饭团", "饭团不足", "确认购买", "是否消耗", "消耗勾玉", "龙玉")):
                 logger.warning("[雪落每日] 开战前付费弹窗，已取消本局")
-                self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160, 420, 900, 718), wait=0.9, check_drift=False)
+                self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160, 420, 900, 718), wait=0.9, img=pre_img, check_drift=False)
                 settled_all = False
                 break
             self.nav.clear_expected_pages()
@@ -783,12 +802,12 @@ class AbyssCardTimingTask(BaseTask):
             return 0
 
     def run(self) -> TaskResult:
-        from datetime import datetime as _dt
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
         timing = self.timing()
         delay = self.delay_seconds()
         desc = {"immediate": "开局立即装备", "boss": "Boss/首领出现时装备",
                 "delay": f"开战后延迟 {delay} 秒装备", "never": "不装备卡牌"}[timing]
-        now = _dt.now()
+        now = _dt.now(_tz(_td(hours=8)))
         plan = abyss_card_decision(
             self.cfg if isinstance(self.cfg, dict) else {},
             now_minutes=now.hour * 60 + now.minute,
