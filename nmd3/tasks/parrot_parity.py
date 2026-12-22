@@ -482,7 +482,7 @@ class SnowRealmDailyTask(SafeEventTask):
 
     # 通用多人BOSS日常活动界面坐标（1280x720，后续同类复刻活动可直接继承复用）
     MULTI_TASK_BTN = (1096, 72)
-    MULTI_TASK_CLOSE_BTN = (1185, 118)
+    MULTI_TASK_CLOSE_BTN = (1191, 110)
     MULTI_ENTRY_BTN = (868, 345)
     MULTI_DAILY_TAB = (86, 260)
     MULTI_REFRESH_BTN = (1038, 282)
@@ -547,8 +547,15 @@ class SnowRealmDailyTask(SafeEventTask):
         else:
             self.nav.tap(*self.MULTI_TASK_BTN, wait=1.3, check_drift=False)
         claimed, _paid, _unv = self._claim_with_scroll()
-        # 关闭任务弹窗
-        self.nav.tap(*self.MULTI_TASK_CLOSE_BTN, wait=0.9, check_drift=False)
+        # 关闭任务弹窗（视觉定位右上角 X，最多点 2 次直至回到雪落主页）
+        for _ in range(2):
+            pop = self._capture_raw()
+            ptxt = self._page_text(pop)
+            if "多人模式" in ptxt and "每日任务" not in ptxt:
+                break
+            x_pos = self.nav._find_close_x(pop) if hasattr(self.nav, "_find_close_x") else None
+            tx, ty = x_pos or self.MULTI_TASK_CLOSE_BTN
+            self.nav.tap(tx, ty, wait=1.0, check_drift=False)
         return claimed
 
     def _exit_multi_room(self) -> None:

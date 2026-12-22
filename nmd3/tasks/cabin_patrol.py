@@ -7,7 +7,7 @@ import logging
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -36,8 +36,49 @@ class NinjaCabinTrainingTask(BaseTask):
         """Reliably detect the bottom '选择忍者 / 🍙5 开始修炼' dispatch bar (verified on dbg_cabin_modal.png)."""
         if vision.find_text(img, ["开始修炼", "立即修炼"], roi=(980, 625, 1265, 710)) is not None:
             return True
+        # Never confuse the centered '是否消耗5饭团继续进行修炼？' confirm dialog or the idle '修炼完成' icon with dispatch bar!
+        mid_txt = vision.read_text_concat(img, roi=(220, 210, 1060, 460))
+        if "继续进行修炼" in mid_txt or ("消耗" in mid_txt and "饭团" in mid_txt and "修炼" in mid_txt):
+            return False
         bot_txt = vision.read_text_concat(img, roi=(0, 480, 1280, 720))
-        return any(k in bot_txt for k in ("选择忍者", "选樨忍者", "开始修炼", "立即修炼", "修炼完", "可获得"))
+        return any(k in bot_txt for k in ("选择忍者", "选樨忍者", "开始修炼", "立即修炼", "修炼完成后", "可获得"))
+
+    @staticmethod
+    def is_continue_training_rice_modal(txt: str) -> bool:
+        """Detect the safe rice-ball confirm popup ('是否消耗5饭团继续进行修炼？' / '消耗5饭团...修炼')."""
+        return (
+            ("继续进行修炼" in txt or ("消耗" in txt and "饭团" in txt and "修炼" in txt))
+            and not any(k in txt for k in ("勾玉", "龙玉", "充值", "购买", "不足", "取消修炼"))
+        )
+
+    @staticmethod
+    def find_confirm_button_xy(img: np.ndarray, vision) -> Tuple[int, int]:
+        """Dynamically locate the '确定' button on cabin confirmation popups (handles both banner & compact boxes)."""
+        box = vision.find_text(img, ["确定", "确认"], roi=(540, 340, 1120, 660))
+        if box is not None:
+            return (box.cx, box.cy)
+        m = vision.match_template(img, "btn_confirm_yellow", roi=(560, 360, 1080, 660), threshold=0.75)
+        if m is not None:
+            return (int(m[0]), int(m[1]))
+        return (809, 530)
+
+    def _confirm_rice_training_modal(self, img: np.ndarray) -> Tuple[bool, np.ndarray]:
+        """If the 5-rice-ball confirmation dialog is visible, OCR-locate '确定' and tap it until dismissed."""
+        cur = img
+        confirmed = False
+        for attempt in range(3):
+            txt = self.nav.vision.read_text_concat(cur, roi=(200, 180, 1080, 560))
+            if not self.is_continue_training_rice_modal(txt):
+                break
+            cx, cy = self.find_confirm_button_xy(cur, self.nav.vision)
+            logger.info(
+                "[忍者小屋] 检测到续练确认弹窗 (%s)，点击「确定」(%d, %d) [第%d次]...",
+                txt[:36], cx, cy, attempt + 1,
+            )
+            self.nav.tap(cx, cy, wait=1.3, jitter=3, check_drift=False)
+            confirmed = True
+            cur = self.nav.capture(handle_interrupts=False, check_drift=False)
+        return confirmed, cur
 
     def _memory_paths(self) -> Tuple[Path, Path]:
         base = Path(__file__).resolve().parents[2] / "logs"
@@ -199,6 +240,13 @@ class NinjaCabinTrainingTask(BaseTask):
         else:
             target_portrait = saved_portrait
 
+        # If we entered cabin while '是否消耗5饭团继续进行修炼？' is already open, confirm it right away!
+        pre_confirmed, img = self._confirm_rice_training_modal(img)
+        if pre_confirmed:
+            self.nav.dismiss_reward_popups(2)
+            img = self.nav.capture()
+            is_running, has_dot, timer_txt = self.read_cabin_training_status(img, self.nav.vision)
+
         if is_running:
             logger.info("[忍者小屋] 当前修炼进行中 (%s)，已记住当前修炼角色并严格保护进度不点击！", timer_txt)
             self.nav.return_home()
@@ -235,8 +283,13 @@ class NinjaCabinTrainingTask(BaseTask):
         self.nav.dismiss_reward_popups(3)
         pop = self.nav.capture()
 
-        # If back in cabin without training dispatch modal, tap (320, 650) once more to open dispatch dialog
-        if not self.is_dispatch_modal_open(pop, self.nav.vision):
+        # If back in cabin without training dispatch modal, check confirm popup or tap (320, 650) once more
+        started = False
+        low_rice = False
+        confirmed_early, pop = self._confirm_rice_training_modal(pop)
+        if confirmed_early:
+            started = True
+        elif not self.is_dispatch_modal_open(pop, self.nav.vision):
             running_mid, _, mid_timer = self.read_cabin_training_status(pop, self.nav.vision)
             if running_mid:
                 self.nav.return_home()
@@ -249,9 +302,12 @@ class NinjaCabinTrainingTask(BaseTask):
                 self.nav.tap(470, 528, wait=0.8, check_drift=False)
                 self.nav.return_home()
                 return TaskResult(self.display_name, "ok", "修炼进行中，已保护取消")
+            confirmed_2, pop = self._confirm_rice_training_modal(pop)
+            if confirmed_2:
+                started = True
 
         # Explicitly match & re-select our previously trained ninja in the '选择忍者' bar (scrolls if needed!)
-        if target_portrait is not None and self.is_dispatch_modal_open(pop, self.nav.vision):
+        if not started and target_portrait is not None and self.is_dispatch_modal_open(pop, self.nav.vision):
             matched_slot = None
             for scroll_i in range(4):
                 m = self.match_ninja_in_select_bar(pop, target_portrait, threshold=0.65)
@@ -271,39 +327,47 @@ class NinjaCabinTrainingTask(BaseTask):
                     my,
                     mscore,
                 )
-                self.nav.tap(mx, my, wait=0.6, jitter=4)
+                self.nav.tap(mx, my, wait=0.8, jitter=4)
                 pop = self.nav.capture(handle_interrupts=False)
+                # Some versions pop a small confirm dialog directly after selecting a character
+                confirmed_sel, pop = self._confirm_rice_training_modal(pop)
+                if confirmed_sel:
+                    started = True
 
         # On training dispatch screen (dbg_cabin_modal.png): tap 🍙5 开始修炼
         # NOTE: NEVER match the static label '修炼完成后可获得' at y=592..614! Yellow button sits strictly in y=628..708!
-        started = False
-        low_rice = False
-        btn = self.nav.vision.find_text(pop, ["开始修炼", "立即修炼"], roi=(980, 625, 1265, 710))
-        tap_start_xy = None
-        if btn and "取消" not in btn.text and "完成后" not in btn.text:
-            tap_start_xy = (btn.cx, btn.cy)
-        elif self.is_dispatch_modal_open(pop, self.nav.vision):
-            # Exact calibrated center of the yellow '🍙5 开始修炼' button verified on dbg_cabin_modal.png
-            tap_start_xy = (1118, 665)
+        if not started:
+            btn = self.nav.vision.find_text(pop, ["开始修炼", "立即修炼"], roi=(980, 625, 1265, 710))
+            tap_start_xy = None
+            if btn and "取消" not in btn.text and "完成后" not in btn.text:
+                tap_start_xy = (btn.cx, btn.cy)
+            elif self.is_dispatch_modal_open(pop, self.nav.vision):
+                # Exact calibrated center of the yellow '🍙5 开始修炼' button verified on dbg_cabin_modal.png
+                tap_start_xy = (1118, 665)
 
-        if tap_start_xy is not None:
-            # Check only the text label region (avoiding the green rice-ball leaf on the left!) for paid/RMB safety
-            safe_roi = (1035, 635, 1225, 700)
-            if self.nav.vision.is_safe_non_jade_roi(pop, safe_roi, strict_no_jade=self.nav.strict_no_jade):
-                logger.info("[忍者小屋] 点击「开始修炼」%s（沿用原角色）...", tap_start_xy)
-                self.nav.tap(tap_start_xy[0], tap_start_xy[1], wait=1.4, jitter=6)
-                # Inspect BEFORE global popup handler swallows '饭团不足' so we report the exact reason cleanly!
-                check_pop = self.nav.capture(handle_interrupts=False, check_drift=False)
-                check_txt = self.nav.vision.read_text_concat(check_pop, roi=(260, 210, 1020, 540))
-                if any(k in check_txt for k in ("饭团不足", "购买饭团", "体力不足")):
-                    logger.info("[忍者小屋] 饭团不足(需5饭团)，自动点取消跳过开启新一轮修炼（绝不花勾玉买饭团）！")
-                    self.nav.tap(470, 528, wait=0.8, check_drift=False)
-                    # Close the underlying 选择忍者 modal cleanly before returning home
-                    self.nav.tap(640, 300, wait=0.6, check_drift=False)
-                    low_rice = True
-                else:
-                    self.nav.dismiss_reward_popups(2)
-                    started = True
+            if tap_start_xy is not None:
+                # Check only the text label region (avoiding the green rice-ball leaf on the left!) for paid/RMB safety
+                safe_roi = (1035, 635, 1225, 700)
+                if self.nav.vision.is_safe_non_jade_roi(pop, safe_roi, strict_no_jade=self.nav.strict_no_jade):
+                    logger.info("[忍者小屋] 点击「开始修炼」%s（沿用原角色）...", tap_start_xy)
+                    self.nav.tap(tap_start_xy[0], tap_start_xy[1], wait=1.4, jitter=6)
+                    # Inspect BEFORE global popup handler swallows '饭团不足' or '是否消耗5饭团继续进行修炼？'!
+                    check_pop = self.nav.capture(handle_interrupts=False, check_drift=False)
+                    _, check_pop = self._confirm_rice_training_modal(check_pop)
+                    check_txt = self.nav.vision.read_text_concat(check_pop, roi=(200, 180, 1080, 560))
+                    if any(k in check_txt for k in ("饭团不足", "购买饭团", "体力不足")):
+                        logger.info("[忍者小屋] 饭团不足(需5饭团)，自动点取消跳过开启新一轮修炼（绝不花勾玉买饭团）！")
+                        cancel_box = self.nav.vision.find_text(check_pop, ["取消"], roi=(280, 380, 650, 640))
+                        if cancel_box is not None:
+                            self.nav.tap(cancel_box.cx, cancel_box.cy, wait=0.8, check_drift=False)
+                        else:
+                            self.nav.tap(470, 528, wait=0.8, check_drift=False)
+                        # Close the underlying 选择忍者 modal cleanly before returning home
+                        self.nav.tap(640, 300, wait=0.6, check_drift=False)
+                        low_rice = True
+                    else:
+                        self.nav.dismiss_reward_popups(2)
+                        started = True
 
         frag_label = f"「{claimed_frag_name or saved_frag}」" if (claimed_frag_name or saved_frag) else "原角色"
         if low_rice:
@@ -315,13 +379,24 @@ class NinjaCabinTrainingTask(BaseTask):
                 f"{prefix}饭团不足(需5饭团)，已安全跳过开启新一轮修炼(不花勾玉)",
             )
 
-        # Post-verify active countdown timer in cabin with exact 3x white-mask OCR!
-        after_img = self.nav.capture()
-        if self.is_dispatch_modal_open(after_img, self.nav.vision):
-            # Dismiss dispatch overlay so we can read the underlying cabin timer & cleanly tap back arrow
-            self.nav.tap(640, 300, wait=0.7)
-            after_img = self.nav.capture()
-        timer_running, _, after_timer = self.read_cabin_training_status(after_img, self.nav.vision)
+        # Post-verify active countdown timer in cabin (retry up to 3x in case UI animates or a late confirm box pops!)
+        timer_running = False
+        after_timer = ""
+        for verify_i in range(3):
+            after_img = self.nav.capture(handle_interrupts=False, check_drift=False)
+            late_confirmed, after_img = self._confirm_rice_training_modal(after_img)
+            if late_confirmed:
+                started = True
+            if self.is_dispatch_modal_open(after_img, self.nav.vision):
+                # Dismiss dispatch overlay so we can read the underlying cabin timer & cleanly tap back arrow
+                self.nav.tap(640, 300, wait=0.7, check_drift=False)
+                after_img = self.nav.capture(handle_interrupts=False, check_drift=False)
+            timer_running, _, after_timer = self.read_cabin_training_status(after_img, self.nav.vision)
+            if timer_running:
+                break
+            if verify_i < 2:
+                self.nav.sleep(0.8)
+
         self.nav.return_home()
         if started and timer_running:
             prefix = f"已领取{frag_label}并" if claimed_frag else "已"
@@ -336,18 +411,99 @@ class BeastPatrolTask(BaseTask):
     task_id = "beast_patrol"
     display_name = "通灵兽巡逻(喂龙)"
 
-    # Known patrol rows on top screen (verified against e10e_patrol_popup.png)
+    # Real patrol locations & fixed durations verified on live emulator (p03 / p04 / p06):
+    # 忍村=2h(x2), 忍之谷=4h(x4), 竹叶寨=8h夜间(x8), 雷王山=4h(x4), 雾之湖=2h(x2), 云之国=需云狐解锁
+    LOCATION_HOURS: Dict[str, int] = {
+        "忍村": 2,
+        "雾之湖": 2,
+        "忍之谷": 4,
+        "雷王山": 4,
+        "竹叶寨": 8,
+        "云之国": 8,
+    }
+    DURATION_DEFAULT_LOC: Dict[int, str] = {
+        2: "忍村",
+        4: "忍之谷",
+        8: "竹叶寨",
+    }
     DEFAULT_ROWS = {
         "忍村": (300, 210),
         "忍之谷": (300, 370),
         "竹叶寨": (300, 505),
     }
+    # Top-right extra food inventory bar ROIs verified on p04_select_8h.png (1280x720)
+    EXTRA_FOOD_INV_ROIS: Dict[str, Tuple[int, int, int, int]] = {
+        "炭烧牛排": (715, 22, 800, 62),
+        "肥美羊腿": (875, 22, 960, 62),
+        "牛奶": (1030, 22, 1115, 62),
+    }
+    EXTRA_FOOD_PRIORITY = ("鱼子酱", "炭烧牛排", "肥美羊腿", "牛奶")
 
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("daily", {}).get("beast_patrol", {}).get("enabled", True))
 
+    @classmethod
+    def resolve_target_location(cls, location: str, duration_hours: int) -> Tuple[str, int]:
+        """Reconcile configured location + duration_hours against the game's fixed per-location durations.
+
+        In NMD3 each patrol row has a fixed duration (忍村=2h, 忍之谷=4h, 竹叶寨=8h夜间, 雷王山=4h, 雾之湖=2h):
+        - Explicitly requesting 8h (or 4h) while location is still default '忍村' selects 竹叶寨 (or 忍之谷).
+        - Explicitly picking a non-default location (e.g. '忍之谷'/'竹叶寨') while duration_hours is default 2 honors that location.
+        """
+        loc = str(location or "忍村").strip() or "忍村"
+        try:
+            dur_raw = int(duration_hours)
+        except (TypeError, ValueError):
+            dur_raw = 2
+        dur = 8 if dur_raw >= 8 else (4 if dur_raw >= 4 else 2)
+        loc_h = cls.LOCATION_HOURS.get(loc)
+        if dur >= 8:
+            if loc_h != 8:
+                return "竹叶寨", 8
+            return loc, 8
+        if dur == 4:
+            if loc_h != 4:
+                return "忍之谷", 4
+            return loc, 4
+        # dur == 2 (default): honor non-default location if explicitly chosen, else 忍村(2h)
+        if loc != "忍村" and loc_h is not None:
+            return loc, loc_h
+        return (loc if loc_h == 2 else "忍村"), 2
+
+    @staticmethod
+    def parse_patrol_remaining_minutes(text: str) -> Optional[int]:
+        """Parse remaining patrol duration in minutes from strings like '7小时59分后巡逻结束' or '1小时59分'."""
+        clean = re.sub(r"\s+", "", text or "")
+        m_hm = re.search(r"(\d{1,2})小时(\d{1,2})分", clean)
+        if m_hm:
+            return int(m_hm.group(1)) * 60 + int(m_hm.group(2))
+        m_h = re.search(r"(\d{1,2})小时", clean)
+        if m_h:
+            return int(m_h.group(1)) * 60
+        m_m = re.search(r"(\d{1,2})分", clean)
+        if m_m:
+            return int(m_m.group(1))
+        return None
+
+    def _read_extra_food_inventory(self, img: np.ndarray) -> Dict[str, Optional[int]]:
+        """Read top-right extra food counts (炭烧牛排 / 肥美羊腿 / 牛奶) using 3x white-text mask OCR."""
+        counts: Dict[str, Optional[int]] = {}
+        for name, (x1, y1, x2, y2) in self.EXTRA_FOOD_INV_ROIS.items():
+            sub = img[y1:y2, x1:x2]
+            if sub.size == 0:
+                counts[name] = None
+                continue
+            hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+            wmask = ((hsv[:, :, 2] >= 180) & (hsv[:, :, 1] <= 65)).astype(np.uint8) * 255
+            inv = cv2.resize(255 - wmask, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+            pad = cv2.copyMakeBorder(inv, 24, 24, 36, 36, cv2.BORDER_CONSTANT, value=255)
+            txt = self.nav.vision.read_text_concat(cv2.cvtColor(pad, cv2.COLOR_GRAY2BGR))
+            m = re.search(r"(\d+)", txt or "")
+            counts[name] = int(m.group(1)) if m else None
+        return counts
+
     def _is_patrolling_now(self, img) -> Tuple[bool, str]:
-        """Check bottom-right timer ('1小时 59分 后巡逻结束') + '取消' button at (780, 625, 1270, 718)."""
+        """Check bottom-right timer ('7小时59分 后巡逻结束') + '取消' button at (780, 625, 1270, 718)."""
         timer_txt = self.nav.vision.read_text_concat(img, roi=(780, 625, 1055, 718))
         right_btn = self.nav.vision.read_text_concat(img, roi=(1040, 625, 1270, 718))
         combined = f"{timer_txt} {right_btn}".strip()
@@ -364,18 +520,209 @@ class BeastPatrolTask(BaseTask):
         txt = read_zones_safe(self.nav.vision, img, ((60, 15, 480, 125), (540, 160, 1265, 705)))
         return any(k in txt for k in ("开始巡逻", "普通巡逻", "夜间巡逻", "额外食物", "通灵兽巡逻"))
 
+    def _selected_row_matches_hours(self, pop: np.ndarray, expected_hours: int) -> Tuple[bool, Optional[object]]:
+        """Check the active selected row (identified by the '额外食物' label) matches expected_hours."""
+        ef = self.nav.vision.find_text(pop, ["额外食物", "添加食物"], roi=(1060, 105, 1275, 585))
+        if ef is None:
+            return False, None
+        row_y1 = max(105, ef.cy - 20)
+        row_y2 = min(595, ef.cy + 125)
+        row_txt = self.nav.vision.read_text_concat(pop, roi=(0, row_y1, 760, row_y2))
+        if f"{expected_hours}小时" in row_txt:
+            return True, ef
+        if expected_hours >= 8 and "夜间巡逻" in row_txt:
+            return True, ef
+        return False, ef
+
+    def _select_patrol_row(self, target_loc: str, expected_hours: int) -> Tuple[str, int, np.ndarray]:
+        """Locate and select the requested patrol location/duration row, falling back cleanly if locked."""
+        pop = self.nav.capture()
+        candidates_to_try = [target_loc]
+        fallback_loc = self.DURATION_DEFAULT_LOC.get(expected_hours, "忍村")
+        if fallback_loc not in candidates_to_try:
+            candidates_to_try.append(fallback_loc)
+
+        for cand_loc in candidates_to_try:
+            # Always reset scroll to the top of the list if '忍村' isn't visible yet (game remembers prior scroll!)
+            if self.nav.vision.find_text(pop, "忍村", roi=(0, 105, 260, 260)) is None:
+                self.nav.swipe(300, 180, 300, 560, ms=420, wait=0.7)
+                pop = self.nav.capture()
+
+            for scroll_try in range(3):
+                box = self.nav.vision.find_text(pop, cand_loc, roi=(0, 110, 340, 585))
+                tap_xy = None
+                row_y = 0
+                if box is not None:
+                    tap_xy = (max(260, box.cx + 220), box.cy + 15)
+                    row_y = box.cy
+                elif (
+                    scroll_try == 0
+                    and cand_loc in self.DEFAULT_ROWS
+                    and self.nav.vision.find_text(pop, "忍村", roi=(0, 105, 260, 260)) is not None
+                ):
+                    tap_xy = self.DEFAULT_ROWS[cand_loc]
+                    row_y = tap_xy[1]
+
+                if tap_xy is not None:
+                    # Check if this location row is locked (e.g. 云之国: '获得通灵兽云狐后解锁')
+                    lock_txt = self.nav.vision.read_text_concat(
+                        pop, roi=(680, max(105, row_y - 45), 1265, min(595, row_y + 65))
+                    )
+                    if "解锁" in lock_txt or "未解锁" in lock_txt:
+                        logger.warning("[通灵兽] 地点「%s」尚未解锁(%s)，自动回退至「%s」(%d小时)...", cand_loc, lock_txt, fallback_loc, expected_hours)
+                        break
+
+                    logger.info("[通灵兽] 选择巡逻地点「%s」(%d小时) %s...", cand_loc, expected_hours, tap_xy)
+                    self.nav.tap(tap_xy[0], tap_xy[1], wait=0.8, jitter=4)
+                    pop = self.nav.capture()
+                    ok_dur, _ = self._selected_row_matches_hours(pop, expected_hours)
+                    if ok_dur:
+                        return cand_loc, expected_hours, pop
+                    # Retry tapping the duration label itself across full width (x=250..720, NEVER chop '夜间'!)
+                    dur_box = self.nav.vision.find_text(
+                        pop,
+                        (["8小时", "夜间巡逻"] if expected_hours >= 8 else [f"{expected_hours}小时"]),
+                        roi=(250, 110, 720, 585),
+                    )
+                    if dur_box is not None:
+                        self.nav.tap(dur_box.cx, dur_box.cy, wait=0.8, jitter=4)
+                        pop = self.nav.capture()
+                        ok_dur2, _ = self._selected_row_matches_hours(pop, expected_hours)
+                        if ok_dur2:
+                            return cand_loc, expected_hours, pop
+                    return cand_loc, expected_hours, pop
+
+                if scroll_try < 2:
+                    self.nav.swipe(300, 530, 300, 170, ms=420, wait=0.8)
+                    pop = self.nav.capture()
+
+        # Last-resort duration keyword search across full width
+        dur_keywords = ["8小时", "夜间巡逻"] if expected_hours >= 8 else [f"{expected_hours}小时"]
+        dur_box = self.nav.vision.find_text(pop, dur_keywords, roi=(250, 110, 720, 585))
+        if dur_box is not None:
+            self.nav.tap(dur_box.cx, dur_box.cy, wait=0.8)
+            pop = self.nav.capture()
+            return f"{expected_hours}小时巡逻", expected_hours, pop
+
+        # Fallback to top-row default if nothing matched
+        self.nav.tap(300, 210, wait=0.6)
+        return "忍村(默认2小时)", 2, self.nav.capture()
+
+    def _select_extra_food(self, pop: np.ndarray) -> Tuple[Optional[str], str, np.ndarray]:
+        """Open the selected row's '+' extra-food popover and pick an in-stock non-jade extra food item.
+
+        Verified on live p04/p05 screenshots:
+        - '额外食物' label sits at x≈1206 on the active row; the '+' button sits ~58px directly below it.
+        - Tapping '+' opens a floating card listing 牛奶(x2) / 肥美羊腿 / 炭烧牛排 (greyscale when bag count < required).
+        - NEVER clicks unavailable greyscale items (avoids jade purchase prompts) and dismisses the popover before 开始巡逻.
+        """
+        inv = self._read_extra_food_inventory(pop)
+        inv_str = "/".join(f"{k}:{inv[k] if inv[k] is not None else '?'}" for k in ("炭烧牛排", "肥美羊腿", "牛奶"))
+        ef_box = self.nav.vision.find_text(pop, ["额外食物", "添加食物"], roi=(1060, 105, 1275, 585))
+        if ef_box is None:
+            # Selected row may have scrolled partially off-screen -> scroll back up once and re-check
+            self.nav.swipe(300, 200, 300, 540, ms=400, wait=0.7)
+            pop = self.nav.capture()
+            ef_box = self.nav.vision.find_text(pop, ["额外食物", "添加食物"], roi=(1060, 105, 1275, 585))
+        if ef_box is None:
+            logger.warning("[通灵兽] 未找到当前行的「额外食物」入口，按普通兽粮派遣。")
+            return None, f"未定位额外食物入口({inv_str})", pop
+
+        plus_x = ef_box.cx
+        plus_y = min(578, ef_box.cy + 58)
+        slot_roi = (max(0, plus_x - 36), max(0, plus_y - 36), min(1280, plus_x + 36), min(720, plus_y + 36))
+        slot_before = pop[slot_roi[1]:slot_roi[3], slot_roi[0]:slot_roi[2]].copy()
+
+        logger.info("[通灵兽] 点击「额外食物 +」(%d, %d)，当前库存(%s)...", plus_x, plus_y, inv_str)
+        self.nav.tap(plus_x, plus_y, wait=0.9, jitter=3)
+        ef_pop = self.nav.capture(handle_interrupts=False)
+
+        # Scan floating popover around '+' for food labels
+        pop_roi = (max(0, ef_box.cx - 380), max(80, ef_box.cy - 140), 1278, min(705, ef_box.cy + 255))
+        boxes = self.nav.vision.ocr(ef_pop, roi=pop_roi)
+
+        found_items: Dict[str, Tuple[object, int, float]] = {}
+        for b in boxes:
+            clean_t = re.sub(r"\s+", "", b.text or "")
+            for fname in self.EXTRA_FOOD_PRIORITY:
+                if fname in clean_t:
+                    m_req = re.search(r"[xX×](\d+)", clean_t)
+                    req_qty = int(m_req.group(1)) if m_req else 1
+                    ix1, ix2 = max(0, b.cx - 38), min(1280, b.cx + 38)
+                    iy1, iy2 = max(0, b.cy - 82), max(1, b.cy - 16)
+                    patch = ef_pop[iy1:iy2, ix1:ix2]
+                    p95_sat = 0.0
+                    if patch.size > 0:
+                        phsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+                        p95_sat = float(np.percentile(phsv[:, :, 1], 95))
+                    found_items[fname] = (b, req_qty, p95_sat)
+                    break
+
+        chosen: Optional[Tuple[str, object, int]] = None
+        for fname in self.EXTRA_FOOD_PRIORITY:
+            if fname not in found_items:
+                continue
+            b, req_qty, p95_sat = found_items[fname]
+            bag_qty = inv.get(fname)
+            if bag_qty is not None:
+                if bag_qty >= req_qty and p95_sat >= 8.0:
+                    chosen = (fname, b, req_qty)
+                    break
+            elif p95_sat >= 22.0:
+                chosen = (fname, b, req_qty)
+                break
+
+        if chosen is None:
+            logger.info("[通灵兽] 背包无可用额外食物 (%s)，关闭额外食物浮层并按普通兽粮派遣。", inv_str)
+            # Tap empty dark space on the currently selected row to dismiss popover without changing row or tapping 开始巡逻
+            self.nav.tap(640, max(140, ef_box.cy + 30), wait=0.6, jitter=4)
+            return None, f"背包无可用额外食物({inv_str})，按普通兽粮派遣", self.nav.capture()
+
+        fname, fbox, req_qty = chosen
+        tap_fx, tap_fy = fbox.cx, max(100, fbox.cy - 44)
+        logger.info("[通灵兽] 选择额外食物「%s」(需x%d, 点击 %d,%d)...", fname, req_qty, tap_fx, tap_fy)
+        self.nav.tap(tap_fx, tap_fy, wait=0.8, jitter=4)
+        after_pick = self.nav.capture(handle_interrupts=False)
+
+        # Safety guard: NEVER spend jade if an unexpected purchase/insufficient prompt appeared
+        guard_txt = self.nav.vision.read_text_concat(after_pick, roi=(220, 200, 1060, 560))
+        if any(k in guard_txt for k in ("勾玉", "购买", "不足", "充值", "龙玉")):
+            logger.warning("[安全保护] 选择额外食物触发购买/不足弹窗 (%s)，立即取消！", guard_txt[:40])
+            cancel_b = self.nav.vision.find_text(after_pick, ["取消"], roi=(280, 380, 650, 640))
+            self.nav.tap(cancel_b.cx if cancel_b else 470, cancel_b.cy if cancel_b else 528, wait=0.7, check_drift=False)
+            return None, f"额外食物「{fname}」库存不足已取消", self.nav.capture()
+
+        # Verify the '+' square changed (icon placed) and ensure popover is dismissed so 开始巡逻 isn't obscured
+        slot_after = after_pick[slot_roi[1]:slot_roi[3], slot_roi[0]:slot_roi[2]]
+        changed = slot_before.size > 0 and slot_after.shape == slot_before.shape and (
+            float(np.mean(cv2.absdiff(slot_before, slot_after))) > 5.0
+        )
+        # If popover still visible covering 开始巡逻, tap selected row blank area to dismiss
+        still_pop = self.nav.vision.find_text(after_pick, list(self.EXTRA_FOOD_PRIORITY), roi=pop_roi)
+        if still_pop is not None:
+            self.nav.tap(640, max(140, ef_box.cy + 30), wait=0.5, jitter=4)
+            after_pick = self.nav.capture()
+
+        if changed:
+            return fname, f"已喂额外食物:{fname}", after_pick
+        return fname, f"已尝试添加额外食物:{fname}", after_pick
+
     def run(self) -> TaskResult:
         p_cfg = self.cfg.get("daily", {}).get("beast_patrol", {})
-        target_loc = str(p_cfg.get("location", "忍村"))
+        raw_loc = str(p_cfg.get("location", "忍村"))
+        raw_dur = int(p_cfg.get("duration_hours", 2))
+        target_loc, expected_hours = self.resolve_target_location(raw_loc, raw_dur)
+        if target_loc != raw_loc:
+            logger.info("[通灵兽] 按配置时长 %d小时 自动匹配巡逻地点: 「%s」->「%s」", expected_hours, raw_loc, target_loc)
 
         if not self.nav.goto_home_entry("patrol", wait=1.8, expected_pages={"patrol"}):
             return TaskResult(self.display_name, "error", "无法进入通灵兽界面")
 
-        details = []
+        details: List[str] = []
         img = self.nav.capture()
         btn_roi = (780, 625, 1270, 718)
 
-        # 1. Check if already patrolling (timer '1小时59分 后巡逻结束' + '取消' button)
+        # 1. Check if already patrolling (timer '7小时59分 后巡逻结束' + '取消' button)
         running_now, run_txt = self._is_patrolling_now(img)
         if running_now:
             details.append(f"当前巡逻中({run_txt})")
@@ -425,60 +772,32 @@ class BeastPatrolTask(BaseTask):
             self.nav.return_home()
             return TaskResult(self.display_name, "error", "未能打开通灵兽巡逻地点选择界面")
 
-        # 3. Inside 通灵兽巡逻 selection list -> choose location (default: 忍村 = 2小时) and tap 开始巡逻
-        pop = self.nav.capture()
-        found_loc = False
-        for scroll_try in range(3):
-            box = self.nav.vision.find_text(pop, target_loc, roi=(0, 110, 420, 580))
-            if box:
-                self.nav.tap(max(260, box.cx + 180), box.cy, wait=0.7)
-                found_loc = True
-                break
-            if scroll_try == 0 and target_loc in self.DEFAULT_ROWS:
-                rx, ry = self.DEFAULT_ROWS[target_loc]
-                self.nav.tap(rx, ry, wait=0.7)
-                found_loc = True
-                break
-            if scroll_try < 2:
-                self.nav.swipe(240, 520, 240, 200, ms=400, wait=0.8)
-                pop = self.nav.capture()
+        # 3. Inside 通灵兽巡逻 selection list -> choose exact location/duration row & verify selection!
+        chosen_loc, chosen_hours, pop = self._select_patrol_row(target_loc, expected_hours)
 
-        if not found_loc:
-            self.nav.tap(300, 210, wait=0.6)
-            target_loc = "忍村(默认2小时)"
-
-        # Respect duration_hours (2h 普通巡逻 vs 8h 夜间巡逻) and optional extra_food (strictly non-jade!)
-        pop = self.nav.capture()
-        duration_hours = int(p_cfg.get("duration_hours", 2))
-        if duration_hours >= 8:
-            if self.nav.tap_text("夜间巡逻", roi=(420, 100, 1265, 580), wait=0.6, img=pop):
-                logger.info("[通灵兽] 按配置切换为「夜间巡逻(8小时)」。")
-                pop = self.nav.capture()
-        else:
-            if self.nav.vision.has_text(pop, ["普通巡逻"], roi=(420, 100, 1265, 580)):
-                self.nav.tap_text("普通巡逻", roi=(420, 100, 1265, 580), wait=0.5, img=pop)
-                pop = self.nav.capture()
-
+        # Optional extra food feeding (strictly checks bag inventory > 0 & icon color, NEVER spends jade!)
         if bool(p_cfg.get("extra_food", False)):
-            ef_box = self.nav.vision.find_text(pop, ["额外食物", "添加食物"], roi=(420, 350, 1265, 620))
-            if ef_box and not self.nav.vision.has_paid_currency(
-                pop, (max(0, ef_box.x1 - 50), max(0, ef_box.y1 - 20), min(1280, ef_box.x2 + 80), min(720, ef_box.y2 + 20))
-            ):
-                logger.info("[通灵兽] 按配置勾选「额外食物」。")
-                self.nav.tap(ef_box.cx, ef_box.cy, wait=0.6)
-                pop = self.nav.capture()
+            _, ef_note, pop = self._select_extra_food(pop)
+            if ef_note:
+                details.append(ef_note)
 
-        # Tap 开始巡逻 at (1120, 650)
+        # Tap 开始巡逻 at (1121, 651)
         if not self.nav.tap_text("开始巡逻", roi=(950, 595, 1265, 705), wait=1.6, img=pop):
-            self.nav.tap(1120, 650, wait=1.6)
+            self.nav.tap(1121, 651, wait=1.6)
         self.nav.dismiss_reward_popups(2)
 
-        # 4. Strict post-check: verify we exited selection list AND patrol timer ('1小时59分' / '取消') is running!
+        # 4. Strict post-check: verify we exited selection list AND patrol timer matches expected duration!
         after_img = self.nav.capture()
         running_after, after_txt = self._is_patrolling_now(after_img)
         self.nav.return_home()
         if running_after and not self._is_patrol_select_page(after_img):
-            details.append(f"已派遣巡逻并核验: {target_loc} ({after_txt})")
+            rem_mins = self.parse_patrol_remaining_minutes(after_txt)
+            # Honest duration check: if user asked for 8h but timer is <6h (or 4h but <3h), flag partial!
+            min_expect_mins = (chosen_hours - 1) * 60 - 15 if chosen_hours >= 4 else 60
+            if rem_mins is not None and rem_mins < min_expect_mins:
+                details.append(f"派遣时长不符预期(预期{chosen_hours}小时，实际:{after_txt})")
+                return TaskResult(self.display_name, "partial", "；".join(details), details=details)
+            details.append(f"已派遣巡逻并核验: {chosen_loc}({chosen_hours}小时, {after_txt})")
             return TaskResult(self.display_name, "ok", "；".join(details), details=details)
-        details.append(f"派遣巡逻未核验成功(当前状态: {after_txt}，可能食物不足)")
+        details.append(f"派遣巡逻未核验成功(当前状态: {after_txt}，可能兽粮不足)")
         return TaskResult(self.display_name, "error", "；".join(details), details=details)

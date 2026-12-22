@@ -499,7 +499,7 @@ MODULE_OPTION_WIDGETS: Dict[str, Dict[str, Any]] = {
     },
     "daily.beast_patrol.duration_hours": {
         "kind": "choice",
-        "choices": [(2, "2小时"), (8, "8小时(夜间)")],
+        "choices": [(2, "2小时"), (4, "4小时"), (8, "8小时(夜间)")],
         "width": 12,
     },
     "daily.village_trial.resource_priority": {

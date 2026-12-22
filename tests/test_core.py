@@ -5263,6 +5263,85 @@ def test_2026_12_22_full_repo_audit_regressions(tmp_path):
         run_gui.CONFIG_PATH = orig_cfg_path
 
 
+def test_cabin_confirm_and_beast_patrol_8h_extra_food():
+    """Verify NinjaCabin 5-riceball confirmation modal detection + BeastPatrol 8h/4h/2h & extra-food inventory guard."""
+    from types import SimpleNamespace
+    from nmd3.tasks.cabin_patrol import BeastPatrolTask, NinjaCabinTrainingTask
+
+    # 1. BeastPatrol location-duration reconciliation & timer parsing
+    assert BeastPatrolTask.resolve_target_location("忍村", 8) == ("竹叶寨", 8)
+    assert BeastPatrolTask.resolve_target_location("忍之谷", 8) == ("竹叶寨", 8)
+    assert BeastPatrolTask.resolve_target_location("竹叶寨", 8) == ("竹叶寨", 8)
+    assert BeastPatrolTask.resolve_target_location("云之国", 8) == ("云之国", 8)
+    assert BeastPatrolTask.resolve_target_location("忍村", 4) == ("忍之谷", 4)
+    assert BeastPatrolTask.resolve_target_location("雷王山", 4) == ("雷王山", 4)
+    assert BeastPatrolTask.resolve_target_location("忍村", 2) == ("忍村", 2)
+    assert BeastPatrolTask.resolve_target_location("雾之湖", 2) == ("雾之湖", 2)
+    # Explicitly picking a non-default location while leaving default 2h honors that location's real duration
+    assert BeastPatrolTask.resolve_target_location("竹叶寨", 2) == ("竹叶寨", 8)
+    assert BeastPatrolTask.resolve_target_location("忍之谷", 2) == ("忍之谷", 4)
+
+    assert BeastPatrolTask.parse_patrol_remaining_minutes("7小时59分后巡逻结束") == 479
+    assert BeastPatrolTask.parse_patrol_remaining_minutes("1小时59分后巡逻结束") == 119
+    assert BeastPatrolTask.parse_patrol_remaining_minutes("3小时59分") == 239
+    assert BeastPatrolTask.parse_patrol_remaining_minutes("45分后巡逻结束") == 45
+
+    # 2. NinjaCabin safe 5-riceball modal matcher strictly accepts rice-ball confirm and rejects paid/cancel prompts
+    assert NinjaCabinTrainingTask.is_continue_training_rice_modal("提示 是否消耗5饭团继续进行修炼？ 取消 确定") is True
+    assert NinjaCabinTrainingTask.is_continue_training_rice_modal("是否消耗5饭团开始修炼") is True
+    assert NinjaCabinTrainingTask.is_continue_training_rice_modal("饭团不足，是否消耗30勾玉购买饭团？") is False
+    assert NinjaCabinTrainingTask.is_continue_training_rice_modal("确认要取消修炼吗？") is False
+
+    # 3. Verify against real captured screenshots when available in scratch
+    if SCRATCH_DIR:
+        v = VisionEngine(BASE_DIR / "assets" / "templates")
+        cab_stuck = SCRATCH_DIR / "cabin_stuck.png"
+        if cab_stuck.exists():
+            cs_img = imread_unicode(cab_stuck)
+            assert NinjaCabinTrainingTask.is_dispatch_modal_open(cs_img, v) is False, (
+                "Confirm dialog over '修炼完成' icon must NOT be misclassified as open dispatch bar!"
+            )
+            cx, cy = NinjaCabinTrainingTask.find_confirm_button_xy(cs_img, v)
+            assert 760 <= cx <= 860 and 500 <= cy <= 560, f"Unexpected confirm xy on cabin_stuck: {(cx, cy)}"
+
+        p4_path = SCRATCH_DIR / "p04_select_8h.png"
+        if p4_path.exists():
+            p4_img = imread_unicode(p4_path)
+            bp_task = BeastPatrolTask(SimpleNamespace(vision=v), DEFAULT_CONFIG)
+            inv = bp_task._read_extra_food_inventory(p4_img)
+            assert inv == {"炭烧牛排": 0, "肥美羊腿": 0, "牛奶": 0}, f"Bad patrol inventory read: {inv}"
+            ok8, ef = bp_task._selected_row_matches_hours(p4_img, 8)
+            assert ok8 is True and ef is not None, f"p04 must verify 竹叶寨 8小时 selected: {(ok8, ef)}"
+            ok2, _ = bp_task._selected_row_matches_hours(p4_img, 2)
+            assert ok2 is False, "8h row must NOT match expected_hours=2!"
+
+        p5_path = SCRATCH_DIR / "p05_extra_food_modal.png"
+        if p4_path.exists() and p5_path.exists():
+            # Verify _select_extra_food on real p04 -> p05 safely rejects all 0-stock greyscale foods & dismisses popover!
+            p4_img = imread_unicode(p4_path)
+            p5_img = imread_unicode(p5_path)
+            taps_ef = []
+            frames_ef = [p5_img, p4_img]
+
+            class _MockEfNav:
+                def __init__(self):
+                    self.vision = v
+                def tap(self, x, y, **kw):
+                    taps_ef.append((x, y))
+                def swipe(self, *a, **kw):
+                    pass
+                def capture(self, **kw):
+                    return frames_ef.pop(0) if frames_ef else p4_img
+
+            bp_ef = BeastPatrolTask(_MockEfNav(), DEFAULT_CONFIG)
+            picked, note, _ = bp_ef._select_extra_food(p4_img)
+            assert picked is None and "背包无可用额外食物" in note and "炭烧牛排:0/肥美羊腿:0/牛奶:0" in note, (
+                f"Expected safe 0-stock extra food skip, got {(picked, note)}"
+            )
+            # First tap hits '+' button (~1206, 471), second tap dismisses popover cleanly (~640, 443), NEVER hits food or 开始巡逻!
+            assert len(taps_ef) == 2 and taps_ef[0][0] >= 1150 and taps_ef[1][0] == 640, f"Bad extra-food taps: {taps_ef}"
+
+
 if __name__ == "__main__":
     import inspect as _inspect
     import tempfile as _tempfile
