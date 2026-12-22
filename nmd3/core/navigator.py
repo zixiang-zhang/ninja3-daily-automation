@@ -535,6 +535,10 @@ class GameNavigator:
         if any(k in txt for k in ("备战副本", "深渊冒险", "全族进度", "个人累计进度")):
             return "clan_prep"
 
+        # Mid-battle Roguelike buff picker (e.g. 雪落忍界「选择一项增益」) — MUST run BEFORE ninja_gear!
+        if "选择一项增益" in txt:
+            return "combat_buff_pick"
+
         # Shop, Summon, Arena (BEFORE ninja_gear because Arena Prep displays 攻击力/得分加成 on the left!)
         if any(k in txt for k in ("神龙契约", "神秘商店", "超值特惠", "限购商店", "外观商店", "推荐商店", "距离自动刷新")):
             return "shop"

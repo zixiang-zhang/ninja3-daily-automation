@@ -704,6 +704,14 @@ class CombatAdapter:
                         self.nav.sleep(0.5)
                         continue
 
+                # 1.5 Mid-battle Roguelike buff picker ('选择一项增益', e.g. 雪落忍界多人/同类活动)
+                if cur_page == "combat_buff_pick" or "选择一项增益" in txt:
+                    saw_combat_or_settle = True
+                    logger.info("[%s] 检测到战中「选择一项增益」，自动选择增益继续下一波BOSS！", label)
+                    if not self.nav.tap_text(["选择"], roi=(100, 480, 1180, 700), wait=0.7, img=img, check_drift=False):
+                        self.nav.tap(640, 568, wait=0.7, check_drift=False)
+                    continue
+
                 # 2. Relay screen ('选择忍者接力'): exact measured slot Xs (445, 640, 835)!
                 if "选择忍者接力" in txt:
                     saw_combat_or_settle = True
@@ -730,6 +738,8 @@ class CombatAdapter:
                         "点击任意处继续",
                         "点击任意位置",
                         "点击空白处",
+                        "点击此处返回",
+                        "挑战结束",
                         "战斗胜利",
                         "挑战成功",
                         "挑战失败",
