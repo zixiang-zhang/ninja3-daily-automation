@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -469,34 +470,231 @@ class SnowRealmDailyTask(SafeEventTask):
     display_name = "雪落忍界单人/多人每日任务"
     parity_key = "snow_realm_daily"
     entry_keywords = ("雪落忍界",)
-    verify_keywords = ("雪落忍界", "单人模式", "多人模式")
+    verify_keywords = ("雪落忍界", "单人模式", "多人模式", "日常挑战", "队伍列表", "创建队伍")
     hubs = ("assembly",)
     hub_key = "assembly"
-    # 2026-12-21 实机：集会所「雪落忍界」卡 -> 单人模式/多人模式页（活动剩余9天23小时，
-    # 单人下方「当前正在对局中」）；入口/页面已核验，自动战斗流程仍待实机。
+    # 2026-12-22 实机完整核验：
+    # 集会所「雪落忍界」-> 主页(右上「任务」(1096,72) / 左「单人模式」 / 右「多人模式」(868,345))
+    # -> 多人模式大厅(左侧「日常挑战」/「冲榜挑战」、右上「今日对BOSS造成伤害 XXX万」+ 5档进度奖励、
+    #   中部「队伍列表」含 X/5 与右侧「+」加入按钮及「刷新」、右下「创建队伍」)
+    # -> 组队房间(5人位、「队长」、「允许队员邀请好友」、「队伍至少需要三人」/「准备」/「开始战斗」)
     unverified = False
+
+    # 通用多人BOSS日常活动界面坐标（1280x720，后续同类复刻活动可直接继承复用）
+    MULTI_TASK_BTN = (1096, 72)
+    MULTI_TASK_CLOSE_BTN = (1185, 118)
+    MULTI_ENTRY_BTN = (868, 345)
+    MULTI_DAILY_TAB = (86, 260)
+    MULTI_REFRESH_BTN = (1038, 282)
+    MULTI_CREATE_BTN = (956, 634)
+    MULTI_BACK_BTN = (52, 54)
+    MULTI_REWARD_SLOTS = ((678, 192), (778, 192), (878, 192), (978, 192), (1078, 192))
 
     def _modes(self) -> List[Tuple[str, str]]:
         raw = self.parity_cfg().get("modes", ["single", "multi"])
         wanted = [str(m).strip().lower() for m in raw] if isinstance(raw, (list, tuple)) else ["single", "multi"]
         modes: List[Tuple[str, str]] = []
-        if any(m in ("single", "单人", "单人模式") for m in wanted):
-            modes.append(("单人", "单人模式"))
+        # 多人模式优先（已实机核验完整流程，且与后续同类活动通用）
         if any(m in ("multi", "多人", "多人模式") for m in wanted):
             modes.append(("多人", "多人模式"))
-        return modes or [("单人", "单人模式")]
+        if any(m in ("single", "单人", "单人模式") for m in wanted):
+            modes.append(("单人", "单人模式"))
+        return modes or [("多人", "多人模式")]
+
+    @staticmethod
+    def _parse_wan_number(text: str) -> Optional[float]:
+        """解析伤害数值（如 '518万' -> 518.0, '100万' -> 100.0, '8500' -> 0.85）。"""
+        s = re.sub(r"\s+", "", str(text or ""))
+        m = re.search(r"(\d+(?:\.\d+)?)\s*万", s)
+        if m:
+            try:
+                return float(m.group(1))
+            except ValueError:
+                return None
+        m2 = re.search(r"(\d{4,})", s)
+        if m2:
+            try:
+                return float(m2.group(1)) / 10000.0
+            except ValueError:
+                return None
+        return None
+
+    @classmethod
+    def parse_multi_damage_progress(cls, current_txt: str, milestone_txt: str) -> Tuple[Optional[float], Optional[float]]:
+        """解析多人模式今日伤害与最高档位目标（单位：万）。"""
+        cur_val = cls._parse_wan_number(current_txt)
+        if cur_val is None and re.search(r"\b0\b", str(current_txt or "")):
+            cur_val = 0.0
+        milestones = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*万", re.sub(r"\s+", "", str(milestone_txt or "")))]
+        max_target = max(milestones) if milestones else None
+        return cur_val, max_target
+
+    def _is_multi_lobby(self, img) -> bool:
+        txt = self._page_text(img)
+        return sum(1 for k in ("多人模式", "日常挑战", "队伍列表", "创建队伍", "造成伤害") if k in txt) >= 2
+
+    def _is_multi_room(self, img) -> bool:
+        txt = self._page_text(img)
+        return any(k in txt for k in ("点击邀请好友", "允许队员邀请好友", "队伍至少需要三人", "战斗部署"))
+
+    def _claim_event_task_modal(self) -> int:
+        """进入活动主页右上角「任务」弹窗，领取所有可领奖励后关闭。"""
+        cur = self._capture_raw()
+        t_box = self.nav.vision.find_text(cur, "任务", roi=(1020, 20, 1170, 120))
+        if t_box:
+            self.nav.tap(t_box.cx, t_box.cy, wait=1.3, check_drift=False)
+        else:
+            self.nav.tap(*self.MULTI_TASK_BTN, wait=1.3, check_drift=False)
+        claimed, _paid, _unv = self._claim_with_scroll()
+        # 关闭任务弹窗
+        self.nav.tap(*self.MULTI_TASK_CLOSE_BTN, wait=0.9, check_drift=False)
+        return claimed
+
+    def _exit_multi_room(self) -> None:
+        """安全退出多人组队房间回到多人大厅。"""
+        for _ in range(3):
+            cur = self._capture_raw()
+            if self._is_multi_lobby(cur):
+                return
+            self.nav.tap(*self.MULTI_BACK_BTN, wait=1.0, check_drift=False)
+            pop = self._capture_raw()
+            if self.nav.vision.find_text(pop, ["确定", "离开", "退出"], roi=(400, 350, 950, 620)):
+                self.nav.tap_text(["确定", "离开", "退出"], roi=(400, 350, 950, 620), wait=1.0, img=pop, check_drift=False)
 
     def _back_to_snow_home(self) -> bool:
-        for _ in range(3):
+        for _ in range(4):
             cur = self._capture_raw()
             if hasattr(self.nav, "detect_page") and self.nav.detect_page(cur) == "home":
                 return False
-            if self._verify_page():
-                txt = self._page_text(cur)
-                if "单人模式" in txt or "多人模式" in txt:
-                    return True
+            txt = self._page_text(cur)
+            if "单人模式" in txt and "多人模式" in txt:
+                return True
+            if self._is_multi_room(cur):
+                self._exit_multi_room()
+                continue
             self.nav.tap(60, 52, wait=1.0, check_drift=False)
         return self._verify_page()
+
+    def _enter_multi_lobby(self) -> bool:
+        cur = self._capture_raw()
+        if self._is_multi_lobby(cur):
+            return True
+        box = self.nav.vision.find_text(cur, "多人模式", roi=(600, 120, 1200, 620))
+        if box is not None and not self._text_forbidden(box.text):
+            self.nav.tap(box.cx, box.cy, wait=1.8, check_drift=False)
+        else:
+            self.nav.tap(*self.MULTI_ENTRY_BTN, wait=1.8, check_drift=False)
+        after = self._capture_raw()
+        return self._is_multi_lobby(after)
+
+    def _run_multi_boss_daily(self, max_matches: int, deadline: float) -> Tuple[int, bool, str]:
+        """通用多人BOSS日常挑战流程：查伤害进度 -> 已满直接领奖秒退 -> 未满则进队/建房循环打满。"""
+        if not self._enter_multi_lobby():
+            return 0, False, "未能进入多人模式大厅"
+
+        # 确保处于左侧「日常挑战」页签（不进冲榜挑战）
+        self.nav.tap(*self.MULTI_DAILY_TAB, wait=0.6, check_drift=False)
+        played = 0
+        max_seconds = self._cfg_int("max_run_seconds", 240, 30, 600)
+        room_wait_sec = 60
+
+        for idx in range(max_matches + 1):
+            self.nav.check_control()
+            cur = self._capture_raw()
+            if not self._is_multi_lobby(cur):
+                if self._is_multi_room(cur):
+                    self._exit_multi_room()
+                    cur = self._capture_raw()
+                if not self._is_multi_lobby(cur):
+                    return played, False, "多人大厅页面偏离，已停止"
+
+            cur_txt = self.nav.vision.read_text_concat(cur, roi=(495, 145, 650, 265))
+            mile_txt = self.nav.vision.read_text_concat(cur, roi=(630, 210, 1140, 265))
+            cur_dmg, max_target = self.parse_multi_damage_progress(cur_txt, mile_txt)
+
+            if cur_dmg is not None and max_target is not None and cur_dmg >= max_target:
+                # 顺手轻点最后一档奖励确认已领（防红点残留）
+                self.nav.dismiss_reward_popups(1)
+                return played, True, f"多人日常伤害已达标({cur_dmg:g}万/{max_target:g}万)，共打 {played} 局"
+
+            if not self.auto_combat:
+                dmg_s = f"{cur_dmg:g}万/{max_target:g}万" if (cur_dmg is not None and max_target is not None) else "未读出"
+                return played, True, f"多人自动战斗未开启，仅巡检进度({dmg_s})"
+
+            if idx >= max_matches or time.time() >= deadline:
+                dmg_s = f"{cur_dmg:g}万/{max_target:g}万" if (cur_dmg is not None and max_target is not None) else "未读出"
+                return played, False, f"多人日常已达局数/时长上限({played}局，当前进度{dmg_s})"
+
+            # 1) 优先从「队伍列表」点 + 加入现有未满队伍，其次刷新，2轮无队则自建队伍
+            entered_room = False
+            for attempt in range(3):
+                lobby = self._capture_raw()
+                if self._is_multi_room(lobby):
+                    entered_room = True
+                    break
+                # 找含 "/5" 的队伍行，点击该行右侧 "+" 按钮 (x≈1062)
+                boxes = self.nav.vision.find_all_text(lobby, ["/5"], roi=(880, 295, 1040, 580))
+                joined = False
+                for b in boxes:
+                    m = re.search(r"(\d+)\s*/\s*5", b.text)
+                    if m and int(m.group(1)) < 5:
+                        self.nav.tap(1062, b.cy, wait=1.5, check_drift=False)
+                        if self._is_multi_room(self._capture_raw()):
+                            entered_room = True
+                            joined = True
+                            break
+                if joined:
+                    break
+                if attempt < 2:
+                    self.nav.tap(*self.MULTI_REFRESH_BTN, wait=3.0, check_drift=False)
+                else:
+                    self.nav.tap(*self.MULTI_CREATE_BTN, wait=1.8, check_drift=False)
+                    if self._is_multi_room(self._capture_raw()):
+                        entered_room = True
+
+            if not entered_room:
+                logger.info("[雪落多人] 未能进入任何队伍房间，下一轮重试")
+                continue
+
+            # 2) 房内：队员点「准备」，队长等满3人点「开始战斗」；超时自动退房防卡死
+            room_deadline = min(deadline, time.time() + room_wait_sec)
+            started_combat = False
+            while time.time() < room_deadline:
+                self.nav.check_control()
+                rimg = self._capture_raw()
+                if not self._is_multi_room(rimg) and not self._is_multi_lobby(rimg):
+                    started_combat = True
+                    break
+                if self._is_multi_lobby(rimg):
+                    break  # 被踢或房主解散，回到大厅重找
+                btn_roi = (920, 600, 1260, 710)
+                if self.nav.vision.find_text(rimg, ["开始战斗", "开始挑战", "开始"], roi=btn_roi):
+                    self.nav.tap_text(["开始战斗", "开始挑战", "开始"], roi=btn_roi, wait=2.0, img=rimg, check_drift=False)
+                    started_combat = True
+                    break
+                if self.nav.vision.find_text(rimg, ["准备"], roi=btn_roi) and not self.nav.vision.find_text(rimg, ["取消准备"], roi=btn_roi):
+                    self.nav.tap_text(["准备"], roi=btn_roi, wait=1.2, img=rimg, check_drift=False)
+                time.sleep(2.0)
+
+            if not started_combat:
+                logger.info("[雪落多人] 房内等待超时(%ds)，自动退房换队", room_wait_sec)
+                self._exit_multi_room()
+                continue
+
+            # 3) 自动战斗直至结算并返回大厅
+            self.nav.clear_expected_pages()
+            settled = self.combat.run_until_settled(
+                mode="auto", max_seconds=max_seconds,
+                allow_free_relay=False, allow_paid_relay=False,
+                label=f"雪落多人第{played + 1}局",
+            )
+            self.nav.dismiss_reward_popups(2)
+            if settled:
+                played += 1
+            else:
+                self._exit_multi_room()
+
+        return played, True, f"多人模式完成 {played} 局"
 
     def run(self) -> TaskResult:
         state, details = self._enter_event()
@@ -507,54 +705,46 @@ class SnowRealmDailyTask(SafeEventTask):
         if state == "unverified":
             return self._finish("partial", details + ["已点击雪落入口但进页验证失败，已恢复回主界面"])
 
-        # 先领任务页已完成的免费奖励（与 snow_realm_event 互补，不重复进模式）。
-        claimed, paid_popup, claim_unverified = self._claim_with_scroll()
-        if claimed:
-            details.append(f"领取免费奖励 {claimed} 项（已核验）")
-
-        if not self.auto_combat:
-            details.append("自动战斗未开启（parity 配置），未进单人/多人模式打每日任务，仅巡检领奖")
-            return self._finish("partial" if (paid_popup or claim_unverified) else "ok", details)
+        # 先点右上角「任务」弹窗领已完成的每日/成就奖励
+        claimed_modal = self._claim_event_task_modal()
+        if claimed_modal:
+            details.append(f"任务弹窗领奖 {claimed_modal} 项")
 
         deadline = time.time() + self._cfg_int("max_total_minutes", 15, 1, 90) * 60
         per_mode = self._cfg_int("max_matches_per_mode", 1, 1, 10)
         all_settled = True
+        paid_popup = False
+        claim_unverified = 0
+
         for mode_label, mode_kw in self._modes():
             if time.time() >= deadline:
                 details.append("已达雪落每日任务总时长上限，停止")
                 all_settled = False
                 break
-            if not self._verify_page():
-                details.append(f"进{mode_label}模式前页面复核不符，已停止该模式")
-                self._page_drifted = True
-                all_settled = False
-                break
+            if mode_label == "多人":
+                played, ok_multi, msg = self._run_multi_boss_daily(per_mode, deadline)
+                details.append(msg)
+                all_settled = all_settled and ok_multi
+                self._back_to_snow_home()
+                continue
+
+            # 单人模式（保留原有巡检/可选自动战斗）
+            if not self.auto_combat:
+                details.append("单人模式自动战斗未开启，跳过")
+                continue
             cur = self.nav.capture(check_drift=False)
-            box = self.nav.vision.find_text(cur, mode_kw, roi=(60, 120, 1245, 700))
+            box = self.nav.vision.find_text(cur, mode_kw, roi=(60, 120, 680, 700))
             if box is None or self._text_forbidden(box.text):
-                details.append(f"未找到「{mode_kw}」入口，跳过该模式（未实机核验）")
+                details.append(f"未找到「{mode_kw}」入口，跳过")
                 all_settled = False
                 continue
             self.nav.tap(box.cx, box.cy, wait=1.8, check_drift=False)
-            if not self._verify_page():
-                details.append(f"进入{mode_label}模式后页面验证失败，已停止该模式")
-                all_settled = False
-                self._back_to_snow_home()
-                continue
-            # 复用基类自动战斗，但把局数上限换成 per_mode（临时覆盖配置读取）。
             played, settled = self._play_mode_matches(mode_label, per_mode, deadline)
             details.append(f"{mode_label}模式自动战斗 {played} 局")
             all_settled = all_settled and settled
-            more, paid2, unv2 = self._claim_free_rewards() if self._verify_page() else (0, False, 0)
-            if more:
-                details.append(f"{mode_label}模式战后补领 {more} 项（已核验）")
-            paid_popup = paid_popup or paid2
-            claim_unverified += unv2
             self._back_to_snow_home()
 
         status = "ok" if (all_settled and not paid_popup and not claim_unverified) else "partial"
-        if paid_popup:
-            details.append("途中撞到付费弹窗已拒绝")
         return self._finish(status, details)
 
     def _play_mode_matches(self, mode_label: str, max_matches: int, deadline: float) -> Tuple[int, bool]:

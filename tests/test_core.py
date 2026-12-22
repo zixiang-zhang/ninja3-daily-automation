@@ -5167,6 +5167,10 @@ def test_2026_12_22_full_repo_audit_regressions(tmp_path):
     assert Mode3v3Task.idempotent is False and ArenaDailyTask.idempotent is False
     assert BountyDailyTask.parse_call_counts("SS+悬赏：1  S悬赏：0") == (0, 1)
 
+    from nmd3.tasks.parrot_parity import SnowRealmDailyTask
+    assert SnowRealmDailyTask.parse_multi_damage_progress("今日对何罗神 造成伤害 518万", "100万 150万 200万 300万 400万") == (518.0, 400.0)
+    assert SnowRealmDailyTask.parse_multi_damage_progress("今日造成伤害 0", "100万 400万") == (0.0, 400.0)
+
     # 8. GUI SS+ star dropdown sync + batch selection sync + entry committer flush
     import run_gui
     from nmd3.core.config import load_config, save_config
