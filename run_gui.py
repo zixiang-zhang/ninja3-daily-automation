@@ -1759,7 +1759,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         g3 = self._make_grid(c3.body, 2, t["surface"])
         self._add_circle(g3, c3, "daily.ninja_cabin_training", "忍者修炼 (自动沿用原角色碎片)", d["ninja_cabin_training"], 0, 0)
-        self._add_circle(g3, c3, "daily.beast_patrol.extra_food", "巡逻使用额外口粮 (绝不花勾玉)", d["beast_patrol"].get("extra_food", False), 0, 1)
+        self._add_circle(g3, c3, "daily.beast_patrol.extra_food", "巡逻使用额外口粮", d["beast_patrol"].get("extra_food", False), 0, 1)
 
         pat_row = tk.Frame(c3.body, bg=t["surface"])
         pat_row.pack(fill="x", pady=(2, 2))
@@ -1836,10 +1836,10 @@ class Nmd3AssistantGUI(tk.Tk):
         g4 = self._make_grid(c4.body, 2, t["surface"])
         self._add_circle(g4, c4, "daily.limited_event_claim", "顶部版本活动领奖", d["limited_event_claim"], 0, 0)
         self._add_circle(g4, c4, "daily.cum_recharge_daily", "累充每日免费奖励", d.get("cum_recharge_daily", True), 0, 1)
-        self._add_circle(g4, c4, "daily.maotai_daily_gift", "猫太酬宾礼 (仅免费或龙玉充足时买)", d.get("maotai_daily_gift", False), 1, 0, columnspan=2)
+        self._add_circle(g4, c4, "daily.maotai_daily_gift", "猫太酬宾礼 (龙玉购买)", d.get("maotai_daily_gift", False), 1, 0, columnspan=2)
         self._make_note(
             c4.body,
-            "说明：总开关打开仅联动免费项；猫太酬宾礼需手动勾选（严禁真钱充值）。",
+            "说明：总开关仅联动免费项；猫太酬宾礼需消耗龙玉，按需手动勾选。",
         ).pack(fill="x", padx=6, pady=(4, 0))
 
 
@@ -2209,7 +2209,7 @@ class Nmd3AssistantGUI(tk.Tk):
         tk.Label(m_row, text="难度模式:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 4))
         self._make_combo(m_row, self._get_str_var("duel.arena.difficulty", a.get("difficulty", "经典模式")), ["经典模式", "疾风模式"], width=9).pack(side="left", padx=(0, 12))
         c2.register_toggle(
-            CircleToggle(m_row, "猫猫抽奖抽完竞技币(默认关)", self._get_bool_var("duel.arena.cat_lottery_enabled", a["cat_lottery_enabled"]), self.icons, t)
+            CircleToggle(m_row, "猫猫抽奖 (消耗竞技币)", self._get_bool_var("duel.arena.cat_lottery_enabled", a["cat_lottery_enabled"]), self.icons, t)
         ).pack(side="left", padx=(0, 10))
         c2.register_toggle(
             CircleToggle(m_row, "猫猫领累计箱", self._get_bool_var("duel.arena.cat_lottery_claim_chests", a["cat_lottery_claim_chests"]), self.icons, t)
@@ -2222,7 +2222,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g_a2, c2, "duel.arena.use_substitute_scroll", "替身卷轴", a.get("use_substitute_scroll", False), 0, 2)
         self._add_circle(g_a2, c2, "duel.arena.use_resurrection_doll", "复活人偶", a.get("use_resurrection_doll", False), 1, 0)
         self._add_circle(g_a2, c2, "duel.arena.free_relay", "每日免费接力", a.get("free_relay", True), 1, 1)
-        self._add_circle(g_a2, c2, "duel.arena.allow_paid_relay", "允许勾玉接力(勾选生效)", a.get("allow_paid_relay", False), 1, 2)
+        self._add_circle(g_a2, c2, "duel.arena.allow_paid_relay", "允许勾玉接力", a.get("allow_paid_relay", False), 1, 2)
 
         # 3. 3V3 滑步匹配 (版式参考同类脚本: 设备/卡组/任务数量/限时 + 领奖勾选
         #    + 风险与携带要求; 额外功能: 自己录跑法/自动识别地图/信誉记录)
