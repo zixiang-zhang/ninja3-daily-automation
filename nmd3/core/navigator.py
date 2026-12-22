@@ -240,16 +240,21 @@ class GameNavigator:
 
     @staticmethod
     def _looks_like_combat_hud(img: np.ndarray) -> bool:
-        """<1ms pixel check for the active combat Jump/Flip white buttons at bottom-left & bottom-right."""
+        """<1ms pixel check for active combat Flip (bottom-left) & Jump (bottom-right) HUD discs.
+        Requires BOTH bright white icon pixels AND dark translucent circular discs so bright white/gold
+        banners (e.g. 武道大会 champion showcase) NEVER false-trigger Android BACK game exits!
+        """
         if img is None or img.size == 0 or img.shape[0] < 700 or img.shape[1] < 1200:
             return False
-        left_p = img[595:675, 145:225]
-        right_p = img[595:675, 1055:1135]
+        left_p = img[577:667, 145:235]
+        right_p = img[577:667, 1045:1135]
         lh = cv2.cvtColor(left_p, cv2.COLOR_BGR2HSV)
         rh = cv2.cvtColor(right_p, cv2.COLOR_BGR2HSV)
         lw = int(np.count_nonzero((lh[:, :, 2] >= 210) & (lh[:, :, 1] <= 55)))
         rw = int(np.count_nonzero((rh[:, :, 2] >= 210) & (rh[:, :, 1] <= 55)))
-        return lw >= 260 and rw >= 260
+        ld = int(np.count_nonzero(lh[:, :, 2] <= 90))
+        rd = int(np.count_nonzero(rh[:, :, 2] <= 90))
+        return lw >= 550 and rw >= 550 and ld >= 2200 and rd >= 2200
 
     def _is_home_fast(self, img: Optional[np.ndarray]) -> bool:
         """Pure-template <4ms Home screen check (ZERO OCR!). Used right before any top-left back tap
@@ -304,7 +309,10 @@ class GameNavigator:
             return "combat_pause"
         if "选择忍者接力" in zone_txt:
             return "combat_relay"
-        if "失败不消耗饭团" in zone_txt or ("再来一次" in zone_txt and ("失败" in zone_txt or "返回" in zone_txt)):
+        if (
+            "失败不消耗饭团" in zone_txt
+            or (any(k in zone_txt for k in ("再来一次", "再来一局")) and any(k in zone_txt for k in ("失败", "成功", "返回", "最高排名", "本次收集")))
+        ):
             return "combat_result"
         if "本局获得宝箱" in zone_txt or (
             "分享和收藏" in zone_txt
@@ -394,7 +402,11 @@ class GameNavigator:
             return "combat_pause"
         if "选择忍者接力" in txt:
             return "combat_relay"
-        if "失败不消耗饭团" in txt or ("再来一次" in txt and ("失败" in txt or "返回" in txt)):
+        if (
+            "失败不消耗饭团" in txt
+            or (any(k in txt for k in ("再来一次", "再来一局")) and any(k in txt for k in ("失败", "成功", "返回", "最高排名", "本次收集")))
+            or (("挑战失败" in txt or "挑战成功" in txt) and "返回" in txt)
+        ):
             return "combat_result"
         if "本局获得宝箱" in txt or (
             "分享和收藏" in txt
@@ -440,16 +452,18 @@ class GameNavigator:
             "雪寂寒芒现" in txt and ("活动时间" in txt or "抽一次" in txt)
         ):
             return "limited_event"
+        # Settings & Notice are centered modals overlaid on dimmed Home (where background 商店/召唤/家族
+        # can still be OCR'd), so they MUST be checked before the generic Home keyword fallback!
+        if any(k in txt for k in ("游戏画质", "特效细节", "角色语音", "动态画质加载", "兑换码", "二级密码")):
+            return "settings"
+        if "不停服维护公告" in txt or "防沉迷系统公告" in txt or "维护游戏公平声明" in txt:
+            return "notice"
         # Home itself can display the 猫太酬宾礼 sidebar entry; classify the
         # surrounding Home navigation before that keyword to avoid a false maotai page.
         if "商店" in txt and "召唤" in txt and any(k in txt for k in ("故事", "家族", "集会所", "决斗场")):
             return "home"
         if any(k in txt for k in ("猫太酬宾礼", "喵呜·首日礼", "喵呜·次日礼", "每日限购1个礼包")):
             return "maotai"
-        if any(k in txt for k in ("游戏画质", "特效细节", "角色语音", "动态画质加载", "兑换码", "二级密码")):
-            return "settings"
-        if "不停服维护公告" in txt or "防沉迷系统公告" in txt or "维护游戏公平声明" in txt:
-            return "notice"
 
         # Profile & Friends & Backpack
         if "个人信息" in txt and ("搭配" in txt or "录像收藏" in txt or "人气值" in txt):
@@ -570,7 +584,13 @@ class GameNavigator:
             "匹配模式" in txt and not any(w in txt for w in ("雪落忍界", "创意工坊", "竞速", "乱斗"))
         ) or ("难度选择" in txt and any(v in txt for v in ("宗师", "炼狱", "修罗", "邀请", "匹配中"))):
             return "mode_3v3"
-        if "决斗场" in txt or ("竞技场" in txt and "赛事" in txt) or ("当前排名第" in txt and "赛事" in txt):
+        if (
+            "决斗场" in txt
+            or ("竞技场" in txt and "赛事" in txt)
+            or ("当前排名第" in txt and "赛事" in txt)
+            or any(k in txt for k in ("忍界第一武道大会", "武道大会"))
+            or ("天枢" in txt and "天璇" in txt)
+        ):
             return "duel"
 
         # Story & Squad screens
@@ -922,6 +942,15 @@ class GameNavigator:
                     handled = True
                     continue
 
+            # Optional channel SDK update prompt ('检测到新版本' + '取消 / 一键更新') -> dismiss via '取消'!
+            if "检测到新版本" in full_txt and ("取消" in full_txt or "一键更新" in full_txt):
+                logger.info("[登录恢复] 检测到渠道更新提示「检测到新版本」，点击「取消」跳过...")
+                if not self.tap_text(["取消", "暂不更新", "以后再说"], roi=(200, 440, 680, 620), wait=1.5, img=img):
+                    self.tap(455, 542, wait=1.5)
+                img = self.adb.screencap()
+                handled = True
+                continue
+
             # Channel SDK exit popup (e.g. 小米游戏中心 '退出游戏 / 再玩一会', OCR often reads '再玩一') -> ALWAYS tap right '再玩一会'!
             if any(k in full_txt for k in ("再玩一", "再玩")) or ("退出游戏" in full_txt and "小米" in full_txt):
                 logger.warning("[防退出] 检测到渠道SDK退出提示，自动点击「再玩一会」(840, 608)！")
@@ -957,9 +986,12 @@ class GameNavigator:
                 k in full_txt for k in ("备战道具", "随机祝福", "饭团选择", "经典模式", "疾风模式", "竞技场", "创意工坊", "忍村试炼", "悬赏")
             )
             # 登录恢复必须有登录页特征佐证，活动页「开始游戏」不得误点进战斗。
-            is_login_screen = any(k in full_txt for k in ("登录", "账号", "服务器", "点击开始", "进入游戏"))
+            is_login_screen = any(
+                k in full_txt
+                for k in ("登录", "账号", "服务器", "点击开始", "进入游戏", "点击进入", "开场动画", "适龄提示", "用户协议")
+            )
             if is_login_screen and (
-                any(k in full_txt for k in ("进入游戏", "点击开始"))
+                any(k in full_txt for k in ("进入游戏", "点击开始", "点击进入"))
                 or ("开始游戏" in full_txt and not is_in_game_prep)
             ):
                 logger.info("[登录恢复] 检测到登录界面，点击进入游戏...")
@@ -1184,9 +1216,9 @@ class GameNavigator:
                         self.tap(640, 675, wait=1.3)
                 continue
             if page == "combat_result":
-                # Tap blue '返回' on left — NEVER tap yellow '再来一次' on right!
-                if not self.tap_text(["返回", "离开", "退出"], roi=(340, 430, 670, 580), wait=1.5, img=img):
-                    self.tap(520, 505, wait=1.5)
+                # Tap blue '返回' on left — NEVER tap yellow '再来一次' / '再来一局' on right!
+                if not self.tap_text(["返回", "离开", "退出"], roi=(280, 430, 920, 640), wait=1.5, img=img):
+                    self.tap(771 if "再来一局" in full_txt else 520, 574 if "再来一局" in full_txt else 505, wait=1.5)
                 continue
             if page == "reward_modal":
                 # Tap left yellow '确定' — NEVER tap right '再抽一次/再抽十次'!
@@ -1384,7 +1416,7 @@ class GameNavigator:
         maotai 入口位置动态，不走图。
         """
         self.clear_expected_pages()
-        if entry_key in self.HOME_COORDS and entry_key != "maotai":
+        if entry_key in self.HOME_COORDS and entry_key not in ("maotai", "weapon", "treasure"):
             from nmd3.core.page_graph import ENTRY_PAGE
             target_page = ENTRY_PAGE.get(entry_key, entry_key)
             try:
@@ -1392,6 +1424,8 @@ class GameNavigator:
                     if expected_pages is not None:
                         self.set_expected_pages(expected_pages)
                     return True
+            except (StopRequested, KickedOfflineError):
+                raise
             except Exception as exc:  # 图导航异常不拖垮旧逻辑
                 logger.warning("[页面图] 导航异常，回退旧逻辑: %s", exc)
         if not self.return_home():
@@ -1476,12 +1510,13 @@ class GameNavigator:
         for edge in path:
             logger.info("[页面图] %s -> %s：%s", edge.src, edge.dst, edge.label)
             if edge.swipe:
-                self.swipe(*edge.swipe, wait=0.9)
+                self.swipe(*edge.swipe, wait=0.9, check_drift=False)
             self.tap(edge.x, edge.y, wait=1.4, check_drift=False)
             landed = self.detect_page(
                 self.capture(handle_interrupts=True, check_drift=False))
-            if landed == "unknown":
-                landed = self.detect_page(self.wait_stable(timeout=2.2, interval=0.30))
+            if landed in ("unknown", edge.src):
+                # Slow scene fade-out (e.g. home -> cabin / clan) may still read as src at 1.4s -> wait for settle!
+                landed = self.detect_page(self.wait_stable(timeout=2.5, interval=0.35))
             # clan_hub 在识别器里仍是 clan；scroll 识别器未覆盖
             if edge.dst == "clan_hub" and landed == "clan":
                 landed = "clan_hub"

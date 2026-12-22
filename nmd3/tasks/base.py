@@ -154,8 +154,11 @@ class CombatAdapter:
         # Valid Boss HP bar hues: Red/Orange/Yellow (0..42), Lime/Green (43..76), Purple/Magenta/Red (127..179).
         # Explicitly exclude teal/cyan/blue skies (77..126) which falsely triggered on Bounty opening runway!
         hue_ok = (hsv[:, :, 0] <= 76) | (hsv[:, :, 0] >= 127)
-        bar_px = int(np.count_nonzero(hue_ok & (hsv[:, :, 1] >= 140) & (hsv[:, :, 2] >= 145)))
-        if bar_px < 550:
+        bar_mask = hue_ok & (hsv[:, :, 1] >= 140) & (hsv[:, :, 2] >= 145)
+        bar_px = int(np.count_nonzero(bar_mask))
+        # A real horizontal Boss HP bar spans >=80px horizontally (typically 370px full);
+        # reject compact <=55px square reward icons (e.g. Clan Boss room x20 reward icon at x=635..685)!
+        if bar_px < 550 or int(np.any(bar_mask, axis=0).sum()) < 80:
             return False
         # Reject uniform warm/green sky covering BOTH the HP bar band AND the open sky right below it (y=102..128)
         below = img[102:128, 440:830]
@@ -518,9 +521,9 @@ class CombatAdapter:
 
         return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
-    # Tight settlement/relay OCR strips (1280x720) — avoids full-screen OCR during combat & settlement!
-    SETTLE_TOP_ROI = (240, 20, 1040, 195)
-    SETTLE_BOT_ROI = (120, 560, 1265, 718)
+    # Tight settlement/relay OCR strips (1280x720) — covers bottom-left 分享和收藏 (x=50) & Workshop 返回/再来一局 (y=574)!
+    SETTLE_TOP_ROI = (240, 20, 1140, 210)
+    SETTLE_BOT_ROI = (0, 520, 1275, 718)
     SETTLE_MID_ROI = (260, 220, 1020, 560)
 
     def _clear_settlement_screens(self, label: str, first_img: np.ndarray, save_settlement: bool = True) -> bool:
@@ -563,12 +566,22 @@ class CombatAdapter:
                         self.nav.tap(640, 595, wait=1.2, check_drift=False)
                     continue
 
+                # Failure / replay screen ('失败不消耗饭团 / 返回 / 再来一次 / 再来一局') -> MUST run BEFORE generic
+                # 分享和收藏 because Workshop settlement shows 分享和收藏 at bottom-left AND 返回(771,574)+再来一局(1088,576)!
+                # STRICTLY tap LEFT '返回', NEVER '再来一次' / '再来一局'!
+                if any(k in s_txt for k in ("失败不消耗饭团", "再来一次", "再来一局")):
+                    if not self.nav.tap_text(["返回", "离开", "退出"], roi=(280, 420, 920, 650), wait=1.3, img=s_img, check_drift=False):
+                        self.nav.tap(771 if "再来一局" in s_txt else 520, 574 if "再来一局" in s_txt else 505, wait=1.3, check_drift=False)
+                    continue
+
                 # Final settlement screen ('分享和收藏'):
                 # - Bounty / team settlement has centered yellow '确定' at (648, 678)!
                 # - Arena score screen ('最高分' / '经典模式' / '疾风模式' / '距离') has right '确定' at (1065, 658)!
                 # Search the FULL bottom bar (420..1255) first so BOTH Bounty & Arena exit immediately on attempt 1!
                 if "分享和收藏" in s_txt or ("最高分" in s_txt and ("距离" in s_txt or "忍币" in s_txt)):
-                    if self.nav.tap_text(["确定", "确认"], roi=(420, 580, 1255, 718), wait=1.3, img=s_img, check_drift=False):
+                    if self.nav.tap_text(["确定", "确认"], roi=(420, 540, 1255, 718), wait=1.3, img=s_img, check_drift=False):
+                        continue
+                    if self.nav.tap_text(["返回"], roi=(280, 520, 920, 660), wait=1.3, img=s_img, check_drift=False):
                         continue
                     is_arena_score = any(k in s_txt for k in ("最高分", "经典模式", "疾风模式", "距离"))
                     if is_arena_score:
@@ -579,12 +592,6 @@ class CombatAdapter:
                             self.nav.tap(m_btn[0], m_btn[1], wait=1.3, check_drift=False)
                         else:
                             self.nav.tap(648, 678, wait=1.3, check_drift=False)
-                    continue
-
-                # Failure screen ('失败不消耗饭团 / 返回 / 再来一次' -> STRICTLY tap LEFT '返回', NEVER '再来一次'!)
-                if "失败不消耗饭团" in s_txt or "再来一次" in s_txt:
-                    if not self.nav.tap_text(["返回", "离开", "退出"], roi=(300, 420, 680, 600), wait=1.3, img=s_img, check_drift=False):
-                        self.nav.tap(520, 505, wait=1.3, check_drift=False)
                     continue
 
                 # Bounty / 3V3 drop overlay ('恭喜获得 / 点击空白处关闭')
@@ -722,7 +729,10 @@ class CombatAdapter:
                         "战斗失败",
                         "失败不消耗饭团",
                         "再来一次",
+                        "再来一局",
                         "再次挑战",
+                        "本次收集",
+                        "最高排名",
                         "本次得分",
                         "本局得分",
                         "本局获得宝箱",

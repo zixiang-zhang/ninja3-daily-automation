@@ -97,8 +97,9 @@ _HOME_ENTRIES: List[Tuple[str, int, int]] = [
 # 入口键 -> 实际落点页 id（2026-12-22 实机探索确认）
 ENTRY_PAGE = {"ninja": "ninja_gear", "weapon": "ninja_gear",
               "treasure": "ninja_gear"}
-# 弹窗式页面返回靠右上角 X，不是左上角箭头
-_CLOSE_X_PAGES = {"activity", "chat"}
+# 弹窗式页面返回靠右上角 X，不是左上角箭头；聊天抽屉点击右侧安全蓝天关闭，绝不点右上角避免误触设置/公告
+_CLOSE_X_PAGES = {"activity"}
+_SAFE_SKY_CLOSE_PAGES = {"chat"}
 # 2026-12-22 两轮实机探索验证过的返回边（maotai 动态入口未探索）
 _VERIFIED_RETURNS = {dst for dst, _, _ in _HOME_ENTRIES} - {"maotai"}
 
@@ -107,15 +108,13 @@ EDGES: List[Edge] = [
          f"主界面点「{PAGES[dst]}」入口", verified=True)
     for dst, x, y in _HOME_ENTRIES
 ] + [
-    # 返回边：多数页面左上角返回箭头 (60,52)；activity/chat 是
-    # 弹窗页，必须点右上角 X (1235,45)。2026-12-22 两轮实机
-    # 探索逐条验证（maotai 除外）。navigate 每步核对落点，
-    # 对不上停下交回 return_home，不盲点。
+    # 返回边：多数页面左上角返回箭头 (60,52)；activity 是弹窗页点右上角 X (1235,45)；
+    # chat 是左侧抽屉，点右侧安全空白蓝天 (775,460) 关闭，避免误点主界面右上角设置。
     *[
         Edge(ENTRY_PAGE.get(dst, dst), "home",
-             1235 if dst in _CLOSE_X_PAGES else 60,
-             45 if dst in _CLOSE_X_PAGES else 52,
-             f"「{PAGES[dst]}」{'右上角X关闭' if dst in _CLOSE_X_PAGES else '左上角返回'}",
+             1235 if dst in _CLOSE_X_PAGES else (775 if dst in _SAFE_SKY_CLOSE_PAGES else 60),
+             45 if dst in _CLOSE_X_PAGES else (460 if dst in _SAFE_SKY_CLOSE_PAGES else 52),
+             f"「{PAGES[dst]}」{'右上角X关闭' if dst in _CLOSE_X_PAGES else ('右侧空白处关闭' if dst in _SAFE_SKY_CLOSE_PAGES else '左上角返回')}",
              verified=dst in _VERIFIED_RETURNS)
         for dst, _, _ in _HOME_ENTRIES
         if dst not in ("weapon", "treasure")  # 与 ninja 同页，避免重复边

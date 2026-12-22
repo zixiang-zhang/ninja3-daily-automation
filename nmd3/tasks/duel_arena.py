@@ -1372,6 +1372,7 @@ class Mode3v3Task(BaseTask):
             tapped = False
             for b in boxes:
                 if any(bad in b.text for bad in ("已领取", "己领取", "已领", "不可领取", "未领取",
+                                                 "赛季结束后", "结束后领取", "活动结束后",
                                                  "购买", "充值", "勾玉", "龙玉", "解锁", "前往")):
                     continue
                 roi = (max(0, b.x1 - 60), max(0, b.y1 - 25), min(1280, b.x2 + 60), min(720, b.y2 + 25))

@@ -740,7 +740,7 @@ def abyss_card_decision(cfg: Dict[str, Any], *, now_minutes: int,
         elif now_minutes < parse_clock_after(clan.get("card_pct_time", "20:35后"), 20 * 60 + 35):
             reasons.append(f"未到百分比卡牌时间{clan.get('card_pct_time', '20:35后')}")
         elif minutes_until_abyss_end is not None and minutes_until_abyss_end <= 15:
-            reasons.append(f"距深渊结束{minutes_until_abyss_end}分钟<=15，不装百分比卡(鹦鹉注文)")
+            reasons.append(f"距深渊结束{minutes_until_abyss_end}分钟<=15，不装百分比卡")
         elif hp_ok:
             equip_pct = True
     throw_cards: List[str] = []
@@ -822,7 +822,7 @@ class AbyssCardTimingTask(BaseTask):
             f"当前判定：普通卡={'装' if plan['equip_normal'] else '不装'}，"
             f"百分比卡={'装' if plan['equip_pct'] else '不装'}"
             + (f"（{'；'.join(plan['reasons'])}）" if plan["reasons"] else ""),
-            "实际一键装配已接入家族深渊周五流程（待实机验证）；逐张装备/战斗内扔卡仍 TODO（缺实机截图）",
+            "实际一键装配已接入家族深渊周五流程；逐张装备与战中手动扔卡暂未实现",
         ]
         return TaskResult(self.display_name, "ok", "；".join(details), details=details)
 

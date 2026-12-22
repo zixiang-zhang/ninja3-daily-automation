@@ -278,6 +278,8 @@ class ClanDailyTask(BaseTask):
             self.nav.set_expected_pages({"clan", "clan_pray", "clan_boss", "clan_prep", "profile"})
             if outcome == "fought":
                 return "已参与家族首领(创建队伍自动战斗)"
+            if outcome == "need_teammates":
+                return "家族首领需至少2人组队，单人不可开打已安全退房（请走地区/家族蹭车）"
             return f"家族首领创建队伍后{outcome}（未核验）"
 
         self._safe_back_to_clan_hall(1)
@@ -341,6 +343,20 @@ class ClanDailyTask(BaseTask):
                 self.nav.tap(start_btn.cx, start_btn.cy, wait=2.5, jitter=3,
                              check_drift=False)
                 continue
+            if any(k in t for k in ("队伍至少需要", "至少需要二人", "至少需要2人")) or (
+                "点击邀请族员" in t and "未就绪" in t
+            ):
+                logger.info("[家族首领] 房间提示「队伍至少需要二人」，单人无法开打，立即安全退房（可通过地区/家族频道蹭车）。")
+                self.nav.tap(68, 45, wait=1.2, check_drift=False)
+                pop = self.nav.capture(handle_interrupts=False, check_drift=False)
+                pop_t = re.sub(r"\s+", "", read_zones_safe(self.nav.vision, pop, ((220, 140, 1060, 620),)))
+                if any(k in pop_t for k in ("离开队伍", "退出队伍", "确定", "确认")):
+                    self.nav.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1040, 640), wait=1.2, img=pop, check_drift=False)
+                return "need_teammates"
+            if any(k in t for k in ("点击邀请族员", "战斗部署", "未就绪", "离开队伍", "等待", "准备")):
+                unknown_streak = 0
+                self.nav.sleep(2.5)
+                continue
             hud_check = getattr(self.combat, "_looks_like_active_combat_hud", None)
             if hud_check is not None and hud_check(img):
                 unknown_streak = 0
@@ -348,7 +364,7 @@ class ClanDailyTask(BaseTask):
                 if self.combat.run_until_settled(mode="auto", max_seconds=180, label="家族首领"):
                     fought = True
                 continue
-            if any(k in t for k in ("离开队伍", "等待", "准备", "队伍", "首领")):
+            if any(k in t for k in ("队伍", "首领")):
                 unknown_streak = 0
                 self.nav.sleep(2.5)
                 continue

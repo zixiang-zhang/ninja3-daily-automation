@@ -56,6 +56,13 @@ THEMES: Dict[str, Dict[str, str]] = {
         "log_fg": "#E2E8F0",
         "input_bg": "#FFFFFF",
         "input_fg": "#17253B",
+        "unimpl_bg": "#FFFBEB",
+        "unimpl_border": "#F59E0B",
+        "unimpl_bar": "#D97706",
+        "unimpl_badge_bg": "#D97706",
+        "unimpl_badge_fg": "#FFFFFF",
+        "partial_badge_bg": "#E0F2FE",
+        "partial_badge_fg": "#0369A1",
     },
     "绯樱暮雪": {
         "mode": "light",
@@ -92,6 +99,13 @@ THEMES: Dict[str, Dict[str, str]] = {
         "log_fg": "#F5E6EE",
         "input_bg": "#FFFFFF",
         "input_fg": "#2D1C28",
+        "unimpl_bg": "#FFFBEB",
+        "unimpl_border": "#F59E0B",
+        "unimpl_bar": "#D97706",
+        "unimpl_badge_bg": "#D97706",
+        "unimpl_badge_fg": "#FFFFFF",
+        "partial_badge_bg": "#FCE7F3",
+        "partial_badge_fg": "#9D174D",
     },
     "幽夜水墨": {
         "mode": "dark",
@@ -128,6 +142,13 @@ THEMES: Dict[str, Dict[str, str]] = {
         "log_fg": "#CBD5E1",
         "input_bg": "#1B2942",
         "input_fg": "#E8F0FC",
+        "unimpl_bg": "#241D12",
+        "unimpl_border": "#B45309",
+        "unimpl_bar": "#F59E0B",
+        "unimpl_badge_bg": "#D97706",
+        "unimpl_badge_fg": "#FFFBEB",
+        "partial_badge_bg": "#164E63",
+        "partial_badge_fg": "#7DD3FC",
     },
 }
 
@@ -453,13 +474,21 @@ class CircleToggle(tk.Frame):
         bg_hex: Optional[str] = None,
         font_size: int = 9,
         command: Optional[Callable[[], None]] = None,
+        badge: str = "",
     ):
-        self.bg_hex = bg_hex or theme["surface"]
+        if not bg_hex:
+            try:
+                pbg = str(parent.cget("bg"))
+                bg_hex = pbg if pbg.startswith("#") else theme["surface"]
+            except Exception:
+                bg_hex = theme["surface"]
+        self.bg_hex = bg_hex
         super().__init__(parent, bg=self.bg_hex, cursor="hand2")
         self.var = variable
         self.icons = icons
         self.theme = theme
         self.command = command
+        self.badge = badge
         self._hover = False
         self._disabled = False
 
@@ -470,14 +499,32 @@ class CircleToggle(tk.Frame):
             self,
             text=text,
             bg=self.bg_hex,
-            fg=theme["text"],
+            fg=theme["text_sub"] if badge else theme["text"],
             font=(FONT_FAMILY, font_size),
             cursor="hand2",
             anchor="w",
         )
         self._txt_lbl.pack(side="left")
 
-        for w in (self, self._img_lbl, self._txt_lbl):
+        bind_widgets = [self, self._img_lbl, self._txt_lbl]
+        if badge:
+            is_unimpl = ("未实现" in badge)
+            b_bg = theme.get("unimpl_badge_bg", "#D97706") if is_unimpl else theme.get("partial_badge_bg", "#E0F2FE")
+            b_fg = theme.get("unimpl_badge_fg", "#FFFFFF") if is_unimpl else theme.get("partial_badge_fg", "#0369A1")
+            self._badge_lbl = tk.Label(
+                self,
+                text=badge,
+                bg=b_bg,
+                fg=b_fg,
+                font=(FONT_FAMILY, 7, "bold"),
+                padx=4,
+                pady=0,
+                cursor="hand2",
+            )
+            self._badge_lbl.pack(side="left", padx=(5, 0))
+            bind_widgets.append(self._badge_lbl)
+
+        for w in bind_widgets:
             w.bind("<Button-1>", self._on_click)
             w.bind("<Enter>", self._on_enter)
             w.bind("<Leave>", self._on_leave)
@@ -511,8 +558,9 @@ class CircleToggle(tk.Frame):
         photo = self.icons.circle_check(checked, self._hover, self._disabled, self.bg_hex)
         self._img_lbl.configure(image=photo)
         self._img_lbl._photo_ref = photo
+        base_fg = self.theme["text_sub"] if self.badge else self.theme["text"]
         fg = self.theme["text_muted"] if self._disabled else (
-            self.theme["accent"] if (self._hover and not checked) else self.theme["text"]
+            self.theme["accent"] if (self._hover and not checked) else base_fg
         )
         self._txt_lbl.configure(fg=fg)
 
@@ -668,44 +716,74 @@ class SectionCard(tk.Frame):
         master_var: Optional[tk.BooleanVar] = None,
         tooltip: str = "",
         on_master_toggle: Optional[Callable[[bool], None]] = None,
+        status_badge: str = "",
+        unimplemented: bool = False,
     ):
+        self.unimplemented = bool(unimplemented)
+        card_bg = theme.get("unimpl_bg", theme["surface"]) if self.unimplemented else theme["surface"]
+        card_border = theme.get("unimpl_border", theme["border"]) if self.unimplemented else theme["border"]
+        bar_col = theme.get("unimpl_bar", theme["accent"]) if self.unimplemented else theme["accent"]
         super().__init__(
             parent,
-            bg=theme["surface"],
-            highlightbackground=theme["border"],
-            highlightthickness=1,
+            bg=card_bg,
+            highlightbackground=card_border,
+            highlightthickness=2 if self.unimplemented else 1,
             padx=14,
             pady=11,
         )
         self.theme = theme
+        self.card_bg = card_bg
         self.master_var = master_var
         self._child_toggles: List[CircleToggle] = []
 
-        # Modern Desktop-Studio Header: [▎ Accent Bar] [Title] [(i)] .... [Right Master PillSwitch] + subtle hairline!
-        hdr = tk.Frame(self, bg=theme["surface"])
+        # Modern Desktop-Studio Header: [▎ Accent Bar] [Title] [Status Pill] [(i)] .... [Right Master PillSwitch]
+        hdr = tk.Frame(self, bg=card_bg)
         hdr.pack(fill="x", pady=(0, 8))
 
-        left_grp = tk.Frame(hdr, bg=theme["surface"])
+        left_grp = tk.Frame(hdr, bg=card_bg)
         left_grp.pack(side="left", fill="x", expand=True)
 
-        self._accent_bar = tk.Frame(left_grp, bg=theme["accent"], width=4, height=16)
+        self._accent_bar = tk.Frame(left_grp, bg=bar_col, width=4, height=16)
         self._accent_bar.pack(side="left", padx=(0, 8), pady=2)
         self._accent_bar.pack_propagate(False)
 
         self.title_lbl = tk.Label(
             left_grp,
             text=title,
-            bg=theme["surface"],
-            fg=theme["text"],
+            bg=card_bg,
+            fg=theme["text_sub"] if self.unimplemented else theme["text"],
             font=(FONT_FAMILY, 10, "bold"),
             anchor="w",
         )
         self.title_lbl.pack(side="left", padx=(0, 6))
 
+        badge_txt = status_badge or ("未实现" if self.unimplemented else "")
+        if badge_txt:
+            is_unimpl_badge = self.unimplemented or ("未实现" in badge_txt)
+            b_bg = theme.get("unimpl_badge_bg", "#D97706") if is_unimpl_badge else theme.get("partial_badge_bg", "#E0F2FE")
+            b_fg = theme.get("unimpl_badge_fg", "#FFFFFF") if is_unimpl_badge else theme.get("partial_badge_fg", "#0369A1")
+            tk.Label(
+                left_grp,
+                text=f" {badge_txt} ",
+                bg=b_bg,
+                fg=b_fg,
+                font=(FONT_FAMILY, 8, "bold"),
+                padx=3,
+                pady=1,
+            ).pack(side="left", padx=(0, 6))
+            if self.unimplemented:
+                tk.Label(
+                    left_grp,
+                    text="仅保存配置 · 暂不执行",
+                    bg=card_bg,
+                    fg=theme.get("unimpl_bar", theme["warn"]),
+                    font=(FONT_FAMILY, 8),
+                ).pack(side="left", padx=(0, 6))
+
         if tooltip:
-            info_lbl = tk.Label(left_grp, bg=theme["surface"], bd=0, cursor="hand2")
-            p_norm = icons.info_badge(False, theme["surface"])
-            p_hov = icons.info_badge(True, theme["surface"])
+            info_lbl = tk.Label(left_grp, bg=card_bg, bd=0, cursor="hand2")
+            p_norm = icons.info_badge(False, card_bg)
+            p_hov = icons.info_badge(True, card_bg)
             info_lbl.configure(image=p_norm)
             info_lbl._refs = (p_norm, p_hov)
             info_lbl.bind("<Enter>", lambda _e: info_lbl.configure(image=p_hov), add="+")
@@ -720,15 +798,15 @@ class SectionCard(tk.Frame):
                 if on_master_toggle:
                     on_master_toggle(val)
 
-            self.master_switch = PillToggle(hdr, master_var, icons, theme["surface"], command=_handle_master)
+            self.master_switch = PillToggle(hdr, master_var, icons, card_bg, command=_handle_master)
             self.master_switch.pack(side="right", padx=(6, 0))
             self.title_lbl.configure(cursor="hand2")
             self.title_lbl.bind("<Button-1>", lambda _e: self.master_switch._on_click())
 
         # Crisp 1px bottom hairline separating card header from content
-        tk.Frame(self, bg=theme["border"], height=1).pack(fill="x", pady=(0, 9))
+        tk.Frame(self, bg=card_border, height=1).pack(fill="x", pady=(0, 9))
 
-        self.body = tk.Frame(self, bg=theme["surface"])
+        self.body = tk.Frame(self, bg=card_bg)
         self.body.pack(fill="x", expand=True)
 
         if master_var is not None:
@@ -742,9 +820,14 @@ class SectionCard(tk.Frame):
         return toggle
 
     def _sync_dim(self, active: bool) -> None:
-        self.title_lbl.configure(fg=self.theme["text"] if active else self.theme["text_muted"])
-        if hasattr(self, "_accent_bar"):
-            self._accent_bar.configure(bg=self.theme["accent"] if active else self.theme["border"])
+        if self.unimplemented:
+            self.title_lbl.configure(fg=self.theme["text"] if active else self.theme["text_sub"])
+            if hasattr(self, "_accent_bar"):
+                self._accent_bar.configure(bg=self.theme.get("unimpl_bar", self.theme["warn"]))
+        else:
+            self.title_lbl.configure(fg=self.theme["text"] if active else self.theme["text_muted"])
+            if hasattr(self, "_accent_bar"):
+                self._accent_bar.configure(bg=self.theme["accent"] if active else self.theme["border"])
         for t in self._child_toggles:
             t.set_dimmed(not active)
 
@@ -752,8 +835,14 @@ class SectionCard(tk.Frame):
 class DashedDivider(tk.Frame):
     """Soft dashed horizontal divider with optional centered tier caption (like Mystery Shop tiers)."""
 
-    def __init__(self, parent: tk.Widget, theme: Dict[str, str], label: str = ""):
-        bg = theme["surface"]
+    def __init__(self, parent: tk.Widget, theme: Dict[str, str], label: str = "", bg_hex: Optional[str] = None):
+        if not bg_hex:
+            try:
+                pbg = str(parent.cget("bg"))
+                bg_hex = pbg if pbg.startswith("#") else theme["surface"]
+            except Exception:
+                bg_hex = theme["surface"]
+        bg = bg_hex
         super().__init__(parent, bg=bg)
         self.pack(fill="x", pady=(8, 7))
         if label:

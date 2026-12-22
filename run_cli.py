@@ -105,15 +105,15 @@ def _run_module_test_cli(args, cfg) -> int:
         print(f"[错误] {e}")
         return 3
     try:
+        # setup_logging 已挂载 StreamHandler(sys.stdout)，无需重复传 on_log=print 避免每行刷两遍
         if len(task_ids) == 1:
             report = run_module_test(task_ids[0], cfg, BASE_DIR, mode="live",
-                                     expectation=args.expect, overrides=overrides,
-                                     on_log=lambda line: print(line, flush=True))
+                                     expectation=args.expect, overrides=overrides)
             print(format_report_text(report))
             return exit_code_for(report["verdict"])
         batch = run_many_module_tests(
             task_ids, cfg, BASE_DIR, mode="live", expectation=args.expect,
-            on_log=lambda line: print(line, flush=True), on_progress=_progress,
+            on_progress=_progress,
             overrides_by_task={tid: overrides for tid in task_ids})
         print(format_batch_text(batch))
         return exit_code_for_batch(batch)

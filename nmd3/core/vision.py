@@ -88,6 +88,7 @@ def normalize_game_text(text: str) -> str:
         ("是赏", "悬赏"),
         ("扫落", "扫荡"),
         ("扫满", "扫荡"),
+        ("桃战", "挑战"),
         ("扫汤", "扫荡"),
         ("返 回", "返回"),
         ("确 定", "确定"),
@@ -456,12 +457,18 @@ class VisionEngine:
         """Clear per-engine caches (shared process-wide OCR singletons stay reusable across runs)."""
         self._ocr_cache.clear()
 
+    def _frame_sig(self, sub: np.ndarray) -> bytes:
+        # Step-2 sampling: catches small digit/button changes without hashing every pixel
+        return hashlib.blake2b(np.ascontiguousarray(sub[::2, ::2]), digest_size=16).digest()
+
+    def _slice_boxes_for_roi(self, boxes: List[TextBox], roi: ROI) -> List[TextBox]:
+        x1, y1, x2, y2 = roi
+        return [b for b in boxes if x1 <= b.cx <= x2 and y1 <= b.cy <= y2]
+
     def ocr(self, img: np.ndarray, roi: Optional[ROI] = None, min_score: float = 0.45) -> List[TextBox]:
         """Run OCR on a tight ROI (or full image when roi=None); coordinates returned in canonical 1280x720 space."""
         sub, ox, oy = crop(img, roi)
-        # Step-2 sampling: step-8 missed small changes (price digits, popup
-        # buttons) and served stale OCR for a changed screen.
-        sig = hashlib.blake2b(np.ascontiguousarray(sub[::2, ::2]), digest_size=16).digest()
+        sig = self._frame_sig(sub)
         cache_key = (img.shape, sig, roi)
         cached = self._ocr_cache.get(cache_key)
         if cached is not None:
@@ -470,6 +477,22 @@ class VisionEngine:
             return [b for b in cached if b.score >= min_score]
 
         backend = self._get_ocr_backend()
+        # Fast-path for RapidOCR (which runs full native 1280x720 resolution without downscaling):
+        # if full-frame OCR is already cached for this exact frame and the ROI isn't a tiny strip (<52px),
+        # slice directly from the full-frame cache in ~0.01ms instead of running another ~0.5s ONNX inference!
+        if roi is not None and getattr(backend, "backend_name", "") == "rapidocr":
+            full_sig = self._frame_sig(img)
+            full_cached = self._ocr_cache.get((img.shape, full_sig, None))
+            if full_cached is not None:
+                self._ocr_cache.move_to_end((img.shape, full_sig, None))
+                sliced = self._slice_boxes_for_roi(full_cached, roi)
+                if sliced or min(sub.shape[:2]) >= 52:
+                    self.last_ocr_failed = False
+                    self._ocr_cache[cache_key] = list(sliced)
+                    if len(self._ocr_cache) > self._ocr_cache_max:
+                        self._ocr_cache.popitem(last=False)
+                    return [b for b in sliced if b.score >= min_score]
+
         raw_boxes = backend.recognize(sub)
         self.last_ocr_failed = bool(getattr(backend, "last_failed", False))
         boxes = [
@@ -483,8 +506,18 @@ class VisionEngine:
         return [b for b in boxes if b.score >= min_score]
 
     def ocr_multi_roi(self, img: np.ndarray, rois: Sequence[ROI], min_score: float = 0.45) -> List[TextBox]:
-        """Scan multiple tight UI ROIs instead of full-screen OCR, reusing per-ROI LRU cache entries."""
-        out: List[TextBox] = []
+        """Scan multiple tight UI ROIs; on RapidOCR, warm 1 full-frame pass (~0.9s) and slice all ROIs in 0.01ms!"""
+        backend = self._get_ocr_backend()
+        if len(rois) >= 2 and getattr(backend, "backend_name", "") == "rapidocr":
+            full_boxes = self.ocr(img, roi=None, min_score=min_score)
+            if self.last_ocr_failed:
+                return []
+            out: List[TextBox] = []
+            for r in rois:
+                out.extend(self._slice_boxes_for_roi(full_boxes, r))
+            self.last_ocr_failed = False
+            return out
+        out = []
         any_failed = False
         for r in rois:
             out.extend(self.ocr(img, roi=r, min_score=min_score))

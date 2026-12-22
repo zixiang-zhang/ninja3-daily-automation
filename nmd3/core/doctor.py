@@ -56,10 +56,16 @@ def run_doctor(cfg: Optional[dict] = None, base_dir: str | Path = ".") -> Dict[s
 
     emu = cfg.get("emulator", {}) or {}
     ld_dir = str(emu.get("ldplayer_dir", "") or "")
-    adb_candidates = [shutil.which("adb"), shutil.which("adb.exe")]
-    if ld_dir:
-        adb_candidates += [str(Path(ld_dir) / "adb.exe"), str(Path(ld_dir) / "adb")]
-    adb_found = next((c for c in adb_candidates if c and Path(c).exists()), "")
+    adb_found = ""
+    try:
+        from nmd3.core.adb_client import _discover_adb_binary, _discover_ldplayer_dir
+        discovered_dir = _discover_ldplayer_dir(ld_dir)
+        adb_found = _discover_adb_binary(discovered_dir)
+    except Exception:
+        adb_candidates = [shutil.which("adb"), shutil.which("adb.exe")]
+        if ld_dir:
+            adb_candidates += [str(Path(ld_dir) / "adb.exe"), str(Path(ld_dir) / "adb")]
+        adb_found = next((c for c in adb_candidates if c and Path(c).exists()), "")
     checks.append(_check(
         "ADB 程序", bool(adb_found),
         adb_found or "PATH 与模拟器目录里都没找到 adb",

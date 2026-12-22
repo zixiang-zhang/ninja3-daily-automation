@@ -1954,13 +1954,14 @@ class WorkshopDailyTask(BaseTask):
         if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "workshop"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
-        # Calibrated on exp_audit_asm_1.png, exp_d2_workshop.png, exp_d3_workshop_map.png:
-        # Assembly page 2 left-mid card '创意工坊' (410,400) -> swipe left only if not already on page 2!
+        # Assembly page 2 card '创意工坊': swipe left up to 2 times until visible, then tap widened ROI!
         img = self.nav.capture()
-        if not self.nav.vision.has_text(img, ["创意工坊", "忍村试炼"], roi=(200, 100, 1050, 620)):
-            self.nav.swipe(1100, 360, 300, 360, ms=420, wait=0.95)
+        for _ in range(2):
+            if self.nav.vision.has_text(img, ["创意工坊", "合作玩法上线"], roi=(120, 100, 1180, 640)):
+                break
+            self.nav.swipe(1100, 360, 260, 360, ms=420, wait=0.95)
             img = self.nav.capture()
-        if not self.nav.tap_text(["创意工坊", "合作玩法上线"], roi=(200, 100, 620, 620), wait=2.2, img=img):
+        if not self.nav.tap_text(["创意工坊", "合作玩法上线"], roi=(120, 100, 1180, 640), wait=2.2, img=img):
             self.nav.tap(410, 400, wait=2.2)
 
         inner = self.nav.capture()
@@ -1989,7 +1990,7 @@ class WorkshopDailyTask(BaseTask):
                     self.nav.tap_text("工坊赏金", roi=(60, 50, 1220, 260), wait=1.0, img=ws_cur, check_drift=False)
                 self.nav.tap(490, 315, wait=1.4, check_drift=False)
                 detail = self.nav.capture(check_drift=False)
-                if not self.nav.tap_text(["单人挑战", "开始挑战", "开始"], roi=(760, 620, 1100, 718), wait=2.2, img=detail, check_drift=False):
+                if not self.nav.tap_text(["单人挑战", "开始挑战", "开始"], roi=(760, 620, 1275, 718), wait=2.2, img=detail, check_drift=False):
                     if not self.nav.vision.has_text(detail, ["地图", "作者", "通关", "挑战", "工坊"], roi=(100, 80, 1180, 680)):
                         logger.warning("[创意工坊] 未检测到地图详情/开始按钮，停止本轮。")
                         break
@@ -2009,11 +2010,15 @@ class WorkshopDailyTask(BaseTask):
                 return TaskResult(self.display_name, "partial", "创意工坊赏金未核验完成任何一局，下次重试")
             return TaskResult(self.display_name, "ok", f"创意工坊赏金限时({bounty_mins}分钟)完成 {runs_done} 局（已结算）")
 
-        # Default: Open first featured map card at (490, 315) and tap '单人挑战' at (956, 682)
-        self.nav.tap(490, 315, wait=1.5)
+        # Default: Open first featured map card at (490, 315) and tap '单人挑战' (works for both solo-only right corner & co-op left-of-2!)
+        self.nav.tap(490, 315, wait=1.8)
         detail = self.nav.capture()
-        if not self.nav.tap_text(["单人挑战", "开始挑战", "开始"], roi=(760, 620, 1100, 718), wait=2.4, img=detail):
-            self.nav.tap(956, 682, wait=2.4)
+        if not self.nav.tap_text(["单人挑战", "开始挑战", "开始"], roi=(760, 620, 1275, 718), wait=3.5, img=detail):
+            self.nav.tap(956, 682, wait=3.5)
+        # If map detail modal took an extra beat to register, tap 单人挑战 once more before combat loop
+        chk = self.nav.capture(check_drift=False)
+        if self.nav.vision.find_text(chk, ["单人挑战"], roi=(760, 620, 1275, 718)):
+            self.nav.tap_text(["单人挑战"], roi=(760, 620, 1275, 718), wait=3.5, img=chk, check_drift=False)
 
         self.nav.clear_expected_pages()
         settled = self.combat.run_until_settled(
@@ -2060,8 +2065,10 @@ class SnowRealmEventTask(BaseTask):
         self.nav.tap(1095, 88, wait=1.3)
         claimed = 0
         claim_unverified = 0
+        last_modal_txt = ""
         for _ in range(5):
             cur = self.nav.capture()
+            last_modal_txt = self.nav.vision.read_text_concat(cur, roi=(200, 140, 1180, 660))
             boxes = self.nav.vision.find_all_text(cur, ["一键领取", "领取"], roi=(200, 140, 1180, 660))
             tapped = False
             for box in boxes:
@@ -2097,6 +2104,8 @@ class SnowRealmEventTask(BaseTask):
             return TaskResult(self.display_name, "partial",
                               f"雪落忍界领取 {claimed} 项（已核验），{claim_unverified} 次点击未核验到账")
         if claimed == 0:
+            if any(k in last_modal_txt for k in ("已领取", "己领取")) and "前往" not in last_modal_txt:
+                return TaskResult(self.display_name, "ok", "雪落忍界任务奖励已全部领取（已核验）")
             # 无已核验领取证据：任务可能未完成，也可能领取按钮未识别，
             # 不恒报 ok 写 checkpoint，报未核验下次重试。
             return TaskResult(self.display_name, "partial",
