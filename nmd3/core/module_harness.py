@@ -613,6 +613,8 @@ def friendly_override_label(path: str) -> str:
     if p.startswith("daily.mystery_shop.jade_buy_items."):
         name = p.split(".", 3)[-1]
         return f"神秘商店·{name}(勾玉)"
+    if p == "daily.mystery_shop.custom_jade_fragments":
+        return "补充新忍者碎片(勾玉)"
     if p.startswith("daily.mystery_shop.jade_ninja_fragments."):
         name = p.split(".", 3)[-1]
         return f"忍者碎片·{name}(勾玉)"
@@ -667,7 +669,7 @@ def apply_overrides(cfg: dict, overrides: Optional[dict]) -> dict:
     ov = overrides or {}
     for path, value in ov.items():
         val = copy.deepcopy(value)
-        if str(path) == "daily.redeem_codes" and isinstance(val, str):
+        if str(path) in ("daily.redeem_codes", "daily.mystery_shop.custom_jade_fragments") and isinstance(val, str):
             val = [x.strip() for x in val.replace("，", ",").split(",") if x.strip()]
         set_cfg_path(out, str(path), val)
     # 覆盖 SS+ 最低/最高星时同步更新遗留 ss_plus_allowed_stars，避免旧配置压制新区间
@@ -765,7 +767,7 @@ def spend_override_warnings(overrides: Optional[dict]) -> List[str]:
             if str(value).strip().lower() not in ("", "free_only"):
                 out.append(f"{lbl} 临时改为 {val_txt}（涉及消耗银钥匙/忍币）")
             continue
-        if any(h in p_low for h in SPEND_OPTION_HINTS) and value not in (0, False, "", None):
+        if any(h in p_low for h in SPEND_OPTION_HINTS) and value not in (0, False, "", None, []):
             out.append(f"{lbl} 临时改为 {val_txt}（涉及花资源）")
     return out
 

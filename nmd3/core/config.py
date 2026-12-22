@@ -287,7 +287,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
                 "肥美羊腿": False,
                 "炭烧牛排": False,
                 "牛奶": False,
-                "碎片": False,
             },
             # 11类常规道具独立勾玉开关 (默认全关；可逐件自由组合「仅忍币 / 忍币+勾玉 / 仅勾玉 / 不买」)
             "jade_buy_items": {
@@ -302,9 +301,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
                 "复活人偶": False,
                 "神龙之血": False,
                 "图卷": False,
-                "碎片": False,
             },
-            # 26位主力忍者碎片按需勾玉购买列表 (默认全关；勾选哪位就只用勾玉买哪位碎片，无需额外解锁)
+            # 指定忍者碎片按需勾玉购买列表 (默认全关；勾选哪位就只用勾玉买哪位碎片，无需额外解锁)
             "jade_ninja_fragments": {
                 "龙焰小黑": False,
                 "雷兽阿力": False,
@@ -333,6 +331,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
                 "月晖小夜": False,
                 "极刃血影": False,
             },
+            # 后续游戏新出的忍者碎片可在此直接补充名称（如 ["新忍者名"]），自动按勾玉匹配购买
+            "custom_jade_fragments": [],
         },
         # Cabin & Beast Patrol
         "ninja_cabin_training": True,  # 小屋忍者修炼: 倒计时中绝不取消, 完成后领取并沿用原角色继续修炼
@@ -636,7 +636,9 @@ def load_config(path: str | Path) -> Dict[str, Any]:
                    "parrot.daily.timed_enabled", "parrot.daily.single_enabled",
                    "parrot.workshop.bounty_limit", "parrot.clan.team_chest",
                    "daily.summon_free_shrine", "emulator.expected_width",
-                   "emulator.expected_height", "parrot.duel.quiz_mode"):
+                   "emulator.expected_height", "parrot.duel.quiz_mode",
+                   "daily.mystery_shop.buy_items.碎片",
+                   "daily.mystery_shop.jade_buy_items.碎片"):
         node = user_cfg
         parts = dotted.split(".")
         for part in parts[:-1]:

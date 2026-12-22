@@ -236,7 +236,6 @@ class MysteryShopTask(BaseTask):
             ("肥美羊腿", ["羊腿"]),
             ("炭烧牛排", ["牛排"]),
             ("牛奶", ["牛奶"]),
-            ("碎片", ["碎片"]),
         ]
         for key, aliases in mapping:
             if any(a in t for a in aliases):
@@ -245,7 +244,7 @@ class MysteryShopTask(BaseTask):
 
     @staticmethod
     def _matches_jade_ninja_fragment(title: str, frag_cfg: Dict[str, bool]) -> bool:
-        """True if title matches one of the specific 26 ninja fragments opted in for 勾玉 purchase."""
+        """True if title matches one of the ninja fragments opted in for 勾玉 purchase."""
         if not title or not frag_cfg:
             return False
         t = title.replace("·", "").replace(" ", "")
@@ -266,13 +265,26 @@ class MysteryShopTask(BaseTask):
             return ms_cfg.get("buy_items") or {}
         return jade_buy_cfg
 
+    @staticmethod
+    def _effective_jade_frag_cfg(ms_cfg: Dict) -> Dict[str, bool]:
+        """Combine checked preset ninja fragments with user-supplied custom_jade_fragments."""
+        merged: Dict[str, bool] = dict(ms_cfg.get("jade_ninja_fragments") or {})
+        raw_custom = ms_cfg.get("custom_jade_fragments") or []
+        if isinstance(raw_custom, str):
+            raw_custom = [x.strip() for x in raw_custom.replace("，", ",").split(",") if x.strip()]
+        for name in raw_custom:
+            clean = str(name).strip().replace("碎片", "")
+            if clean:
+                merged[clean] = True
+        return merged
+
     def should_buy_slot(self, title_txt: str, has_jade: bool, ms_cfg: Dict) -> bool:
         """Exact per-item currency decision engine:
-        - Jade-priced slots check `jade_ninja_fragments` (26 ninjas) OR per-item `jade_buy_items` (11 items).
+        - Jade-priced slots check `jade_ninja_fragments` + `custom_jade_fragments` OR per-item `jade_buy_items`.
         - Non-Jade (Ninbi / Rice-Ball) slots check `buy_items`.
         """
         if has_jade:
-            frag_cfg = ms_cfg.get("jade_ninja_fragments") or {}
+            frag_cfg = self._effective_jade_frag_cfg(ms_cfg)
             jade_buy_cfg = self._effective_jade_buy_cfg(ms_cfg)
             return self._matches_jade_ninja_fragment(title_txt, frag_cfg) or self._should_buy_title(title_txt, jade_buy_cfg)
         buy_cfg = ms_cfg.get("buy_items") or {}
@@ -287,7 +299,7 @@ class MysteryShopTask(BaseTask):
 
     def _run_core(self, return_home_at_end: bool = True) -> TaskResult:
         ms_cfg = self.cfg.get("daily", {}).get("mystery_shop", {})
-        frag_cfg = ms_cfg.get("jade_ninja_fragments") or {}
+        frag_cfg = self._effective_jade_frag_cfg(ms_cfg)
         jade_buy_cfg = self._effective_jade_buy_cfg(ms_cfg)
         has_any_jade_frag = any(bool(v) for v in frag_cfg.values())
         has_any_jade_item = any(bool(v) for v in jade_buy_cfg.values())
@@ -1306,7 +1318,7 @@ class ShopAllInOneTask(BaseTask):
     2. 限购商店 → 每周特惠「每周免费福利」(1万忍币袋，严格0勾玉/0龙玉/0真钱!)
     3. 限购商店 → 悬赏商店 忍币购买 C/D 悬赏奖册
     4. 限购商店 → 宝物养成 追梦 2000神龙之血换随机SS未鉴定图卷 (optional, normal 1x / 神龙 2x)
-    5. 神秘商店 → 勾玉刷新(按需) + 11类道具逐件忍币/勾玉扫货 + 26位主力忍者勾玉碎片
+    5. 神秘商店 → 勾玉刷新(按需) + 常规道具逐件忍币/勾玉扫货 + 指定/自定义忍者勾玉碎片
     """
 
     task_id = "shop_all"

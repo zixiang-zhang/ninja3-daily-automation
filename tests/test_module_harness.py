@@ -376,6 +376,8 @@ def test_complete_option_specs_widgets_and_dynamic_overrides():
     assert "忍者碎片·极刃血影(勾玉)=开（临时，原关）" in txt_ms
     warns = spend_override_warnings(ov_ms)
     assert len(warns) == 2
+    assert spend_override_warnings({"daily.mystery_shop.custom_jade_fragments": ["星穹小黑"]})
+    assert not spend_override_warnings({"daily.mystery_shop.custom_jade_fragments": []})
 
     # Seasonal enabled override syncs seasonal_configs <-> seasonal_events; redeem_codes string normalizes to list
     cfg_sea = apply_overrides(cfg, {

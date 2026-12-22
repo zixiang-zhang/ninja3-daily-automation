@@ -1923,7 +1923,7 @@ class Nmd3AssistantGUI(tk.Tk):
             self.icons,
             t,
             master_var=v_ms,
-            tooltip="勾哪项花哪项、不勾绝不花！第一区11种道具支持逐件独立勾选「忍币」与「勾玉」；第二区饭团购买；第三区26位忍者碎片勾选即直接用勾玉买。",
+            tooltip="勾哪项花哪项、不勾绝不花！第一区常规道具支持逐件独立勾选「忍币」与「勾玉」；第二区饭团购买；第三区指定忍者碎片勾选即直接用勾玉买，新出忍者也可手动补充。",
         )
         c2.pack(fill="x", pady=(0, 10))
 
@@ -1943,7 +1943,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         buy_items = ms.get("buy_items", {})
         jade_buy_items = ms.get("jade_buy_items", {})
-        ninbi_order = ["属性石", "悬赏令", "悬赏奖册", "宝物", "锤子", "外观券", "银钥匙", "金钥匙", "复活人偶", "神龙之血", "图卷", "碎片"]
+        ninbi_order = ["属性石", "悬赏令", "悬赏奖册", "宝物", "锤子", "外观券", "银钥匙", "金钥匙", "复活人偶", "神龙之血", "图卷"]
         rice_order = ["经验点", "鱼子酱", "肥美羊腿", "炭烧牛排", "牛奶"]
 
         DashedDivider(c2.body, t, "常规道具（逐件独立选择：忍币 / 勾玉）")
@@ -1985,7 +1985,7 @@ class Nmd3AssistantGUI(tk.Tk):
         for idx, name in enumerate(rice_order):
             self._add_circle(rb_grid, c2, f"daily.mystery_shop.buy_items.{name}", name, bool(buy_items.get(name, False)), idx // 3, idx % 3, padx=10, pady=4)
 
-        DashedDivider(c2.body, t, "按需勾玉购买指定忍者碎片（26位主力）")
+        DashedDivider(c2.body, t, "按需勾玉购买指定忍者碎片")
         frags = ms.get("jade_ninja_fragments", {})
         fg_grid = self._make_grid(c2.body, 3, t["surface"])
         for idx, (ninja, enabled) in enumerate(frags.items()):
@@ -1993,9 +1993,18 @@ class Nmd3AssistantGUI(tk.Tk):
                 fg_grid, c2, f"daily.mystery_shop.jade_ninja_fragments.{ninja}", ninja, bool(enabled), idx // 3, idx % 3, padx=10, pady=3
             )
 
+        cf_row = tk.Frame(c2.body, bg=t["surface"])
+        cf_row.pack(fill="x", padx=8, pady=(6, 2))
+        tk.Label(cf_row, text="补充新忍者碎片(勾玉·逗号隔开):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 6))
+        self._make_entry(
+            cf_row,
+            self._get_str_var("daily.mystery_shop.custom_jade_fragments", ",".join(ms.get("custom_jade_fragments") or [])),
+            width=30,
+        ).pack(side="left", fill="x", expand=True)
+
         self._make_note(
             c2.body,
-            "说明：第一区支持逐件独立勾选「忍币」与「勾玉」（例如金钥匙两项全勾、属性石只勾忍币，不勾则不买）；第三区忍者碎片勾选即直接用勾玉买，互不干扰。",
+            "说明：第一区支持逐件独立勾选「忍币」与「勾玉」（例如金钥匙两项全勾、属性石只勾忍币，不勾则不买）；第三区忍者碎片勾选即直接用勾玉买，游戏后续新出忍者可直接在上方输入框补充名字。",
         ).pack(fill="x", padx=6, pady=(6, 0))
 
         # ----- Card 3: 召唤一站式 (不含缘结神宫) -----
@@ -3373,6 +3382,12 @@ class Nmd3AssistantGUI(tk.Tk):
                 raw = str(val).strip()
                 target_cfg["daily"]["redeem_codes"] = [c.strip() for c in raw.replace("，", ",").split(",") if c.strip()]
                 continue
+            if k == "daily.mystery_shop.custom_jade_fragments":
+                raw = str(val).strip()
+                target_cfg["daily"]["mystery_shop"]["custom_jade_fragments"] = [
+                    c.strip() for c in raw.replace("，", ",").split(",") if c.strip()
+                ]
+                continue
             self._set_nested(target_cfg, k, val)
 
         _route_styles = target_cfg.get("duel", {}).get("route_map_styles", {}) or {}
@@ -3662,7 +3677,11 @@ class Nmd3AssistantGUI(tk.Tk):
         ms = cfg.get("daily", {}).get("mystery_shop", {}) or {}
         item_ov_cnt = sum(
             1 for k in overrides
-            if k.startswith(("daily.mystery_shop.buy_items.", "daily.mystery_shop.jade_buy_items.", "daily.mystery_shop.jade_ninja_fragments."))
+            if k.startswith((
+                "daily.mystery_shop.buy_items.",
+                "daily.mystery_shop.jade_buy_items.",
+                "daily.mystery_shop.jade_ninja_fragments.",
+            )) or k == "daily.mystery_shop.custom_jade_fragments"
         )
         default_open = (tid == "mystery_shop") or (item_ov_cnt > 0)
         expanded = self._test_subpanel_expanded.get(tid, default_open)
@@ -3670,7 +3689,7 @@ class Nmd3AssistantGUI(tk.Tk):
         hdr = tk.Frame(parent, bg=t["surface"], highlightbackground=t["border"], highlightthickness=1, padx=8, pady=4, cursor="hand2")
         hdr.pack(fill="x", pady=(8, 0))
         arrow = "▾" if expanded else "▸"
-        lbl_txt = f"{arrow} {'收起' if expanded else '展开'}神秘商店精细清单（忍币 / 勾玉 / 饭团 / 26位忍者碎片）"
+        lbl_txt = f"{arrow} {'收起' if expanded else '展开'}神秘商店精细清单（忍币 / 勾玉 / 饭团 / 忍者碎片）"
         hdr_lbl = tk.Label(hdr, text=lbl_txt, bg=t["surface"], fg=t["accent"], font=(FONT_FAMILY, 8, "bold"), cursor="hand2")
         hdr_lbl.pack(side="left")
         ov_lbl = tk.Label(
@@ -3695,7 +3714,11 @@ class Nmd3AssistantGUI(tk.Tk):
             cur_ov = self._test_overrides.get(tid, {})
             cnt = sum(
                 1 for k in cur_ov
-                if k.startswith(("daily.mystery_shop.buy_items.", "daily.mystery_shop.jade_buy_items.", "daily.mystery_shop.jade_ninja_fragments."))
+                if k.startswith((
+                    "daily.mystery_shop.buy_items.",
+                    "daily.mystery_shop.jade_buy_items.",
+                    "daily.mystery_shop.jade_ninja_fragments.",
+                )) or k == "daily.mystery_shop.custom_jade_fragments"
             )
             ov_lbl.configure(
                 text=f"已临时改 {cnt} 项" if cnt else "与日常页一致",
@@ -3720,7 +3743,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         buy_items = ms.get("buy_items", {}) or {}
         jade_buy_items = ms.get("jade_buy_items", {}) or {}
-        ninbi_order = ["属性石", "悬赏令", "悬赏奖册", "宝物", "锤子", "外观券", "银钥匙", "金钥匙", "复活人偶", "神龙之血", "图卷", "碎片"]
+        ninbi_order = ["属性石", "悬赏令", "悬赏奖册", "宝物", "锤子", "外观券", "银钥匙", "金钥匙", "复活人偶", "神龙之血", "图卷"]
         rice_order = ["经验点", "鱼子酱", "肥美羊腿", "炭烧牛排", "牛奶"]
 
         DashedDivider(sub, t, "常规道具（逐件独立选择：忍币 / 勾玉）", bg_hex=bg_c)
@@ -3740,13 +3763,42 @@ class Nmd3AssistantGUI(tk.Tk):
                 row=idx // 3, column=idx % 3, sticky="w", padx=6, pady=2
             )
 
-        DashedDivider(sub, t, "按需勾玉购买指定忍者碎片（26位主力）", bg_hex=bg_c)
+        DashedDivider(sub, t, "按需勾玉购买指定忍者碎片", bg_hex=bg_c)
         frags = ms.get("jade_ninja_fragments", {}) or {}
         fg_grid = self._make_grid(sub, 3, bg_c)
         for idx, (ninja, enabled) in enumerate(frags.items()):
             _bind_item_toggle(fg_grid, ninja, f"daily.mystery_shop.jade_ninja_fragments.{ninja}", bool(enabled)).grid(
                 row=idx // 3, column=idx % 3, sticky="w", padx=6, pady=2
             )
+
+        cf_path = "daily.mystery_shop.custom_jade_fragments"
+        cf_base = list(ms.get("custom_jade_fragments") or [])
+        cf_val = overrides.get(cf_path, cf_base)
+        cf_changed = cf_path in overrides
+        cf_row = tk.Frame(sub, bg=bg_c)
+        cf_row.pack(fill="x", padx=4, pady=(6, 2))
+        tk.Label(cf_row, text="补充新忍者(逗号隔开):", bg=bg_c, fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 5))
+        cf_var = tk.StringVar(value=",".join(str(x) for x in cf_val) if isinstance(cf_val, (list, tuple)) else str(cf_val or ""))
+        cf_en = tk.Entry(
+            cf_row, textvariable=cf_var, width=26, font=(FONT_FAMILY, 8),
+            relief="flat", bg=t["surface"], fg=t["text"],
+            highlightbackground=t["accent"] if cf_changed else t["border"],
+            highlightthickness=1,
+        )
+        cf_en.pack(side="left", fill="x", expand=True)
+        cf_mk = tk.Label(cf_row, text="●临时" if cf_changed else "", bg=bg_c, fg=t["accent"], font=(FONT_FAMILY, 8))
+        cf_mk.pack(side="left", padx=(4, 0))
+
+        def _commit_cf(_e=None, p=cf_path, v=cf_var, en=cf_en, mk=cf_mk):
+            parsed = [x.strip() for x in v.get().replace("，", ",").split(",") if x.strip()]
+            ov_now = self._set_module_test_override(p, parsed, rerender=False)
+            en.configure(highlightbackground=t["accent"] if ov_now else t["border"])
+            mk.configure(text="●临时" if ov_now else "")
+            _refresh_cnt()
+
+        cf_en.bind("<FocusOut>", _commit_cf)
+        cf_en.bind("<Return>", _commit_cf)
+        self._test_option_committers.append(_commit_cf)
 
     def _render_test_region_seasonal_subpanel(self, parent: tk.Frame, tid: str, cfg: dict, overrides: dict) -> None:
         t = self.theme

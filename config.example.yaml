@@ -81,7 +81,6 @@ daily:
       肥美羊腿: false
       炭烧牛排: false
       牛奶: false
-      碎片: false
     jade_buy_items:
       属性石: false
       悬赏令: false
@@ -94,7 +93,6 @@ daily:
       复活人偶: false
       神龙之血: false
       图卷: false
-      碎片: false
     jade_ninja_fragments:
       龙焰小黑: false
       雷兽阿力: false
@@ -122,6 +120,7 @@ daily:
       樱火荧: false
       月晖小夜: false
       极刃血影: false
+    custom_jade_fragments: []
   ninja_cabin_training: true
   beast_patrol:
     enabled: true

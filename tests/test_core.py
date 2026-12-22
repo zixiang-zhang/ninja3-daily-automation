@@ -1407,6 +1407,11 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     assert ms_task.should_buy_slot("复活人偶", has_jade=True, ms_cfg=ms_fine) is False
     assert ms_task.should_buy_slot("极刃·血影碎片", has_jade=True, ms_cfg=ms_fine) is True
     assert ms_task.should_buy_slot("神炎·小椒碎片", has_jade=True, ms_cfg=ms_fine) is False
+    # Custom future ninja fragments work dynamically without hardcoding ninja count
+    ms_fine["custom_jade_fragments"] = ["星穹小黑"]
+    assert ms_task.should_buy_slot("星穹·小黑碎片", has_jade=True, ms_cfg=ms_fine) is True
+    assert ms_task.should_buy_slot("星穹·小黑碎片", has_jade=False, ms_cfg=ms_fine) is False
+    assert "碎片" not in ms_fine["buy_items"] and "碎片" not in ms_fine["jade_buy_items"]
 
     # (b) MaotaiGiftTask directly buys with 龙玉 when enabled (even with strict_no_rmb=True),
     #     and immediately aborts if game pops up real-money 龙玉充值!
