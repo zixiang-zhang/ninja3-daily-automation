@@ -1188,14 +1188,14 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert len(app._pages) == 8, f"Expected 8 Desktop Studio GUI pages, got {list(app._pages.keys())}"
                 assert set(app._pages.keys()) == {"dashboard", "daily", "shop_summon", "combat_hubs", "region", "history", "settings", "module_test"}
                 # 鹦鹉控件已按功能域分发进各页(无独立鹦鹉页): TODO 项默认关/下拉默认值一致, 保存往返不丢
-                # 178 = 185 - 7 (3e597e4 去除了与原生重复的 备战副本位置/新版悬赏位置/新版悬赏接力)
-                assert len([k for k in app.vars if k.startswith("parrot.")]) == 178, [k for k in app.vars if k.startswith("parrot.")]
-                # 去重删除的控件不再出现(配置键保留兼容)：定时/单次总开关、雪落多人/单人重复开关、
-                # 工坊赏金重复下拉、混团本参战箱子重复开关
+                # 177 = 178 - 1 (删除冗余的「老板娘答题策略」，已内置自学习题库答题)
+                assert len([k for k in app.vars if k.startswith("parrot.")]) == 177, [k for k in app.vars if k.startswith("parrot.")]
+                # 去重/精简删除的控件不再出现：定时/单次总开关、雪落多人/单人重复开关、
+                # 工坊赏金重复下拉、混团本参战箱子重复开关、老板娘答题策略
                 for _gone in ("parrot.daily.timed_enabled", "parrot.daily.single_enabled",
                               "parrot.snow_detail.multi_enabled", "parrot.snow_detail.single_enabled",
                               "parrot.workshop.bounty_limit", "parrot.clan.team_chest",
-                              "parrot.daily.jiren_xueying_signin"):
+                              "parrot.daily.jiren_xueying_signin", "parrot.duel.quiz_mode"):
                     assert _gone not in app.vars, _gone
                 assert not any(k.startswith(("parrot.region_shout.", "parity.daily_yulingfu.", "parity.ninshu_qiwen.")) for k in app.vars)
                 # 勾选展开细项默认值与鹦鹉一致
@@ -1218,7 +1218,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 app.vars["parrot.seasonal_detail.藏宝图.matrix_凡品_云之国"].set(False)
                 app.vars["region.auto_shout_text"].set("测试喊话")
                 app.vars["parrot.duel.wudao_guess_screenshot"].set(True)
-                app.vars["parrot.duel.quiz_mode"].set("全部选A")
+                app.vars["parrot.duel.relay_second"].set("位置2")
                 app.vars["parity.snow_realm_daily.mode_single"].set(True)
                 app.vars["parity.abyss_card_timing.timing_label"].set("延迟后")
                 assert app._save_ui_to_config(silent=True) is True
@@ -1228,7 +1228,8 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert reloaded["parrot"]["seasonal_detail"]["藏宝图"]["matrix_凡品_云之国"] is False
                 assert reloaded["region"]["auto_shout_text"] == "测试喊话"
                 assert reloaded["parrot"]["duel"]["wudao_guess_screenshot"] is True
-                assert reloaded["parrot"]["duel"]["quiz_mode"] == "全部选A"
+                assert reloaded["parrot"]["duel"]["relay_second"] == "位置2"
+                assert "quiz_mode" not in reloaded["parrot"]["duel"]
                 assert reloaded["parity"]["snow_realm_daily"]["modes"] == ["single", "multi"]
                 assert reloaded["parity"]["abyss_card_timing"]["timing"] == "delay"
                 app.vars["parrot.assembly_rotating.桌球忍者"].set(False)
@@ -1239,11 +1240,15 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 # so scrolling the page NEVER accidentally mutates dropdown/number settings!
                 assert not app.bind_class("TCombobox", "<MouseWheel>")
                 assert not app.bind_class("TSpinbox", "<MouseWheel>")
-                # Verify left SidebarNav switching & interactive 6-activity ActivityPillBar switching
+                # Verify left SidebarNav switching & interactive 6-activity ActivityPillBar switching + arrows
                 app.sidebar.select("region")
                 assert app._active_tab_key == "region"
+                app._activity_bar.select("镜界百器")
+                assert app._active_seasonal_ev == "镜界百器"
+                app._activity_bar.scroll_right()
                 app._activity_bar.select("海音长鸣")
                 assert app._active_seasonal_ev == "海音长鸣"
+                app._activity_bar.scroll_left()
                 app.sidebar.select("dashboard")
                 assert app._active_tab_key == "dashboard"
                 # Verify inline completion banner + non-blocking toast + button badge work cleanly across themes!
@@ -1292,6 +1297,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 app.vars["daily.mystery_shop.jade_buy_items.属性石"].set(False)
                 app.vars["daily.limit_shop_free_claim"].set(False)
                 app.vars["daily.limit_shop_ss_scroll_blood"].set(True)
+                app.vars["daily.limit_shop_ss_scroll_count_label"].set("仅换1次")
                 app.vars["duel.arena.run_until_weekly_done"].set(False)
                 app.vars["duel.arena.max_weekly_runs"].set(15)
                 app.vars["safety.speed_profile_label"].set("极速(高配电脑)")
@@ -1351,6 +1357,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert reloaded["daily"]["mystery_shop"]["jade_buy_items"]["属性石"] is False
                 assert reloaded["daily"]["limit_shop_free_claim"] is False
                 assert reloaded["daily"]["limit_shop_ss_scroll_blood"] is True
+                assert reloaded["daily"]["limit_shop_ss_scroll_count"] == 1
                 assert reloaded["duel"]["arena"]["run_until_weekly_done"] is False
                 assert reloaded["duel"]["arena"]["max_weekly_runs"] == 15
                 assert reloaded["safety"]["speed_profile"] == "fast"
@@ -2179,6 +2186,106 @@ def test_shop_limit_dragon_blood_and_maotai():
 
     assert ShenlongContractTask(_FakeShenlongNav("每日领取30 总计可领取1200 专属头框 今日已领取"), DEFAULT_CONFIG)._is_contract_modal_open(blank) is True
     assert ShenlongContractTask(_FakeShenlongNav("7日金钥匙礼包 68 神龙契约 查看详情 已售罄"), DEFAULT_CONFIG)._is_contract_modal_open(blank) is False
+
+    # 7. Configurable weekly SS scroll exchange count (1x vs 2x/all) + cross-run & manual-buy Shenlong guards!
+    import tempfile
+
+    class _FakeSSBuyAdb:
+        def screencap(self):
+            return blank
+
+    class _FakeSSBuyVision:
+        def __init__(self, state_ref):
+            self.st = state_ref
+
+        def has_text(self, img, kws, roi=None):
+            return True
+
+        def read_text_concat(self, img, roi=None):
+            x1, y1, x2, y2 = roi
+            if y1 < 100:
+                return str(self.st["blood"])
+            if 220 <= y1 <= 300 and x1 == 300:
+                return "恭喜获得"
+            cx = (x1 + x2) // 2
+            idx = min(3, max(0, (cx - 28) // 256))
+            if idx != 0:
+                return ""
+            if y1 < 300:
+                return "SS级未鉴定图卷"
+            return "已购买" if self.st["rem"] <= 0 else f"剩余次数:{self.st['rem']} 2000"
+
+        def find_text(self, img, kws, roi=None):
+            return TextBox("购买", 0.95, 580, 560, 700, 620)
+
+        def mean_brightness(self, img, roi=None):
+            return 85.0 if self.st["rem"] <= 0 else 210.0
+
+        def has_jade_icon(self, img, roi=None, min_pixels=55):
+            return False
+
+        def has_rmb_symbol(self, img, roi=None):
+            return False
+
+        def has_longyu_icon(self, img, roi=None, check_gold_pixels=False):
+            return False
+
+    class _FakeSSBuyNav:
+        def __init__(self, state_ref, log_dir):
+            self.st = state_ref
+            self.vision = _FakeSSBuyVision(state_ref)
+            self.adb = _FakeSSBuyAdb()
+            self.log_dir = log_dir
+            self.buys = 0
+
+        def capture(self, check_drift=True):
+            return blank
+
+        def tap(self, x, y, wait=0.0):
+            if 580 <= x <= 700 and 560 <= y <= 620:
+                self.st["rem"] = max(0, self.st["rem"] - 1)
+                self.st["blood"] = max(0, self.st["blood"] - 2000)
+                self.buys += 1
+
+        def swipe(self, *a, **kw):
+            pass
+
+        def dismiss_reward_popups(self, n=3):
+            pass
+
+    with tempfile.TemporaryDirectory() as td:
+        # Case A: Has Shenlong (rem=2), configured limit_shop_ss_scroll_count=1 -> buys ONLY 1 on Run 1, skips on Run 2!
+        st_a = {"rem": 2, "blood": 6000}
+        nav_a = _FakeSSBuyNav(st_a, Path(td) / "case_a")
+        cfg_a = copy.deepcopy(DEFAULT_CONFIG)
+        cfg_a["daily"]["limit_shop_ss_scroll_blood"] = True
+        cfg_a["daily"]["limit_shop_ss_scroll_count"] = 1
+        msg_a1 = ShopAllInOneTask(nav_a, cfg_a)._buy_limit_ss_scroll_with_blood(has_shenlong=True)
+        assert nav_a.buys == 1 and st_a["rem"] == 1 and "×1" in msg_a1 and "保留剩余1次" in msg_a1, (nav_a.buys, st_a, msg_a1)
+        # Run 2 in the SAME week: must NOT buy the 2nd one!
+        msg_a2 = ShopAllInOneTask(nav_a, cfg_a)._buy_limit_ss_scroll_with_blood(has_shenlong=True)
+        assert nav_a.buys == 1 and st_a["rem"] == 1 and "跳过" in msg_a2, (nav_a.buys, st_a, msg_a2)
+
+        # Case B: Has Shenlong (has_shenlong=True), user MANUALLY bought 1 earlier (rem=1, empty ledger), count=1 -> must skip!
+        st_b = {"rem": 1, "blood": 6000}
+        nav_b = _FakeSSBuyNav(st_b, Path(td) / "case_b")
+        msg_b = ShopAllInOneTask(nav_b, cfg_a)._buy_limit_ss_scroll_with_blood(has_shenlong=True)
+        assert nav_b.buys == 0 and st_b["rem"] == 1 and "已达设定上限1/1" in msg_b, (nav_b.buys, st_b, msg_b)
+
+        # Case C: No Shenlong (rem=1, has_shenlong=False), count=2 (all) -> buys 1 & stops cleanly at sold_out!
+        st_c = {"rem": 1, "blood": 6000}
+        nav_c = _FakeSSBuyNav(st_c, Path(td) / "case_c")
+        cfg_c = copy.deepcopy(DEFAULT_CONFIG)
+        cfg_c["daily"]["limit_shop_ss_scroll_blood"] = True
+        cfg_c["daily"]["limit_shop_ss_scroll_count"] = 2
+        msg_c = ShopAllInOneTask(nav_c, cfg_c)._buy_limit_ss_scroll_with_blood(has_shenlong=False)
+        assert nav_c.buys == 1 and st_c["rem"] == 0 and "买满(1张" in msg_c, (nav_c.buys, st_c, msg_c)
+
+        # Case D: Has Shenlong (rem=2, has_shenlong=True), count=2 (all) -> buys BOTH 2 & stops cleanly at sold_out!
+        st_d = {"rem": 2, "blood": 6000}
+        nav_d = _FakeSSBuyNav(st_d, Path(td) / "case_d")
+        msg_d = ShopAllInOneTask(nav_d, cfg_c)._buy_limit_ss_scroll_with_blood(has_shenlong=True)
+        assert nav_d.buys == 2 and st_d["rem"] == 0 and "买满(2张" in msg_d, (nav_d.buys, st_d, msg_d)
 
 
 def test_safety_regressions():
@@ -5091,6 +5198,47 @@ def test_2026_12_22_full_repo_audit_regressions(tmp_path):
             app._test_listbox.selection_set(idx_sign)
             app._on_module_test_select()
             assert app._test_report is not None and app._test_report["task_id"] == "daily_signin"
+
+            # Verify ALL 31 modules render cleanly in module_test with front-page controls & width <= 670px
+            app.sidebar.select("module_test")
+            mt_page = app._pages["module_test"]
+            for m_idx, m_tid in enumerate(app._test_list_ids):
+                app._test_listbox.selection_clear(0, "end")
+                app._test_listbox.selection_set(m_idx)
+                app._on_module_test_select()
+                if m_tid in ("shop_all", "mystery_shop", "region_hangup"):
+                    app._test_subpanel_expanded[m_tid] = True
+                    app._test_options_rendered_for = ""
+                    app._render_module_test_options()
+                app.update_idletasks()
+                rw_m = getattr(mt_page, "inner", mt_page).winfo_reqwidth()
+                assert rw_m <= 670, f"module_test '{m_tid}' overflows width: {rw_m}px > 670px"
+            # Verify temporary overrides in module_test don't pollute daily cfg + goto front page works
+            idx_shop = app._test_list_ids.index("shop_all")
+            app._test_listbox.selection_clear(0, "end")
+            app._test_listbox.selection_set(idx_shop)
+            app._on_module_test_select()
+            assert app._set_module_test_override("daily.mystery_shop.jade_buy_items.金钥匙", True, rerender=False) is True
+            assert app.cfg["daily"]["mystery_shop"]["jade_buy_items"]["金钥匙"] is False
+            assert "金钥匙(勾玉)" in app._test_options_label.cget("text")
+            app._clear_module_test_overrides()
+            assert "shop_all" not in app._test_overrides
+            app._goto_module_front_page()
+            assert app._active_tab_key == "shop_summon"
+
+            # Verify ActivityPillBar with 14 activities stays compact (<= 670px) and scrolls with arrows
+            from nmd3.gui_widgets import ActivityPillBar
+            import tkinter as _tk
+            many_host = _tk.Frame(app, width=520, height=60)
+            many_items = [(f"活动{i:02d}", _tk.BooleanVar(value=(i % 2 == 0))) for i in range(14)]
+            picked_many = []
+            many_bar = ActivityPillBar(many_host, many_items, app.theme, on_select=picked_many.append)
+            many_bar.pack(fill="x")
+            app.update_idletasks()
+            assert many_bar.winfo_reqwidth() <= 670, f"ActivityPillBar(14) reqwidth overflow: {many_bar.winfo_reqwidth()}"
+            many_bar.select("活动13")
+            assert picked_many[-1] == "活动13"
+            many_host.destroy()
         finally:
             app.destroy()
             import logging as _logging

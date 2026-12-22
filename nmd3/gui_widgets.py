@@ -1032,7 +1032,7 @@ class SidebarNav(tk.Frame):
 
 
 class ActivityPillBar(tk.Frame):
-    """Interactive pill switcher for the 6 rotating seasonal activities with live green ON/OFF indicator dots."""
+    """Horizontally scrollable pill switcher for rotating seasonal activities with left/right arrows & ON/OFF dots."""
 
     def __init__(
         self,
@@ -1040,32 +1040,236 @@ class ActivityPillBar(tk.Frame):
         items: List[Tuple[str, tk.BooleanVar]],
         theme: Dict[str, str],
         on_select: Callable[[str], None],
+        bg_hex: Optional[str] = None,
     ):
-        super().__init__(parent, bg=theme["surface"])
+        self._bg = bg_hex or theme["surface"]
+        super().__init__(parent, bg=self._bg)
         self.theme = theme
         self.on_select = on_select
-        self._active = items[0][0] if items else ""
+        self._names: List[str] = [name for name, _ in items]
+        self._active = self._names[0] if self._names else ""
         self._pills: Dict[str, Tuple[tk.Frame, tk.Label, tk.Label, tk.BooleanVar]] = {}
+        self._scroll_x: float = 0.0
+        self._hover_left = False
+        self._hover_right = False
+
+        # Left navigation arrow
+        self._btn_left = tk.Label(
+            self,
+            text="‹",
+            bg=theme["surface_alt"],
+            fg=theme["text_sub"],
+            font=(FONT_FAMILY, 12, "bold"),
+            width=2,
+            pady=1,
+            highlightbackground=theme["border"],
+            highlightthickness=1,
+            cursor="hand2",
+        )
+        self._btn_left.pack(side="left", padx=(0, 5), pady=2)
+        self._btn_left.bind("<Button-1>", lambda _e: self.scroll_left())
+        self._btn_left.bind("<Enter>", lambda _e: self._set_arrow_hover("left", True))
+        self._btn_left.bind("<Leave>", lambda _e: self._set_arrow_hover("left", False))
+
+        # Clipped horizontal viewport (width=1 prevents expanding parent reqwidth beyond 670px even with 20+ activities!)
+        self._canvas = tk.Canvas(
+            self,
+            bg=self._bg,
+            height=32,
+            width=1,
+            highlightthickness=0,
+            bd=0,
+        )
+        self._canvas.pack(side="left", fill="x", expand=True)
+
+        self._strip = tk.Frame(self._canvas, bg=self._bg)
+        self._win_id = self._canvas.create_window((0, 0), window=self._strip, anchor="nw")
+
+        # Right navigation arrow
+        self._btn_right = tk.Label(
+            self,
+            text="›",
+            bg=theme["surface_alt"],
+            fg=theme["text_sub"],
+            font=(FONT_FAMILY, 12, "bold"),
+            width=2,
+            pady=1,
+            highlightbackground=theme["border"],
+            highlightthickness=1,
+            cursor="hand2",
+        )
+        self._btn_right.pack(side="right", padx=(5, 0), pady=2)
+        self._btn_right.bind("<Button-1>", lambda _e: self.scroll_right())
+        self._btn_right.bind("<Enter>", lambda _e: self._set_arrow_hover("right", True))
+        self._btn_right.bind("<Leave>", lambda _e: self._set_arrow_hover("right", False))
 
         for name, en_var in items:
-            f = tk.Frame(self, bg=theme["surface_alt"], highlightbackground=theme["border"], highlightthickness=1, padx=7, pady=4, cursor="hand2")
+            f = tk.Frame(
+                self._strip,
+                bg=theme["surface_alt"],
+                highlightbackground=theme["border"],
+                highlightthickness=1,
+                padx=7,
+                pady=4,
+                cursor="hand2",
+            )
             f.pack(side="left", padx=(0, 5), pady=2)
-            dot = tk.Label(f, text="●", bg=theme["surface_alt"], fg=theme["success"] if en_var.get() else theme["text_muted"], font=(FONT_FAMILY, 8), cursor="hand2")
+            dot = tk.Label(
+                f,
+                text="●",
+                bg=theme["surface_alt"],
+                fg=theme["success"] if en_var.get() else theme["text_muted"],
+                font=(FONT_FAMILY, 8),
+                cursor="hand2",
+            )
             dot.pack(side="left", padx=(0, 3))
             lbl = tk.Label(f, text=name, bg=theme["surface_alt"], fg=theme["text"], font=(FONT_FAMILY, 9), cursor="hand2")
             lbl.pack(side="left")
             for w in (f, dot, lbl):
                 w.bind("<Button-1>", lambda _e, n=name: self.select(n))
+                w.bind("<Shift-MouseWheel>", self._on_horiz_wheel)
             en_var.trace_add("write", lambda *_a, n=name: self._refresh_one(n))
             self._pills[name] = (f, dot, lbl, en_var)
 
+        self._canvas.bind("<Configure>", lambda _e: self._sync_viewport())
+        self._strip.bind("<Configure>", lambda _e: self._sync_viewport())
+        self._canvas.bind("<Shift-MouseWheel>", self._on_horiz_wheel)
+
         self._apply_all()
+        self.after_idle(self._sync_viewport)
+
+    def _on_horiz_wheel(self, event):
+        delta = getattr(event, "delta", 0)
+        if delta > 0:
+            self.scroll_left()
+            return "break"
+        if delta < 0:
+            self.scroll_right()
+            return "break"
+        return None
+
+    def _viewport_metrics(self) -> Tuple[int, int]:
+        try:
+            view_w = max(1, int(self._canvas.winfo_width()))
+            strip_w = max(1, int(self._strip.winfo_reqwidth()))
+            # Before first map, winfo_width() is 1; treat as fitting until realized
+            if view_w <= 2:
+                return strip_w, strip_w
+            return view_w, strip_w
+        except Exception:
+            return 1, 1
+
+    def _max_scroll(self) -> float:
+        view_w, strip_w = self._viewport_metrics()
+        return float(max(0, strip_w - view_w))
+
+    def _set_scroll_x(self, x: float) -> None:
+        max_x = self._max_scroll()
+        self._scroll_x = max(0.0, min(max_x, float(x)))
+        try:
+            view_w, strip_w = self._viewport_metrics()
+            self._canvas.configure(scrollregion=(0, 0, max(strip_w, view_w), 32))
+            if strip_w > 0:
+                self._canvas.xview_moveto(self._scroll_x / float(strip_w))
+        except Exception:
+            pass
+        self._refresh_arrows()
+
+    def _sync_viewport(self) -> None:
+        if not self.winfo_exists():
+            return
+        try:
+            h = max(30, int(self._strip.winfo_reqheight()))
+            if int(self._canvas.cget("height")) != h:
+                self._canvas.configure(height=h)
+        except Exception:
+            pass
+        self._set_scroll_x(self._scroll_x)
+
+    def can_scroll_left(self) -> bool:
+        if self._max_scroll() > 2:
+            return self._scroll_x > 1.0
+        return bool(self._names) and self._active in self._names and self._names.index(self._active) > 0
+
+    def can_scroll_right(self) -> bool:
+        max_x = self._max_scroll()
+        if max_x > 2:
+            return self._scroll_x < max_x - 1.0
+        return bool(self._names) and self._active in self._names and self._names.index(self._active) < len(self._names) - 1
+
+    def scroll_left(self) -> None:
+        """Scroll pill strip left when overflowing, or step to previous activity when all pills fit."""
+        max_x = self._max_scroll()
+        if max_x > 2:
+            view_w, _ = self._viewport_metrics()
+            step = max(120, int(view_w * 0.45))
+            self._set_scroll_x(self._scroll_x - step)
+        elif self._active in self._names:
+            idx = self._names.index(self._active)
+            if idx > 0:
+                self.select(self._names[idx - 1])
+
+    def scroll_right(self) -> None:
+        """Scroll pill strip right when overflowing, or step to next activity when all pills fit."""
+        max_x = self._max_scroll()
+        if max_x > 2:
+            view_w, _ = self._viewport_metrics()
+            step = max(120, int(view_w * 0.45))
+            self._set_scroll_x(self._scroll_x + step)
+        elif self._active in self._names:
+            idx = self._names.index(self._active)
+            if idx < len(self._names) - 1:
+                self.select(self._names[idx + 1])
+
+    def ensure_visible(self, name: str) -> None:
+        """Scroll horizontally just enough so the selected pill is completely visible."""
+        if name not in self._pills:
+            return
+        max_x = self._max_scroll()
+        if max_x <= 2:
+            self._refresh_arrows()
+            return
+        try:
+            view_w, _ = self._viewport_metrics()
+            f = self._pills[name][0]
+            px = float(f.winfo_x())
+            pw = float(f.winfo_width() or f.winfo_reqwidth())
+            if px < self._scroll_x:
+                self._set_scroll_x(px)
+            elif px + pw > self._scroll_x + view_w:
+                self._set_scroll_x(px + pw - view_w + 4)
+        except Exception:
+            pass
+
+    def _set_arrow_hover(self, side: str, hovering: bool) -> None:
+        if side == "left":
+            self._hover_left = hovering
+        else:
+            self._hover_right = hovering
+        self._refresh_arrows()
+
+    def _refresh_arrows(self) -> None:
+        if not self.winfo_exists():
+            return
+        t = self.theme
+        for btn, enabled, hov in (
+            (self._btn_left, self.can_scroll_left(), self._hover_left),
+            (self._btn_right, self.can_scroll_right(), self._hover_right),
+        ):
+            if not enabled:
+                btn.configure(bg=t["surface_alt"], fg=t["text_muted"], highlightbackground=t["border"], cursor="")
+            elif hov:
+                btn.configure(bg=t["accent_soft"], fg=t["accent"], highlightbackground=t["accent"], cursor="hand2")
+            else:
+                btn.configure(bg=t["surface_alt"], fg=t["text"], highlightbackground=t["border"], cursor="hand2")
 
     def select(self, name: str) -> None:
         if name not in self._pills:
             return
         self._active = name
         self._apply_all()
+        self.ensure_visible(name)
+        self._refresh_arrows()
         self.on_select(name)
 
     def _refresh_one(self, name: str) -> None:
@@ -1083,6 +1287,7 @@ class ActivityPillBar(tk.Frame):
     def _apply_all(self) -> None:
         for name in self._pills:
             self._refresh_one(name)
+        self._refresh_arrows()
 
 
 class MultiCheckDropdown(tk.Frame):

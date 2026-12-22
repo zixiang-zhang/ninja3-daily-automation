@@ -41,11 +41,14 @@ from nmd3.core.config import (
 from nmd3.core.history import HistoryStore
 from nmd3.core.instance_lock import AlreadyRunningError, InstanceLock
 from nmd3.core.module_harness import (
+    MODULE_FRONT_PAGE,
     MODULE_OPTION_SPECS,
+    MODULE_OPTION_WIDGETS,
     format_batch_text,
     format_options_text,
     format_report_text,
     get_cfg_path,
+    get_option_widget_spec,
     list_module_specs,
     load_history,
     options_summary,
@@ -150,6 +153,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self._test_overrides: Dict[str, dict] = {}  # task_id -> {路径: 临时值}，不写配置
         self._test_options_rendered_for: str = ""
         self._test_option_committers: list = []
+        self._test_subpanel_expanded: Dict[str, bool] = {}  # task_id -> 是否展开内嵌清单/活动子面板
+        self._test_seasonal_ev: str = "镜界百器"
         self._test_list_ids: List[str] = []
         self._test_queue: queue.Queue = queue.Queue()  # worker -> UI 线程安全回传
 
@@ -1003,6 +1008,7 @@ class Nmd3AssistantGUI(tk.Tk):
         if key == "history":
             self._refresh_history_view()
         if key == "module_test":
+            self._test_options_rendered_for = ""
             self._refresh_module_test_list()
 
     def _new_scroll_page(self, key: str) -> tk.Frame:
@@ -1204,7 +1210,7 @@ class Nmd3AssistantGUI(tk.Tk):
             "周期复刻活动中心",
             self.icons,
             t,
-            tooltip="点击下方活动胶囊即可独立配置该期复刻活动，绿点表示已开启（仅在对应活动开放期间开启，未开放请保持关闭）。",
+            tooltip="点击下方活动胶囊即可独立配置该期复刻活动，左右箭头可前进/后退查看更多活动，绿点表示已开启（仅在对应活动开放期间开启，未开放请保持关闭）。",
         )
         c_sea.pack(fill="x", pady=(0, 10))
 
@@ -1882,16 +1888,31 @@ class Nmd3AssistantGUI(tk.Tk):
         g1 = self._make_grid(c1.body, 2, t["surface"])
         self._add_circle(g1, c1, "daily.shenlong_contract", "超值特惠 · 神龙契约领取", d["shenlong_contract"], 0, 0)
         self._add_circle(g1, c1, "daily.limit_shop_free_claim", "限购商店 · 每周特惠免费(1万忍币)", d.get("limit_shop_free_claim", True), 0, 1)
-        self._add_circle(
-            g1,
-            c1,
-            "daily.limit_shop_ss_scroll_blood",
-            "限购商店 · 宝物养成 2000龙血换SS图卷(神龙2次)",
-            d.get("limit_shop_ss_scroll_blood", False),
-            1,
-            0,
-            columnspan=2,
-        )
+
+        ss_row = tk.Frame(c1.body, bg=t["surface"])
+        ss_row.pack(fill="x", pady=(4, 2))
+        c1.register_toggle(
+            CircleToggle(
+                ss_row,
+                "限购商店 · 宝物养成 2000龙血换SS图卷",
+                self._get_bool_var("daily.limit_shop_ss_scroll_blood", d.get("limit_shop_ss_scroll_blood", False)),
+                self.icons,
+                t,
+            )
+        ).pack(side="left", padx=(8, 10))
+        tk.Label(ss_row, text="每周兑换:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        ss_cnt_init = int(d.get("limit_shop_ss_scroll_count", 2))
+        ss_lbl_init = "仅换1次" if ss_cnt_init <= 1 else "全部换完(无神龙1次/神龙2次)"
+        self._make_combo(
+            ss_row,
+            self._get_str_var("daily.limit_shop_ss_scroll_count_label", ss_lbl_init),
+            ["仅换1次", "全部换完(无神龙1次/神龙2次)"],
+            width=24,
+        ).pack(side="left")
+        self._make_note(
+            c1.body,
+            "说明：未开神龙上限 1 次，开神龙上限 2 次；选「仅换1次」时达到 1 次即停，跨次运行也不会多买第 2 次。",
+        ).pack(fill="x", padx=8, pady=(2, 0))
 
         # ----- Card 2: 神秘商店精细清单 -----
         ms = d["mystery_shop"]
@@ -2696,23 +2717,31 @@ class Nmd3AssistantGUI(tk.Tk):
         if "weekend" in sections:
             wk = sub("weekend_detail")
             c = card("周末活动细分目标", parent=parents.get("weekend"), unimplemented=True)
-            checks(c, [
-                ("parrot.weekend_detail.luandou_enabled", "忍界乱斗", wk.get("luandou_enabled", True)),
-                ("parrot.weekend_detail.tongping_enabled", "同屏竞速", wk.get("tongping_enabled", True)),
-                ("parrot.weekend_detail.duoren_enabled", "多人竞速", wk.get("duoren_enabled", True)),
-                ("parrot.weekend_detail.guangying_enabled", "光影忍法帖", wk.get("guangying_enabled", True)),
-            ], cols=2)
+            bg_c = getattr(c, "card_bg", t["surface"])
+            race_goals = ["完成4个任务后结束任务", "完成5个任务后结束（含第一名）", "跑25局进排行榜后结束任务", "跑25局以上并且拿到第一名后结束"]
+            paired_specs = [
+                ("parrot.weekend_detail.luandou_enabled", "忍界乱斗", wk.get("luandou_enabled", True),
+                 "parrot.weekend_detail.luandou_goal", wk.get("luandou_goal", "获取3个普通积分箱子后结束任务"),
+                 ["获取3个普通积分箱子后结束任务"] + [f"每日排行积分{n}+后结束任务" for n in (400, 500, 600, 700)]),
+                ("parrot.weekend_detail.tongping_enabled", "同屏竞速", wk.get("tongping_enabled", True),
+                 "parrot.weekend_detail.tongping_goal", wk.get("tongping_goal", race_goals[0]), race_goals),
+                ("parrot.weekend_detail.duoren_enabled", "多人竞速", wk.get("duoren_enabled", True),
+                 "parrot.weekend_detail.duoren_goal", wk.get("duoren_goal", race_goals[0]), race_goals),
+                ("parrot.weekend_detail.guangying_enabled", "光影忍法帖", wk.get("guangying_enabled", True),
+                 "parrot.weekend_detail.guangying_goal", wk.get("guangying_goal", "完成5个每日任务后结束任务"),
+                 ["完成5个每日任务后结束任务"] + [f"获得{n}积分后结束任务" for n in (30, 40, 50, 60)]),
+            ]
+            pair_grid = tk.Frame(c.body, bg=bg_c)
+            pair_grid.pack(fill="x", padx=4, pady=(2, 2))
+            for r_idx, (en_k, lbl, en_def, g_k, g_def, g_vals) in enumerate(paired_specs):
+                self._add_circle(pair_grid, c, en_k, lbl, bool(en_def), r_idx, 0, padx=(4, 12), pady=4)
+                self._make_combo(pair_grid, self._get_str_var(g_k, str(g_def)), g_vals, width=33).grid(
+                    row=r_idx, column=1, sticky="w", padx=(0, 4), pady=3
+                )
             checks(c, [
                 ("parrot.weekend_detail.weituo_enabled", "忍者委托（仅领取奖励）", wk.get("weituo_enabled", True)),
                 ("parrot.weekend_detail.taofa_guizu_enabled", "讨伐鬼族（自开房间）", wk.get("taofa_guizu_enabled", True)),
-            ], cols=1)
-            combo_row(c, "忍界乱斗目标:", "parrot.weekend_detail.luandou_goal", wk.get("luandou_goal", "获取3个普通积分箱子后结束任务"),
-                      ["获取3个普通积分箱子后结束任务"] + [f"每日排行积分{n}+后结束任务" for n in (400, 500, 600, 700)], width=34)
-            race_goals = ["完成4个任务后结束任务", "完成5个任务后结束（含第一名）", "跑25局进排行榜后结束任务", "跑25局以上并且拿到第一名后结束"]
-            combo_row(c, "同屏竞速目标:", "parrot.weekend_detail.tongping_goal", wk.get("tongping_goal", race_goals[0]), race_goals, width=34)
-            combo_row(c, "多人竞速目标:", "parrot.weekend_detail.duoren_goal", wk.get("duoren_goal", race_goals[0]), race_goals, width=34)
-            combo_row(c, "光影忍法帖目标:", "parrot.weekend_detail.guangying_goal", wk.get("guangying_goal", "完成5个每日任务后结束任务"),
-                      ["完成5个每日任务后结束任务"] + [f"获得{n}积分后结束任务" for n in (30, 40, 50, 60)], width=34)
+            ], cols=2)
             note(c, "说明：上方周末活动总开关已支持通用领奖与基础打局；此处按具体玩法设定积分目标暂未实现。")
 
         if "workshop" in sections:
@@ -2795,13 +2824,11 @@ class Nmd3AssistantGUI(tk.Tk):
         if "duel" in sections:
             du = sub("duel")
             c = card("竞技场扩展参数", parent=parents.get("arena"), unimplemented=True)
-            combo_row(c, "老板娘答题策略:", "parrot.duel.quiz_mode", du.get("quiz_mode", "随机选择"),
-                      ["全部选A", "全部选B", "全部选C", "随机选择", "题库(暂无)"], width=18)
             for i in range(1, 5):
                 spin_row(c, f"跳跃间隔{i}(毫秒):", f"parrot.duel.jump_interval_{i}", du.get(f"jump_interval_{i}", (400, 400, 2300, 0)[i - 1]), 0, 5000)
             combo_row(c, "免费接力第二槽:", "parrot.duel.relay_second", du.get("relay_second", "无"),
                       ["无", "位置1", "位置2"], width=14)
-            note(c, "说明：上方已内置老板娘题库自学习答题与智能保命跑图；此处自定义跳跃间隔与第二接力槽暂未实现。")
+            note(c, "说明：老板娘问答已内置题库+自学习（在上方开启即可）；此处自定义跳跃间隔与第二接力槽暂未实现。")
 
             par_cfg = cfg.get("parity", {}) if isinstance(cfg.get("parity"), dict) else {}
             js = par_cfg.get("juesheng_xialu", {}) if isinstance(par_cfg.get("juesheng_xialu"), dict) else {}
@@ -3027,14 +3054,18 @@ class Nmd3AssistantGUI(tk.Tk):
             font=(FONT_FAMILY, 8), anchor="w", justify="left", wraplength=560)
         self._test_options_label.pack(fill="x", pady=(0, 4))
         opt_head = tk.Frame(body, bg=t["surface"])
-        opt_head.pack(fill="x", pady=(0, 2))
-        tk.Label(opt_head, text="临时改选项（只对本次测试生效，不改日常配置）",
-                 bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 8)).pack(side="left")
+        opt_head.pack(fill="x", pady=(0, 3))
+        tk.Label(opt_head, text="模块参数配置（临时生效，不改日常配置）",
+                 bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 8, "bold")).pack(side="left")
         RoundedButton(opt_head, "恢复原选项", self._clear_module_test_overrides,
-                      self.icons, t, style="ghost", width=92, height=24).pack(side="right")
+                      self.icons, t, style="ghost", width=88, height=24).pack(side="right")
+        self._test_goto_front_btn = RoundedButton(
+            opt_head, "↗ 去原设置页", self._goto_module_front_page,
+            self.icons, t, style="chip", width=108, height=24)
+        self._test_goto_front_btn.pack(side="right", padx=(0, 6))
         self._test_options_frame = tk.Frame(
             body, bg=t["surface_alt"], highlightbackground=t["border"],
-            highlightthickness=1, padx=12, pady=8)
+            highlightthickness=1, padx=10, pady=8)
         self._test_options_frame.pack(fill="x", pady=(0, 2))
         self._test_overrides_overview = tk.Label(
             body, text="", bg=t["surface"], fg=t["accent"],
@@ -3223,50 +3254,143 @@ class Nmd3AssistantGUI(tk.Tk):
         self._update_module_test_options_summary()
 
 
-    def _effective_test_cfg(self) -> dict:
-        """当前界面选项组成的配置（含组合/下拉映射项，摘要与原值严格以界面为准）。"""
-        cfg = copy.deepcopy(self.cfg)
-        for task_specs in MODULE_OPTION_SPECS.values():
-            for path, _label in task_specs:
-                if path in self.vars:
-                    try:
-                        set_cfg_path(cfg, path, self.vars[path].get())
-                    except Exception:
-                        pass
-        # Also mirror mapped / multi-toggle UI vars that don't share raw config paths
+    def _goto_module_front_page(self) -> None:
+        info = MODULE_FRONT_PAGE.get(self._test_selected_id)
+        if info:
+            self.sidebar.select(info[0])
+
+    def _collect_ui_into_cfg(self, target_cfg: dict, strict: bool = True) -> dict:
+        """将前页全部 UI 控件状态同步到目标配置字典；strict=False 时容忍数字框输入中的空值。"""
+        def _vget(var, default=None):
+            try:
+                return var.get()
+            except tk.TclError:
+                if strict:
+                    raise
+                return default
+
+        if "daily.village_trial.prio_0" in self.vars:
+            target_cfg["daily"]["village_trial"]["resource_priority"] = [
+                str(_vget(self.vars[f"daily.village_trial.prio_{i}"], "忍币")) for i in range(6)
+            ]
+
+        bounty_grades = [
+            g for g in ("D", "C", "B", "A", "S", "SS+")
+            if f"assembly.bounty.grade_{g}" in self.vars and bool(_vget(self.vars[f"assembly.bounty.grade_{g}"], False))
+        ]
         if any(f"assembly.bounty.grade_{g}" in self.vars for g in ("D", "C", "B", "A", "S", "SS+")):
-            cfg["assembly"]["bounty"]["target_grades"] = [
-                g for g in ("D", "C", "B", "A", "S", "SS+")
-                if f"assembly.bounty.grade_{g}" in self.vars and bool(self.vars[f"assembly.bounty.grade_{g}"].get())
-            ]
+            target_cfg["assembly"]["bounty"]["target_grades"] = bounty_grades
+
+        helper_grades = [
+            g for g in ("D", "C", "B", "A", "S", "SS+")
+            if f"assembly.bounty.helper_grade_{g}" in self.vars and bool(_vget(self.vars[f"assembly.bounty.helper_grade_{g}"], False))
+        ]
         if any(f"assembly.bounty.helper_grade_{g}" in self.vars for g in ("D", "C", "B", "A", "S", "SS+")):
-            cfg["assembly"]["bounty"]["helper_grades"] = [
-                g for g in ("D", "C", "B", "A", "S", "SS+")
-                if f"assembly.bounty.helper_grade_{g}" in self.vars and bool(self.vars[f"assembly.bounty.helper_grade_{g}"].get())
-            ]
+            target_cfg["assembly"]["bounty"]["helper_grades"] = helper_grades
+
         if "assembly.bounty.ss_plus_min_star_label" in self.vars and "assembly.bounty.ss_plus_max_star_label" in self.vars:
-            def _st(var, fb):
-                tx = str(var.get()).strip().rstrip("星")
-                return min(6, max(1, int(tx))) if tx.isdigit() else fb
-            lo = _st(self.vars["assembly.bounty.ss_plus_min_star_label"], 1)
-            hi = max(lo, _st(self.vars["assembly.bounty.ss_plus_max_star_label"], 5))
-            cfg["assembly"]["bounty"]["ss_plus_min_star"] = lo
-            cfg["assembly"]["bounty"]["ss_plus_max_star"] = hi
-            cfg["assembly"]["bounty"]["ss_plus_allowed_stars"] = list(range(lo, hi + 1))
-        if "assembly.bounty.team_mode_label" in self.vars:
-            val = str(self.vars["assembly.bounty.team_mode_label"].get())
-            cfg["assembly"]["bounty"]["team_mode"] = "create_room" if ("创建" in val or "开房" in val) else "quick_join"
-        if "daily.daily_silver_key_policy_label" in self.vars:
-            sp_map = {"仅免费": "free_only", "免费|4000": "free_4000", "免费|4000|8000": "free_4000_8000"}
-            cfg["daily"]["daily_silver_key_policy"] = sp_map.get(str(self.vars["daily.daily_silver_key_policy_label"].get()), "free_only")
-        if "daily.battlepass_mode_label" in self.vars:
-            cfg["daily"]["battlepass_mode"] = "all" if "所有" in str(self.vars["daily.battlepass_mode_label"].get()) else "daily_only"
-        if "daily.beast_patrol.duration_label" in self.vars:
-            cfg["daily"]["beast_patrol"]["duration_hours"] = 8 if "8" in str(self.vars["daily.beast_patrol.duration_label"].get()) else 2
-        if "daily.mystery_shop.max_buy_per_slot_label" in self.vars:
-            m_map = {"默认全买": 0, "最多1个": 1, "最多2个": 2, "最多3个": 3}
-            cfg["daily"]["mystery_shop"]["max_buy_per_slot"] = m_map.get(str(self.vars["daily.mystery_shop.max_buy_per_slot_label"].get()), 1)
-        return cfg
+            def _star_of(var, fallback):
+                txt = str(_vget(var, f"{fallback}星")).strip().rstrip("星")
+                return min(6, max(1, int(txt))) if txt.isdigit() else fallback
+
+            lo = _star_of(self.vars["assembly.bounty.ss_plus_min_star_label"], 1)
+            hi = max(lo, _star_of(self.vars["assembly.bounty.ss_plus_max_star_label"], 5))
+            target_cfg["assembly"]["bounty"]["ss_plus_min_star"] = lo
+            target_cfg["assembly"]["bounty"]["ss_plus_max_star"] = hi
+            target_cfg["assembly"]["bounty"]["ss_plus_allowed_stars"] = list(range(lo, hi + 1))
+
+        for ev_multi in ("镜界百器", "天权演武", "海音长鸣"):
+            prefix = f"region.seasonal_configs.{ev_multi}.diff_"
+            if any(k.startswith(prefix) for k in self.vars):
+                picked = [
+                    d_lbl
+                    for d_lbl in ("简单", "普通", "困难", "噩梦", "炼狱")
+                    if f"{prefix}{d_lbl}" in self.vars and bool(_vget(self.vars[f"{prefix}{d_lbl}"], False))
+                ]
+                target_cfg.setdefault("region", {}).setdefault("seasonal_configs", {}).setdefault(ev_multi, {})["difficulties"] = picked
+
+        if "parity.snow_realm_daily.mode_single" in self.vars or "parity.snow_realm_daily.mode_multi" in self.vars:
+            modes = []
+            if "parity.snow_realm_daily.mode_single" in self.vars and bool(_vget(self.vars["parity.snow_realm_daily.mode_single"], False)):
+                modes.append("single")
+            if "parity.snow_realm_daily.mode_multi" in self.vars and bool(_vget(self.vars["parity.snow_realm_daily.mode_multi"], False)):
+                modes.append("multi")
+            target_cfg.setdefault("parity", {}).setdefault("snow_realm_daily", {})["modes"] = modes
+
+        for k, var in self.vars.items():
+            if (
+                k.startswith("daily.village_trial.prio_")
+                or k.startswith("assembly.bounty.grade_")
+                or k.startswith("assembly.bounty.helper_grade_")
+                or k in ("assembly.bounty.ss_plus_min_star_label", "assembly.bounty.ss_plus_max_star_label")
+                or ".diff_" in k
+                or k in ("parity.snow_realm_daily.mode_single", "parity.snow_realm_daily.mode_multi")
+            ):
+                continue
+            val = _vget(var, None)
+            if val is None and not strict:
+                continue
+            if k == "daily.battlepass_mode_label":
+                target_cfg["daily"]["battlepass_mode"] = "all" if "所有" in str(val) else "daily_only"
+                continue
+            if k == "daily.beast_patrol.duration_label":
+                target_cfg["daily"]["beast_patrol"]["duration_hours"] = 8 if "8" in str(val) else 2
+                continue
+            if k == "assembly.bounty.team_mode_label":
+                s = str(val)
+                target_cfg["assembly"]["bounty"]["team_mode"] = "create_room" if ("创建" in s or "开房" in s) else "quick_join"
+                continue
+            if k == "daily.daily_silver_key_policy_label":
+                sp_map = {"仅免费": "free_only", "免费|4000": "free_4000", "免费|4000|8000": "free_4000_8000"}
+                target_cfg["daily"]["daily_silver_key_policy"] = sp_map.get(str(val), "free_only")
+                continue
+            if k == "daily.limit_shop_ss_scroll_count_label":
+                s = str(val)
+                target_cfg["daily"]["limit_shop_ss_scroll_count"] = 1 if ("仅换1次" in s or s.strip() == "1") else 2
+                continue
+            if k == "daily.mystery_shop.max_buy_per_slot_label":
+                mapping = {"默认全买": 0, "最多1个": 1, "最多2个": 2, "最多3个": 3}
+                target_cfg["daily"]["mystery_shop"]["max_buy_per_slot"] = mapping.get(str(val), 1)
+                continue
+            if k == "safety.speed_profile_label":
+                spd_map = {"极速(高配电脑)": "fast", "标准(推荐·流畅)": "normal", "稳健(低配/云机)": "safe"}
+                target_cfg["safety"]["speed_profile"] = spd_map.get(str(val), "normal")
+                continue
+            if k == "safety.ocr_backend_label":
+                ocr_map = {"自动(优先RapidOCR)": "auto", "RapidOCR(高精度)": "rapidocr", "WinRT(系统原生)": "winrt"}
+                target_cfg["safety"]["ocr_backend"] = ocr_map.get(str(val), "auto")
+                continue
+            if k == "parity.abyss_card_timing.timing_label":
+                t_map = {"BOSS出现时": "boss", "开局立即": "immediate", "延迟后": "delay", "不装备": "never"}
+                target_cfg.setdefault("parity", {}).setdefault("abyss_card_timing", {})["timing"] = t_map.get(str(val), "boss")
+                continue
+            if k == "parrot.settings.execution_order_text":
+                raw = str(val).strip()
+                target_cfg.setdefault("parrot", {}).setdefault("settings", {})["execution_order"] = [
+                    x.strip() for x in raw.replace("，", ",").replace("→", ",").split(",") if x.strip()]
+                continue
+            if k == "daily.redeem_codes":
+                raw = str(val).strip()
+                target_cfg["daily"]["redeem_codes"] = [c.strip() for c in raw.replace("，", ",").split(",") if c.strip()]
+                continue
+            self._set_nested(target_cfg, k, val)
+
+        _route_styles = target_cfg.get("duel", {}).get("route_map_styles", {}) or {}
+        if isinstance(_route_styles, dict) and any(
+            str(v or "").strip() not in ("", "默认跑法") for v in _route_styles.values()
+        ):
+            target_cfg.setdefault("duel", {})["route_3v3"] = "自动识别地图"
+
+        s_cfgs_now = target_cfg.get("region", {}).get("seasonal_configs", {})
+        s_ev_now = target_cfg.setdefault("region", {}).setdefault("seasonal_events", {})
+        for ev_k in ("镜界百器", "异鬼活动", "拟态特训", "天权演武", "幽狱永镇", "海音长鸣"):
+            if isinstance(s_cfgs_now.get(ev_k), dict) and "enabled" in s_cfgs_now[ev_k]:
+                s_ev_now[ev_k] = bool(s_cfgs_now[ev_k]["enabled"])
+        return target_cfg
+
+    def _effective_test_cfg(self) -> dict:
+        """当前界面全部选项组成的基线配置（严格与前置设置页保持一致，不写文件）。"""
+        return self._collect_ui_into_cfg(copy.deepcopy(self.cfg), strict=False)
 
     def _update_module_test_options_summary(self) -> None:
         if self.__dict__.get("_test_options_label") is None:
@@ -3286,6 +3410,13 @@ class Nmd3AssistantGUI(tk.Tk):
                 text=("已临时改参数：" + "、".join(parts)
                       + "（点回该模块可查看/修改）") if parts else "")
 
+    def _toggle_test_subpanel(self, tid: str) -> None:
+        default_open = (tid == "mystery_shop")
+        cur = self._test_subpanel_expanded.get(tid, default_open)
+        self._test_subpanel_expanded[tid] = not cur
+        self._test_options_rendered_for = ""
+        self._render_module_test_options()
+
     def _render_module_test_options(self) -> None:
         frame = self.__dict__.get("_test_options_frame")
         if frame is None or self._test_options_rendered_for == self._test_selected_id:
@@ -3295,55 +3426,583 @@ class Nmd3AssistantGUI(tk.Tk):
         for child in frame.winfo_children():
             child.destroy()
         t = self.theme
+        bg_c = t["surface_alt"]
         tid = self._test_selected_id
+        front_info = MODULE_FRONT_PAGE.get(tid)
+        if self.__dict__.get("_test_goto_front_btn") is not None:
+            if front_info:
+                self._test_goto_front_btn.set_text(f"↗ 去{front_info[1]}页")
+                self._test_goto_front_btn.set_state("normal")
+            else:
+                self._test_goto_front_btn.set_text("↗ 去原设置页")
+                self._test_goto_front_btn.set_state("disabled")
+
         specs = MODULE_OPTION_SPECS.get(tid, [])
-        if not specs:
-            tk.Label(frame, text="该模块无子选项，按当前配置测", bg=t["surface_alt"],
-                     fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(anchor="w")
+        has_rich_sub = tid in ("mystery_shop", "shop_all", "region_hangup")
+        if not specs and not has_rich_sub:
+            tk.Label(frame, text="该模块无额外子参数，直接按当前配置测试即可。",
+                     bg=bg_c, fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(anchor="w")
             return
+
         cfg = self._effective_test_cfg()
         overrides = self._test_overrides.get(tid, {})
-        for i, (path, label) in enumerate(specs):
-            row, col = divmod(i, 2)
-            cell = tk.Frame(frame, bg=t["surface_alt"])
-            cell.grid(row=row, column=col, sticky="w", padx=(0, 22), pady=3)
+
+        grid_box = tk.Frame(frame, bg=bg_c)
+        grid_box.pack(fill="x")
+        grid_box.columnconfigure(0, weight=1, uniform="mopt2")
+        grid_box.columnconfigure(1, weight=1, uniform="mopt2")
+
+        cur_row, cur_col = 0, 0
+
+        def _alloc_cell(wide: bool) -> tk.Frame:
+            nonlocal cur_row, cur_col
+            if wide:
+                if cur_col != 0:
+                    cur_row += 1
+                    cur_col = 0
+                cell = tk.Frame(grid_box, bg=bg_c)
+                cell.grid(row=cur_row, column=0, columnspan=2, sticky="ew", padx=2, pady=3)
+                cur_row += 1
+                return cell
+            cell = tk.Frame(grid_box, bg=bg_c)
+            cell.grid(row=cur_row, column=cur_col, sticky="w", padx=(2, 12), pady=3)
+            if cur_col == 0:
+                cur_col = 1
+            else:
+                cur_col = 0
+                cur_row += 1
+            return cell
+
+        def _make_mark(parent: tk.Widget, changed: bool) -> tk.Label:
+            lbl = tk.Label(
+                parent,
+                text="●临时" if changed else "",
+                bg=bg_c,
+                fg=t["accent"],
+                font=(FONT_FAMILY, 8),
+            )
+            lbl.pack(side="left", padx=(4, 0))
+            return lbl
+
+        for path, label in specs:
             original = get_cfg_path(cfg, path)
             value = overrides.get(path, original)
             changed = path in overrides
-            mark = "  ●临时" if changed else ""
-            if isinstance(original, bool):
+            wspec = get_option_widget_spec(path)
+            kind = wspec.get("kind") or ("bool" if isinstance(original, bool) else ("int" if isinstance(original, int) else "text"))
+            is_wide = bool(wspec.get("wide", kind in ("multicheck", "slots", "list_str", "text")))
+            cell = _alloc_cell(is_wide)
+
+            if kind == "bool":
                 var = tk.BooleanVar(value=bool(value))
                 toggle = CircleToggle(
-                    cell, label + mark, var, self.icons, t,
-                    bg_hex=t["surface_alt"], font_size=9,
-                    command=lambda p=path, v=var: self._set_module_test_override(p, v.get()))
+                    cell,
+                    label + (" ●临时" if changed else ""),
+                    var,
+                    self.icons,
+                    t,
+                    bg_hex=bg_c,
+                    font_size=9,
+                )
+
+                def _on_bool(p=path, l=label, v=var, tg=toggle):
+                    is_ov = self._set_module_test_override(p, bool(v.get()), rerender=False)
+                    tg._txt_lbl.configure(
+                        text=l + (" ●临时" if is_ov else ""),
+                        fg=t["accent"] if is_ov else t["text"],
+                    )
+
+                toggle.command = _on_bool
                 toggle.pack(side="left")
                 if changed:
                     toggle._txt_lbl.configure(fg=t["accent"])
-            else:
-                tk.Label(cell, text=label, bg=t["surface_alt"], fg=t["text"],
-                         font=(FONT_FAMILY, 9), width=11, anchor="w").pack(side="left")
-                text = "/".join(str(x) for x in value) if isinstance(value, (list, tuple)) else str(value)
+
+            elif kind == "choice":
+                choices = list(wspec.get("choices") or [])
+                val_to_lbl = {raw: disp for raw, disp in choices}
+                lbl_to_val = {disp: raw for raw, disp in choices}
+                disp_list = [disp for _, disp in choices]
+                cur_disp = val_to_lbl.get(value, str(value))
+                if cur_disp not in disp_list and disp_list:
+                    disp_list.append(cur_disp)
+                tk.Label(cell, text=f"{label}:", bg=bg_c, fg=t["text"],
+                         font=(FONT_FAMILY, 9), anchor="w").pack(side="left", padx=(0, 5))
+                var = tk.StringVar(value=cur_disp)
+                cb = self._make_combo(cell, var, disp_list, width=int(wspec.get("width", 14)))
+                cb.pack(side="left")
+                mark_lbl = _make_mark(cell, changed)
+
+                def _on_choice(_e=None, p=path, v=var, m=lbl_to_val, mk=mark_lbl):
+                    picked_lbl = v.get()
+                    raw_val = m.get(picked_lbl, picked_lbl)
+                    is_ov = self._set_module_test_override(p, raw_val, rerender=False)
+                    mk.configure(text="●临时" if is_ov else "")
+
+                cb.bind("<<ComboboxSelected>>", _on_choice)
+
+            elif kind == "int":
+                lo = int(wspec.get("lo", 0))
+                hi = int(wspec.get("hi", 999))
+                step = int(wspec.get("step", 1))
+                tk.Label(cell, text=f"{label}:", bg=bg_c, fg=t["text"],
+                         font=(FONT_FAMILY, 9), anchor="w").pack(side="left", padx=(0, 5))
+                try:
+                    init_int = int(value)
+                except (TypeError, ValueError):
+                    init_int = lo
+                var = tk.StringVar(value=str(init_int))
+                sb = ttk.Spinbox(
+                    cell, from_=lo, to=hi, increment=step, textvariable=var,
+                    width=5, style="Nmd.TSpinbox", font=(FONT_FAMILY, 9),
+                )
+                sb.pack(side="left")
+                mark_lbl = _make_mark(cell, changed)
+
+                def _commit_int(_e=None, p=path, v=var, lo_v=lo, hi_v=hi, mk=mark_lbl):
+                    txt = str(v.get()).strip()
+                    try:
+                        iv = max(lo_v, min(hi_v, int(txt)))
+                    except ValueError:
+                        return
+                    if str(iv) != txt:
+                        v.set(str(iv))
+                    is_ov = self._set_module_test_override(p, iv, rerender=False)
+                    mk.configure(text="●临时" if is_ov else "")
+
+                sb.configure(command=_commit_int)
+                sb.bind("<FocusOut>", _commit_int)
+                sb.bind("<Return>", _commit_int)
+                self._test_option_committers.append(_commit_int)
+
+            elif kind == "multicheck":
+                choices = list(wspec.get("choices") or [])
+                cur_set = {str(x) for x in (value if isinstance(value, (list, tuple)) else [])}
+                tk.Label(cell, text=f"{label}:", bg=bg_c, fg=t["text"],
+                         font=(FONT_FAMILY, 9), anchor="w").pack(side="left", padx=(0, 6))
+                bvars: Dict[str, tk.BooleanVar] = {}
+                mark_lbl = None
+
+                def _on_multi(p=path, ch=choices, bv_map=bvars):
+                    picked = [raw for raw, _disp in ch if bv_map[str(raw)].get()]
+                    is_ov = self._set_module_test_override(p, picked, rerender=False)
+                    if mark_lbl is not None:
+                        mark_lbl.configure(text="●临时" if is_ov else "")
+
+                for raw, disp in choices:
+                    bv = tk.BooleanVar(value=(str(raw) in cur_set))
+                    bvars[str(raw)] = bv
+                    CircleToggle(
+                        cell, disp, bv, self.icons, t,
+                        bg_hex=bg_c, font_size=9, command=_on_multi,
+                    ).pack(side="left", padx=(0, 8))
+                mark_lbl = _make_mark(cell, changed)
+
+            elif kind == "slots":
+                cnt = int(wspec.get("count", 6))
+                slot_opts = list(wspec.get("choices") or ["忍币", "随机纹石", "锤子"])
+                cur_list = list(value) if isinstance(value, (list, tuple)) else []
+                while len(cur_list) < cnt:
+                    cur_list.append(slot_opts[0])
+                tk.Label(cell, text=f"{label}:", bg=bg_c, fg=t["text"],
+                         font=(FONT_FAMILY, 9), anchor="w").pack(side="left", padx=(0, 5))
+                slot_vars: List[tk.StringVar] = []
+                mark_lbl = None
+
+                def _on_slot(_e=None, p=path, svs=slot_vars):
+                    vals = [sv.get() for sv in svs]
+                    is_ov = self._set_module_test_override(p, vals, rerender=False)
+                    if mark_lbl is not None:
+                        mark_lbl.configure(text="●临时" if is_ov else "")
+
+                for s_i in range(cnt):
+                    sv = tk.StringVar(value=str(cur_list[s_i]))
+                    slot_vars.append(sv)
+                    cb = self._make_combo(cell, sv, slot_opts, width=6)
+                    cb.pack(side="left", padx=2)
+                    cb.bind("<<ComboboxSelected>>", _on_slot)
+                mark_lbl = _make_mark(cell, changed)
+
+            else:  # text / list_str
+                tk.Label(cell, text=f"{label}:", bg=bg_c, fg=t["text"],
+                         font=(FONT_FAMILY, 9), anchor="w").pack(side="left", padx=(0, 5))
+                text = ",".join(str(x) for x in value) if isinstance(value, (list, tuple)) else str(value or "")
                 var = tk.StringVar(value=text)
                 entry = tk.Entry(
-                    cell, textvariable=var, width=15, font=(FONT_FAMILY, 9),
+                    cell, textvariable=var, width=28, font=(FONT_FAMILY, 9),
                     relief="flat", bg=t["surface"], fg=t["text"],
                     highlightbackground=t["accent"] if changed else t["border"],
-                    highlightthickness=1)
-                entry.pack(side="left")
-                if changed:
-                    tk.Label(cell, text="●临时", bg=t["surface_alt"], fg=t["accent"],
-                             font=(FONT_FAMILY, 8)).pack(side="left", padx=(4, 0))
-                entry.bind("<FocusOut>", lambda _e, p=path, v=var, o=original:
-                           self._set_module_test_override_text(p, v.get(), o))
-                entry.bind("<Return>", lambda _e, p=path, v=var, o=original:
-                           self._set_module_test_override_text(p, v.get(), o))
-                self._test_option_committers.append(
-                    lambda p=path, v=var, o=original: self._set_module_test_override_text(p, v.get(), o, rerender=False)
+                    highlightthickness=1,
                 )
+                entry.pack(side="left", fill="x", expand=True)
+                mark_lbl = _make_mark(cell, changed)
+
+                def _commit_text(_e=None, p=path, v=var, o=original, k=kind, en=entry, mk=mark_lbl):
+                    raw_t = v.get().strip()
+                    if k == "list_str" or isinstance(o, (list, tuple)):
+                        parsed = [x.strip() for x in raw_t.replace("，", ",").replace("/", ",").split(",") if x.strip()]
+                    else:
+                        parsed = raw_t
+                    is_ov = self._set_module_test_override(p, parsed, rerender=False)
+                    en.configure(highlightbackground=t["accent"] if is_ov else t["border"])
+                    mk.configure(text="●临时" if is_ov else "")
+
+                entry.bind("<FocusOut>", _commit_text)
+                entry.bind("<Return>", _commit_text)
+                self._test_option_committers.append(_commit_text)
+
+        # 内嵌前置丰富面板（神秘商店精细清单 / 地区周期复刻活动中心）
+        if tid in ("mystery_shop", "shop_all"):
+            self._render_test_mystery_subpanel(frame, tid, cfg, overrides)
+        elif tid == "region_hangup":
+            self._render_test_region_seasonal_subpanel(frame, tid, cfg, overrides)
+
+    def _render_test_mystery_subpanel(self, parent: tk.Frame, tid: str, cfg: dict, overrides: dict) -> None:
+        t = self.theme
+        bg_c = t["surface_alt"]
+        ms = cfg.get("daily", {}).get("mystery_shop", {}) or {}
+        item_ov_cnt = sum(
+            1 for k in overrides
+            if k.startswith(("daily.mystery_shop.buy_items.", "daily.mystery_shop.jade_buy_items.", "daily.mystery_shop.jade_ninja_fragments."))
+        )
+        default_open = (tid == "mystery_shop") or (item_ov_cnt > 0)
+        expanded = self._test_subpanel_expanded.get(tid, default_open)
+
+        hdr = tk.Frame(parent, bg=t["surface"], highlightbackground=t["border"], highlightthickness=1, padx=8, pady=4, cursor="hand2")
+        hdr.pack(fill="x", pady=(8, 0))
+        arrow = "▾" if expanded else "▸"
+        lbl_txt = f"{arrow} {'收起' if expanded else '展开'}神秘商店精细清单（忍币 / 勾玉 / 饭团 / 26位忍者碎片）"
+        hdr_lbl = tk.Label(hdr, text=lbl_txt, bg=t["surface"], fg=t["accent"], font=(FONT_FAMILY, 8, "bold"), cursor="hand2")
+        hdr_lbl.pack(side="left")
+        ov_lbl = tk.Label(
+            hdr,
+            text=f"已临时改 {item_ov_cnt} 项" if item_ov_cnt else "与日常页一致",
+            bg=t["surface"],
+            fg=t["accent"] if item_ov_cnt else t["text_muted"],
+            font=(FONT_FAMILY, 8),
+            cursor="hand2",
+        )
+        ov_lbl.pack(side="right")
+        for w in (hdr, hdr_lbl, ov_lbl):
+            w.bind("<Button-1>", lambda _e, m_tid=tid: self._toggle_test_subpanel(m_tid))
+
+        if not expanded:
+            return
+
+        sub = tk.Frame(parent, bg=bg_c, padx=2, pady=4)
+        sub.pack(fill="x")
+
+        def _refresh_cnt():
+            cur_ov = self._test_overrides.get(tid, {})
+            cnt = sum(
+                1 for k in cur_ov
+                if k.startswith(("daily.mystery_shop.buy_items.", "daily.mystery_shop.jade_buy_items.", "daily.mystery_shop.jade_ninja_fragments."))
+            )
+            ov_lbl.configure(
+                text=f"已临时改 {cnt} 项" if cnt else "与日常页一致",
+                fg=t["accent"] if cnt else t["text_muted"],
+            )
+
+        def _bind_item_toggle(host: tk.Widget, disp_lbl: str, path: str, base_val: bool) -> CircleToggle:
+            cur_val = bool(overrides.get(path, base_val))
+            is_ov = path in overrides
+            bv = tk.BooleanVar(value=cur_val)
+            tg = CircleToggle(host, disp_lbl, bv, self.icons, t, bg_hex=bg_c, font_size=8)
+            if is_ov:
+                tg._txt_lbl.configure(fg=t["accent"])
+
+            def _on_t(p=path, v=bv, w_tg=tg):
+                ov_now = self._set_module_test_override(p, bool(v.get()), rerender=False)
+                w_tg._txt_lbl.configure(fg=t["accent"] if ov_now else t["text"])
+                _refresh_cnt()
+
+            tg.command = _on_t
+            return tg
+
+        buy_items = ms.get("buy_items", {}) or {}
+        jade_buy_items = ms.get("jade_buy_items", {}) or {}
+        ninbi_order = ["属性石", "悬赏令", "悬赏奖册", "宝物", "锤子", "外观券", "银钥匙", "金钥匙", "复活人偶", "神龙之血", "图卷", "碎片"]
+        rice_order = ["经验点", "鱼子酱", "肥美羊腿", "炭烧牛排", "牛奶"]
+
+        DashedDivider(sub, t, "常规道具（逐件独立选择：忍币 / 勾玉）", bg_hex=bg_c)
+        nb_grid = self._make_grid(sub, 2, bg_c)
+        for idx, name in enumerate(ninbi_order):
+            disp = "S/SS图卷" if name == "图卷" else name
+            rc = tk.Frame(nb_grid, bg=bg_c)
+            rc.grid(row=idx // 2, column=idx % 2, sticky="w", padx=4, pady=2)
+            tk.Label(rc, text=disp, bg=bg_c, fg=t["text"], font=(FONT_FAMILY, 8), width=8, anchor="w").pack(side="left", padx=(0, 4))
+            _bind_item_toggle(rc, "忍币", f"daily.mystery_shop.buy_items.{name}", bool(buy_items.get(name, True))).pack(side="left", padx=(0, 8))
+            _bind_item_toggle(rc, "勾玉", f"daily.mystery_shop.jade_buy_items.{name}", bool(jade_buy_items.get(name, False))).pack(side="left")
+
+        DashedDivider(sub, t, "饭团购买（不推荐）", bg_hex=bg_c)
+        rb_grid = self._make_grid(sub, 3, bg_c)
+        for idx, name in enumerate(rice_order):
+            _bind_item_toggle(rb_grid, name, f"daily.mystery_shop.buy_items.{name}", bool(buy_items.get(name, False))).grid(
+                row=idx // 3, column=idx % 3, sticky="w", padx=6, pady=2
+            )
+
+        DashedDivider(sub, t, "按需勾玉购买指定忍者碎片（26位主力）", bg_hex=bg_c)
+        frags = ms.get("jade_ninja_fragments", {}) or {}
+        fg_grid = self._make_grid(sub, 3, bg_c)
+        for idx, (ninja, enabled) in enumerate(frags.items()):
+            _bind_item_toggle(fg_grid, ninja, f"daily.mystery_shop.jade_ninja_fragments.{ninja}", bool(enabled)).grid(
+                row=idx // 3, column=idx % 3, sticky="w", padx=6, pady=2
+            )
+
+    def _render_test_region_seasonal_subpanel(self, parent: tk.Frame, tid: str, cfg: dict, overrides: dict) -> None:
+        t = self.theme
+        bg_c = t["surface_alt"]
+        r = cfg.get("region", {}) or {}
+        s_cfgs = r.get("seasonal_configs", {}) or {}
+        s_flags = r.get("seasonal_events", {}) or {}
+        sea_ov_cnt = sum(
+            1 for k in overrides
+            if k.startswith(("region.seasonal_configs.", "region.seasonal_events."))
+        )
+        expanded = self._test_subpanel_expanded.get(tid, sea_ov_cnt > 0)
+
+        hdr = tk.Frame(parent, bg=t["surface"], highlightbackground=t["border"], highlightthickness=1, padx=8, pady=4, cursor="hand2")
+        hdr.pack(fill="x", pady=(8, 0))
+        arrow = "▾" if expanded else "▸"
+        hdr_lbl = tk.Label(
+            hdr,
+            text=f"{arrow} {'收起' if expanded else '展开'}周期复刻活动中心 & 轮换招募",
+            bg=t["surface"], fg=t["accent"], font=(FONT_FAMILY, 8, "bold"), cursor="hand2",
+        )
+        hdr_lbl.pack(side="left")
+        ov_lbl = tk.Label(
+            hdr,
+            text=f"已临时改 {sea_ov_cnt} 项" if sea_ov_cnt else "与地区页一致",
+            bg=t["surface"],
+            fg=t["accent"] if sea_ov_cnt else t["text_muted"],
+            font=(FONT_FAMILY, 8),
+            cursor="hand2",
+        )
+        ov_lbl.pack(side="right")
+        for w in (hdr, hdr_lbl, ov_lbl):
+            w.bind("<Button-1>", lambda _e, m_tid=tid: self._toggle_test_subpanel(m_tid))
+
+        if not expanded:
+            return
+
+        sub = tk.Frame(parent, bg=bg_c, padx=2, pady=6)
+        sub.pack(fill="x")
+
+        def _refresh_cnt():
+            cur_ov = self._test_overrides.get(tid, {})
+            cnt = sum(1 for k in cur_ov if k.startswith(("region.seasonal_configs.", "region.seasonal_events.")))
+            ov_lbl.configure(
+                text=f"已临时改 {cnt} 项" if cnt else "与地区页一致",
+                fg=t["accent"] if cnt else t["text_muted"],
+            )
+
+        six_events = ["镜界百器", "异鬼活动", "拟态特训", "天权演武", "幽狱永镇", "海音长鸣"]
+        rank_choices = ["上忍及以上", "狂忍及以上", "超忍及以上", "影忍及以上", "极忍及以上"]
+        five_diffs = ["简单", "普通", "困难", "噩梦", "炼狱"]
+
+        ev_vars: Dict[str, tk.BooleanVar] = {}
+        pill_items: List[Tuple[str, tk.BooleanVar]] = []
+        for ev_n in six_events:
+            en_path = f"region.seasonal_configs.{ev_n}.enabled"
+            base_en = bool((s_cfgs.get(ev_n, {}) or {}).get("enabled", s_flags.get(ev_n, False)))
+            bv = tk.BooleanVar(value=bool(overrides.get(en_path, base_en)))
+            ev_vars[ev_n] = bv
+            pill_items.append((ev_n, bv))
+
+        test_ev_frames: Dict[str, tk.Frame] = {}
+
+        def _select_test_ev(name: str):
+            self._test_seasonal_ev = name
+            for k, fr in test_ev_frames.items():
+                if k == name:
+                    fr.pack(fill="x", expand=True)
+                else:
+                    fr.pack_forget()
+
+        pill_bar = ActivityPillBar(sub, pill_items, t, on_select=_select_test_ev, bg_hex=bg_c)
+        pill_bar.pack(fill="x", pady=(0, 6))
+
+        ev_host = tk.Frame(sub, bg=t["surface"], highlightbackground=t["border"], highlightthickness=1, padx=8, pady=7)
+        ev_host.pack(fill="x")
+
+        def _ev_bool(host: tk.Widget, text: str, path: str, base_val: bool, toggles_list: list, en_v: tk.BooleanVar) -> CircleToggle:
+            bv = tk.BooleanVar(value=bool(overrides.get(path, base_val)))
+            tg = CircleToggle(host, text, bv, self.icons, t, bg_hex=t["surface"], font_size=8)
+            if path in overrides:
+                tg._txt_lbl.configure(fg=t["accent"])
+
+            def _cb(p=path, v=bv, w_tg=tg):
+                ov_now = self._set_module_test_override(p, bool(v.get()), rerender=False)
+                w_tg._txt_lbl.configure(fg=t["accent"] if ov_now else t["text"])
+                _refresh_cnt()
+
+            tg.command = _cb
+            toggles_list.append(tg)
+            tg.set_dimmed(not bool(en_v.get()))
+            return tg
+
+        def _ev_combo(host: tk.Widget, path: str, base_val: str, values: List[str], width: int = 12) -> ttk.Combobox:
+            cur_v = str(overrides.get(path, base_val))
+            sv = tk.StringVar(value=cur_v)
+            cb = self._make_combo(host, sv, values, width=width)
+            cb.bind("<<ComboboxSelected>>", lambda _e, p=path, v=sv: (self._set_module_test_override(p, v.get(), rerender=False), _refresh_cnt()))
+            return cb
+
+        def _ev_diffs(pane: tk.Widget, ev_name: str, base_diffs: list, toggles_list: list, en_v: tk.BooleanVar) -> None:
+            path = f"region.seasonal_configs.{ev_name}.difficulties"
+            cur_set = set(overrides.get(path, base_diffs or []))
+            row = tk.Frame(pane, bg=t["surface"])
+            row.pack(fill="x", pady=(0, 4))
+            bmap: Dict[str, tk.BooleanVar] = {}
+
+            def _on_d(p=path, bm=bmap):
+                picked = [d for d in five_diffs if bm[d].get()]
+                self._set_module_test_override(p, picked, rerender=False)
+                _refresh_cnt()
+
+            for d_lbl in five_diffs:
+                bv = tk.BooleanVar(value=(d_lbl in cur_set))
+                bmap[d_lbl] = bv
+                tg = CircleToggle(row, d_lbl, bv, self.icons, t, bg_hex=t["surface"], font_size=8, command=_on_d)
+                tg.pack(side="left", padx=(0, 8))
+                toggles_list.append(tg)
+                tg.set_dimmed(not bool(en_v.get()))
+
+        def _make_pane(ev_name: str) -> Tuple[tk.Frame, list]:
+            pane = tk.Frame(ev_host, bg=t["surface"])
+            test_ev_frames[ev_name] = pane
+            toggles_list: list = []
+            en_v = ev_vars[ev_name]
+            en_path = f"region.seasonal_configs.{ev_name}.enabled"
+            sh = tk.Frame(pane, bg=t["surface"])
+            sh.pack(fill="x", pady=(0, 5))
+            tk.Label(sh, text=ev_name, bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9, "bold")).pack(side="left")
+            sw_box = tk.Frame(sh, bg=t["surface"])
+            sw_box.pack(side="right")
+            tk.Label(sw_box, text="启用", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 4))
+
+            def _on_master(*_a):
+                active = bool(en_v.get())
+                for tg in toggles_list:
+                    tg.set_dimmed(not active)
+                self._set_module_test_override(en_path, active, rerender=False)
+                _refresh_cnt()
+
+            PillToggle(sw_box, en_v, self.icons, t["surface"], command=_on_master).pack(side="left")
+            tk.Frame(pane, bg=t["border"], height=1).pack(fill="x", pady=(0, 5))
+            return pane, toggles_list
+
+        # 镜界百器
+        jj = s_cfgs.get("镜界百器", {}) or {}
+        p_jj, t_jj = _make_pane("镜界百器")
+        _ev_diffs(p_jj, "镜界百器", jj.get("difficulties", ["炼狱"]), t_jj, ev_vars["镜界百器"])
+        r1 = tk.Frame(p_jj, bg=t["surface"]); r1.pack(fill="x", pady=2)
+        _ev_bool(r1, "不打枯竭", "region.seasonal_configs.镜界百器.skip_exhausted", bool(jj.get("skip_exhausted", True)), t_jj, ev_vars["镜界百器"]).pack(side="left", padx=(0, 8))
+        _ev_combo(r1, "region.seasonal_configs.镜界百器.fallback_policy", str(jj.get("fallback_policy", "无难度可打时添加难度[简单普通困难]")),
+                  ["无难度可打时留着手动打（能量溢出）", "无难度可打时添加难度[简单普通困难]"], width=26).pack(side="left")
+        r2 = tk.Frame(p_jj, bg=t["surface"]); r2.pack(fill="x", pady=2)
+        _ev_bool(r2, "接受邀请", "region.seasonal_configs.镜界百器.accept_invite", bool(jj.get("accept_invite", True)), t_jj, ev_vars["镜界百器"]).pack(side="left", padx=(0, 12))
+        tk.Label(r2, text="忍阶(炼狱):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 4))
+        _ev_combo(r2, "region.seasonal_configs.镜界百器.rank_limit", str(jj.get("rank_limit", "影忍及以上")), rank_choices, width=11).pack(side="left")
+        r3 = tk.Frame(p_jj, bg=t["surface"]); r3.pack(fill="x", pady=2)
+        _ev_bool(r3, "明镜单人模式", "region.seasonal_configs.镜界百器.solo_mode_enabled", bool(jj.get("solo_mode_enabled", False)), t_jj, ev_vars["镜界百器"]).pack(side="left", padx=(0, 8))
+        _ev_combo(r3, "region.seasonal_configs.镜界百器.solo_mode_policy", str(jj.get("solo_mode_policy", "完成1局每日任务")),
+                  ["完成1局每日任务", "打5局", "打10局", "打30局", "打50局"], width=15).pack(side="left")
+
+        # 异鬼活动
+        yg = s_cfgs.get("异鬼活动", {}) or {}
+        p_yg, t_yg = _make_pane("异鬼活动")
+        yr1 = tk.Frame(p_yg, bg=t["surface"]); yr1.pack(fill="x", pady=2)
+        tk.Label(yr1, text="BOSS等级:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 5))
+        for fld, def_v in (("min_level", 20), ("max_level", 135)):
+            lp = f"region.seasonal_configs.异鬼活动.{fld}"
+            lv = tk.StringVar(value=str(overrides.get(lp, int(yg.get(fld, def_v)))))
+            sb = ttk.Spinbox(yr1, from_=20, to=165, increment=5, textvariable=lv, width=4, style="Nmd.TSpinbox", font=(FONT_FAMILY, 8))
+            sb.pack(side="left")
+            def _cy(_e=None, p=lp, v=lv):
+                try:
+                    self._set_module_test_override(p, max(20, min(165, int(v.get()))), rerender=False)
+                    _refresh_cnt()
+                except ValueError:
+                    pass
+            sb.configure(command=_cy); sb.bind("<FocusOut>", _cy); sb.bind("<Return>", _cy)
+            if fld == "min_level":
+                tk.Label(yr1, text=" - ", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left")
+        yr2 = tk.Frame(p_yg, bg=t["surface"]); yr2.pack(fill="x", pady=2)
+        _ev_bool(yr2, "特殊BOSS", "region.seasonal_configs.异鬼活动.special_boss", bool(yg.get("special_boss", True)), t_yg, ev_vars["异鬼活动"]).pack(side="left", padx=(0, 14))
+        _ev_bool(yr2, "奖励截图", "region.seasonal_configs.异鬼活动.reward_screenshot", bool(yg.get("reward_screenshot", False)), t_yg, ev_vars["异鬼活动"]).pack(side="left")
+
+        # 拟态特训
+        nt = s_cfgs.get("拟态特训", {}) or {}
+        p_nt, t_nt = _make_pane("拟态特训")
+        nr1 = tk.Frame(p_nt, bg=t["surface"]); nr1.pack(fill="x", pady=2)
+        tk.Label(nr1, text="难度:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 5))
+        _ev_combo(nr1, "region.seasonal_configs.拟态特训.difficulty", str(nt.get("difficulty", "精英")), ["入门", "标准", "精英"], width=8).pack(side="left", padx=(0, 14))
+        _ev_bool(nr1, "做每日任务并领奖", "region.seasonal_configs.拟态特训.do_daily_tasks", bool(nt.get("do_daily_tasks", False)), t_nt, ev_vars["拟态特训"]).pack(side="left")
+
+        # 天权演武
+        tq = s_cfgs.get("天权演武", {}) or {}
+        p_tq, t_tq = _make_pane("天权演武")
+        _ev_diffs(p_tq, "天权演武", tq.get("difficulties", ["炼狱"]), t_tq, ev_vars["天权演武"])
+        tr1 = tk.Frame(p_tq, bg=t["surface"]); tr1.pack(fill="x", pady=2)
+        _ev_bool(tr1, "不打枯竭", "region.seasonal_configs.天权演武.skip_exhausted", bool(tq.get("skip_exhausted", True)), t_tq, ev_vars["天权演武"]).pack(side="left", padx=(0, 10))
+        _ev_bool(tr1, "同意邀请", "region.seasonal_configs.天权演武.accept_invite", bool(tq.get("accept_invite", False)), t_tq, ev_vars["天权演武"]).pack(side="left", padx=(0, 10))
+        tk.Label(tr1, text="忍阶(炼狱):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 4))
+        _ev_combo(tr1, "region.seasonal_configs.天权演武.rank_limit", str(tq.get("rank_limit", "上忍及以上")), rank_choices, width=11).pack(side="left")
+
+        # 幽狱永镇
+        yy = s_cfgs.get("幽狱永镇", {}) or {}
+        p_yy, t_yy = _make_pane("幽狱永镇")
+        yyr1 = tk.Frame(p_yy, bg=t["surface"]); yyr1.pack(fill="x", pady=2)
+        tk.Label(yyr1, text="难度:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 4))
+        _ev_combo(yyr1, "region.seasonal_configs.幽狱永镇.difficulty", str(yy.get("difficulty", "困难")), ["简单", "标准", "困难"], width=6).pack(side="left", padx=(0, 10))
+        tk.Label(yyr1, text="卡组:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 4))
+        _ev_combo(yyr1, "region.seasonal_configs.幽狱永镇.deck", str(yy.get("deck", "鬼")), ["攻", "鬼"], width=5).pack(side="left", padx=(0, 10))
+        tk.Label(yyr1, text="忍阶:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 4))
+        _ev_combo(yyr1, "region.seasonal_configs.幽狱永镇.rank_limit", str(yy.get("rank_limit", "上忍及以上")), rank_choices, width=11).pack(side="left")
+        yyr2 = tk.Frame(p_yy, bg=t["surface"]); yyr2.pack(fill="x", pady=2)
+        _ev_bool(yyr2, "接受邀请", "region.seasonal_configs.幽狱永镇.accept_invite", bool(yy.get("accept_invite", False)), t_yy, ev_vars["幽狱永镇"]).pack(side="left")
+
+        # 海音长鸣
+        hy = s_cfgs.get("海音长鸣", {}) or {}
+        p_hy, t_hy = _make_pane("海音长鸣")
+        _ev_diffs(p_hy, "海音长鸣", hy.get("difficulties", ["简单", "普通"]), t_hy, ev_vars["海音长鸣"])
+        hr1 = tk.Frame(p_hy, bg=t["surface"]); hr1.pack(fill="x", pady=2)
+        _ev_bool(hr1, "不打枯竭", "region.seasonal_configs.海音长鸣.skip_exhausted", bool(hy.get("skip_exhausted", True)), t_hy, ev_vars["海音长鸣"]).pack(side="left", padx=(0, 8))
+        _ev_combo(hr1, "region.seasonal_configs.海音长鸣.fallback_policy", str(hy.get("fallback_policy", "无难度可打时自动添加难度[简单普通]")),
+                  ["无难度可打时留着手动打（能量溢出）", "无难度可打时自动添加难度[简单普通]"], width=26).pack(side="left")
+        hr2 = tk.Frame(p_hy, bg=t["surface"]); hr2.pack(fill="x", pady=2)
+        _ev_bool(hr2, "救援模式", "region.seasonal_configs.海音长鸣.rescue_mode", bool(hy.get("rescue_mode", False)), t_hy, ev_vars["海音长鸣"]).pack(side="left", padx=(0, 10))
+        _ev_bool(hr2, "接受邀请", "region.seasonal_configs.海音长鸣.accept_invite", bool(hy.get("accept_invite", False)), t_hy, ev_vars["海音长鸣"]).pack(side="left", padx=(0, 10))
+        _ev_bool(hr2, "奖励截图", "region.seasonal_configs.海音长鸣.reward_screenshot", bool(hy.get("reward_screenshot", False)), t_hy, ev_vars["海音长鸣"]).pack(side="left")
+        hr3 = tk.Frame(p_hy, bg=t["surface"]); hr3.pack(fill="x", pady=2)
+        _ev_bool(hr3, "幻音塔爬塔", "region.seasonal_configs.海音长鸣.tower_climb", bool(hy.get("tower_climb", False)), t_hy, ev_vars["海音长鸣"]).pack(side="left", padx=(0, 10))
+        _ev_bool(hr3, "幻音塔每日", "region.seasonal_configs.海音长鸣.tower_daily", bool(hy.get("tower_daily", False)), t_hy, ev_vars["海音长鸣"]).pack(side="left", padx=(0, 8))
+        _ev_combo(hr3, "region.seasonal_configs.海音长鸣.tower_target_floor", str(hy.get("tower_target_floor", "打第19层")), [f"打第{n}层" for n in range(1, 33)], width=8).pack(side="left", padx=(0, 6))
+        _ev_combo(hr3, "region.seasonal_configs.海音长鸣.tower_drop_on_fail", str(hy.get("tower_drop_on_fail", "每次失败降2层")), [f"每次失败降{n}层" for n in range(1, 6)], width=12).pack(side="left")
+
+        if self._test_seasonal_ev not in test_ev_frames:
+            self._test_seasonal_ev = six_events[0]
+        pill_bar.select(self._test_seasonal_ev)
+
+        # 其他轮换招募 (深渊军团 / 藏宝图 / 逆袭悬赏)
+        DashedDivider(sub, t, "其他轮换活动基础进房招募", bg_hex=bg_c)
+        ext_row = tk.Frame(sub, bg=bg_c)
+        ext_row.pack(fill="x")
+        for ev_extra in ("深渊军团", "藏宝图", "逆袭悬赏"):
+            ep = f"region.seasonal_events.{ev_extra}"
+            bv = tk.BooleanVar(value=bool(overrides.get(ep, bool(s_flags.get(ev_extra, False)))))
+            tg = CircleToggle(ext_row, ev_extra, bv, self.icons, t, bg_hex=bg_c, font_size=8)
+            if ep in overrides:
+                tg._txt_lbl.configure(fg=t["accent"])
+            def _ce(p=ep, v=bv, w_tg=tg):
+                ov_now = self._set_module_test_override(p, bool(v.get()), rerender=False)
+                w_tg._txt_lbl.configure(fg=t["accent"] if ov_now else t["text"])
+                _refresh_cnt()
+            tg.command = _ce
+            tg.pack(side="left", padx=(4, 18))
 
     def _flush_module_test_entries(self) -> None:
-        """Commit any in-progress Entry edits before starting a test or switching modules (Canvas clicks don't fire FocusOut!)."""
+        """Commit any in-progress Entry/Spinbox edits before starting a test or switching modules."""
         for commit_fn in list(getattr(self, "_test_option_committers", [])):
             try:
                 commit_fn()
@@ -3351,25 +4010,28 @@ class Nmd3AssistantGUI(tk.Tk):
                 pass
         self._update_module_test_options_summary()
 
-    def _set_module_test_override(self, path: str, value, rerender: bool = True) -> None:
+    def _set_module_test_override(self, path: str, value, rerender: bool = True) -> bool:
         tid = self._test_selected_id
         original = get_cfg_path(self._effective_test_cfg(), path)
         bucket = self._test_overrides.setdefault(tid, {})
         if value == original:
             bucket.pop(path, None)
+            is_overridden = False
         else:
             bucket[path] = value
+            is_overridden = True
         if not bucket:
             self._test_overrides.pop(tid, None)
         if rerender:
             self._test_options_rendered_for = ""
             self._render_module_test_options()
-            self._update_module_test_options_summary()
+        self._update_module_test_options_summary()
+        return is_overridden
 
     def _set_module_test_override_text(self, path: str, text: str, original, rerender: bool = True) -> None:
         text = text.strip()
         if isinstance(original, (list, tuple)):
-            value = [x.strip() for x in text.replace("/", ",").split(",") if x.strip()]
+            value = [x.strip() for x in text.replace("，", ",").replace("/", ",").split(",") if x.strip()]
         elif isinstance(original, int):
             try:
                 value = int(text)
@@ -3691,122 +4353,7 @@ class Nmd3AssistantGUI(tk.Tk):
             return False
 
     def _save_ui_to_config_inner(self, silent: bool = False) -> bool:
-        if "daily.village_trial.prio_0" in self.vars:
-            self.cfg["daily"]["village_trial"]["resource_priority"] = [
-                str(self.vars[f"daily.village_trial.prio_{i}"].get()) for i in range(6)
-            ]
-
-        bounty_grades = [
-            g for g in ("D", "C", "B", "A", "S", "SS+")
-            if f"assembly.bounty.grade_{g}" in self.vars and bool(self.vars[f"assembly.bounty.grade_{g}"].get())
-        ]
-        if any(f"assembly.bounty.grade_{g}" in self.vars for g in ("D", "C", "B", "A", "S", "SS+")):
-            self.cfg["assembly"]["bounty"]["target_grades"] = bounty_grades
-
-        helper_grades = [
-            g for g in ("D", "C", "B", "A", "S", "SS+")
-            if f"assembly.bounty.helper_grade_{g}" in self.vars and bool(self.vars[f"assembly.bounty.helper_grade_{g}"].get())
-        ]
-        if any(f"assembly.bounty.helper_grade_{g}" in self.vars for g in ("D", "C", "B", "A", "S", "SS+")):
-            self.cfg["assembly"]["bounty"]["helper_grades"] = helper_grades
-
-        # SS+ 双下拉区间 -> min/max + allowed_stars 展开(任务侧沿用三键)
-        if "assembly.bounty.ss_plus_min_star_label" in self.vars and "assembly.bounty.ss_plus_max_star_label" in self.vars:
-            def _star_of(var, fallback):
-                txt = str(var.get()).strip().rstrip("星")
-                return min(6, max(1, int(txt))) if txt.isdigit() else fallback
-
-            lo = _star_of(self.vars["assembly.bounty.ss_plus_min_star_label"], 1)
-            hi = max(lo, _star_of(self.vars["assembly.bounty.ss_plus_max_star_label"], 5))
-            self.cfg["assembly"]["bounty"]["ss_plus_min_star"] = lo
-            self.cfg["assembly"]["bounty"]["ss_plus_max_star"] = hi
-            self.cfg["assembly"]["bounty"]["ss_plus_allowed_stars"] = list(range(lo, hi + 1))
-
-        # Collect multi-select difficulties for 镜界百器 / 天权演武 / 海音长鸣 & sync seasonal_events flags!
-        for ev_multi in ("镜界百器", "天权演武", "海音长鸣"):
-            prefix = f"region.seasonal_configs.{ev_multi}.diff_"
-            if any(k.startswith(prefix) for k in self.vars):
-                picked = [
-                    d_lbl
-                    for d_lbl in ("简单", "普通", "困难", "噩梦", "炼狱")
-                    if f"{prefix}{d_lbl}" in self.vars and bool(self.vars[f"{prefix}{d_lbl}"].get())
-                ]
-                self.cfg.setdefault("region", {}).setdefault("seasonal_configs", {}).setdefault(ev_multi, {})["difficulties"] = picked
-
-        if "parity.snow_realm_daily.mode_single" in self.vars or "parity.snow_realm_daily.mode_multi" in self.vars:
-            modes = []
-            if bool(self.vars.get("parity.snow_realm_daily.mode_single", tk.BooleanVar(value=False)).get()):
-                modes.append("single")
-            if bool(self.vars.get("parity.snow_realm_daily.mode_multi", tk.BooleanVar(value=False)).get()):
-                modes.append("multi")
-            self.cfg.setdefault("parity", {}).setdefault("snow_realm_daily", {})["modes"] = modes
-
-        for k, var in self.vars.items():
-            if (
-                k.startswith("daily.village_trial.prio_")
-                or k.startswith("assembly.bounty.grade_")
-                or k.startswith("assembly.bounty.helper_grade_")
-                or k in ("assembly.bounty.ss_plus_min_star_label", "assembly.bounty.ss_plus_max_star_label")
-                or ".diff_" in k
-            ):
-                continue
-            if k == "daily.battlepass_mode_label":
-                self.cfg["daily"]["battlepass_mode"] = "all" if "所有" in str(var.get()) else "daily_only"
-                continue
-            if k == "daily.beast_patrol.duration_label":
-                self.cfg["daily"]["beast_patrol"]["duration_hours"] = 8 if "8" in str(var.get()) else 2
-                continue
-            if k == "assembly.bounty.team_mode_label":
-                val = str(var.get())
-                self.cfg["assembly"]["bounty"]["team_mode"] = "create_room" if ("创建" in val or "开房" in val) else "quick_join"
-                continue
-            if k == "daily.daily_silver_key_policy_label":
-                sp_map = {"仅免费": "free_only", "免费|4000": "free_4000", "免费|4000|8000": "free_4000_8000"}
-                self.cfg["daily"]["daily_silver_key_policy"] = sp_map.get(str(var.get()), "free_only")
-                continue
-            if k == "daily.mystery_shop.max_buy_per_slot_label":
-                mapping = {"默认全买": 0, "最多1个": 1, "最多2个": 2, "最多3个": 3}
-                self.cfg["daily"]["mystery_shop"]["max_buy_per_slot"] = mapping.get(str(var.get()), 1)
-                continue
-            if k == "safety.speed_profile_label":
-                spd_map = {"极速(高配电脑)": "fast", "标准(推荐·流畅)": "normal", "稳健(低配/云机)": "safe"}
-                self.cfg["safety"]["speed_profile"] = spd_map.get(str(var.get()), "normal")
-                continue
-            if k == "safety.ocr_backend_label":
-                ocr_map = {"自动(优先RapidOCR)": "auto", "RapidOCR(高精度)": "rapidocr", "WinRT(系统原生)": "winrt"}
-                self.cfg["safety"]["ocr_backend"] = ocr_map.get(str(var.get()), "auto")
-                continue
-            if k in ("parity.snow_realm_daily.mode_single", "parity.snow_realm_daily.mode_multi"):
-                continue
-            if k == "parity.abyss_card_timing.timing_label":
-                t_map = {"BOSS出现时": "boss", "开局立即": "immediate", "延迟后": "delay", "不装备": "never"}
-                self.cfg.setdefault("parity", {}).setdefault("abyss_card_timing", {})["timing"] = t_map.get(str(var.get()), "boss")
-                continue
-            if k == "parrot.settings.execution_order_text":
-                raw = str(var.get()).strip()
-                self.cfg.setdefault("parrot", {}).setdefault("settings", {})["execution_order"] = [
-                    x.strip() for x in raw.replace("，", ",").replace("→", ",").split(",") if x.strip()]
-                continue
-            if k == "daily.redeem_codes":
-                raw = str(var.get()).strip()
-                self.cfg["daily"]["redeem_codes"] = [c.strip() for c in raw.replace("，", ",").split(",") if c.strip()]
-                continue
-            self._set_nested(self.cfg, k, var.get())
-
-        # 选了任一地图的专属跑法时，同步开启自动识别地图回放，
-        # 否则 route_map_styles 保存了也不会被真实回放使用。
-        _route_styles = self.cfg.get("duel", {}).get("route_map_styles", {}) or {}
-        if isinstance(_route_styles, dict) and any(
-            str(v or "").strip() not in ("", "默认跑法") for v in _route_styles.values()
-        ):
-            self.cfg.setdefault("duel", {})["route_3v3"] = "自动识别地图"
-
-        # Keep legacy region.seasonal_events booleans strictly in sync with the 6 rich seasonal_configs master switches!
-        s_cfgs_now = self.cfg.get("region", {}).get("seasonal_configs", {})
-        s_ev_now = self.cfg.setdefault("region", {}).setdefault("seasonal_events", {})
-        for ev_k in ("镜界百器", "异鬼活动", "拟态特训", "天权演武", "幽狱永镇", "海音长鸣"):
-            if isinstance(s_cfgs_now.get(ev_k), dict) and "enabled" in s_cfgs_now[ev_k]:
-                s_ev_now[ev_k] = bool(s_cfgs_now[ev_k]["enabled"])
+        self._collect_ui_into_cfg(self.cfg, strict=True)
         # 不再强制覆盖 region.max_runs / bounty auto_join/camp 及各上限：
         # 保存时保留 config 中已有的值（GUI 无对应控件时也不得擅自改）。
 

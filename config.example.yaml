@@ -53,6 +53,7 @@ daily:
   shenlong_contract: true
   limit_shop_free_claim: true
   limit_shop_ss_scroll_blood: false
+  limit_shop_ss_scroll_count: 2
   maotai_daily_gift: false
   cum_recharge_daily: true
   summon_free_silver: true
@@ -455,7 +456,6 @@ parrot:
     multi_limit: 限时90分钟
     single_mode: 完成每日任务
   duel:
-    quiz_mode: 随机选择
     jump_interval_1: 400
     jump_interval_2: 400
     jump_interval_3: 2300

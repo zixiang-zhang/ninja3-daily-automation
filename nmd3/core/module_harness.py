@@ -220,114 +220,424 @@ def _check(name: str, expected: str, actual: str, ok: bool) -> Dict[str, Any]:
 # ----------------------------------------------------------------------
 
 _BOUNTY_OPTIONS = [
-    ("assembly.bounty.target_grades", "目标等级"),
-    ("assembly.bounty.clear_own_s_bounty", "清理自己普通S"),
-    ("assembly.bounty.camp_ss_plus_after_daily", "蹲SS+"),
-    ("assembly.bounty.join_call_bounty", "加入召令悬赏"),
-    ("assembly.bounty.claim_daily_200_blood", "领200龙血"),
-    ("assembly.bounty.buy_cd_books_ninbi", "忍币买CD奖册"),
+    ("assembly.bounty.target_grades", "目标难度"),
     ("assembly.bounty.ss_plus_min_star", "SS+最低星"),
     ("assembly.bounty.ss_plus_max_star", "SS+最高星"),
-    ("assembly.bounty.team_mode", "组队方式"),
+    ("assembly.bounty.team_mode", "每日悬赏队伍方式"),
+    ("assembly.bounty.claim_free_reward_count", "领每日免费奖励次数"),
+    ("assembly.bounty.claim_daily_200_blood", "领每日200龙血"),
+    ("assembly.bounty.buy_cd_books_ninbi", "忍币买C/D奖册"),
+    ("assembly.bounty.clear_own_s_bounty", "清理自己普通S"),
+    ("assembly.bounty.join_call_bounty", "加入召令悬赏"),
+    ("assembly.bounty.camp_ss_plus_after_daily", "尾置专蹲SS+"),
+    ("assembly.bounty.camp_ss_plus_minutes", "专蹲SS+限时(分)"),
+    ("assembly.bounty.helper_enabled", "悬赏帮打工具人"),
+    ("assembly.bounty.helper_grades", "帮打难度"),
+    ("assembly.bounty.save_settlement_screenshots", "悬赏结算截图"),
+    ("assembly.bounty.relay_slot", "悬赏接力槽位"),
+    ("assembly.bounty.combat_mode", "战斗策略"),
+    ("assembly.bounty.own_s_wait_team_sec", "自持S等队友(秒)"),
 ]
+
+_ABYSS_CARD_OPTIONS = [
+    ("parrot.clan.card_pct_enabled", "装备百分比伤害卡牌"),
+    ("parrot.clan.card_pct_time", "百分比卡牌时间"),
+    ("parrot.clan.card_normal_enabled", "装备普通卡牌"),
+    ("parrot.clan.card_normal_time", "普通卡牌时间"),
+    ("parrot.clan.boss_hp_timing", "BOSS血条装备时机"),
+    ("parrot.clan.equip_method", "卡牌装备方式"),
+]
+
+# 每个模块对应的前置配置页签 (sidebar_key, 中文页签名)，便于单模块测试一键跳转
+MODULE_FRONT_PAGE: Dict[str, tuple] = {
+    "mail_claim": ("daily", "常规日常"),
+    "daily_signin": ("daily", "常规日常"),
+    "friend_rice_ball": ("daily", "常规日常"),
+    "shop_all": ("shop_summon", "商店召唤"),
+    "maotai_daily_gift": ("daily", "常规日常"),
+    "summon_free": ("shop_summon", "商店召唤"),
+    "limited_event_claim": ("daily", "常规日常"),
+    "redeem_codes": ("daily", "常规日常"),
+    "ninja_cabin_training": ("daily", "常规日常"),
+    "beast_patrol": ("daily", "常规日常"),
+    "clan_daily": ("combat_hubs", "悬赏竞技"),
+    "clan_league": ("combat_hubs", "悬赏竞技"),
+    "abyss_card_timing": ("combat_hubs", "悬赏竞技"),
+    "arena_daily": ("combat_hubs", "悬赏竞技"),
+    "mode_3v3": ("combat_hubs", "悬赏竞技"),
+    "wudao_dahui": ("combat_hubs", "悬赏竞技"),
+    "juesheng_xialu": ("combat_hubs", "悬赏竞技"),
+    "rank_prestige_claim": ("daily", "常规日常"),
+    "bounty_daily": ("combat_hubs", "悬赏竞技"),
+    "village_trial": ("daily", "常规日常"),
+    "workshop_daily": ("combat_hubs", "悬赏竞技"),
+    "snow_realm_event": ("combat_hubs", "悬赏竞技"),
+    "weekend_event": ("combat_hubs", "悬赏竞技"),
+    "snow_realm_daily": ("combat_hubs", "悬赏竞技"),
+    "battlepass_claim": ("daily", "常规日常"),
+    "red_dot_sweep": ("daily", "常规日常"),
+    "region_hangup": ("region", "地区活动"),
+    "call_bounty_camp": ("combat_hubs", "悬赏竞技"),
+    "shenlong_contract": ("shop_summon", "商店召唤"),
+    "mystery_shop": ("shop_summon", "商店召唤"),
+    "bounty_shop_books": ("combat_hubs", "悬赏竞技"),
+}
+
 MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
+    "friend_rice_ball": [
+        ("daily.friend_rice_ball", "好友饭团回赠领取"),
+        ("daily.friend_list_extra_send", "好友列表补送饭团"),
+    ],
     "bounty_daily": _BOUNTY_OPTIONS,
     "call_bounty_camp": _BOUNTY_OPTIONS,
     "summon_free": [
-        ("daily.summon_free_silver", "免费银钥匙"),
-        ("daily.summon_free_seal_refine", "免费咒印炼化"),
-        ("daily.summon_10day_signin", "十日签到"),
+        ("daily.summon_free_silver", "白银武库·银钥匙"),
         ("daily.daily_silver_key_policy", "银钥匙策略"),
+        ("daily.summon_free_seal_refine", "咒印免费炼化"),
+        ("daily.summon_10day_signin", "返场十日签到"),
     ],
     "shop_all": [
-        ("daily.shenlong_contract", "神龙契约"),
-        ("daily.limit_shop_free_claim", "限购商店免费"),
-        ("daily.limit_shop_ss_scroll_blood", "SS卷轴龙血"),
-        ("assembly.bounty.buy_cd_books_ninbi", "忍币买CD奖册"),
-        ("daily.mystery_shop.enabled", "神秘商店"),
+        ("daily.shenlong_contract", "神龙契约领取"),
+        ("daily.limit_shop_free_claim", "限购每周免费(1万忍币)"),
+        ("daily.limit_shop_ss_scroll_blood", "2000龙血换SS图卷"),
+        ("daily.limit_shop_ss_scroll_count", "SS卷轴每周次数"),
+        ("assembly.bounty.buy_cd_books_ninbi", "忍币买C/D奖册"),
+        ("daily.mystery_shop.enabled", "神秘商店扫货"),
+        ("daily.mystery_shop.jade_refresh_count", "勾玉刷新次数"),
+        ("daily.mystery_shop.max_buy_per_slot", "单格买满上限"),
     ],
     "maotai_daily_gift": [
-        ("daily.maotai_daily_gift", "猫太礼包(龙玉)"),
+        ("daily.maotai_daily_gift", "猫太酬宾礼(龙玉)"),
     ],
     "mystery_shop": [
         ("daily.mystery_shop.jade_refresh_count", "勾玉刷新次数"),
-        ("daily.mystery_shop.max_buy_per_slot", "每格最多买"),
+        ("daily.mystery_shop.max_buy_per_slot", "单格买满上限"),
+    ],
+    "shenlong_contract": [
+        ("daily.shenlong_contract", "神龙契约领取"),
+    ],
+    "bounty_shop_books": [
+        ("assembly.bounty.buy_cd_books_ninbi", "忍币买C/D奖册"),
     ],
     "arena_daily": [
-        ("duel.arena.run_arena_enabled", "跑竞技场"),
-        ("duel.arena.boss_lady_quiz", "老板娘答题"),
-        ("duel.arena.cat_lottery_enabled", "猫猫抽奖"),
-        ("duel.arena.claim_daily_rank_reward", "领段位奖励"),
-        ("duel.arena.difficulty", "难度"),
-        ("duel.arena.run_count", "局数"),
-        ("duel.arena.allow_paid_relay", "付费接力"),
+        ("duel.arena.claim_daily_rank_reward", "每日排行榜奖励"),
+        ("duel.arena.boss_lady_quiz", "老板娘问答(10题)"),
+        ("duel.arena.claim_weekly_challenge", "周常挑战奖励"),
+        ("duel.arena.run_arena_enabled", "进图跑竞技场"),
+        ("duel.arena.run_until_weekly_done", "循环跑至周常3/3"),
+        ("duel.arena.max_weekly_runs", "清周常上限(局)"),
+        ("duel.arena.difficulty", "难度模式"),
+        ("duel.arena.run_count", "固定跑图局数"),
+        ("duel.arena.cat_lottery_enabled", "猫猫抽奖(竞技币)"),
+        ("duel.arena.cat_lottery_claim_chests", "猫猫领累计箱"),
+        ("duel.arena.free_blessing", "自动领免费祝福"),
+        ("duel.arena.use_opening_sprint", "开场冲刺"),
+        ("duel.arena.use_substitute_scroll", "替身卷轴"),
+        ("duel.arena.use_resurrection_doll", "复活人偶"),
+        ("duel.arena.free_relay", "每日免费接力"),
+        ("duel.arena.relay_slot", "竞技场接力槽位"),
+        ("duel.arena.allow_paid_relay", "允许勾玉接力"),
+        ("duel.arena.combat_mode", "战斗策略"),
     ],
     "mode_3v3": [
-        ("duel.mode_3v3.difficulty", "难度"),
-        ("duel.mode_3v3.claim_rewards_only", "只领奖"),
-        ("duel.mode_3v3.auto_match_enabled", "自动匹配"),
-        ("duel.mode_3v3.max_matches", "最多局数"),
+        ("duel.mode_3v3.device_profile", "跑图设备"),
+        ("duel.mode_3v3.card_group", "卡组选择"),
+        ("duel.mode_3v3.task_count", "任务数量"),
+        ("duel.mode_3v3.time_limit", "任务限时"),
+        ("duel.mode_3v3.difficulty", "战场难度"),
+        ("duel.mode_3v3.claim_limited", "限定活动奖励领取"),
+        ("duel.mode_3v3.claim_charging", "赛季充电站奖励领取"),
+        ("duel.mode_3v3.claim_rewards_only", "仅领奖(不开匹配)"),
+        ("duel.mode_3v3.auto_match_enabled", "自动匹配打满任务"),
+        ("duel.mode_3v3.max_matches", "单次上限(场)"),
     ],
     "clan_daily": [
-        ("clan.pray_free", "免费祈福"),
-        ("clan.pray_jade_count", "勾玉祈福次数"),
-        ("clan.boss_claim_and_run", "家族BOSS"),
-        ("clan.clan_war", "家族战"),
-        ("clan.clan_war_auto_join_team", "自动进团体战"),
-        ("clan.abyss_enabled", "深渊"),
-    ],
+        ("clan.pray_free", "免费祈福(0/5)"),
+        ("clan.pray_jade_count", "额外勾玉祈福"),
+        ("clan.boss_claim_and_run", "家族首领领奖/参战"),
+        ("clan.prep_dungeon", "备战副本领奖/参战"),
+        ("clan.prep_max_challenges_per_module", "备战单模块最多局数"),
+        ("clan.clan_war", "家族战领宝箱"),
+        ("clan.clan_war_auto_join_team", "自动打一场团队战"),
+        ("clan.clan_war_patrol_minutes", "家族战巡逻上限(分)"),
+        ("clan.abyss_enabled", "深渊挑战(周五20:00)"),
+        ("clan.abyss_card_equip_enabled", "深渊一键装配卡牌"),
+        ("clan.abyss_auto_leave_if_leader", "队长自动退房防卡"),
+        ("clan.abyss_auto_leave_timeout_sec", "深渊退房超时(秒)"),
+    ] + _ABYSS_CARD_OPTIONS,
     "region_hangup": [
-        ("region.duration_minutes", "挂机分钟"),
         ("region.clan_boss", "家族BOSS"),
-        ("region.mentor_boss", "师徒BOSS"),
         ("region.story_boss", "首领BOSS"),
-        ("region.weekend_ghost_hunt", "讨伐鬼族"),
+        ("region.story_boss_min_level", "首领最低等级"),
+        ("region.story_boss_max_level", "首领最高等级"),
+        ("region.mentor_boss", "师徒BOSS"),
+        ("region.weekend_ghost_hunt", "讨伐鬼族(周末)"),
+        ("region.watch_clan_chat", "巡检家族聊天BOSS"),
+        ("region.duration_minutes", "无车兜底超时(分)"),
+        ("region.room_wait_timeout_sec", "房主挂机退房(秒)"),
+        ("region.relay_slot", "地区接力槽位"),
+        ("region.combat_mode", "战斗策略"),
+        ("region.auto_shout_enabled", "地区自动喊话(慎用)"),
+        ("region.auto_shout_interval_sec", "喊话间隔(秒)"),
+        ("region.auto_shout_text", "喊话内容(≤50字)"),
     ],
     "battlepass_claim": [
         ("daily.battlepass_mode", "战令模式"),
     ],
     "redeem_codes": [
-        ("daily.redeem_auto_fetch", "自动抓码"),
-        ("daily.redeem_include_permanent", "含常驻码"),
-        ("daily.redeem_auto_claim_mail", "自动领邮件"),
+        ("daily.redeem_auto_fetch", "自动联网抓码(BWIKI)"),
+        ("daily.redeem_include_permanent", "顺带尝试常驻码"),
+        ("daily.redeem_auto_claim_mail", "兑换成功自动领邮"),
+        ("daily.redeem_codes", "手动补充码"),
+        ("daily.redeem_custom_url", "自定义源URL"),
     ],
     "beast_patrol": [
         ("daily.beast_patrol.location", "巡逻地点"),
-        ("daily.beast_patrol.duration_hours", "巡逻小时"),
-        ("daily.beast_patrol.extra_food", "额外口粮"),
+        ("daily.beast_patrol.duration_hours", "巡逻时长"),
+        ("daily.beast_patrol.extra_food", "使用额外口粮"),
+    ],
+    "village_trial": [
+        ("daily.village_trial.resource_priority", "6格资源优先级"),
     ],
     "workshop_daily": [
-        ("assembly.workshop_daily.bounty_challenge_minutes", "悬赏挑战分钟"),
-        ("assembly.workshop_daily.max_run_seconds", "最长秒数"),
+        ("assembly.workshop_daily.bounty_challenge_minutes", "工坊赏金限时(分)"),
+        ("assembly.workshop_daily.max_run_seconds", "单局最长秒数"),
+        ("assembly.workshop_daily.combat_mode", "战斗策略"),
+    ],
+    "snow_realm_event": [
+        ("assembly.snow_realm_event.combat_mode", "战斗策略"),
     ],
     "weekend_event": [
-        ("assembly.weekend_events.auto_play_matches", "自动打比赛"),
+        ("assembly.weekend_events.auto_play_matches", "开放时自动打局"),
         ("assembly.weekend_events.max_matches", "最多局数"),
+        ("assembly.weekend_events.combat_mode", "战斗策略"),
     ],
     "limited_event_claim": [
-        ("daily.cum_recharge_daily", "累充免费奖励"),
+        ("daily.limited_event_claim", "顶部版本活动领奖"),
+        ("daily.cum_recharge_daily", "累充每日免费奖励"),
     ],
     "rank_prestige_claim": [
-        ("daily.rank_auto_do_daily_quests", "自动做每日任务"),
+        ("daily.rank_auto_do_daily_quests", "自动完成忍阶每日任务"),
     ],
     "juesheng_xialu": [
-        ("parity.juesheng_xialu.auto_combat", "自动战斗"),
-        ("parity.juesheng_xialu.max_matches", "最多局数"),
+        ("parity.juesheng_xialu.auto_combat", "自动战斗(高段位慎用)"),
+        ("parity.juesheng_xialu.max_matches", "单次最多局数"),
+        ("parity.juesheng_xialu.max_run_seconds", "单局最长秒数"),
     ],
     "snow_realm_daily": [
         ("parity.snow_realm_daily.auto_combat", "自动战斗"),
-        ("parity.snow_realm_daily.max_matches_per_mode", "每模式局数"),
+        ("parity.snow_realm_daily.modes", "执行模式"),
+        ("parity.snow_realm_daily.max_matches_per_mode", "每模式最多局数"),
+        ("parity.snow_realm_daily.max_total_minutes", "总时长上限(分)"),
+        ("parity.snow_realm_daily.max_run_seconds", "单局最长秒数"),
     ],
     "abyss_card_timing": [
-        ("parity.abyss_card_timing.timing", "扔卡时机"),
-        ("parity.abyss_card_timing.delay_seconds", "延迟秒"),
-    ],
+        ("parity.abyss_card_timing.timing", "装备时机"),
+        ("parity.abyss_card_timing.delay_seconds", "延迟秒数"),
+    ] + _ABYSS_CARD_OPTIONS,
     "wudao_dahui": [
         ("parrot.duel.wudao_claim_rewards", "领武道奖励"),
     ],
 }
+
+# 控件规格表：让「单模块测试」直接复用前置设置页同款控件（下拉框/微调框/多选圆点/6格优先级等），
+# 而不是裸文本输入框。key 为配置点路径。
+_STAR_CHOICES = [(n, f"{n}星") for n in range(1, 7)]
+_ABYSS_TIME_CHOICES = [(f"20:{m:02d}后", f"20:{m:02d}后") for m in range(0, 60, 5)]
+_ABYSS_HP_CHOICES = [("满血才装备", "满血才装备")] + [(f">={n}%血条才装备", f">={n}%血条才装备") for n in (70, 60, 50, 40, 30, 20, 10)]
+_COMBAT_CHOICES = [("auto", "自动开大/武器"), ("idle", "纯挂机")]
+_RELAY_02_CHOICES = [(0, "不接力"), (1, "位置1"), (2, "位置2")]
+_RELAY_12_CHOICES = [(1, "位置1"), (2, "位置2")]
+_GRADE_MULTI_CHOICES = [("D", "D"), ("C", "C"), ("B", "B"), ("A", "A"), ("S", "S"), ("SS+", "SS+")]
+
+MODULE_OPTION_WIDGETS: Dict[str, Dict[str, Any]] = {
+    # 悬赏令
+    "assembly.bounty.target_grades": {"kind": "multicheck", "choices": _GRADE_MULTI_CHOICES, "wide": True},
+    "assembly.bounty.helper_grades": {"kind": "multicheck", "choices": _GRADE_MULTI_CHOICES, "wide": True},
+    "assembly.bounty.ss_plus_min_star": {"kind": "choice", "choices": _STAR_CHOICES, "width": 7},
+    "assembly.bounty.ss_plus_max_star": {"kind": "choice", "choices": _STAR_CHOICES, "width": 7},
+    "assembly.bounty.team_mode": {
+        "kind": "choice",
+        "choices": [("quick_join", "快捷加入陌生人队伍"), ("create_room", "自己创建队伍邀请族员好友")],
+        "width": 24,
+        "wide": True,
+    },
+    "assembly.bounty.camp_ss_plus_minutes": {"kind": "int", "lo": 0, "hi": 360, "step": 10},
+    "assembly.bounty.relay_slot": {"kind": "choice", "choices": _RELAY_02_CHOICES, "width": 9},
+    "assembly.bounty.combat_mode": {"kind": "choice", "choices": _COMBAT_CHOICES, "width": 13},
+    "assembly.bounty.own_s_wait_team_sec": {"kind": "int", "lo": 60, "hi": 900, "step": 30},
+    # 商店与召唤
+    "daily.daily_silver_key_policy": {
+        "kind": "choice",
+        "choices": [("free_only", "仅免费"), ("free_4000", "免费|4000"), ("free_4000_8000", "免费|4000|8000")],
+        "width": 14,
+    },
+    "daily.limit_shop_ss_scroll_count": {
+        "kind": "choice",
+        "choices": [(1, "仅换1次"), (2, "全部换完(无神龙1次/神龙2次)")],
+        "width": 24,
+        "wide": True,
+    },
+    "daily.mystery_shop.jade_refresh_count": {"kind": "int", "lo": 0, "hi": 5, "step": 1},
+    "daily.mystery_shop.max_buy_per_slot": {
+        "kind": "choice",
+        "choices": [(0, "默认全买"), (1, "最多1个"), (2, "最多2个"), (3, "最多3个")],
+        "width": 10,
+    },
+    # 战令 / 兑换码 / 巡逻 / 忍村试炼
+    "daily.battlepass_mode": {
+        "kind": "choice",
+        "choices": [("all", "领取所有奖励"), ("daily_only", "每日+月度奖励")],
+        "width": 14,
+    },
+    "daily.redeem_codes": {"kind": "list_str", "wide": True, "placeholder": "逗号隔开，如: 码1,码2"},
+    "daily.redeem_custom_url": {"kind": "text", "wide": True},
+    "daily.beast_patrol.location": {
+        "kind": "choice",
+        "choices": [(x, x) for x in ("忍村", "忍之谷", "竹叶寨", "雷王山", "雾之湖", "云之国")],
+        "width": 10,
+    },
+    "daily.beast_patrol.duration_hours": {
+        "kind": "choice",
+        "choices": [(2, "2小时"), (8, "8小时(夜间)")],
+        "width": 12,
+    },
+    "daily.village_trial.resource_priority": {
+        "kind": "slots",
+        "count": 6,
+        "choices": ["忍币", "随机纹石", "锤子"],
+        "wide": True,
+    },
+    # 竞技场
+    "duel.arena.max_weekly_runs": {"kind": "int", "lo": 1, "hi": 30, "step": 1},
+    "duel.arena.difficulty": {
+        "kind": "choice",
+        "choices": [("经典模式", "经典模式"), ("疾风模式", "疾风模式")],
+        "width": 10,
+    },
+    "duel.arena.run_count": {"kind": "int", "lo": 1, "hi": 30, "step": 1},
+    "duel.arena.relay_slot": {"kind": "choice", "choices": _RELAY_12_CHOICES, "width": 9},
+    "duel.arena.combat_mode": {"kind": "choice", "choices": _COMBAT_CHOICES, "width": 13},
+    # 3V3
+    "duel.mode_3v3.device_profile": {
+        "kind": "choice",
+        "choices": [(x, x) for x in ("高配电脑", "中配设备", "低配设备")],
+        "width": 10,
+    },
+    "duel.mode_3v3.card_group": {
+        "kind": "choice",
+        "choices": [(f"卡组{i}", f"卡组{i}") for i in range(1, 8)],
+        "width": 9,
+    },
+    "duel.mode_3v3.task_count": {
+        "kind": "choice",
+        "choices": [(str(i), str(i)) for i in range(1, 6)],
+        "width": 7,
+    },
+    "duel.mode_3v3.time_limit": {
+        "kind": "choice",
+        "choices": [(x, x) for x in ("50分钟", "60分钟", "70分钟", "80分钟", "90分钟", "120分钟", "不限时")],
+        "width": 9,
+    },
+    "duel.mode_3v3.difficulty": {
+        "kind": "choice",
+        "choices": [(x, x) for x in ("新手", "普通", "精锐", "困难", "危险", "噩梦", "无双", "天元")],
+        "width": 8,
+    },
+    "duel.mode_3v3.max_matches": {"kind": "int", "lo": 1, "hi": 20, "step": 1},
+    # 家族与深渊
+    "clan.pray_jade_count": {"kind": "int", "lo": 0, "hi": 4, "step": 1},
+    "clan.prep_max_challenges_per_module": {"kind": "int", "lo": 1, "hi": 10, "step": 1},
+    "clan.clan_war_patrol_minutes": {"kind": "int", "lo": 0, "hi": 240, "step": 10},
+    "clan.abyss_auto_leave_timeout_sec": {"kind": "int", "lo": 30, "hi": 240, "step": 15},
+    "parrot.clan.card_pct_time": {"kind": "choice", "choices": _ABYSS_TIME_CHOICES, "width": 11},
+    "parrot.clan.card_normal_time": {"kind": "choice", "choices": _ABYSS_TIME_CHOICES, "width": 11},
+    "parrot.clan.boss_hp_timing": {"kind": "choice", "choices": _ABYSS_HP_CHOICES, "width": 16},
+    "parrot.clan.equip_method": {
+        "kind": "choice",
+        "choices": [
+            ("逐张卡牌装备(装备过程耗费6秒)", "逐张卡牌装备(装备过程耗费6秒)"),
+            ("一键装配(请提前把废弃的卡牌上锁)", "一键装配(请提前把废弃的卡牌上锁)"),
+        ],
+        "width": 32,
+        "wide": True,
+    },
+    "parity.abyss_card_timing.timing": {
+        "kind": "choice",
+        "choices": [("boss", "BOSS出现时"), ("immediate", "开局立即"), ("delay", "延迟后"), ("never", "不装备")],
+        "width": 13,
+    },
+    "parity.abyss_card_timing.delay_seconds": {"kind": "int", "lo": 0, "hi": 600, "step": 5},
+    # 地区挂机
+    "region.story_boss_min_level": {"kind": "int", "lo": 10, "hi": 150, "step": 10},
+    "region.story_boss_max_level": {"kind": "int", "lo": 10, "hi": 150, "step": 10},
+    "region.duration_minutes": {"kind": "int", "lo": 0, "hi": 180, "step": 5},
+    "region.room_wait_timeout_sec": {"kind": "int", "lo": 25, "hi": 240, "step": 5},
+    "region.relay_slot": {"kind": "choice", "choices": _RELAY_02_CHOICES, "width": 9},
+    "region.combat_mode": {"kind": "choice", "choices": _COMBAT_CHOICES, "width": 13},
+    "region.auto_shout_interval_sec": {"kind": "int", "lo": 30, "hi": 600, "step": 15},
+    "region.auto_shout_text": {"kind": "text", "wide": True},
+    # 工坊 / 周末 / 雪落 / 决胜狭路
+    "assembly.workshop_daily.bounty_challenge_minutes": {"kind": "int", "lo": 0, "hi": 90, "step": 5},
+    "assembly.workshop_daily.max_run_seconds": {"kind": "int", "lo": 30, "hi": 600, "step": 15},
+    "assembly.workshop_daily.combat_mode": {"kind": "choice", "choices": _COMBAT_CHOICES, "width": 13},
+    "assembly.snow_realm_event.combat_mode": {"kind": "choice", "choices": _COMBAT_CHOICES, "width": 13},
+    "assembly.weekend_events.max_matches": {"kind": "int", "lo": 1, "hi": 20, "step": 1},
+    "assembly.weekend_events.combat_mode": {"kind": "choice", "choices": _COMBAT_CHOICES, "width": 13},
+    "parity.juesheng_xialu.max_matches": {"kind": "int", "lo": 1, "hi": 10, "step": 1},
+    "parity.juesheng_xialu.max_run_seconds": {"kind": "int", "lo": 30, "hi": 600, "step": 15},
+    "parity.snow_realm_daily.modes": {
+        "kind": "multicheck",
+        "choices": [("multi", "多人模式"), ("single", "单人模式")],
+        "wide": True,
+    },
+    "parity.snow_realm_daily.max_matches_per_mode": {"kind": "int", "lo": 1, "hi": 10, "step": 1},
+    "parity.snow_realm_daily.max_total_minutes": {"kind": "int", "lo": 1, "hi": 90, "step": 5},
+    "parity.snow_realm_daily.max_run_seconds": {"kind": "int", "lo": 30, "hi": 600, "step": 30},
+}
+
 # 临时改到这些路径且值非零/为真时，实机确认必须醒目提示（花资源护栏）
 SPEND_OPTION_HINTS = ("jade", "勾玉", "paid", "付费", "龙玉", "maotai", "ss_scroll_blood", "cat_lottery", "extra_food")
+
+
+def get_option_widget_spec(path: str) -> Dict[str, Any]:
+    return dict(MODULE_OPTION_WIDGETS.get(str(path), {}))
+
+
+def friendly_override_label(path: str) -> str:
+    """将嵌套子项路径（神秘商店道具/忍者碎片/周期复刻活动等）转为易读中文标签。"""
+    p = str(path)
+    if p.startswith("daily.mystery_shop.buy_items."):
+        name = p.split(".", 3)[-1]
+        return f"神秘商店·{name}(忍币/饭团)"
+    if p.startswith("daily.mystery_shop.jade_buy_items."):
+        name = p.split(".", 3)[-1]
+        return f"神秘商店·{name}(勾玉)"
+    if p.startswith("daily.mystery_shop.jade_ninja_fragments."):
+        name = p.split(".", 3)[-1]
+        return f"忍者碎片·{name}(勾玉)"
+    if p.startswith("region.seasonal_configs."):
+        parts = p.split(".")
+        if len(parts) >= 4:
+            ev, fld = parts[2], parts[3]
+            fld_map = {
+                "enabled": "启用", "difficulties": "难度", "difficulty": "难度",
+                "skip_exhausted": "不打枯竭", "fallback_policy": "兜底策略",
+                "accept_invite": "接受邀请", "rank_limit": "忍阶限制",
+                "solo_mode_enabled": "单人模式", "solo_mode_policy": "单人局数",
+                "min_level": "最低等级", "max_level": "最高等级",
+                "special_boss": "特殊BOSS", "reward_screenshot": "奖励截图",
+                "do_daily_tasks": "做每日任务", "deck": "卡组",
+                "rescue_mode": "救援模式", "card_throw_timing": "扔卡时机",
+                "tower_climb": "幻音塔爬塔", "tower_daily": "幻音塔每日",
+                "tower_target_floor": "目标层数", "tower_drop_on_fail": "失败降层",
+                "relay_slot": "接力槽位",
+            }
+            return f"{ev}·{fld_map.get(fld, fld)}"
+    if p.startswith("region.seasonal_events."):
+        name = p.split(".", 2)[-1]
+        return f"轮换招募·{name}"
+    return p
 
 
 def get_cfg_path(cfg: dict, path: str, default=None):
@@ -356,7 +666,10 @@ def apply_overrides(cfg: dict, overrides: Optional[dict]) -> dict:
     out = copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
     ov = overrides or {}
     for path, value in ov.items():
-        set_cfg_path(out, str(path), copy.deepcopy(value))
+        val = copy.deepcopy(value)
+        if str(path) == "daily.redeem_codes" and isinstance(val, str):
+            val = [x.strip() for x in val.replace("，", ",").split(",") if x.strip()]
+        set_cfg_path(out, str(path), val)
     # 覆盖 SS+ 最低/最高星时同步更新遗留 ss_plus_allowed_stars，避免旧配置压制新区间
     if (
         ("assembly.bounty.ss_plus_min_star" in ov or "assembly.bounty.ss_plus_max_star" in ov)
@@ -369,12 +682,29 @@ def apply_overrides(cfg: dict, overrides: Optional[dict]) -> dict:
             b["ss_plus_min_star"] = lo
             b["ss_plus_max_star"] = hi
             b["ss_plus_allowed_stars"] = list(range(lo, hi + 1))
+    # 同步 6 大周期活动 seasonal_configs.<ev>.enabled <-> seasonal_events.<ev>
+    six_events = ("镜界百器", "异鬼活动", "拟态特训", "天权演武", "幽狱永镇", "海音长鸣")
+    for ev_k in six_events:
+        cfg_p = f"region.seasonal_configs.{ev_k}.enabled"
+        ev_p = f"region.seasonal_events.{ev_k}"
+        if cfg_p in ov and ev_p not in ov:
+            set_cfg_path(out, ev_p, bool(ov[cfg_p]))
+        elif ev_p in ov and cfg_p not in ov:
+            set_cfg_path(out, cfg_p, bool(ov[ev_p]))
     return out
 
 
-def _format_option_value(value) -> str:
+def _format_option_value(value, path: str = "") -> str:
     if isinstance(value, bool):
         return "开" if value else "关"
+    spec = MODULE_OPTION_WIDGETS.get(str(path), {}) if path else {}
+    if spec.get("kind") == "choice":
+        for raw, lbl in spec.get("choices", ()):
+            if value == raw:
+                return str(lbl)
+    if spec.get("kind") == "multicheck" and isinstance(value, (list, tuple)):
+        lbl_map = {raw: lbl for raw, lbl in spec.get("choices", ())}
+        return "/".join(str(lbl_map.get(v, v)) for v in value) or "（空）"
     if isinstance(value, (list, tuple)):
         return "/".join(str(v) for v in value) or "（空）"
     return str(value)
@@ -382,19 +712,32 @@ def _format_option_value(value) -> str:
 
 def options_summary(task_id: str, cfg: dict,
                     overrides: Optional[dict] = None) -> List[Dict[str, Any]]:
-    """模块生效选项清单：标签/生效值/是否临时改动/原值。"""
+    """模块生效选项清单：标签/生效值/是否临时改动/原值（含动态嵌入子项的临时改动）。"""
     overrides = overrides or {}
     rows = []
+    seen = set()
     for path, label in MODULE_OPTION_SPECS.get(task_id, []):
+        seen.add(path)
         original = get_cfg_path(cfg, path)
         overridden = path in overrides
         value = overrides[path] if overridden else original
         rows.append({
             "path": path, "label": label, "value": value,
-            "value_text": _format_option_value(value),
+            "value_text": _format_option_value(value, path),
             "overridden": overridden,
             "original": original,
-            "original_text": _format_option_value(original),
+            "original_text": _format_option_value(original, path),
+        })
+    for path, value in overrides.items():
+        if path in seen:
+            continue
+        original = get_cfg_path(cfg, path)
+        rows.append({
+            "path": path, "label": friendly_override_label(path), "value": value,
+            "value_text": _format_option_value(value, path),
+            "overridden": True,
+            "original": original,
+            "original_text": _format_option_value(original, path),
         })
     return rows
 
@@ -416,12 +759,14 @@ def spend_override_warnings(overrides: Optional[dict]) -> List[str]:
     out = []
     for path, value in (overrides or {}).items():
         p_low = str(path).lower()
+        lbl = friendly_override_label(str(path))
+        val_txt = _format_option_value(value, str(path))
         if "silver_key_policy" in p_low:
             if str(value).strip().lower() not in ("", "free_only"):
-                out.append(f"{path} 临时改为 {value}（涉及消耗银钥匙/忍币）")
+                out.append(f"{lbl} 临时改为 {val_txt}（涉及消耗银钥匙/忍币）")
             continue
         if any(h in p_low for h in SPEND_OPTION_HINTS) and value not in (0, False, "", None):
-            out.append(f"{path} 临时改为 {value}（涉及花资源）")
+            out.append(f"{lbl} 临时改为 {val_txt}（涉及花资源）")
     return out
 
 

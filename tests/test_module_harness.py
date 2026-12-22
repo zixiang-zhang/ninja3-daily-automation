@@ -339,6 +339,54 @@ def test_audit_harness_and_cli_edge_cases(tmp_path):
     assert p2.returncode == 2
 
 
+def test_complete_option_specs_widgets_and_dynamic_overrides():
+    from nmd3.core.module_harness import (
+        MODULE_FRONT_PAGE,
+        MODULE_OPTION_SPECS,
+        MODULE_OPTION_WIDGETS,
+        friendly_override_label,
+    )
+
+    cfg = _cfg()
+    # Every registered task maps to a valid front page
+    for tid in get_task_registry():
+        assert tid in MODULE_FRONT_PAGE, f"Missing MODULE_FRONT_PAGE for {tid}"
+
+    # Every option spec path resolves in DEFAULT_CONFIG and non-bool options have explicit widget metadata
+    for tid, specs in MODULE_OPTION_SPECS.items():
+        for path, label in specs:
+            val = get_cfg_path(cfg, path)
+            assert val is not None, f"Option path missing in DEFAULT_CONFIG: {tid} -> {path}"
+            if not isinstance(val, bool):
+                assert path in MODULE_OPTION_WIDGETS, f"Non-bool option missing widget spec: {tid} -> {path}"
+
+    # Choice values display human-readable Chinese labels in summary
+    rows_shop = options_summary("shop_all", cfg, {"daily.limit_shop_ss_scroll_count": 1})
+    txt_shop = format_options_text(rows_shop)
+    assert "SS卷轴每周次数=仅换1次（临时，原全部换完(无神龙1次/神龙2次)）" in txt_shop
+
+    # Dynamic embedded sub-panel overrides appear in summary & spend warnings
+    ov_ms = {
+        "daily.mystery_shop.jade_buy_items.金钥匙": True,
+        "daily.mystery_shop.jade_ninja_fragments.极刃血影": True,
+    }
+    rows_ms = options_summary("mystery_shop", cfg, ov_ms)
+    txt_ms = format_options_text(rows_ms)
+    assert "神秘商店·金钥匙(勾玉)=开（临时，原关）" in txt_ms
+    assert "忍者碎片·极刃血影(勾玉)=开（临时，原关）" in txt_ms
+    warns = spend_override_warnings(ov_ms)
+    assert len(warns) == 2
+
+    # Seasonal enabled override syncs seasonal_configs <-> seasonal_events; redeem_codes string normalizes to list
+    cfg_sea = apply_overrides(cfg, {
+        "region.seasonal_configs.镜界百器.enabled": True,
+        "daily.redeem_codes": "CODE1, CODE2，CODE3",
+    })
+    assert cfg_sea["region"]["seasonal_events"]["镜界百器"] is True
+    assert cfg_sea["daily"]["redeem_codes"] == ["CODE1", "CODE2", "CODE3"]
+    assert friendly_override_label("region.seasonal_configs.镜界百器.enabled") == "镜界百器·启用"
+
+
 if __name__ == "__main__":
     import inspect as _inspect
     import tempfile as _tempfile

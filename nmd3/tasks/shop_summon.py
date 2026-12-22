@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from collections import Counter
+from datetime import datetime, timedelta, timezone
+import json
 import logging
+from pathlib import Path
 import re
 from typing import Dict, List, Optional, Tuple
 
 from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.shop_summon")
+CN_TZ = timezone(timedelta(hours=8))
 
 
 class ShenlongContractTask(BaseTask):
@@ -1496,16 +1500,80 @@ class ShopAllInOneTask(BaseTask):
         # 全程未找到免费福利卡：不能报已检查成功，降级未核验下次重试。
         return "限购每周免费福利未核验（未找到卡片）"
 
-    def _buy_limit_ss_scroll_with_blood(self) -> str:
-        """Inside 限购商店→宝物养成 (1192, 532): dream-chase 2000 神龙之血 → 随机SS未鉴定图卷 (1x / 神龙2x)."""
+    @staticmethod
+    def _ss_scroll_week_key(now: Optional[datetime] = None) -> str:
+        dt = now if now is not None else datetime.now(CN_TZ)
+        return dt.strftime("%G-W%V")
+
+    def _ss_scroll_state_path(self) -> Optional[Path]:
+        log_dir = getattr(self.nav, "log_dir", None)
+        if not log_dir:
+            return None
+        return Path(log_dir) / "shop_weekly_state.json"
+
+    def _load_ss_scroll_week_state(self, week_key: str) -> Dict[str, int]:
+        path = self._ss_scroll_state_path()
+        if path is None or not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("week") == week_key:
+                return {
+                    "bought": max(0, int(data.get("ss_scroll_bought", 0))),
+                    "cap": max(0, int(data.get("ss_scroll_cap", 0))),
+                }
+        except Exception:
+            pass
+        return {}
+
+    def _save_ss_scroll_week_state(self, week_key: str, bought: int, cap: int = 0) -> None:
+        path = self._ss_scroll_state_path()
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "week": week_key,
+                "ss_scroll_bought": max(0, int(bought)),
+                "ss_scroll_cap": max(0, int(cap)),
+            }
+            path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _buy_limit_ss_scroll_with_blood(self, has_shenlong: Optional[bool] = None) -> str:
+        """Inside 限购商店→宝物养成 (1192, 532): dream-chase 2000 神龙之血 → 随机SS未鉴定图卷.
+
+        Supports configurable weekly target `daily.limit_shop_ss_scroll_count`:
+          - 1: 仅换 1 次（即使开通神龙上限 2 次，本周也只换 1 次并保留第 2 次；跨次运行自动去重）
+          - 2: 全部换完（未开神龙上限 1 次自动买满停，开神龙上限 2 次买满 2 张停）
+        """
+        raw_target = self.cfg.get("daily", {}).get("limit_shop_ss_scroll_count", 2)
+        try:
+            target_count = int(raw_target)
+        except (TypeError, ValueError):
+            target_count = 2
+        if target_count <= 0:
+            return "追梦SS图卷本周兑换次数设为0，跳过"
+        target_count = min(2, target_count)
+
         for _ in range(2):
             self.nav.tap(1192, 532, wait=1.1)
             chk = self.nav.capture()
             if self.nav.vision.has_text(chk, ["未鉴定图卷", "龙血礼包", "随机宝"], roi=(20, 115, 1080, 210)):
                 break
 
+        week_key = self._ss_scroll_week_key()
+        wk_state = self._load_ss_scroll_week_state(week_key)
+        ledger_bought = wk_state.get("bought", 0)
+        known_cap = wk_state.get("cap", 0)
+        if has_shenlong is True:
+            known_cap = 2
+        elif has_shenlong is False and known_cap == 0:
+            known_cap = 1
+
         bought = 0
-        for _ in range(2):
+        for _ in range(target_count):
             img = self.nav.capture()
             state, info, card_xy = self.find_limit_ss_scroll_card(img, self.nav.vision)
             if state == "not_found":
@@ -1520,15 +1588,31 @@ class ShopAllInOneTask(BaseTask):
                 return (f"追梦SS图卷×{bought}（已核验），后续未核验({state})" if bought
                         else f"追梦SS图卷未核验({state})")
 
+            m_rem_before = re.search(r"剩余[^\d]*(\d+)", info)
+            rem_before = int(m_rem_before.group(1)) if m_rem_before else None
+            if rem_before is not None and rem_before >= 2:
+                known_cap = 2
+
+            # Cross-run + manual-buy weekly quota guard (prevents buying 2nd scroll when target_count == 1!)
+            screen_bought = max(0, known_cap - rem_before) if (known_cap > 0 and rem_before is not None) else 0
+            already_bought = max(ledger_bought, screen_bought)
+            if already_bought >= target_count:
+                if known_cap > 0 or ledger_bought > 0:
+                    self._save_ss_scroll_week_state(week_key, already_bought, known_cap)
+                rem_note = f"保留剩余{rem_before}次" if rem_before is not None else "保留剩余次数"
+                if bought > 0:
+                    return f"追梦2000龙血换SS图卷×{bought}（已达本周上限{target_count}次，{rem_note}，已核验）"
+                return f"追梦SS图卷本周已达设定上限{already_bought}/{target_count}次（{rem_note}，跳过）"
+
             blood = self.parse_dragon_blood_balance(img, self.nav.vision)
             if blood is not None and blood < 2000:
                 msg = f"龙血不足2000(当前{blood})，跳过SS图卷"
                 return f"追梦SS图卷×{bought}，{msg}" if bought else msg
 
-            m_rem_before = re.search(r"剩余[^\d]*(\d+)", info)
-            rem_before = int(m_rem_before.group(1)) if m_rem_before else None
-
-            logger.info("[限购商店] 追梦2000龙血换「SS级未鉴定图卷」(%d,%d, 当前龙血=%s)...", card_xy[0], card_xy[1], blood)
+            logger.info(
+                "[限购商店] 追梦2000龙血换「SS级未鉴定图卷」(%d,%d, 当前龙血=%s, 本周目标=%d/%d)...",
+                card_xy[0], card_xy[1], blood, already_bought + 1, target_count,
+            )
             self.nav.tap(card_xy[0], card_xy[1], wait=1.1)
             pop = self.nav.capture()
             btn = self.nav.vision.find_text(pop, ["购买", "确定", "兑换"], roi=(420, 440, 860, 718))
@@ -1567,6 +1651,15 @@ class ShopAllInOneTask(BaseTask):
             )
             if verified:
                 bought += 1
+                ledger_bought = max(ledger_bought + 1, already_bought + 1)
+                if st_after == "sold_out" and known_cap == 0 and rem_before == 1:
+                    known_cap = ledger_bought
+                self._save_ss_scroll_week_state(week_key, ledger_bought, known_cap)
+                if st_after == "sold_out":
+                    return f"追梦SS图卷买满({bought}张，已核验)"
+                if ledger_bought >= target_count:
+                    rem_note = f"，保留剩余{rem_after}次" if rem_after is not None and rem_after > 0 else ""
+                    return f"追梦2000龙血换SS图卷×{bought}（已达本周上限{target_count}次{rem_note}，已核验）"
             else:
                 logger.warning("[限购商店] 点击购买SS图卷后未核验到次数或龙血变化，停止重复尝试。")
                 break
@@ -1603,6 +1696,7 @@ class ShopAllInOneTask(BaseTask):
         has_partial = False
 
         # 1. 超值特惠 → 神龙契约 (if enabled; stays in 商店!)
+        has_shenlong: Optional[bool] = None
         if d.get("shenlong_contract", True):
             sh = ShenlongContractTask(self.nav, self.cfg)
             sh.stay_in_shop = True
@@ -1611,6 +1705,10 @@ class ShopAllInOneTask(BaseTask):
             details.append(res_sh.summary)
             if res_sh.status != "ok":
                 has_partial = True
+            elif "未开通神龙契约" in res_sh.summary:
+                has_shenlong = False
+            elif "神龙契约" in res_sh.summary:
+                has_shenlong = True
 
         # 2. 限购商店 (784, 693) → 免费福利 + C/D悬赏奖册 + 追梦2000龙血SS图卷
         want_free = bool(d.get("limit_shop_free_claim", True))
@@ -1634,7 +1732,7 @@ class ShopAllInOneTask(BaseTask):
                     else:
                         has_partial = True
                 if want_ss_scroll:
-                    msg_ss = self._buy_limit_ss_scroll_with_blood()
+                    msg_ss = self._buy_limit_ss_scroll_with_blood(has_shenlong=has_shenlong)
                     logger.info("[商店一站式] ②-3 追梦2000龙血SS图卷：%s", msg_ss)
                     details.append(msg_ss)
                     if "未核验" in msg_ss:

@@ -140,7 +140,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "single_mode": "完成每日任务",
         },
         "duel": {
-            "quiz_mode": "随机选择",  # 老板娘答题: 全部选A/B/C/随机选择/题库(暂无)；本项目默认题库答题，此项 TODO 未接线
             "jump_interval_1": 400,
             "jump_interval_2": 400,
             "jump_interval_3": 2300,
@@ -257,7 +256,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "redeem_codes": [],  # 可选：手动填写的兑换码列表
         "shenlong_contract": True,  # 商店→超值特惠「神龙契约」每日领取 (未购买自动跳过)
         "limit_shop_free_claim": True,  # 商店→限购商店→每周特惠「每周免费福利」(1万忍币袋：未领时亮在最左，领完移到最右变暗)
-        "limit_shop_ss_scroll_blood": False,  # 商店→限购商店→宝物养成 2000神龙之血换随机SS未鉴定图卷 (普通1次/神龙2次，默认关)
+        "limit_shop_ss_scroll_blood": False,  # 商店→限购商店→宝物养成 2000神龙之血换随机SS未鉴定图卷 (默认关)
+        "limit_shop_ss_scroll_count": 2,  # 每周兑换上限：1=仅换1次(开神龙也保留第2次)，2=全部换完(未开神龙1次/开神龙2次)
         "maotai_daily_gift": False,  # 限时活动·猫太酬宾礼(主界面左侧招财猫独立入口，非商店常驻；默认关，勾选即用龙玉买，仍严防¥真钱直充)
         "cum_recharge_daily": True,  # 累充每日奖励(免费领取)
         # Summon & Shop
@@ -636,7 +636,7 @@ def load_config(path: str | Path) -> Dict[str, Any]:
                    "parrot.daily.timed_enabled", "parrot.daily.single_enabled",
                    "parrot.workshop.bounty_limit", "parrot.clan.team_chest",
                    "daily.summon_free_shrine", "emulator.expected_width",
-                   "emulator.expected_height"):
+                   "emulator.expected_height", "parrot.duel.quiz_mode"):
         node = user_cfg
         parts = dotted.split(".")
         for part in parts[:-1]:
