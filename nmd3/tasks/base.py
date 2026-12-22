@@ -55,6 +55,7 @@ class CombatAdapter:
     ULTIMATE_TOP_XY = (63, 67)   # Bounty / top-left HUD Ultimate orb (live-verified on Bounty screenshot!)
     ULTIMATE_XY = (76, 330)      # Arena / mid-left HUD Ultimate orb
     ULTIMATE_MID_LOW_XY = (74, 376)  # Seasonal/Multiplayer Boss HUD Ultimate orb (live-verified on snow_07_battle.png!)
+    CHARACTER_SKILL_XY = (60, 212)   # Left-side ninja active skill (e.g. 双椒火球/踢击小技能, live-verified on snow_07_battle.png!)
     ULT_SUB_ORBS = ((185, 250), (205, 405))
     FLIP_XY = (190, 622)
     PRIMARY_WEAPON_XY = (380, 622)
@@ -71,6 +72,7 @@ class CombatAdapter:
     SKILL_SLOTS = (
         ("主武器", PRIMARY_WEAPON_XY),
         ("副武器", SECONDARY_WEAPON_XY),
+        ("角色小技能", CHARACTER_SKILL_XY),
         ("流派/秘卷", ACTIVE_SKILL_XY),
         ("通灵宝珠", SUMMON_BEAST_XY),
         ("连携技", LINK_SKILL_XY),
