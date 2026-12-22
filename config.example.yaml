@@ -189,7 +189,6 @@ duel:
     cat_lottery_enabled: false
     cat_lottery_claim_chests: false
     first_group_entry: true
-    rank_prestige_arena: true
     run_until_weekly_done: true
     max_weekly_runs: 20
     difficulty: 经典模式

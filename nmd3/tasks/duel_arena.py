@@ -282,7 +282,6 @@ class ArenaDailyTask(BaseTask):
             or a.get("cat_lottery_enabled", False)
             or a.get("cat_lottery_claim_chests", False)
             or a.get("first_group_entry", True)
-            or a.get("rank_prestige_arena", True)
             or a.get("run_until_weekly_done", True)
             or int(a.get("extra_runs", 0) or 0) > 0
             or a.get("run_arena_enabled", False)
@@ -1148,10 +1147,9 @@ class ArenaDailyTask(BaseTask):
         #    ① 首次进组 (first_group_entry): only run 1 match if NOT yet in weekly group (skip if 当前排名奖励 visible!)
         #    ② 清完周常挑战 (run_until_weekly_done): loop until 3/3 weekly challenges claimed (skip if already 3/3!)
         #    ③ 额外跑图次数 (extra_runs, default 0): optional extra runs on top of checked goals
-        #    ④ 忍阶声望 (rank_prestige_arena): run & claim unfinished 忍阶每日竞技场 quests after exiting lobby
+        #    (忍阶每日声望任务统一由「常规日常 → 忍阶声望与宝箱领取」管理，避免双开关重复)
         rice_ball_shortage = False
         first_group_on = bool(a_cfg.get("first_group_entry", True))
-        rank_prestige_on = bool(a_cfg.get("rank_prestige_arena", True))
         run_until_weekly = bool(a_cfg.get("run_until_weekly_done", True))
         extra_runs = max(0, min(30, int(a_cfg.get("extra_runs", 0) or 0)))
         difficulty = str(a_cfg.get("difficulty", "经典模式"))
@@ -1288,26 +1286,6 @@ class ArenaDailyTask(BaseTask):
                 details.append(stopped_reason)
 
         self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
-
-        # 5d. 忍阶声望联动: when running standalone (not handing off inside Duel Hub) or when RankPrestigeTask is disabled,
-        #     inspect 忍阶每日任务 and auto-finish any unfinished Arena prestige quest right away!
-        if (
-            rank_prestige_on
-            and not rice_ball_shortage
-            and not self.stay_in_hub
-            and not getattr(self.nav, "_rank_daily_all_done", False)
-            and hasattr(self.nav, "goto_home_entry")
-        ):
-            from nmd3.tasks.basic_daily import RankPrestigeTask
-
-            rp_runs, rp_claimed, rp_low_rice, rp_note = RankPrestigeTask(self.nav, self.cfg).run_arena_quests_only()
-            if rp_low_rice:
-                rice_ball_shortage = True
-            if rp_note:
-                details.append(rp_note)
-            if rp_runs > 0 or rp_claimed > 0:
-                logger.info("[竞技场一站式] ⑥ 忍阶声望联动完成：%s", rp_note)
-
         status = "partial" if (has_unverified or rice_ball_shortage) else "ok"
         if status == "ok":
             logger.info("[竞技场一站式] ✓ 全部检查项已完成，退出竞技场大厅！")

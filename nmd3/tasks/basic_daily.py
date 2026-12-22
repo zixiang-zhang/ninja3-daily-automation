@@ -653,66 +653,8 @@ class RankPrestigeTask(BaseTask):
         self.nav.return_home()
         return claimed, rem_names
 
-    def run_arena_quests_only(self) -> Tuple[int, int, bool, str]:
-        """Called by ArenaDailyTask when '忍阶声望' is checked:
-        inspects 忍阶「下一忍阶」daily quests, completes any unfinished Arena quest, and claims ready prestige/chests.
-        Returns `(arena_runs_done, claimed_count, rice_ball_shortage, summary_note)`.
-        """
-        if not self._open_next_rank_page():
-            self.nav.return_home()
-            return 0, 0, False, "未能打开忍阶页复核忍阶声望"
-        claimed = self._claim_all_ready_on_rank_page()
-        arena_runs_done = 0
-        rice_ball_shortage = False
-        max_arena_runs = 6
-        for _pass in range(max_arena_runs + 2):
-            cur = self.nav.capture()
-            quests = self._read_active_daily_quests(cur)
-            if not quests:
-                setattr(self.nav, "_rank_daily_all_done", True)
-                break
-            arena_q = None
-            claimed_in_place = False
-            for q_txt, btn_txt, tap_xy in quests:
-                if any(k in btn_txt for k in ("领取", "完成")) and not any(bad in btn_txt for bad in ("已领取", "己领取", "前往")):
-                    self.nav.tap(tap_xy[0], tap_xy[1], wait=1.0)
-                    self.nav.dismiss_reward_popups(2)
-                    claimed += 1
-                    claimed_in_place = True
-                    break
-                if any(k in q_txt for k in ("竞技场", "竞技", "跑酷", "场酷", "酷1次", "酷2次", "酷3次", "经典模式", "疾风模式")):
-                    arena_q = (q_txt, tap_xy)
-                    break
-            if claimed_in_place:
-                claimed += self._claim_all_ready_on_rank_page()
-                continue
-            if arena_q is None or arena_runs_done >= max_arena_runs or rice_ball_shortage:
-                break
-            res_arena = self._do_arena_run_from_rank(arena_q[1], arena_q[0])
-            if res_arena == "ok":
-                arena_runs_done += 1
-            elif res_arena == "no_ticket":
-                rice_ball_shortage = True
-            else:
-                break
-            if not self._open_next_rank_page():
-                break
-            claimed += self._claim_all_ready_on_rank_page()
-        self.nav.return_home()
-        parts: List[str] = []
-        if arena_runs_done > 0:
-            parts.append(f"忍阶竞技场声望跑图x{arena_runs_done}")
-        if claimed > 0:
-            parts.append(f"领忍阶声望/宝箱x{claimed}")
-        if rice_ball_shortage:
-            parts.append("忍阶竞技场饭团不足暂退")
-        if not parts:
-            parts.append("忍阶每日竞技场声望已无待做项")
-        return arena_runs_done, claimed, rice_ball_shortage, "、".join(parts)
-
     def run(self) -> TaskResult:
         setattr(self.nav, "_pending_rank_quests", [])
-        setattr(self.nav, "_rank_daily_all_done", False)
         if not self._open_next_rank_page():
             self.nav.return_home()
             return TaskResult(self.display_name, "error", "无法打开忍阶「下一忍阶」界面")
@@ -721,9 +663,6 @@ class RankPrestigeTask(BaseTask):
         claimed = self._claim_all_ready_on_rank_page()
 
         auto_do = bool(self.cfg.get("daily", {}).get("rank_auto_do_daily_quests", True))
-        allow_arena_rank = auto_do and bool(
-            self.cfg.get("duel", {}).get("arena", {}).get("rank_prestige_arena", True)
-        )
         arena_runs_done = 0
         rice_ball_shortage = False
         on_rank_page = True
@@ -760,7 +699,7 @@ class RankPrestigeTask(BaseTask):
                             details.append("跳过3V3每日任务(暂不自动打3V3)")
                         continue
                     is_arena_quest = any(k in q_txt for k in ("竞技场", "竞技", "跑酷", "场酷", "酷1次", "酷2次", "酷3次", "经典模式", "疾风模式"))
-                    if is_arena_quest and allow_arena_rank and arena_runs_done < max_arena_runs and not rice_ball_shortage:
+                    if is_arena_quest and arena_runs_done < max_arena_runs and not rice_ball_shortage:
                         res_arena = self._do_arena_run_from_rank(tap_xy, q_txt)
                         navigated_away = True
                         if res_arena == "ok":

@@ -327,7 +327,6 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
         ("duel.arena.cat_lottery_claim_chests", "猫猫领累计箱"),
         ("duel.arena.difficulty", "难度模式"),
         ("duel.arena.first_group_entry", "首次进组"),
-        ("duel.arena.rank_prestige_arena", "忍阶声望(每日竞技场)"),
         ("duel.arena.run_until_weekly_done", "清完周常挑战(3/3)"),
         ("duel.arena.max_weekly_runs", "清周常上限(局)"),
         ("duel.arena.extra_runs", "额外跑图(局)"),

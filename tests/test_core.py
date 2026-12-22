@@ -628,7 +628,6 @@ def test_all_toggles_on_off_isolation():
         "cat_lottery_enabled",
         "cat_lottery_claim_chests",
         "first_group_entry",
-        "rank_prestige_arena",
         "run_until_weekly_done",
     ):
         ar_empty["duel"]["arena"][k] = False
@@ -640,7 +639,6 @@ def test_all_toggles_on_off_isolation():
         "boss_lady_quiz",
         "cat_lottery_enabled",
         "first_group_entry",
-        "rank_prestige_arena",
         "run_until_weekly_done",
     ):
         c_one = copy.deepcopy(ar_empty)
@@ -5403,9 +5401,9 @@ def test_pure_jade_reward_modal_and_arena_goal_logic(tmp_path):
     p1.write_text("duel:\n  arena:\n    run_arena_enabled: false\n", encoding="utf-8")
     c1 = load_config(p1)
     assert c1["duel"]["arena"]["first_group_entry"] is False
-    assert c1["duel"]["arena"]["rank_prestige_arena"] is False
     assert c1["duel"]["arena"]["run_until_weekly_done"] is False
     assert c1["duel"]["arena"]["extra_runs"] == 0
+    assert "rank_prestige_arena" not in c1["duel"]["arena"]
     assert "run_arena_enabled" not in c1["duel"]["arena"] and "run_count" not in c1["duel"]["arena"]
 
     p2 = tmp_path / "legacy_fixed.yaml"

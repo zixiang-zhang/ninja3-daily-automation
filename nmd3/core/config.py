@@ -403,7 +403,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "cat_lottery_enabled": False,  # 竞技场商店猫猫抽奖 (默认关闭，不花竞技币)
             "cat_lottery_claim_chests": False,
             "first_group_entry": True,  # 首次进组 (本周未进组时跑1局拿每日排行资格，已进组跳过)
-            "rank_prestige_arena": True,  # 忍阶声望 (自动完成忍阶每日竞技场任务并回领声望，无任务跳过)
             "run_until_weekly_done": True,  # 清完周常挑战 (循环跑图直至3/3并领奖，已满自动跳过)
             "max_weekly_runs": 20,  # 清周常单轮最多跑图场次上限 (1~30)
             "difficulty": "经典模式",  # 经典模式 / 疾风模式
@@ -636,7 +635,6 @@ def load_config(path: str | Path) -> Dict[str, Any]:
     if isinstance(old_arena, dict):
         if old_arena.get("run_arena_enabled") is False:
             old_arena.setdefault("first_group_entry", False)
-            old_arena.setdefault("rank_prestige_arena", False)
             old_arena.setdefault("run_until_weekly_done", False)
             old_arena.setdefault("extra_runs", 0)
         elif (
@@ -659,7 +657,8 @@ def load_config(path: str | Path) -> Dict[str, Any]:
                    "daily.mystery_shop.buy_items.碎片",
                    "daily.mystery_shop.jade_buy_items.碎片",
                    "duel.arena.run_arena_enabled",
-                   "duel.arena.run_count"):
+                   "duel.arena.run_count",
+                   "duel.arena.rank_prestige_arena"):
         node = user_cfg
         parts = dotted.split(".")
         for part in parts[:-1]:
