@@ -694,11 +694,13 @@ class SnowRealmDailyTask(SafeEventTask):
                 self._exit_multi_room()
                 continue
 
-            # 3) 自动战斗直至结算并返回大厅（允许免费接力以打满伤害）
+            # 3) 自动战斗直至结算并返回大厅（默认不接力，仅在引擎设置勾选「雪落忍界接力」时启用）
+            relay_cfg = ((self.cfg.get("parrot", {}) or {}).get("relay_extra", {}) or {}).get("雪落忍界接力", {}) or {}
+            allow_relay = bool(relay_cfg.get("enabled", False))
             self.nav.clear_expected_pages()
             settled = self.combat.run_until_settled(
                 mode="auto", max_seconds=max_seconds,
-                allow_free_relay=True, allow_paid_relay=False,
+                allow_free_relay=allow_relay, allow_paid_relay=False,
                 label=f"雪落多人第{played + 1}局",
             )
             self.nav.dismiss_reward_popups(2)
