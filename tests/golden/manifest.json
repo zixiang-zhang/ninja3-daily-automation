@@ -1,0 +1,229 @@
+{
+ "cases": [
+  {
+   "name": "bounty_hall",
+   "file": "bounty_hall.jpg.b64",
+   "expect": {
+    "bounty_hall": true,
+    "page": "bounty"
+   },
+   "note": "2026-12-21 实机截图"
+  },
+  {
+   "name": "assembly",
+   "file": "assembly.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "assembly"
+   },
+   "note": "2026-12-21 实机截图（854x480 放大到 1280x720）"
+  },
+  {
+   "name": "home",
+   "file": "home.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "home"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "shop",
+   "file": "shop.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "shop"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "summon",
+   "file": "summon.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "summon"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "duel",
+   "file": "duel.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "duel"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "clan",
+   "file": "clan.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "clan"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "mail",
+   "file": "mail.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "mail"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "arena",
+   "file": "arena.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "arena"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "arena_shop",
+   "file": "arena_shop.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "arena_shop"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "arena_quiz",
+   "file": "arena_quiz.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "arena_quiz"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "workshop",
+   "file": "workshop.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "workshop"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "village_trial",
+   "file": "village_trial.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "village_trial"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "clan_boss",
+   "file": "clan_boss.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "clan_boss"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "clan_war",
+   "file": "clan_war.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "clan_war"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "clan_pray",
+   "file": "clan_pray.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "clan_pray"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "activity",
+   "file": "activity.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "activity"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "patrol",
+   "file": "patrol.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "patrol"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "friends",
+   "file": "friends.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "friends"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "chat",
+   "file": "chat.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "chat"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "settings",
+   "file": "settings.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "settings"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "ninja_gear",
+   "file": "ninja_gear.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "ninja_gear"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "squad",
+   "file": "squad.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "squad"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "story",
+   "file": "story.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "story"
+   },
+   "note": "2026-12-22 实机探索截图"
+  },
+  {
+   "name": "cabin",
+   "file": "cabin.jpg.b64",
+   "expect": {
+    "bounty_hall": false,
+    "page": "cabin"
+   },
+   "note": "2026-12-22 实机探索截图"
+  }
+ ]
+}

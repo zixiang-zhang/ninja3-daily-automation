@@ -2996,6 +2996,8 @@ class Nmd3AssistantGUI(tk.Tk):
                                            self.icons, t, style="ghost", width=76, height=30)
         self.btn_test_stop.pack(side="left", padx=(0, 6))
         self.btn_test_stop.set_state("disabled")
+        RoundedButton(btn_row, "🩺 自检", self._run_doctor,
+                      self.icons, t, style="ghost", width=76, height=30).pack(side="left", padx=(0, 6))
         RoundedButton(btn_row, "📋 复制报告", self._copy_module_test_report,
                       self.icons, t, style="ghost", width=104, height=30).pack(side="left", padx=(0, 14))
         RoundedButton(btn_row, "✓ 符合预期", lambda: self._judge_module_test("符合预期"),
@@ -3492,6 +3494,12 @@ class Nmd3AssistantGUI(tk.Tk):
         self._show_completion_toast(
             status, f"单模块测试：{report.get('verdict_label', '')}",
             report.get("summary", "")[:180])
+
+    def _run_doctor(self) -> None:
+        from nmd3.core.doctor import format_doctor_text, run_doctor
+        self._save_ui_to_config(silent=True)
+        result = run_doctor(self.cfg, BASE_DIR)
+        self._show_module_test_text(format_doctor_text(result))
 
     def _copy_module_test_report(self) -> None:
         if not self._test_report and not self._test_batch:

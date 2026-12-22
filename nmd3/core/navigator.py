@@ -1377,8 +1377,23 @@ class GameNavigator:
             self._expected_pages = saved_exp
 
     def goto_home_entry(self, entry_key: str, wait: float = 1.6, expected_pages: Optional[Iterable[str]] = None) -> bool:
-        """Ensure we are on Home screen, tap a named Home icon (retrying once if still on Home), and lock drift guard."""
+        """Ensure we are on Home screen, tap a named Home icon (retrying once if still on Home), and lock drift guard.
+
+        页面图优先：从当前页查最短路径逐步验证走过去（比如悬赏大厅
+        去商店不必先回主界面）；图走不通再回退下面的旧逻辑。
+        maotai 入口位置动态，不走图。
+        """
         self.clear_expected_pages()
+        if entry_key in self.HOME_COORDS and entry_key != "maotai":
+            from nmd3.core.page_graph import ENTRY_PAGE
+            target_page = ENTRY_PAGE.get(entry_key, entry_key)
+            try:
+                if self.navigate_via_graph(target_page):
+                    if expected_pages is not None:
+                        self.set_expected_pages(expected_pages)
+                    return True
+            except Exception as exc:  # 图导航异常不拖垮旧逻辑
+                logger.warning("[页面图] 导航异常，回退旧逻辑: %s", exc)
         if not self.return_home():
             logger.error("无法返回主界面，跳过入口: %s", entry_key)
             return False
@@ -1437,6 +1452,45 @@ class GameNavigator:
             if retry < 3:
                 logger.info("[入口重试] 点击 %s 后仍在主界面，重试一次...", entry_key)
         return False
+
+    def navigate_via_graph(self, target: str, max_steps: int = 6) -> bool:
+        """页面图导航：识别当前页 -> BFS 最短路径 -> 逐步点、逐步验证。
+
+        任何一步落点与图不一致就停下返回 False，交回旧逻辑
+        （return_home / goto_home_entry），绝不按图盲点到底。
+        """
+        from nmd3.core.page_graph import PAGES, shortest_path
+
+        if target not in PAGES:
+            logger.error("[页面图] 未登记的目标页面: %s", target)
+            return False
+        img = self.capture(handle_interrupts=True, check_drift=False)
+        current = self.detect_page(img)
+        path = shortest_path(current, target)
+        if path is None:
+            logger.warning("[页面图] %s -> %s 无登记路径", current, target)
+            return False
+        if len(path) > max_steps:
+            logger.warning("[页面图] 路径过长(%d 步)，放弃", len(path))
+            return False
+        for edge in path:
+            logger.info("[页面图] %s -> %s：%s", edge.src, edge.dst, edge.label)
+            if edge.swipe:
+                self.swipe(*edge.swipe, wait=0.9)
+            self.tap(edge.x, edge.y, wait=1.4, check_drift=False)
+            landed = self.detect_page(
+                self.capture(handle_interrupts=True, check_drift=False))
+            if landed == "unknown":
+                landed = self.detect_page(self.wait_stable(timeout=2.2, interval=0.30))
+            # clan_hub 在识别器里仍是 clan；scroll 识别器未覆盖
+            if edge.dst == "clan_hub" and landed == "clan":
+                landed = "clan_hub"
+            if landed != edge.dst:
+                logger.warning(
+                    "[页面图] 期望落到 %s，实际 %s，停下交回旧逻辑",
+                    edge.dst, landed)
+                return False
+        return True
 
     def enter_or_reuse_hub(
         self,

@@ -105,3 +105,16 @@ CLI 用逗号分隔：`--test mail_claim,bounty_daily`。
 点「恢复原选项」清除。临时改到花勾玉/付费类选项时，实机
 确认框会醒目列出。CLI 等价写法：
 `--set assembly.bounty.clear_own_s_bounty=true`（可多次）。
+
+## Doctor 自检 / 黄金截图 / 失败现场包
+
+- **Doctor 自检**：测试页「🩺 自检」或 `python run_cli.py --doctor`，
+  开跑前检查配置、模板（含 base64 解码）、OCR 依赖、ADB 程序、
+  黄金截图、日志目录，每项带修复建议。
+- **黄金截图回归**：关键页面截图存 `tests/golden/`（JPEG base64），
+  `pytest tests/test_golden.py` 离线重跑识别；游戏更新/OCR 抽风
+  先在这里红。新增：`python scripts/add_golden.py 截图.png
+  --name bounty_hall --bounty-hall true`。
+- **失败现场包**：测试失败/部分完成时自动打包到
+  `logs/failure_bundles/<时间>_<模块>/`（报告 JSON、摘要、日志、
+  本次错误截图），报告里给出路径，发回来即可定位。

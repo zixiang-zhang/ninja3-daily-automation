@@ -292,6 +292,20 @@ def test_cli_set_temporary_override():
     assert "清理自己普通S=开（临时" in proc.stdout
 
 
+def test_doctor_and_failure_bundle(tmp_path):
+    from nmd3.core.doctor import format_doctor_text, run_doctor
+    result = run_doctor(_cfg(), BASE_DIR)
+    assert result["total"] >= 7
+    assert "Doctor 自检" in format_doctor_text(result)
+    # 失败报告自动生成现场包（报告+摘要+日志）
+    report = run_module_test("no_such_module", _cfg(), tmp_path, mode="inspect")
+    assert report["verdict"] == "error"
+    bundle = Path(report["bundle_path"])
+    assert (bundle / "report.json").exists()
+    assert (bundle / "summary.txt").exists()
+    assert "失败现场包" in format_report_text(report)
+
+
 def test_audit_harness_and_cli_edge_cases(tmp_path):
     # 1. SS+ min/max star override keeps ss_plus_allowed_stars strictly synced
     cfg = _cfg()

@@ -138,6 +138,8 @@ def main() -> int:
     parser.add_argument("--mode", choices=["inspect", "dry", "live"], default="inspect",
                         help="黑盒测试模式：inspect 离线检查(默认) / dry 演练 / live 实机单跑")
     parser.add_argument("--expect", default="", help="我预期它应该…（写进测试报告）")
+    parser.add_argument("--doctor", action="store_true",
+                        help="Doctor 开跑前自检：配置/模板/OCR/ADB/黄金截图/日志目录")
     parser.add_argument("--set", action="append", metavar="路径=值",
                         help="临时选项覆盖（可多次）：只对本次测试生效，不写配置文件，"
                              "如 --set assembly.bounty.clear_own_s_bounty=true")
@@ -178,6 +180,11 @@ def main() -> int:
             return 2
 
     cfg = load_config(config_path)
+    if args.doctor:
+        from nmd3.core.doctor import format_doctor_text, run_doctor
+        result = run_doctor(cfg, BASE_DIR)
+        print(format_doctor_text(result))
+        return 0 if result["ok"] else 1
     if args.test or args.test_all:
         return _run_module_test_cli(args, cfg)
     if args.dry_run:
