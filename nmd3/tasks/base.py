@@ -70,10 +70,10 @@ class CombatAdapter:
     # Skill/card row to trigger in priority order during active combat
     SKILL_SLOTS = (
         ("主武器", PRIMARY_WEAPON_XY),
-        ("副武器", LINK_SKILL_XY),      # Right-most weapon slot (e.g. 赤芒 at 900, 622)
-        ("充能/主动技", SECONDARY_WEAPON_XY),
-        ("通灵宝珠", SUMMON_BEAST_XY),
+        ("副武器", SECONDARY_WEAPON_XY),
         ("流派/秘卷", ACTIVE_SKILL_XY),
+        ("通灵宝珠", SUMMON_BEAST_XY),
+        ("连携技", LINK_SKILL_XY),
     )
 
     LOBBY_PAGES = (
@@ -505,6 +505,11 @@ class CombatAdapter:
                     last_any_weapon_ts = ts
         else:
             for name, (sx, sy) in ready_slots:
+                if name == "连携技":
+                    # 连携优先配合大招/刚放的武器叠加爆发，或前方密集弹幕时用于保命
+                    in_burst = (now < ult_burst_until) or ((now - last_any_weapon_ts) <= 3.5)
+                    if not (in_burst or self.has_danger_ahead(img)):
+                        continue
                 logger.info("[%s] 检测到「%s」冷却就绪，立即释放！", label, name)
                 self.nav.adb.tap(sx, sy, jitter=4, delay_after=0.04)
                 ts = time.time()
