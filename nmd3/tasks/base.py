@@ -521,10 +521,18 @@ class CombatAdapter:
             else:
                 self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
         else:
-            if tick % 6 == 5:
-                self.nav.adb.tap(self.FLIP_XY[0], self.FLIP_XY[1], jitter=6, delay_after=0.04)
-            elif tick % 3 == 0:
-                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
+            # Boss战主动走位躲弹幕（开局前2秒稳吃忍币，之后高频单跳/二段跳/翻绳交替，绝不站绳发呆）
+            if hud_elapsed >= 2.0:
+                if self.has_danger_ahead(img) or tick % 3 == 0:
+                    # 二段跳躲高频弹幕/火球
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.14)
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
+                elif tick % 5 == 4:
+                    # 适时翻绳切换上下位
+                    self.nav.adb.tap(self.FLIP_XY[0], self.FLIP_XY[1], jitter=6, delay_after=0.04)
+                else:
+                    # 常规单跳保持滞空躲地面/绳上弹幕
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
 
         return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
