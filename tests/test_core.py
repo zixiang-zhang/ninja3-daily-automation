@@ -5301,8 +5301,75 @@ def test_cabin_confirm_and_beast_patrol_8h_extra_food():
             assert NinjaCabinTrainingTask.is_dispatch_modal_open(cs_img, v) is False, (
                 "Confirm dialog over '修炼完成' icon must NOT be misclassified as open dispatch bar!"
             )
+            assert NinjaCabinTrainingTask.should_update_trained_portrait(cs_img, v, False, True) is False, (
+                "Dimmed confirm popup must NOT overwrite saved ninja portrait!"
+            )
             cx, cy = NinjaCabinTrainingTask.find_confirm_button_xy(cs_img, v)
             assert 760 <= cx <= 860 and 500 <= cy <= 560, f"Unexpected confirm xy on cabin_stuck: {(cx, cy)}"
+
+        cab_idle_now = SCRATCH_DIR / "dbg_cabin_now.png"
+        cab_active_now = SCRATCH_DIR / "cabin_check_now.png"
+        if cab_idle_now.exists():
+            # CRITICAL: Idle '忍者修炼' + red dot shows Slot #1's default portrait, NOT the previously trained ninja!
+            idle_img = imread_unicode(cab_idle_now)
+            assert NinjaCabinTrainingTask.should_update_trained_portrait(idle_img, v, False, True) is False, (
+                "Idle '忍者修炼' red-dot icon MUST NOT overwrite remembered ninja memory!"
+            )
+        if cab_active_now.exists():
+            act_img = imread_unicode(cab_active_now)
+            assert NinjaCabinTrainingTask.should_update_trained_portrait(act_img, v, True, False) is True
+            p_act = NinjaCabinTrainingTask.extract_icon_portrait(act_img)
+            assert NinjaCabinTrainingTask.portraits_match(p_act, p_act) is True
+            if cab_idle_now.exists():
+                p_idle = NinjaCabinTrainingTask.extract_icon_portrait(imread_unicode(cab_idle_now))
+                assert NinjaCabinTrainingTask.portraits_match(p_act, p_idle) is False, (
+                    "Different ninjas (风铭·戌时 vs 极刃·血影) must NOT match as same portrait!"
+                )
+            # Simulate idle cabin ('忍者修炼') with saved 風銘·戌時 portrait vs a select bar that does NOT contain them:
+            # task MUST refuse to blindly train Slot #1 and return partial!
+            cab_mod = SCRATCH_DIR / "dbg_cabin_modal.png"
+            if cab_idle_now.exists() and cab_mod.exists():
+                import tempfile
+                idle_img = imread_unicode(cab_idle_now)
+                mod_img = imread_unicode(cab_mod)  # Contains 极刃·血影..小椒, NOT 风铭·戌时
+                with tempfile.TemporaryDirectory() as td_cab:
+                    td_path = Path(td_cab)
+
+                    class _MockCabinNav:
+                        def __init__(self):
+                            self.vision = v
+                            self.strict_no_jade = True
+                            self.taps = []
+                            self._step = 0
+                        def goto_home_entry(self, *a, **kw):
+                            return True
+                        def capture(self, **kw):
+                            self._step += 1
+                            return idle_img if self._step == 1 else mod_img
+                        def tap(self, x, y, **kw):
+                            self.taps.append((x, y))
+                        def swipe(self, *a, **kw):
+                            pass
+                        def dismiss_reward_popups(self, *a, **kw):
+                            pass
+                        def sleep(self, *a, **kw):
+                            pass
+                        def return_home(self):
+                            return True
+
+                    nav_c = _MockCabinNav()
+                    ctask = NinjaCabinTrainingTask(nav_c, DEFAULT_CONFIG)
+                    ctask._memory_paths = lambda: (td_path / "last.png", td_path / "last.json")
+                    ctask._save_trained_ninja_memory(portrait=p_act, fragment_name="风铭·戌时碎片")
+                    res_c = ctask.run()
+                    assert res_c.status == "partial" and "避免误练其他忍者" in res_c.summary, f"Unexpected mismatch result: {res_c}"
+                    # Verify saved portrait was NOT overwritten by idle Slot #1 icon!
+                    kept_p, kept_f = ctask._load_trained_ninja_memory()
+                    assert kept_f == "风铭·戌时碎片" and NinjaCabinTrainingTask.portraits_match(kept_p, p_act), (
+                        "Idle cabin run MUST preserve saved 风铭·戌时 portrait!"
+                    )
+                    # Verify 开始修炼 (x > 980, y > 620) was NEVER tapped!
+                    assert not any(x > 980 and y > 620 for x, y in nav_c.taps), f"Must NOT tap 开始修炼 on wrong ninja! taps={nav_c.taps}"
 
         p4_path = SCRATCH_DIR / "p04_select_8h.png"
         if p4_path.exists():

@@ -89,6 +89,7 @@ class NinjaCabinTrainingTask(BaseTask):
         self,
         portrait: Optional[np.ndarray] = None,
         fragment_name: str = "",
+        clear_fragment_name: bool = False,
     ) -> None:
         """Persist trained ninja headshot crop & claimed fragment name so next round ALWAYS selects the exact same ninja."""
         png_path, json_path = self._memory_paths()
@@ -100,6 +101,8 @@ class NinjaCabinTrainingTask(BaseTask):
                 meta = json.loads(json_path.read_text(encoding="utf-8"))
             except Exception:
                 meta = {}
+        if clear_fragment_name:
+            meta.pop("fragment_name", None)
         if fragment_name:
             meta["fragment_name"] = fragment_name
         meta["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -107,6 +110,53 @@ class NinjaCabinTrainingTask(BaseTask):
             json_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
             pass
+
+    @staticmethod
+    def portraits_match(p1: Optional[np.ndarray], p2: Optional[np.ndarray], threshold: float = 0.72) -> bool:
+        """Return True if two 46x44 cabin icon portraits depict the same ninja."""
+        if p1 is None or p2 is None or p1.size == 0 or p2.size == 0:
+            return False
+        if p1.shape != p2.shape:
+            p2 = cv2.resize(p2, (p1.shape[1], p1.shape[0]), interpolation=cv2.INTER_AREA)
+        res = cv2.matchTemplate(p1, p2, cv2.TM_CCOEFF_NORMED)
+        return float(res[0, 0]) >= threshold
+
+    @staticmethod
+    def should_update_trained_portrait(
+        img: np.ndarray,
+        vision,
+        is_running: bool,
+        has_dot: bool,
+    ) -> bool:
+        """Return True ONLY when the bottom-left icon genuinely depicts the actively training or just-finished ninja.
+
+        CRITICAL: When training is IDLE (e.g. user cancelled '是否消耗5饭团继续进行修炼？'), the icon shows
+        '忍者修炼' + a red dot with Slot #1's default portrait (NOT the previously trained ninja!).
+        Overwriting memory in that state would erase the remembered character!
+        """
+        # Never snapshot through a dimmed center popup ('是否消耗5饭团继续进行修炼？' / etc.)
+        mid_txt = vision.read_text_concat(img, roi=(200, 180, 1080, 560))
+        if NinjaCabinTrainingTask.is_continue_training_rice_modal(mid_txt):
+            return False
+        if is_running:
+            return True
+        if not has_dot:
+            return False
+        x1, y1, x2, y2 = NinjaCabinTrainingTask.TIMER_ROI
+        raw_lbl = re.sub(r"\s+", "", vision.read_text_concat(img, roi=(x1, y1, x2, y2)) or "")
+        clean_lbl = ""
+        crop = img[y1:y2, x1:x2]
+        if crop.size > 0:
+            hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+            mask = ((hsv[:, :, 2] >= 200) & (hsv[:, :, 1] <= 75)).astype(np.uint8) * 255
+            inv = cv2.resize(255 - mask, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+            clean_lbl = re.sub(r"\s+", "", vision.read_text_concat(cv2.cvtColor(inv, cv2.COLOR_GRAY2BGR)) or "")
+        lbl = f"{raw_lbl} {clean_lbl}"
+        # Idle default icon reads '忍者修炼' -> MUST NOT overwrite saved ninja!
+        if "忍者修炼" in lbl:
+            return False
+        # Only snapshot on '修炼完成' / '可领取' (genuinely depicts the just-finished ninja)
+        return any(k in lbl for k in ("修炼完", "完成", "领取"))
 
     def _load_trained_ninja_memory(self) -> Tuple[Optional[np.ndarray], str]:
         png_path, json_path = self._memory_paths()
@@ -230,15 +280,30 @@ class NinjaCabinTrainingTask(BaseTask):
 
         img = self.nav.capture()
         is_running, has_dot, timer_txt = self.read_cabin_training_status(img, self.nav.vision)
-        # Only snapshot/overwrite remembered ninja portrait when an active or finished character is shown!
-        # When cabin is completely idle (not is_running and not has_dot), preserve saved_portrait!
+        # ONLY snapshot/overwrite remembered ninja portrait when the bottom-left icon genuinely shows an active
+        # ('XX小时YY分') or just-finished ('修炼完成') character!
+        # When cabin is IDLE ('忍者修炼' + red dot, e.g. after declining '是否消耗5饭团继续进行修炼？'),
+        # the icon displays Slot #1's default ninja, so we MUST preserve saved_portrait!
         saved_portrait, saved_frag = self._load_trained_ninja_memory()
-        cur_portrait = self.extract_icon_portrait(img) if (is_running or has_dot) else None
-        if cur_portrait is not None:
-            self._save_trained_ninja_memory(portrait=cur_portrait)
-            target_portrait = cur_portrait
+        if self.should_update_trained_portrait(img, self.nav.vision, is_running, has_dot):
+            cur_portrait = self.extract_icon_portrait(img)
+            if cur_portrait is not None:
+                changed_ninja = saved_portrait is not None and not self.portraits_match(cur_portrait, saved_portrait)
+                if changed_ninja:
+                    logger.info("[忍者小屋] 检测到当前修炼角色已变更为新角色，更新本地记忆头像。")
+                    saved_frag = ""
+                self._save_trained_ninja_memory(portrait=cur_portrait, clear_fragment_name=changed_ninja)
+                target_portrait = cur_portrait
+            else:
+                target_portrait = saved_portrait
         else:
             target_portrait = saved_portrait
+            if saved_portrait is not None:
+                logger.info(
+                    "[忍者小屋] 当前为空闲/待选状态(%s)，保留已记忆的原修炼角色(%s)准备在列表自动找回。",
+                    timer_txt,
+                    saved_frag or "已记忆头像",
+                )
 
         # If we entered cabin while '是否消耗5饭团继续进行修炼？' is already open, confirm it right away!
         pre_confirmed, img = self._confirm_rice_training_modal(img)
@@ -306,18 +371,25 @@ class NinjaCabinTrainingTask(BaseTask):
             if confirmed_2:
                 started = True
 
-        # Explicitly match & re-select our previously trained ninja in the '选择忍者' bar (scrolls if needed!)
+        # Explicitly match & re-select our previously trained ninja in the '选择忍者' bar (scrolls all pages until end!)
+        select_mismatch = False
         if not started and target_portrait is not None and self.is_dispatch_modal_open(pop, self.nav.vision):
             matched_slot = None
-            for scroll_i in range(4):
-                m = self.match_ninja_in_select_bar(pop, target_portrait, threshold=0.65)
+            bx1, by1, bx2, by2 = self.NINJA_BAR_ROI
+            for scroll_i in range(10):
+                m = self.match_ninja_in_select_bar(pop, target_portrait, threshold=0.62)
                 if m is not None:
                     matched_slot = m
                     break
-                if scroll_i < 3:
-                    # Slide bottom ninja list right-to-left to search further ninja slots
+                if scroll_i < 9:
+                    prev_bar = pop[by1:by2, bx1:bx2].copy()
+                    # Slide bottom ninja list right-to-left to search further ninja slots (supports 30+ ninjas)
                     self.nav.swipe(800, 640, 220, 640, ms=650, wait=0.6, humanize=False)
                     pop = self.nav.capture(handle_interrupts=False)
+                    cur_bar = pop[by1:by2, bx1:bx2]
+                    if prev_bar.size > 0 and cur_bar.shape == prev_bar.shape:
+                        if float(np.mean(cv2.absdiff(prev_bar, cur_bar))) < 1.5:
+                            break
             if matched_slot is not None:
                 mx, my, mscore = matched_slot
                 logger.info(
@@ -333,6 +405,24 @@ class NinjaCabinTrainingTask(BaseTask):
                 confirmed_sel, pop = self._confirm_rice_training_modal(pop)
                 if confirmed_sel:
                     started = True
+            else:
+                # We HAVE a remembered character, but couldn't find them in the entire list -> NEVER blindly train Slot #1!
+                select_mismatch = True
+                logger.warning(
+                    "[忍者小屋] 翻遍忍者列表未匹配到已记忆的原修炼角色(%s)，为防误练其他角色已安全中止！",
+                    claimed_frag_name or saved_frag or "已记忆头像",
+                )
+                self.nav.tap(640, 300, wait=0.6, check_drift=False)
+
+        if select_mismatch:
+            frag_label = f"「{claimed_frag_name or saved_frag}」" if (claimed_frag_name or saved_frag) else "原角色"
+            self.nav.return_home()
+            prefix = f"已领取{frag_label}，但" if claimed_frag else ""
+            return TaskResult(
+                self.display_name,
+                "partial",
+                f"{prefix}未在忍者列表中找到已记忆的{frag_label}，已中止以避免误练其他忍者",
+            )
 
         # On training dispatch screen (dbg_cabin_modal.png): tap 🍙5 开始修炼
         # NOTE: NEVER match the static label '修炼完成后可获得' at y=592..614! Yellow button sits strictly in y=628..708!
@@ -393,6 +483,11 @@ class NinjaCabinTrainingTask(BaseTask):
                 after_img = self.nav.capture(handle_interrupts=False, check_drift=False)
             timer_running, _, after_timer = self.read_cabin_training_status(after_img, self.nav.vision)
             if timer_running:
+                # Persist newly started character's portrait if we had no prior memory yet
+                if target_portrait is None:
+                    new_p = self.extract_icon_portrait(after_img)
+                    if new_p is not None:
+                        self._save_trained_ninja_memory(portrait=new_p)
                 break
             if verify_i < 2:
                 self.nav.sleep(0.8)
