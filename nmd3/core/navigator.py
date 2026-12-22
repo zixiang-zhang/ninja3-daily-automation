@@ -1205,6 +1205,20 @@ class GameNavigator:
                 self.tap_text(["确定", "确认"], roi=(620, 440, 960, 620), wait=1.0, img=img)
                 continue
 
+            # Generic safe text-button dismissal on unknown overlays (channels/ads/notices with text buttons instead of '×' or '←')
+            if page == "unknown" and any(
+                k in full_txt
+                for k in ("我知道了", "暂不更新", "以后再说", "下次再说", "稍后再说", "跳过", "关闭", "返回", "取消")
+            ):
+                if self.tap_text(
+                    ["我知道了", "暂不更新", "以后再说", "下次再说", "稍后再说", "跳过", "关闭", "返回", "取消"],
+                    roi=(120, 40, 1255, 710),
+                    wait=1.0,
+                    img=img,
+                ):
+                    logger.info("[回主界面] 检测到未知页面安全文字退出按钮，已点击关闭。")
+                    continue
+
             # Stagnation breaker MUST run BEFORE per-page handlers so NO single page branch
             # (e.g. battlepass/shop/summon/chat) can EVER trap return_home() in an infinite loop!
             if effective_stuck >= 2:
