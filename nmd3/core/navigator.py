@@ -955,10 +955,10 @@ class GameNavigator:
                 continue
 
             # Ad / Promo / Announcement modal on unknown overlay (e.g. 登录广告 / 活动公告 / 尊享礼包弹窗)
-            if cur_page == "unknown" and any(
+            if any(
                 k in full_txt
                 for k in ("今日不再提示", "活动公告", "版本公告", "系统公告", "更新公告", "限时特惠", "立即前往", "查看详情", "广告", "尊享礼包")
-            ):
+            ) and self.detect_page(img) == "unknown":
                 x_pos = self.vision.find_close_x_button(img)
                 if x_pos is not None:
                     logger.info("[弹窗] 检测到广告/公告弹窗，视觉定位右上角 X %s 关闭...", x_pos)
@@ -1160,16 +1160,16 @@ class GameNavigator:
                 self.sleep(0.65)
                 continue
 
-            # Active combat escape: if still running inside a stage/Arena/Bounty (60fps scrolling HUD -> page=='unknown'!),
-            # tap Pause (1242, 34) (or Android BACK on retry) so next step cleanly exits via combat_pause -> combat_confirm_exit!
+            # Active combat escape: tap Pause (1242, 34) — NEVER send Android keyevent(4) which exits the game on Xiaomi/Android!
             if page == "unknown" and self._looks_like_combat_hud(img):
-                if same_page_streak >= 1:
-                    logger.info("[回主界面] 检测到仍处于战斗中，发送返回键暂停战斗以安全退出...")
-                    self.adb.keyevent(4)
-                    self.sleep(1.0)
-                else:
-                    logger.info("[回主界面] 检测到仍处于战斗中，点击右上角暂停按钮(1242, 34)安全退出...")
-                    self.tap(1242, 34, wait=1.0, check_drift=False)
+                logger.info("[回主界面] 检测到仍处于战斗中，点击右上角暂停按钮(1242, 34)安全退出...")
+                self.tap(1242, 34, wait=1.0, check_drift=False)
+                continue
+
+            # Universal settlement screen ('挑战结束 / 点击此处返回') -> tap bottom center to exit cleanly
+            if any(k in full_txt for k in ("挑战结束", "点击此处返回", "点击继续")):
+                if not self.tap_text(["点击此处返回", "点击继续", "返回"], roi=(300, 560, 980, 718), wait=1.2, img=img):
+                    self.tap(640, 660, wait=1.2, check_drift=False)
                 continue
 
             # Explicit cancel on channel SDK / in-game Exit Game dialog
@@ -1219,15 +1219,11 @@ class GameNavigator:
                         self.tap(px, py, wait=pw, check_drift=False)
                         if self.is_home():
                             return True
-                elif effective_stuck == 6:
-                    # Single controlled Android BACK to break out of unknown modals/combat (next loop cancels any SDK exit dialog!)
-                    self.adb.keyevent(4)
-                    self.sleep(0.9)
-                else:
-                    # Alternate top-left back & Android BACK on persistent stalls
-                    if effective_stuck % 2 == 1:
-                        self.adb.keyevent(4)
-                        self.sleep(0.9)
+                elif effective_stuck >= 6:
+                    # 绝不发 Android keyevent(4)（小米等渠道会直接弹窗或退出游戏！），改用视觉找右上角 X + 顶部返回
+                    x_pos = self.vision.find_close_x_button(img)
+                    if x_pos is not None:
+                        self.tap(x_pos[0], x_pos[1], wait=0.9, check_drift=False)
                     else:
                         self.tap(60, 52, wait=1.0, check_drift=False)
                 continue

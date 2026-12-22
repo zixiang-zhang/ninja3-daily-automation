@@ -575,8 +575,19 @@ class SnowRealmDailyTask(SafeEventTask):
             self.nav.tap(60, 52, wait=1.0, check_drift=False)
         return self._verify_page()
 
+    def _dismiss_multi_settlement(self, img) -> bool:
+        """关闭多人模式「挑战结束 / 点击此处返回」结算界面。"""
+        txt = self._page_text(img)
+        if any(k in txt for k in ("挑战结束", "点击此处返回", "数据统计")):
+            if not self.nav.tap_text(["点击此处返回", "点击继续", "返回"], roi=(300, 560, 980, 718), wait=1.5, img=img, check_drift=False):
+                self.nav.tap(640, 660, wait=1.5, check_drift=False)
+            return True
+        return False
+
     def _enter_multi_lobby(self) -> bool:
         cur = self._capture_raw()
+        if self._dismiss_multi_settlement(cur):
+            cur = self._capture_raw()
         if self._is_multi_lobby(cur):
             return True
         box = self.nav.vision.find_text(cur, "多人模式", roi=(600, 120, 1200, 620))
@@ -585,6 +596,8 @@ class SnowRealmDailyTask(SafeEventTask):
         else:
             self.nav.tap(*self.MULTI_ENTRY_BTN, wait=1.8, check_drift=False)
         after = self._capture_raw()
+        if self._dismiss_multi_settlement(after):
+            after = self._capture_raw()
         return self._is_multi_lobby(after)
 
     def _run_multi_boss_daily(self, max_matches: int, deadline: float) -> Tuple[int, bool, str]:
@@ -608,8 +621,8 @@ class SnowRealmDailyTask(SafeEventTask):
                 if not self._is_multi_lobby(cur):
                     return played, False, "多人大厅页面偏离，已停止"
 
-            cur_txt = self.nav.vision.read_text_concat(cur, roi=(495, 145, 650, 265))
-            mile_txt = self.nav.vision.read_text_concat(cur, roi=(630, 210, 1140, 265))
+            cur_txt = self.nav.vision.read_text_concat(cur, roi=(490, 135, 665, 270))
+            mile_txt = self.nav.vision.read_text_concat(cur, roi=(625, 200, 1155, 275))
             cur_dmg, max_target = self.parse_multi_damage_progress(cur_txt, mile_txt)
 
             if cur_dmg is not None and max_target is not None and cur_dmg >= max_target:
