@@ -943,15 +943,34 @@ class GameNavigator:
                     continue
 
             # Optional channel SDK update prompts:
-            # 1) 小米游戏服务「升级提示 · 游戏服务新版本来啦！」(无取消按钮，右上角 X 在 (996, 92))
+            # 1) 小米游戏服务「升级提示 · 游戏服务新版本来啦！」(无取消按钮，右上角 X)
             if ("升级提示" in full_txt and ("新版本" in full_txt or "游戏服务" in full_txt or "升级" in full_txt)) or (
                 "游戏服务新版本" in full_txt
             ):
-                logger.info("[登录恢复] 检测到渠道「升级提示」弹窗，点击右上角 X (996, 92) 关闭...")
-                self.tap(996, 92, wait=1.8)
+                x_pos = self.vision.find_close_x_button(img) or (996, 92)
+                logger.info("[登录恢复] 检测到渠道「升级提示」弹窗，点击右上角 X %s 关闭...", x_pos)
+                self.tap(x_pos[0], x_pos[1], wait=1.8)
                 img = self.adb.screencap()
                 handled = True
                 continue
+
+            # Ad / Promo / Announcement modal on unknown overlay (e.g. 登录广告 / 活动公告 / 尊享礼包弹窗)
+            if cur_page == "unknown" and any(
+                k in full_txt
+                for k in ("今日不再提示", "活动公告", "版本公告", "系统公告", "更新公告", "限时特惠", "立即前往", "查看详情", "广告", "尊享礼包")
+            ):
+                x_pos = self.vision.find_close_x_button(img)
+                if x_pos is not None:
+                    logger.info("[弹窗] 检测到广告/公告弹窗，视觉定位右上角 X %s 关闭...", x_pos)
+                    self.tap(x_pos[0], x_pos[1], wait=1.0)
+                    img = self.adb.screencap()
+                    handled = True
+                    continue
+                if "跳过" in full_txt and self.tap_text(["跳过"], roi=(900, 20, 1265, 160), wait=1.0, img=img):
+                    logger.info("[弹窗] 检测到广告弹窗，点击「跳过」关闭...")
+                    img = self.adb.screencap()
+                    handled = True
+                    continue
 
             # 2) 「检测到新版本」+「取消 / 一键更新」 -> 点「取消」跳过
             if "检测到新版本" in full_txt and ("取消" in full_txt or "一键更新" in full_txt):

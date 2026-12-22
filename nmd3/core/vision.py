@@ -847,3 +847,43 @@ class VisionEngine:
         if strict_no_jade and "勾玉" in txt:
             return False
         return True
+
+    def find_close_x_button(
+        self,
+        img: np.ndarray,
+        roi: ROI = (820, 40, 1255, 250),
+        threshold: float = 0.58,
+    ) -> Optional[Tuple[int, int]]:
+        """Visually locate a modal/ad top-right '×' close button (both dark-on-light and light-on-dark)."""
+        if img is None or img.size == 0:
+            return None
+        h, w = img.shape[:2]
+        ox, oy = max(0, int(roi[0])), max(0, int(roi[1]))
+        x2, y2 = min(w, int(roi[2])), min(h, int(roi[3]))
+        crop = img[oy:y2, ox:x2]
+        if crop.shape[0] < 36 or crop.shape[1] < 36:
+            return None
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        best_score = 0.0
+        best_xy: Optional[Tuple[int, int]] = None
+        for sz in (28, 36, 46):
+            if crop.shape[0] <= sz or crop.shape[1] <= sz:
+                continue
+            tmpl = np.zeros((sz, sz), dtype=np.uint8)
+            pad = max(4, sz // 6)
+            thick = max(3, sz // 9)
+            cv2.line(tmpl, (pad, pad), (sz - 1 - pad, sz - 1 - pad), 255, thick)
+            cv2.line(tmpl, (sz - 1 - pad, pad), (pad, sz - 1 - pad), 255, thick)
+            # |TM_CCOEFF_NORMED| is sign-invariant: catches both dark X on white and bright X on dark!
+            res = cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED)
+            min_v, max_v, min_loc, max_loc = cv2.minMaxLoc(res)
+            if abs(max_v) >= abs(min_v):
+                sc, loc = float(abs(max_v)), max_loc
+            else:
+                sc, loc = float(abs(min_v)), min_loc
+            if sc > best_score:
+                best_score = sc
+                best_xy = (ox + loc[0] + sz // 2, oy + loc[1] + sz // 2)
+        if best_xy is not None and best_score >= threshold:
+            return best_xy
+        return None
