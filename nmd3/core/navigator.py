@@ -840,6 +840,10 @@ class GameNavigator:
         finally:
             self._expected_pages = saved_exp
 
+    def _find_close_x(self, img: Optional[np.ndarray]) -> Optional[Tuple[int, int]]:
+        fn = getattr(self.vision, "find_close_x_button", None)
+        return fn(img) if callable(fn) else None
+
     def _handle_global_popups_inner(self, img: np.ndarray) -> np.ndarray:
         for _ in range(3):
             handled = False
@@ -951,7 +955,7 @@ class GameNavigator:
             if ("升级提示" in full_txt and ("新版本" in full_txt or "游戏服务" in full_txt or "升级" in full_txt)) or (
                 "游戏服务新版本" in full_txt
             ):
-                x_pos = self.vision.find_close_x_button(img) or (996, 92)
+                x_pos = self._find_close_x(img) or (996, 92)
                 logger.info("[登录恢复] 检测到渠道「升级提示」弹窗，点击右上角 X %s 关闭...", x_pos)
                 self.tap(x_pos[0], x_pos[1], wait=1.8)
                 img = self.adb.screencap()
@@ -961,9 +965,12 @@ class GameNavigator:
             # Ad / Promo / Announcement modal on unknown overlay (e.g. 登录广告 / 活动公告 / 尊享礼包弹窗)
             if any(
                 k in full_txt
-                for k in ("今日不再提示", "活动公告", "版本公告", "系统公告", "更新公告", "限时特惠", "立即前往", "查看详情", "广告", "尊享礼包")
+                for k in (
+                    "今日不再提示", "活动公告", "版本公告", "系统公告", "更新公告",
+                    "限时特惠", "立即前往", "查看详情", "广告", "尊享礼包", "限时up", "联动开启",
+                )
             ) and self.detect_page(img) == "unknown":
-                x_pos = self.vision.find_close_x_button(img)
+                x_pos = self._find_close_x(img)
                 if x_pos is not None:
                     logger.info("[弹窗] 检测到广告/公告弹窗，视觉定位右上角 X %s 关闭...", x_pos)
                     self.tap(x_pos[0], x_pos[1], wait=1.0)
@@ -1164,6 +1171,15 @@ class GameNavigator:
                 self.sleep(0.65)
                 continue
 
+            # Unknown overlay with a crisp top-right '×' close button (pure-image login ads / promo posters /
+            # channel modals across Xiaomi, Huawei, vivo, OPPO, Official) -> close directly BEFORE combat/stuck logic!
+            if page == "unknown":
+                x_pos = self._find_close_x(img)
+                if x_pos is not None:
+                    logger.info("[回主界面] 检测到未知弹窗右上角 X %s，直接叉掉关闭...", x_pos)
+                    self.tap(x_pos[0], x_pos[1], wait=1.0, check_drift=False)
+                    continue
+
             # Active combat escape: tap Pause (1242, 34) — NEVER send Android keyevent(4) which exits the game on Xiaomi/Android!
             if page == "unknown" and self._looks_like_combat_hud(img):
                 logger.info("[回主界面] 检测到仍处于战斗中，点击右上角暂停按钮(1242, 34)安全退出...")
@@ -1225,7 +1241,7 @@ class GameNavigator:
                             return True
                 elif effective_stuck >= 6:
                     # 绝不发 Android keyevent(4)（小米等渠道会直接弹窗或退出游戏！），改用视觉找右上角 X + 顶部返回
-                    x_pos = self.vision.find_close_x_button(img)
+                    x_pos = self._find_close_x(img)
                     if x_pos is not None:
                         self.tap(x_pos[0], x_pos[1], wait=0.9, check_drift=False)
                     else:
