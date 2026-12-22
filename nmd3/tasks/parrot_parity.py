@@ -503,15 +503,15 @@ class SnowRealmDailyTask(SafeEventTask):
 
     @staticmethod
     def _parse_wan_number(text: str) -> Optional[float]:
-        """解析伤害数值（如 '518万' -> 518.0, '100万' -> 100.0, '8500' -> 0.85）。"""
-        s = re.sub(r"\s+", "", str(text or ""))
-        m = re.search(r"(\d+(?:\.\d+)?)\s*万", s)
+        """解析伤害数值（如 '518万' -> 518.0, '100万' -> 100.0, '8500' -> 0.85）。保留空格避免拼接相邻数字！"""
+        s = str(text or "")
+        m = re.search(r"(?<!\d)(\d{1,6}(?:\.\d+)?)\s*万", s)
         if m:
             try:
                 return float(m.group(1))
             except ValueError:
                 return None
-        m2 = re.search(r"(\d{4,})", s)
+        m2 = re.search(r"(?<!\d)(\d{4,8})(?!\d)", s)
         if m2:
             try:
                 return float(m2.group(1)) / 10000.0
@@ -521,11 +521,12 @@ class SnowRealmDailyTask(SafeEventTask):
 
     @classmethod
     def parse_multi_damage_progress(cls, current_txt: str, milestone_txt: str) -> Tuple[Optional[float], Optional[float]]:
-        """解析多人模式今日伤害与最高档位目标（单位：万）。"""
+        """解析多人模式今日伤害与最高档位目标（单位：万）。不删空格防止把上方 x100/x200 拼到 100万 前面！"""
         cur_val = cls._parse_wan_number(current_txt)
         if cur_val is None and re.search(r"\b0\b", str(current_txt or "")):
             cur_val = 0.0
-        milestones = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*万", re.sub(r"\s+", "", str(milestone_txt or "")))]
+        raw_vals = [float(x) for x in re.findall(r"(?<!\d)(\d{1,5}(?:\.\d+)?)\s*万", str(milestone_txt or ""))]
+        milestones = [v for v in raw_vals if 10.0 <= v <= 10000.0]
         max_target = max(milestones) if milestones else None
         return cur_val, max_target
 
@@ -605,25 +606,32 @@ class SnowRealmDailyTask(SafeEventTask):
         if not self._enter_multi_lobby():
             return 0, False, "未能进入多人模式大厅"
 
-        # 确保处于左侧「日常挑战」页签（不进冲榜挑战）
-        self.nav.tap(*self.MULTI_DAILY_TAB, wait=0.6, check_drift=False)
+        # 仅在当前未处于「日常挑战」（即看不到造成伤害进度）时才切左侧页签，避免多余点击
+        lob0 = self._capture_raw()
+        if "造成伤害" not in self._page_text(lob0):
+            self.nav.tap(*self.MULTI_DAILY_TAB, wait=0.8, check_drift=False)
         played = 0
-        max_seconds = self._cfg_int("max_run_seconds", 240, 30, 600)
+        max_seconds = self._cfg_int("max_run_seconds", 360, 30, 600)
         room_wait_sec = 60
 
         for idx in range(max_matches + 1):
             self.nav.check_control()
             cur = self._capture_raw()
+            if self._dismiss_multi_settlement(cur):
+                cur = self._capture_raw()
             if not self._is_multi_lobby(cur):
                 if self._is_multi_room(cur):
                     self._exit_multi_room()
                     cur = self._capture_raw()
                 if not self._is_multi_lobby(cur):
+                    logger.warning("[雪落多人] 多人大厅页面偏离: %s", self._page_text(cur)[:120])
                     return played, False, "多人大厅页面偏离，已停止"
 
             cur_txt = self.nav.vision.read_text_concat(cur, roi=(490, 135, 665, 270))
-            mile_txt = self.nav.vision.read_text_concat(cur, roi=(625, 200, 1155, 275))
+            # 紧裁剪到 100万~400万 文字行(y=224..268)，彻底避开上方奖励图标里的 x100/x200 数字！
+            mile_txt = self.nav.vision.read_text_concat(cur, roi=(625, 224, 1155, 268))
             cur_dmg, max_target = self.parse_multi_damage_progress(cur_txt, mile_txt)
+            logger.info("[雪落多人] 今日伤害进度: %s / %s 万 (raw=%r)", cur_dmg, max_target, cur_txt[:40])
 
             if cur_dmg is not None and max_target is not None and cur_dmg >= max_target:
                 # 顺手轻点最后一档奖励确认已领（防红点残留）

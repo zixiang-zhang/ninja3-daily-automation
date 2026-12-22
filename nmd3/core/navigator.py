@@ -1180,10 +1180,21 @@ class GameNavigator:
                     self.tap(x_pos[0], x_pos[1], wait=1.0, check_drift=False)
                     continue
 
-            # Active combat escape: tap Pause (1242, 34) — NEVER send Android keyevent(4) which exits the game on Xiaomi/Android!
+            # Active combat escape: tap Pause (1242, 34) at most 2 times — multiplayer raids (e.g. 雪落忍界多人)
+            # have NO pause button at (1242, 34) (that's the teammate damage list), so don't spam it forever!
             if page == "unknown" and self._looks_like_combat_hud(img):
-                logger.info("[回主界面] 检测到仍处于战斗中，点击右上角暂停按钮(1242, 34)安全退出...")
-                self.tap(1242, 34, wait=1.0, check_drift=False)
+                if same_page_streak < 2:
+                    logger.info("[回主界面] 检测到仍处于战斗中，点击右上角暂停按钮(1242, 34)尝试退出...")
+                    self.tap(1242, 34, wait=1.0, check_drift=False)
+                else:
+                    logger.info("[回主界面] 战斗画面无暂停按钮(多人副本/实时对战中)，暂停盲点等待本局自然结束...")
+                    self.sleep(2.5)
+                continue
+
+            # Mid-battle buff picker during unpausable multiplayer raid -> pick one so the match doesn't stall
+            if page == "combat_buff_pick":
+                if not self.tap_text(["选择"], roi=(100, 480, 1180, 700), wait=0.8, img=img):
+                    self.tap(640, 568, wait=0.8, check_drift=False)
                 continue
 
             # Universal settlement screen ('挑战结束 / 点击此处返回') -> tap bottom center to exit cleanly
