@@ -942,7 +942,18 @@ class GameNavigator:
                     handled = True
                     continue
 
-            # Optional channel SDK update prompt ('检测到新版本' + '取消 / 一键更新') -> dismiss via '取消'!
+            # Optional channel SDK update prompts:
+            # 1) 小米游戏服务「升级提示 · 游戏服务新版本来啦！」(无取消按钮，右上角 X 在 (996, 92))
+            if ("升级提示" in full_txt and ("新版本" in full_txt or "游戏服务" in full_txt or "升级" in full_txt)) or (
+                "游戏服务新版本" in full_txt
+            ):
+                logger.info("[登录恢复] 检测到渠道「升级提示」弹窗，点击右上角 X (996, 92) 关闭...")
+                self.tap(996, 92, wait=1.8)
+                img = self.adb.screencap()
+                handled = True
+                continue
+
+            # 2) 「检测到新版本」+「取消 / 一键更新」 -> 点「取消」跳过
             if "检测到新版本" in full_txt and ("取消" in full_txt or "一键更新" in full_txt):
                 logger.info("[登录恢复] 检测到渠道更新提示「检测到新版本」，点击「取消」跳过...")
                 if not self.tap_text(["取消", "暂不更新", "以后再说"], roi=(200, 440, 680, 620), wait=1.5, img=img):
@@ -990,12 +1001,25 @@ class GameNavigator:
                 k in full_txt
                 for k in ("登录", "账号", "服务器", "点击开始", "进入游戏", "点击进入", "开场动画", "适龄提示", "用户协议")
             )
-            if is_login_screen and (
-                any(k in full_txt for k in ("进入游戏", "点击开始", "点击进入"))
-                or ("开始游戏" in full_txt and not is_in_game_prep)
+            if is_login_screen and "登录中" in full_txt and not is_in_game_prep:
+                logger.info("[登录恢复] 渠道 SDK 自动登录中，等待 2.5s...")
+                self.sleep(2.5)
+                img = self.adb.screencap()
+                handled = True
+                continue
+            if is_login_screen and not is_in_game_prep and (
+                any(k in full_txt for k in ("进入游戏", "点击开始", "点击进入", "开始游戏"))
+                or ("登录" in full_txt and any(k in full_txt for k in ("适龄提示", "开场动画", "点击切换", "用户协议")))
             ):
-                logger.info("[登录恢复] 检测到登录界面，点击进入游戏...")
-                self.tap(640, 580, wait=5.0)
+                logger.info("[登录恢复] 检测到标题登录界面，点击「登录/进入游戏」...")
+                if not self.tap_text(["进入游戏", "开始游戏", "点击进入", "登录"], roi=(460, 480, 820, 640), wait=5.0, img=img):
+                    self.tap(641, 554, wait=5.0)
+                img = self.adb.screencap()
+                handled = True
+                continue
+            if "载入中" in full_txt and not is_in_game_prep:
+                logger.info("[登录恢复] 游戏载入中，等待 3.0s...")
+                self.sleep(3.0)
                 img = self.adb.screencap()
                 handled = True
                 continue
