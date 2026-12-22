@@ -818,9 +818,8 @@ class CombatAdapter:
         img = self.nav.adb.screencap()
         pause_txt = self.nav.vision.read_text_concat(img, roi=(40, 40, 1220, 660))
         if not any(k in pause_txt for k in pause_kws):
-            # Fallback: Android BACK cleanly opens the in-game pause menu during gameplay
-            self.nav.adb.keyevent(4)
-            self.nav.sleep(1.0)
+            # 绝不发 Android keyevent(4)（小米等渠道会弹出「退出游戏」），再点一次右上角暂停位
+            self.nav.tap(1242, 34, wait=1.0, check_drift=False)
             img = self.nav.adb.screencap()
             pause_txt = self.nav.vision.read_text_concat(img, roi=(40, 40, 1220, 660))
         if not any(k in pause_txt for k in pause_kws):
