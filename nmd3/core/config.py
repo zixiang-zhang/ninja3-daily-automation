@@ -402,11 +402,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "boss_lady_quiz": True,  # 老板娘问答自动答题 (内置题库 + 10题全答完核验 + 领箱)
             "cat_lottery_enabled": False,  # 竞技场商店猫猫抽奖 (默认关闭，不花竞技币)
             "cat_lottery_claim_chests": False,
-            "run_arena_enabled": True,  # 参加竞技场 (+5试炼点/首次进组/忍阶声望/清周常)
-            "run_until_weekly_done": True,  # 自动循环跑图直至右侧3项「周常挑战」全部完成并领奖 (已3/3则跳过跑图)
-            "max_weekly_runs": 20,  # 循环清周常单轮最多跑图场次上限 (1~30)
+            "first_group_entry": True,  # 首次进组 (本周未进组时跑1局拿每日排行资格，已进组跳过)
+            "rank_prestige_arena": True,  # 忍阶声望 (自动完成忍阶每日竞技场任务并回领声望，无任务跳过)
+            "run_until_weekly_done": True,  # 清完周常挑战 (循环跑图直至3/3并领奖，已满自动跳过)
+            "max_weekly_runs": 20,  # 清周常单轮最多跑图场次上限 (1~30)
             "difficulty": "经典模式",  # 经典模式 / 疾风模式
-            "run_count": 1,  # 仅在关闭「循环清周常」时生效：固定跑图场次
+            "extra_runs": 0,  # 额外跑图局数 (0=仅按上方勾选目标跑，达标即停; >0=额外再跑N局)
             "free_blessing": True,
             "use_opening_sprint": False,  # 竞技场开场冲刺(消耗道具/忍币，默认关)
             "use_substitute_scroll": False,  # 竞技场替身卷轴(消耗道具/忍币，默认关)
@@ -630,6 +631,24 @@ def load_config(path: str | Path) -> Dict[str, Any]:
         user_cfg = yaml.safe_load(f) or {}
     if not isinstance(user_cfg, dict):
         raise ValueError(f"配置文件格式错误（顶层应为映射）: {cfg_path}")
+    # 兼容旧版竞技场配置迁移: run_arena_enabled / run_count -> 目标驱动开关 (first_group_entry / rank_prestige_arena / extra_runs)
+    old_arena = (user_cfg.get("duel") or {}).get("arena") if isinstance(user_cfg.get("duel"), dict) else None
+    if isinstance(old_arena, dict):
+        if old_arena.get("run_arena_enabled") is False:
+            old_arena.setdefault("first_group_entry", False)
+            old_arena.setdefault("rank_prestige_arena", False)
+            old_arena.setdefault("run_until_weekly_done", False)
+            old_arena.setdefault("extra_runs", 0)
+        elif (
+            old_arena.get("run_arena_enabled") is True
+            and old_arena.get("run_until_weekly_done") is False
+            and "extra_runs" not in old_arena
+            and "run_count" in old_arena
+        ):
+            try:
+                old_arena["extra_runs"] = max(0, int(old_arena["run_count"]))
+            except (TypeError, ValueError):
+                pass
     # 已删除任务/死键：旧 config/预设里残留的直接清掉，避免误导排查。
     for dotted in ("parity.daily_yulingfu", "parity.ninshu_qiwen",
                    "parrot.daily.jiren_xueying_signin", "parrot.region_shout",
@@ -638,7 +657,9 @@ def load_config(path: str | Path) -> Dict[str, Any]:
                    "daily.summon_free_shrine", "emulator.expected_width",
                    "emulator.expected_height", "parrot.duel.quiz_mode",
                    "daily.mystery_shop.buy_items.碎片",
-                   "daily.mystery_shop.jade_buy_items.碎片"):
+                   "daily.mystery_shop.jade_buy_items.碎片",
+                   "duel.arena.run_arena_enabled",
+                   "duel.arena.run_count"):
         node = user_cfg
         parts = dotted.split(".")
         for part in parts[:-1]:

@@ -280,8 +280,42 @@ class ArenaDailyTask(BaseTask):
             or a.get("claim_weekly_challenge", True)
             or a.get("boss_lady_quiz", True)
             or a.get("cat_lottery_enabled", False)
-            or a.get("run_arena_enabled", True)
+            or a.get("cat_lottery_claim_chests", False)
+            or a.get("first_group_entry", True)
+            or a.get("rank_prestige_arena", True)
+            or a.get("run_until_weekly_done", True)
+            or int(a.get("extra_runs", 0) or 0) > 0
+            or a.get("run_arena_enabled", False)
         )
+
+    @staticmethod
+    def is_already_in_weekly_group(img: np.ndarray, vision) -> bool:
+        """Detect whether the account has already entered this week's Arena leaderboard group.
+
+        Verified on real screenshots (exp_hub2_arena_inner.png / arena_exp_01_lobby.png / e11b_arena_inner.png):
+        - Already in group: left 组别榜 shows bright orange '当前排名奖励' banner (~24,000 orange px).
+        - Not yet in group: shows '未进组 / 暂无排名 / 参与...' with no orange reward banner.
+        """
+        roi = (105, 170, 685, 640)
+        txt = vision.read_text_concat(img, roi=roi) or ""
+        if any(k in txt for k in ("当前排名奖励", "排名奖励")):
+            return True
+        if any(k in txt for k in ("未进组", "尚未进组", "暂无排名", "加入分组", "参与竞技场")):
+            return False
+        sub = img[roi[1]:roi[3], roi[0]:roi[2]]
+        if sub.size > 0:
+            hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+            orange_px = int(
+                np.count_nonzero(
+                    (hsv[:, :, 0] >= 10)
+                    & (hsv[:, :, 0] <= 26)
+                    & (hsv[:, :, 1] >= 150)
+                    & (hsv[:, :, 2] >= 180)
+                )
+            )
+            if orange_px >= 6000:
+                return True
+        return False
 
     def _pick_quiz_answer_ex(self, question: str, options: List[str]) -> Tuple[int, str]:
         """3-Tier Answer Engine:
@@ -1110,24 +1144,63 @@ class ArenaDailyTask(BaseTask):
             if "未核验" in cat_msg:
                 has_unverified = True
 
-        # 5. Arena Run: loop with Auto-Combat until ALL 3 周常挑战 are finished & claimed (when run_until_weekly_done=True),
-        #    or run fixed run_count matches when run_until_weekly_done=False!
-        #    If 饭团不足 midway, cleanly exit with needs_rice_ball_retry=True so other tasks run & refill rice balls!
+        # 5. Goal-driven Arena Running (按需跑图，达标即停):
+        #    ① 首次进组 (first_group_entry): only run 1 match if NOT yet in weekly group (skip if 当前排名奖励 visible!)
+        #    ② 清完周常挑战 (run_until_weekly_done): loop until 3/3 weekly challenges claimed (skip if already 3/3!)
+        #    ③ 额外跑图次数 (extra_runs, default 0): optional extra runs on top of checked goals
+        #    ④ 忍阶声望 (rank_prestige_arena): run & claim unfinished 忍阶每日竞技场 quests after exiting lobby
         rice_ball_shortage = False
-        if a_cfg.get("run_arena_enabled", True):
-            # Keep expected_pages={"duel", "arena", "arena_quiz", "arena_shop"} active across lobby & Prep!
-            # CombatAdapter automatically clears & restores expected_pages around active gameplay.
-            difficulty = str(a_cfg.get("difficulty", "经典模式"))
-            run_until_weekly = bool(a_cfg.get("run_until_weekly_done", True))
-            runs_done = 0
-            stopped_reason = ""
+        first_group_on = bool(a_cfg.get("first_group_entry", True))
+        rank_prestige_on = bool(a_cfg.get("rank_prestige_arena", True))
+        run_until_weekly = bool(a_cfg.get("run_until_weekly_done", True))
+        extra_runs = max(0, min(30, int(a_cfg.get("extra_runs", 0) or 0)))
+        difficulty = str(a_cfg.get("difficulty", "经典模式"))
+        runs_done = 0
+        stopped_reason = ""
+        fatal_stop = False
 
-            if run_until_weekly:
-                max_runs = max(1, min(30, int(a_cfg.get("max_weekly_runs", 20))))
-                if weekly_checked and weekly_done_now >= 3:
-                    logger.info("[竞技场一站式] ④ 自动跑图：本周周常已满 3/3，直接退出不消耗饭团！")
+        if first_group_on or run_until_weekly or extra_runs > 0:
+            lobby_img = self.nav.capture()
+
+            # 5a. 首次进组: skip if already in group (orange 当前排名奖励 banner visible), else run 1 match
+            if first_group_on:
+                if self.is_already_in_weekly_group(lobby_img, self.nav.vision):
+                    logger.info("[竞技场一站式] ⑤ 首次进组：本周已进组（检测到当前排名奖励），无需补跑。")
+                    details.append("本周已进组")
                 else:
-                    logger.info("[竞技场一站式] ④ 自动跑图：周常未满 (%d/3)，准备启动自动跑图清周常...", weekly_done_now)
+                    logger.info("[竞技场一站式] ⑤ 首次进组：检测到尚未进组，启动 1 局进组跑图 (%s)...", difficulty)
+                    res_fg = self._run_one_arena_match(a_cfg, difficulty, "竞技场首次进组")
+                    if res_fg == "ok":
+                        runs_done += 1
+                        details.append("已完成首次进组跑图x1")
+                        if a_cfg.get("claim_weekly_challenge", True) or run_until_weekly:
+                            wc_fg, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
+                            weekly_checked = True
+                            if wc_fg:
+                                details.append(f"周常领奖x{wc_fg}")
+                    elif res_fg == "no_ticket":
+                        rice_ball_shortage = True
+                        stopped_reason = "饭团不足暂退，待饭团恢复再来续跑"
+                    elif res_fg == "jade_blocked":
+                        fatal_stop = True
+                        stopped_reason = "检测到勾玉拦截停止"
+                    else:
+                        fatal_stop = True
+                        stopped_reason = "首次进组未能正常开局/结算"
+
+            # 5b. 清完周常挑战 (3/3): skip if already 3/3, else loop until all 3 done & claimed
+            if run_until_weekly and not rice_ball_shortage and not fatal_stop:
+                max_runs = max(1, min(30, int(a_cfg.get("max_weekly_runs", 20))))
+                weekly_runs_done = 0
+                if not weekly_checked:
+                    wc_pre, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
+                    weekly_checked = True
+                    if wc_pre:
+                        details.append(f"周常领奖x{wc_pre}")
+                if weekly_done_now >= 3:
+                    logger.info("[竞技场一站式] ⑤ 自动跑图：本周周常已满 3/3，直接跳过不消耗饭团！")
+                else:
+                    logger.info("[竞技场一站式] ⑤ 自动跑图：周常未满 (%d/3)，启动自动跑图清周常...", weekly_done_now)
                     for r in range(max_runs):
                         wc_c, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
                         if wc_c:
@@ -1148,64 +1221,93 @@ class ArenaDailyTask(BaseTask):
                         )
                         if res_run == "ok":
                             runs_done += 1
+                            weekly_runs_done += 1
                         elif res_run == "no_ticket":
                             rice_ball_shortage = True
                             stopped_reason = "饭团不足暂退，待饭团恢复再来续跑"
                             break
                         elif res_run == "jade_blocked":
+                            fatal_stop = True
                             stopped_reason = "检测到勾玉拦截停止"
                             break
                         elif res_run == "timeout":
+                            fatal_stop = True
                             stopped_reason = "本局跑图未正常结算/超时"
                             break
                         else:
+                            fatal_stop = True
                             stopped_reason = "未能进入备战界面"
                             break
 
-                    if runs_done > 0:
+                    if weekly_runs_done > 0:
                         wc_c2, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
                         if wc_c2:
                             details.append(f"周常领奖x{wc_c2}")
                 if weekly_done_now >= 3:
-                    if runs_done > 0:
-                        details.append(f"竞技场跑图x{runs_done}，周常挑战已全完成并领奖(3/3)")
+                    if weekly_runs_done > 0:
+                        details.append(f"清周常跑图x{weekly_runs_done}，周常挑战已全完成并领奖(3/3)")
                     else:
                         details.append("竞技场周常挑战已全完成(3/3)，无需跑图")
                 else:
                     has_unverified = True
-                    note = f"竞技场跑图x{runs_done}(周常进度{weekly_done_now}/3)"
+                    note = f"竞技场跑图x{weekly_runs_done}(周常进度{weekly_done_now}/3)"
                     if stopped_reason:
                         note += f"({stopped_reason})"
                     details.append(note)
-            else:
-                run_count = max(1, int(a_cfg.get("run_count", 1)))
-                logger.info("[竞技场一站式] ④ 自动跑图：按固定场次模式准备跑 %d 局 (%s)...", run_count, difficulty)
-                for r in range(run_count):
-                    res_run = self._run_one_arena_match(a_cfg, difficulty, f"竞技场第{r + 1}次")
+
+            # 5c. 额外跑图 (extra_runs > 0, default 0 = no extra runs once goals met)
+            if extra_runs > 0 and not rice_ball_shortage and not fatal_stop:
+                extra_done = 0
+                logger.info("[竞技场一站式] ⑤ 额外跑图：按设定准备额外跑 %d 局 (%s)...", extra_runs, difficulty)
+                for r in range(extra_runs):
+                    res_run = self._run_one_arena_match(a_cfg, difficulty, f"竞技场额外第{r + 1}局")
                     if res_run == "ok":
                         runs_done += 1
+                        extra_done += 1
                     elif res_run == "no_ticket":
                         rice_ball_shortage = True
                         stopped_reason = "饭团不足暂退"
                         break
                     else:
                         break
-                if runs_done > 0:
-                    details.append(f"竞技场跑图x{runs_done}")
+                if extra_done > 0:
+                    details.append(f"额外跑图x{extra_done}")
                     if a_cfg.get("claim_weekly_challenge", True):
-                        wc_c2, _, _ = self._claim_weekly_panel_rewards()
-                        if wc_c2:
-                            details.append(f"周常领奖x{wc_c2}")
-                if runs_done < run_count:
-                    # Any shortfall (饭团/勾玉拦截/未进备战/超时) is unverified,
-                    # never silently reported as a completed fixed-count run.
+                        wc_c3, _, _ = self._claim_weekly_panel_rewards()
+                        if wc_c3:
+                            details.append(f"周常领奖x{wc_c3}")
+                if extra_done < extra_runs:
                     has_unverified = True
                     if rice_ball_shortage:
-                        details.append(f"剩余{run_count - runs_done}局待饭团恢复后补跑")
+                        details.append(f"额外跑图剩余{extra_runs - extra_done}局待饭团恢复后补跑")
                     else:
-                        details.append(f"竞技场固定场次未跑满({runs_done}/{run_count}局，未核验)")
+                        details.append(f"额外跑图未跑满({extra_done}/{extra_runs}局，未核验)")
+
+            if fatal_stop and stopped_reason and not any(stopped_reason in d for d in details):
+                has_unverified = True
+                details.append(stopped_reason)
 
         self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
+
+        # 5d. 忍阶声望联动: when running standalone (not handing off inside Duel Hub) or when RankPrestigeTask is disabled,
+        #     inspect 忍阶每日任务 and auto-finish any unfinished Arena prestige quest right away!
+        if (
+            rank_prestige_on
+            and not rice_ball_shortage
+            and not self.stay_in_hub
+            and not getattr(self.nav, "_rank_daily_all_done", False)
+            and hasattr(self.nav, "goto_home_entry")
+        ):
+            from nmd3.tasks.basic_daily import RankPrestigeTask
+
+            rp_runs, rp_claimed, rp_low_rice, rp_note = RankPrestigeTask(self.nav, self.cfg).run_arena_quests_only()
+            if rp_low_rice:
+                rice_ball_shortage = True
+            if rp_note:
+                details.append(rp_note)
+            if rp_runs > 0 or rp_claimed > 0:
+                logger.info("[竞技场一站式] ⑥ 忍阶声望联动完成：%s", rp_note)
+
         status = "partial" if (has_unverified or rice_ball_shortage) else "ok"
         if status == "ok":
             logger.info("[竞技场一站式] ✓ 全部检查项已完成，退出竞技场大厅！")

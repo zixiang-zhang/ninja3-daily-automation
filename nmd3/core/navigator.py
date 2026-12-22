@@ -883,18 +883,28 @@ class GameNavigator:
                 img, "btn_confirm_yellow", roi=(150, 570, 780, 712), threshold=0.82
             )
             if m_confirm:
-                top_txt = self.vision.read_text_concat(img, roi=(380, 30, 900, 180))
+                top_txt = self.vision.read_text_concat(img, roi=(340, 25, 940, 200))
                 top_failed = bool(getattr(self.vision, "last_ocr_failed", False))
                 if (
                     not top_failed
-                    and any(k in top_txt for k in ("恭喜获得", "获得奖励", "签到成功", "领取成功"))
+                    and any(k in top_txt for k in self.REWARD_TITLE_KEYWORDS)
                     and not self.looks_like_purchase_dialog(top_txt)
                 ):
-                    # The same yellow 确定 confirms purchases; a reward title is
-                    # not proof this is a reward close. Check the modal body & currency icons
-                    # (and fail closed if OCR fails) before tapping.
+                    # The same yellow 确定 confirms purchases; check full modal body + button strip
+                    # (fail closed on OCR failure). Pure reward popups (e.g. '恭喜获得 ×10 勾玉') carry
+                    # a reward title and zero spend/cancel wording, so free jade rewards are NOT falsely blocked!
                     modal_txt = self.vision.read_text_concat(img, roi=(250, 120, 1030, 620))
                     modal_failed = bool(getattr(self.vision, "last_ocr_failed", False))
+                    btn_strip_txt = self.vision.read_text_concat(img, roi=(180, 550, 1100, 715))
+                    if (
+                        not modal_failed
+                        and self.is_pure_reward_modal(top_txt, f"{modal_txt} {btn_strip_txt}")
+                    ):
+                        logger.info("[弹窗] 自动关闭「恭喜获得」奖励弹窗。")
+                        self.tap(m_confirm[0], m_confirm[1], wait=0.8)
+                        img = self.adb.screencap()
+                        handled = True
+                        continue
                     if (
                         modal_failed
                         or self.looks_like_purchase_dialog(modal_txt)
@@ -1434,6 +1444,32 @@ class GameNavigator:
         "取消修炼", "放弃修炼", "中断修炼",
     )
 
+    REWARD_TITLE_KEYWORDS = ("恭喜获得", "获得奖励", "签到成功", "领取成功")
+    STRICT_SPEND_OR_CANCEL_KEYWORDS = (
+        "购买", "购买饭团", "饭团不足", "是否消耗", "消耗", "勾玉不足",
+        "龙玉不足", "补签", "购买次数", "购买奖励次数", "确认购买", "是否购买",
+        "充值", "龙玉充值", "花费", "消费", "支付", "续费", "¥", "￥",
+        "取消修炼", "放弃修炼", "中断修炼", "取消", "是否",
+    )
+
+    @classmethod
+    def is_pure_reward_modal(cls, top_txt: str, modal_txt: str) -> bool:
+        """True when a modal is unmistakably a pure reward-grant screen (e.g. '恭喜获得 ×10 勾玉').
+
+        Reward popups frequently grant free 勾玉 (so both the word '勾玉' and the green jade icon appear
+        inside the modal body!). They ALWAYS carry a reward title ('恭喜获得'/'获得奖励'/'签到成功'/'领取成功')
+        and NEVER carry spend/purchase/confirm/cancel wording ('购买'/'消耗'/'充值'/'取消'/'是否'/'¥').
+        """
+        t_top = top_txt or ""
+        t_all = f"{t_top} {modal_txt or ''}"
+        if not any(k in t_top for k in cls.REWARD_TITLE_KEYWORDS):
+            return False
+        if any(k in t_all for k in cls.STRICT_SPEND_OR_CANCEL_KEYWORDS):
+            return False
+        if re.search(r"\d+\s*元|元\s*购", t_all):
+            return False
+        return True
+
     @classmethod
     def looks_like_purchase_dialog(cls, txt: str) -> bool:
         s = txt or ""
@@ -1441,9 +1477,10 @@ class GameNavigator:
             return True
         return re.search(r"\d+\s*元|元\s*购", s) is not None
 
-    def dismiss_reward_popups(self, max_clicks: int = 4) -> None:
+    def dismiss_reward_popups(self, max_clicks: int = 4) -> int:
         saved_exp = self._expected_pages
         self._expected_pages = None
+        dismissed = 0
         try:
             for _ in range(max_clicks):
                 img = self.adb.screencap_fast()
@@ -1455,13 +1492,26 @@ class GameNavigator:
                     break
                 # Yellow '确定' template alone is NOT proof of a reward popup:
                 # purchase confirmations & cancel-training modals use the same button.
-                # Fail closed on OCR failure, purchase wording, paid currency icons, or missing reward cues!
+                # Fail closed on OCR failure, purchase wording, or paid currency icons —
+                # EXCEPT pure reward-grant popups ('恭喜获得 ×10 勾玉' with zero spend/cancel wording!).
                 m = self.vision.match_template(img, "btn_confirm_yellow", roi=(150, 570, 780, 712), threshold=0.80)
                 if m:
+                    top_txt = self.vision.read_text_concat(img, roi=(340, 25, 940, 200))
+                    top_failed = bool(getattr(self.vision, "last_ocr_failed", False))
                     modal_txt = self.vision.read_text_concat(img, roi=(250, 30, 1030, 620))
                     modal_failed = bool(getattr(self.vision, "last_ocr_failed", False))
+                    btn_strip_txt = self.vision.read_text_concat(img, roi=(180, 550, 1100, 715))
+                    if (
+                        not top_failed
+                        and not modal_failed
+                        and self.is_pure_reward_modal(top_txt, f"{modal_txt} {btn_strip_txt}")
+                    ):
+                        self.tap(m[0], m[1], wait=0.7, check_drift=False)
+                        dismissed += 1
+                        continue
                     is_paid = (
-                        modal_failed
+                        top_failed
+                        or modal_failed
                         or self.looks_like_purchase_dialog(modal_txt)
                         or self.vision.has_paid_currency(img, (250, 120, 1030, 620), is_price_strip=False)
                     )
@@ -1473,24 +1523,29 @@ class GameNavigator:
                             break  # leave it for the caller / global popup handler
                         continue
                     self.tap(m[0], m[1], wait=0.7, check_drift=False)
+                    dismissed += 1
                     continue
                 # Single combined bottom strip OCR (replaces 2 separate OCR calls!)
                 bot_all = self.vision.read_text_concat(img, roi=(360, 560, 1180, 718))
                 if any(k in bot_all for k in ("再抽一", "再抽十", "再抽", "再炼化")):
                     if not self.tap_text(["确定", "确认"], roi=(100, 560, 620, 718), wait=0.75, img=img, check_drift=False):
                         self.tap(330, 650, wait=0.75, check_drift=False)
+                    dismissed += 1
                     continue
                 if any(k in bot_all for k in ("点击空白处", "点击屏幕继续", "点击任意")):
                     self.tap(640, 665, wait=0.7, check_drift=False)
+                    dismissed += 1
                     continue
                 top = self.vision.read_text_concat(img, roi=(380, 30, 900, 200))
-                if any(k in top for k in ("恭喜获得", "获得奖励", "签到成功", "领取成功")):
+                if any(k in top for k in self.REWARD_TITLE_KEYWORDS):
                     if not self.tap_text(["确定", "确认"], roi=(100, 560, 780, 718), wait=0.7, img=img, check_drift=False):
                         self.tap(640, 665, wait=0.7, check_drift=False)
+                    dismissed += 1
                     continue
                 break
         finally:
             self._expected_pages = saved_exp
+        return dismissed
 
     def goto_home_entry(self, entry_key: str, wait: float = 1.6, expected_pages: Optional[Iterable[str]] = None) -> bool:
         """Ensure we are on Home screen, tap a named Home icon (retrying once if still on Home), and lock drift guard.

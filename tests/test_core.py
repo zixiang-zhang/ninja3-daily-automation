@@ -626,20 +626,29 @@ def test_all_toggles_on_off_isolation():
         "claim_weekly_challenge",
         "boss_lady_quiz",
         "cat_lottery_enabled",
-        "run_arena_enabled",
+        "cat_lottery_claim_chests",
+        "first_group_entry",
+        "rank_prestige_arena",
+        "run_until_weekly_done",
     ):
         ar_empty["duel"]["arena"][k] = False
+    ar_empty["duel"]["arena"]["extra_runs"] = 0
     assert ArenaDailyTask(nav, ar_empty).is_enabled() is False
     for k in (
         "claim_daily_rank_reward",
         "claim_weekly_challenge",
         "boss_lady_quiz",
         "cat_lottery_enabled",
-        "run_arena_enabled",
+        "first_group_entry",
+        "rank_prestige_arena",
+        "run_until_weekly_done",
     ):
         c_one = copy.deepcopy(ar_empty)
         c_one["duel"]["arena"][k] = True
         assert ArenaDailyTask(nav, c_one).is_enabled() is True, f"Arena failed to enable for {k}"
+    c_ex = copy.deepcopy(ar_empty)
+    c_ex["duel"]["arena"]["extra_runs"] = 2
+    assert ArenaDailyTask(nav, c_ex).is_enabled() is True, "Arena failed to enable for extra_runs=2"
 
     # 5. Verify Mode3v3 is controlled by duel.mode_3v3.enabled
     m3_cfg = copy.deepcopy(DEFAULT_CONFIG)
@@ -4547,13 +4556,14 @@ def test_checkpoint_cross_day_not_skipped_and_corrupt_rebuild():
         path = Path(cfg["safety"]["checkpoint_path"])
         path.write_text("{损坏的 json!!!", encoding="utf-8")
         nav = _ResilienceNav()
-        res = _make_resilience_task(nav, cfg, task_id="mock_corrupt").execute()
+        task_corrupt = _make_resilience_task(nav, cfg, task_id="mock_corrupt")
+        res = task_corrupt.execute()
         assert res.status == "ok" and nav.order.count("run") == 1, "损坏 checkpoint 不得阻断任务"
         backups = list(Path(td).glob("checkpoint.json.corrupt-*"))
         assert len(backups) == 1 and "损坏" in backups[0].read_text(encoding="utf-8")
         data = json.loads(path.read_text(encoding="utf-8"))
         assert any("mock_corrupt" in bucket for bucket in data["days"].values())
-        assert CheckpointStore(path).is_completed("mock_corrupt") is True
+        assert CheckpointStore(path).is_completed("mock_corrupt", day=task_corrupt._game_day()) is True
 
 
 def test_watchdog_timeout_partial_and_exempt_campers():
@@ -5370,6 +5380,47 @@ def test_cabin_confirm_and_beast_patrol_8h_extra_food():
                     )
                     # Verify 开始修炼 (x > 980, y > 620) was NEVER tapped!
                     assert not any(x > 980 and y > 620 for x, y in nav_c.taps), f"Must NOT tap 开始修炼 on wrong ninja! taps={nav_c.taps}"
+
+
+def test_pure_jade_reward_modal_and_arena_goal_logic(tmp_path):
+    """Verify free jade '恭喜获得 ×10 勾玉' is NOT falsely blocked + Arena goal-driven config/group detection."""
+    import numpy as np
+    from nmd3.core.config import load_config
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.tasks.duel_arena import ArenaDailyTask
+
+    # 1. Pure reward popup granting free jade must be accepted; purchase/cancel dialogs MUST remain blocked!
+    assert GameNavigator.is_pure_reward_modal("恭喜获得", "恭喜获得 ×10 勾玉 确定") is True
+    assert GameNavigator.is_pure_reward_modal("获得奖励", "×50 勾玉 ×10000 忍币 确定") is True
+    assert GameNavigator.is_pure_reward_modal("签到成功", "×20 勾玉") is True
+    assert GameNavigator.is_pure_reward_modal("提示", "是否消耗60勾玉购买？ 取消 确定") is False
+    assert GameNavigator.is_pure_reward_modal("恭喜获得", "是否消耗30勾玉购买 取消") is False
+    assert GameNavigator.is_pure_reward_modal("提示", "龙玉充值 一个龙玉 ¥6") is False
+    assert GameNavigator.is_pure_reward_modal("", "×10 勾玉") is False
+
+    # 2. Legacy duel.arena.run_arena_enabled / run_count config migration
+    p1 = tmp_path / "legacy_off.yaml"
+    p1.write_text("duel:\n  arena:\n    run_arena_enabled: false\n", encoding="utf-8")
+    c1 = load_config(p1)
+    assert c1["duel"]["arena"]["first_group_entry"] is False
+    assert c1["duel"]["arena"]["rank_prestige_arena"] is False
+    assert c1["duel"]["arena"]["run_until_weekly_done"] is False
+    assert c1["duel"]["arena"]["extra_runs"] == 0
+    assert "run_arena_enabled" not in c1["duel"]["arena"] and "run_count" not in c1["duel"]["arena"]
+
+    p2 = tmp_path / "legacy_fixed.yaml"
+    p2.write_text("duel:\n  arena:\n    run_arena_enabled: true\n    run_until_weekly_done: false\n    run_count: 3\n", encoding="utf-8")
+    c2 = load_config(p2)
+    assert c2["duel"]["arena"]["extra_runs"] == 3
+
+    # 3. Arena weekly group detection on real screenshot vs blank ungrouped screen
+    if SCRATCH_DIR:
+        v = VisionEngine(BASE_DIR / "assets" / "templates")
+        ar_p = SCRATCH_DIR / "exp_hub2_arena_inner.png"
+        if ar_p.exists():
+            assert ArenaDailyTask.is_already_in_weekly_group(imread_unicode(ar_p), v) is True
+        blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+        assert ArenaDailyTask.is_already_in_weekly_group(blank, v) is False
 
         p4_path = SCRATCH_DIR / "p04_select_8h.png"
         if p4_path.exists():

@@ -2203,49 +2203,90 @@ class Nmd3AssistantGUI(tk.Tk):
             self.icons,
             t,
             master_var=v_a,
-            tooltip="包含每日排行榜领奖、老板娘10题全自动答题（内置题库+自学习+领箱）、周常挑战扫描与单技能接力保命自动跑图（任务已满直接跳过）。",
+            tooltip="包含每日排行榜领奖、老板娘10题自学习问答、猫猫抽奖，以及按目标按需跑图（首次进组 / 忍阶声望 / 清完周常3/3 / 可选额外局数），达标即停不白耗饭团。",
         )
         c2.pack(fill="x", pady=(0, 10))
 
+        # 领奖与商店（保留自学习问答 + 猫猫抽奖优势）
         g_a1 = self._make_grid(c2.body, 2, t["surface"])
-        self._add_circle(g_a1, c2, "duel.arena.claim_daily_rank_reward", "每日排行榜奖励/结算", a["claim_daily_rank_reward"], 0, 0)
-        self._add_circle(g_a1, c2, "duel.arena.boss_lady_quiz", "老板娘问答 (题库+自学习10题)", a["boss_lady_quiz"], 0, 1)
-        self._add_circle(g_a1, c2, "duel.arena.claim_weekly_challenge", "周常挑战奖励", a["claim_weekly_challenge"], 1, 0)
-        self._add_circle(g_a1, c2, "duel.arena.run_arena_enabled", "进图跑竞技场 (+5试炼/清周常)", a["run_arena_enabled"], 1, 1)
+        self._add_circle(g_a1, c2, "duel.arena.claim_daily_rank_reward", "每日排行榜奖励", a["claim_daily_rank_reward"], 0, 0)
+        self._add_circle(g_a1, c2, "duel.arena.boss_lady_quiz", "老板娘问答 (自学习10题)", a["boss_lady_quiz"], 0, 1)
+
+        shop_row = tk.Frame(c2.body, bg=t["surface"])
+        shop_row.pack(fill="x", pady=(2, 2))
+        c2.register_toggle(
+            CircleToggle(shop_row, "周常挑战领奖", self._get_bool_var("duel.arena.claim_weekly_challenge", a["claim_weekly_challenge"]), self.icons, t)
+        ).pack(side="left", padx=(8, 12))
+        c2.register_toggle(
+            CircleToggle(shop_row, "猫猫抽奖 (消耗竞技币)", self._get_bool_var("duel.arena.cat_lottery_enabled", a["cat_lottery_enabled"]), self.icons, t)
+        ).pack(side="left", padx=(0, 12))
+        c2.register_toggle(
+            CircleToggle(shop_row, "猫猫领累计箱", self._get_bool_var("duel.arena.cat_lottery_claim_chests", a["cat_lottery_claim_chests"]), self.icons, t)
+        ).pack(side="left")
+
+        # 自动跑图目标（按需触发，达标即停）
+        DashedDivider(c2.body, t, "自动跑图目标（按需跑图，达标即停）")
+        m_row = tk.Frame(c2.body, bg=t["surface"])
+        m_row.pack(fill="x", pady=(2, 2))
+        tk.Label(m_row, text="难度模式:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 4))
+        self._make_combo(m_row, self._get_str_var("duel.arena.difficulty", a.get("difficulty", "经典模式")), ["经典模式", "疾风模式"], width=9).pack(side="left", padx=(0, 14))
+        tk.Label(m_row, text="额外跑图(局):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        self._make_spin(m_row, self._get_int_var("duel.arena.extra_runs", int(a.get("extra_runs", 0))), 0, 30, 1, 4).pack(side="left", padx=(0, 8))
+        tk.Label(m_row, text="(0=仅按下方目标跑)", bg=t["surface"], fg=t["text_muted"], font=(FONT_FAMILY, 8)).pack(side="left")
+
+        g_goal = self._make_grid(c2.body, 2, t["surface"])
+        self._add_circle(g_goal, c2, "duel.arena.first_group_entry", "首次进组 (未进组跑1局)", a.get("first_group_entry", True), 0, 0)
+        self._add_circle(g_goal, c2, "duel.arena.rank_prestige_arena", "忍阶声望 (完成忍阶每日竞技场)", a.get("rank_prestige_arena", True), 0, 1)
 
         wk_row = tk.Frame(c2.body, bg=t["surface"])
         wk_row.pack(fill="x", pady=(2, 2))
         c2.register_toggle(
             CircleToggle(
                 wk_row,
-                "循环跑图直至完成全部周常(3/3，已全完成自动跳过)",
+                "清完周常挑战 (3/3，已满自动跳过)",
                 self._get_bool_var("duel.arena.run_until_weekly_done", a.get("run_until_weekly_done", True)),
                 self.icons,
                 t,
             )
-        ).pack(side="left", padx=(8, 10))
-        tk.Label(wk_row, text="单轮上限(局):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-        self._make_spin(wk_row, self._get_int_var("duel.arena.max_weekly_runs", int(a.get("max_weekly_runs", 10))), 1, 30, 1, 4).pack(side="left")
-
-        m_row = tk.Frame(c2.body, bg=t["surface"])
-        m_row.pack(fill="x", pady=(4, 2))
-        tk.Label(m_row, text="难度模式:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(8, 4))
-        self._make_combo(m_row, self._get_str_var("duel.arena.difficulty", a.get("difficulty", "经典模式")), ["经典模式", "疾风模式"], width=9).pack(side="left", padx=(0, 12))
-        c2.register_toggle(
-            CircleToggle(m_row, "猫猫抽奖 (消耗竞技币)", self._get_bool_var("duel.arena.cat_lottery_enabled", a["cat_lottery_enabled"]), self.icons, t)
-        ).pack(side="left", padx=(0, 10))
-        c2.register_toggle(
-            CircleToggle(m_row, "猫猫领累计箱", self._get_bool_var("duel.arena.cat_lottery_claim_chests", a["cat_lottery_claim_chests"]), self.icons, t)
-        ).pack(side="left")
+        ).pack(side="left", padx=(8, 12))
+        tk.Label(wk_row, text="上限(局):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        self._make_spin(wk_row, self._get_int_var("duel.arena.max_weekly_runs", int(a.get("max_weekly_runs", 20))), 1, 30, 1, 4).pack(side="left")
 
         DashedDivider(c2.body, t, "备战道具与接力")
         g_a2 = self._make_grid(c2.body, 3, t["surface"])
-        self._add_circle(g_a2, c2, "duel.arena.free_blessing", "自动领免费祝福", a["free_blessing"], 0, 0)
+        self._add_circle(g_a2, c2, "duel.arena.free_blessing", "免费祝福", a["free_blessing"], 0, 0)
         self._add_circle(g_a2, c2, "duel.arena.use_opening_sprint", "开场冲刺", a.get("use_opening_sprint", False), 0, 1)
         self._add_circle(g_a2, c2, "duel.arena.use_substitute_scroll", "替身卷轴", a.get("use_substitute_scroll", False), 0, 2)
-        self._add_circle(g_a2, c2, "duel.arena.use_resurrection_doll", "复活人偶", a.get("use_resurrection_doll", False), 1, 0)
-        self._add_circle(g_a2, c2, "duel.arena.free_relay", "每日免费接力", a.get("free_relay", True), 1, 1)
-        self._add_circle(g_a2, c2, "duel.arena.allow_paid_relay", "允许勾玉接力", a.get("allow_paid_relay", False), 1, 2)
+
+        rel_row = tk.Frame(c2.body, bg=t["surface"])
+        rel_row.pack(fill="x", pady=(2, 2))
+        c2.register_toggle(
+            CircleToggle(rel_row, "复活人偶", self._get_bool_var("duel.arena.use_resurrection_doll", a.get("use_resurrection_doll", False)), self.icons, t)
+        ).pack(side="left", padx=(8, 14))
+        c2.register_toggle(
+            CircleToggle(rel_row, "每日免费接力", self._get_bool_var("duel.arena.free_relay", a.get("free_relay", True)), self.icons, t)
+        ).pack(side="left", padx=(0, 4))
+        v_ar_slot = self._get_int_var("duel.arena.relay_slot", int(a.get("relay_slot", 1)))
+        v_ar_slot_lbl = tk.StringVar(value=f"位置{2 if int(v_ar_slot.get() or 1) == 2 else 1}")
+        cb_ar_slot = self._make_combo(rel_row, v_ar_slot_lbl, ["位置1", "位置2"], width=6)
+        cb_ar_slot.pack(side="left", padx=(0, 14))
+
+        def _sync_ar_slot_from_cb(_ev=None):
+            v_ar_slot.set(2 if "2" in v_ar_slot_lbl.get() else 1)
+
+        def _sync_cb_from_ar_slot(*_args):
+            try:
+                want = f"位置{2 if int(v_ar_slot.get()) == 2 else 1}"
+                if v_ar_slot_lbl.get() != want:
+                    v_ar_slot_lbl.set(want)
+            except Exception:
+                pass
+
+        cb_ar_slot.bind("<<ComboboxSelected>>", _sync_ar_slot_from_cb, add="+")
+        v_ar_slot.trace_add("write", _sync_cb_from_ar_slot)
+        c2.register_toggle(
+            CircleToggle(rel_row, "允许勾玉接力", self._get_bool_var("duel.arena.allow_paid_relay", a.get("allow_paid_relay", False)), self.icons, t)
+        ).pack(side="left")
 
         # 3. 3V3 滑步匹配 (版式参考同类脚本: 设备/卡组/任务数量/限时 + 领奖勾选
         #    + 风险与携带要求; 额外功能: 自己录跑法/自动识别地图/信誉记录)
@@ -2480,10 +2521,9 @@ class Nmd3AssistantGUI(tk.Tk):
         )
         c1.pack(fill="x", pady=(0, 10))
         g1 = self._make_grid(c1.body, 2, t["surface"])
-        self._add_circle(g1, c1, "safety.strict_no_rmb", "🔒 严禁点击任何真钱充值 / ¥礼包弹窗", saf["strict_no_rmb"], 0, 0)
-        self._add_circle(g1, c1, "safety.auto_reject_invite", "🛡 自动拒绝好友悬赏/组队邀请", saf["auto_reject_invite"], 0, 1)
-        self._add_circle(g1, c1, "safety.crash_auto_restart", "🔄 游戏闪退自动重启并恢复", saf["crash_auto_restart"], 1, 0)
-        self._add_circle(g1, c1, "safety.freeze_auto_restart", "🛡 画面卡屏自动重启 (无人挂机)", saf.get("freeze_auto_restart", False), 1, 1)
+        self._add_circle(g1, c1, "safety.auto_reject_invite", "🛡 自动拒绝好友悬赏/组队邀请", saf["auto_reject_invite"], 0, 0)
+        self._add_circle(g1, c1, "safety.crash_auto_restart", "🔄 游戏闪退自动重启并恢复", saf["crash_auto_restart"], 0, 1)
+        self._add_circle(g1, c1, "safety.freeze_auto_restart", "🛡 画面卡屏自动重启 (无人挂机)", saf.get("freeze_auto_restart", False), 1, 0)
         self._make_note(
             c1.body,
             "※ 勾玉 / 龙玉采用「勾哪项花哪项、不勾绝不花」直觉模式：在对应页面勾选即直接生效；所有未勾选的勾玉/龙玉项始终双重拦截。",
@@ -2856,11 +2896,22 @@ class Nmd3AssistantGUI(tk.Tk):
         if "duel" in sections:
             du = sub("duel")
             c = card("竞技场扩展参数", parent=parents.get("arena"), unimplemented=True)
+            jp_row = tk.Frame(c.body, bg=c.body.cget("bg"))
+            jp_row.pack(fill="x", pady=(2, 2))
+            tk.Label(jp_row, text="跳跃间隔(ms):", bg=jp_row.cget("bg"), fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(6, 4))
             for i in range(1, 5):
-                spin_row(c, f"跳跃间隔{i}(毫秒):", f"parrot.duel.jump_interval_{i}", du.get(f"jump_interval_{i}", (400, 400, 2300, 0)[i - 1]), 0, 5000)
-            combo_row(c, "免费接力第二槽:", "parrot.duel.relay_second", du.get("relay_second", "无"),
-                      ["无", "位置1", "位置2"], width=14)
-            note(c, "说明：老板娘问答已内置题库+自学习（在上方开启即可）；此处自定义跳跃间隔与第二接力槽暂未实现。")
+                self._make_spin(
+                    jp_row,
+                    self._get_int_var(f"parrot.duel.jump_interval_{i}", int(du.get(f"jump_interval_{i}", (400, 400, 2300, 0)[i - 1]))),
+                    0, 5000, 100, 5,
+                ).pack(side="left", padx=2)
+            tk.Label(jp_row, text="第二接力槽:", bg=jp_row.cget("bg"), fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(10, 4))
+            self._make_combo(
+                jp_row,
+                self._get_str_var("parrot.duel.relay_second", str(du.get("relay_second", "无"))),
+                ["无", "位置1", "位置2"],
+                width=6,
+            ).pack(side="left")
 
             par_cfg = cfg.get("parity", {}) if isinstance(cfg.get("parity"), dict) else {}
             js = par_cfg.get("juesheng_xialu", {}) if isinstance(par_cfg.get("juesheng_xialu"), dict) else {}
