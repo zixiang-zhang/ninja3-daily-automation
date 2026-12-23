@@ -1277,7 +1277,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                     app.vars[f"assembly.bounty.grade_{g}"].set(False)
                 app.vars["assembly.bounty.ss_plus_min_star_label"].set("2星")
                 app.vars["assembly.bounty.ss_plus_max_star_label"].set("5星")
-                app.vars["daily.beast_patrol.location_label"].set("竹叶寨 (8小时夜间·兽粮x8)")
+                app.vars["daily.beast_patrol.location_label"].set("竹叶寨 (8h夜间21-2点·兽粮x8·忍币)")
                 app.vars["daily.beast_patrol.extra_food"].set(True)
                 app.vars["assembly.bounty.team_mode_label"].set("自己创建队伍邀请族员好友")
                 app.vars["assembly.bounty.helper_enabled"].set(True)
@@ -5283,8 +5283,12 @@ def test_cabin_confirm_and_beast_patrol_8h_extra_food():
     assert BeastPatrolTask.resolve_target_location("雷王山") == ("雷王山", 4)
     assert BeastPatrolTask.resolve_target_location("竹叶寨") == ("竹叶寨", 8)
     assert BeastPatrolTask.resolve_target_location("云之国") == ("云之国", 8)
-    assert BeastPatrolTask.resolve_target_location("竹叶寨 (8小时夜间·兽粮x8)") == ("竹叶寨", 8)
-    assert BeastPatrolTask.resolve_target_location("忍之谷 (4小时·兽粮x4)") == ("忍之谷", 4)
+    assert BeastPatrolTask.resolve_target_location("竹叶寨 (8h夜间21-2点·兽粮x8·忍币)") == ("竹叶寨", 8)
+    assert BeastPatrolTask.resolve_target_location("雷王山 (4h·兽粮x4·锤子·需雷龙)") == ("雷王山", 4)
+    assert BeastPatrolTask.resolve_target_location("雾之湖 (2h·兽粮x2·经验值)") == ("雾之湖", 2)
+    assert BeastPatrolTask.LOCATION_FALLBACK["竹叶寨"] == "忍之谷"
+    assert BeastPatrolTask.LOCATION_FALLBACK["雷王山"] == "忍之谷"
+    assert BeastPatrolTask.LOCATION_FALLBACK["云之国"] == "雾之湖"
 
     assert BeastPatrolTask.parse_patrol_remaining_minutes("7小时59分后巡逻结束") == 479
     assert BeastPatrolTask.parse_patrol_remaining_minutes("1小时59分后巡逻结束") == 119

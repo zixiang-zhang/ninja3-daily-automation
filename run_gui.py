@@ -1768,12 +1768,12 @@ class Nmd3AssistantGUI(tk.Tk):
         ).pack(side="left", padx=(6, 10))
         tk.Label(pat_row, text="巡逻地点:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
         _pat_loc_choices = [
-            "忍村 (2小时·兽粮x2)",
-            "忍之谷 (4小时·兽粮x4)",
-            "竹叶寨 (8小时夜间·兽粮x8)",
-            "雷王山 (4小时·兽粮x4)",
-            "雾之湖 (2小时·兽粮x2)",
-            "云之国 (需解锁云狐)",
+            "忍村 (2h·兽粮x2·忍币)",
+            "忍之谷 (4h·兽粮x4·忍币)",
+            "竹叶寨 (8h夜间21-2点·兽粮x8·忍币)",
+            "雾之湖 (2h·兽粮x2·经验值)",
+            "雷王山 (4h·兽粮x4·锤子·需雷龙)",
+            "云之国 (经验值·需云狐)",
         ]
         _pat_loc_rev = {lbl.split(" ", 1)[0]: lbl for lbl in _pat_loc_choices}
         cur_pat_loc = str(d["beast_patrol"].get("location", "忍村") or "忍村").strip()
@@ -1781,7 +1781,7 @@ class Nmd3AssistantGUI(tk.Tk):
             pat_row,
             self._get_str_var("daily.beast_patrol.location_label", _pat_loc_rev.get(cur_pat_loc, _pat_loc_choices[0])),
             _pat_loc_choices,
-            width=22,
+            width=30,
         ).pack(side="left")
 
         DashedDivider(c3.body, t, "忍村试炼 · 6格资源优先级扫荡")

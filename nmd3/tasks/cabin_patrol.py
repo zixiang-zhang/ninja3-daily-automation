@@ -506,8 +506,13 @@ class BeastPatrolTask(BaseTask):
     task_id = "beast_patrol"
     display_name = "通灵兽巡逻(喂龙)"
 
-    # Real patrol locations & fixed durations verified on live emulator (p03 / p04 / p06):
-    # 忍村=2h(x2), 忍之谷=4h(x4), 竹叶寨=8h夜间(x8), 雷王山=4h(x4), 雾之湖=2h(x2), 云之国=需云狐解锁
+    # Real patrol locations, fixed durations, rewards & unlock/time fallbacks (verified on live screenshots):
+    # - 忍村: 2h · 普通兽粮x2 · 忍币(x4500) + 技能点 + 家具币
+    # - 忍之谷: 4h · 普通兽粮x4 · 忍币(x7500) + 技能点 + 家具币
+    # - 竹叶寨: 8h夜间(仅21:00-次日02:00开放) · 普通兽粮x8 · 忍币(x12000) + 技能点 + 家具币
+    # - 雾之湖: 2h · 普通兽粮x2 · 经验点(x9000) + 技能点 + 家具币
+    # - 雷王山: 4h · 普通兽粮x4 · 锤子 (需通灵兽雷龙解锁)
+    # - 云之国: 经验点 (需通灵兽云狐解锁)
     LOCATION_HOURS: Dict[str, int] = {
         "忍村": 2,
         "雾之湖": 2,
@@ -515,6 +520,11 @@ class BeastPatrolTask(BaseTask):
         "雷王山": 4,
         "竹叶寨": 8,
         "云之国": 8,
+    }
+    LOCATION_FALLBACK: Dict[str, str] = {
+        "竹叶寨": "忍之谷",  # 非夜间(02:00-21:00)自动改派同为忍币的忍之谷(4h)
+        "雷王山": "忍之谷",  # 未解锁雷龙时回退同为4h的忍之谷
+        "云之国": "雾之湖",  # 未解锁云狐时回退同为经验点的雾之湖(2h)
     }
     DURATION_DEFAULT_LOC: Dict[int, str] = {
         2: "忍村",
@@ -629,15 +639,19 @@ class BeastPatrolTask(BaseTask):
     def _selected_row_matches_hours(self, pop: np.ndarray, expected_hours: int) -> Tuple[bool, Optional[object]]:
         return self._selected_row_matches_target(pop, "", expected_hours)
 
-    def _select_patrol_row(self, target_loc: str, expected_hours: int) -> Tuple[str, int, np.ndarray]:
-        """Locate and select the requested patrol location/duration row, falling back cleanly if locked."""
+    def _select_patrol_row(self, target_loc: str, expected_hours: int) -> Tuple[str, int, np.ndarray, str]:
+        """Locate and select the requested patrol location row, falling back cleanly if locked or outside night hours."""
         pop = self.nav.capture()
-        candidates_to_try = [target_loc]
-        fallback_loc = self.DURATION_DEFAULT_LOC.get(expected_hours, "忍村")
-        if fallback_loc not in candidates_to_try:
-            candidates_to_try.append(fallback_loc)
+        candidates_to_try: List[str] = [target_loc]
+        fb1 = self.LOCATION_FALLBACK.get(target_loc) or self.DURATION_DEFAULT_LOC.get(expected_hours, "忍村")
+        if fb1 not in candidates_to_try:
+            candidates_to_try.append(fb1)
+        if "忍村" not in candidates_to_try:
+            candidates_to_try.append("忍村")
 
+        fallback_note = ""
         for cand_loc in candidates_to_try:
+            cand_hours = self.LOCATION_HOURS.get(cand_loc, 2)
             # Always reset scroll to the top of the list if '忍村' isn't visible yet (game remembers prior scroll!)
             if self.nav.vision.find_text(pop, "忍村", roi=(0, 105, 260, 260)) is None:
                 self.nav.swipe(300, 180, 300, 560, ms=420, wait=0.7)
@@ -659,45 +673,50 @@ class BeastPatrolTask(BaseTask):
                     row_y = tap_xy[1]
 
                 if tap_xy is not None:
-                    # Check if this location row is locked (e.g. 云之国: '获得通灵兽云狐后解锁')
+                    # Check if this location row is locked (e.g. 雷王山/云之国: '获得通灵兽...后解锁')
                     lock_txt = self.nav.vision.read_text_concat(
                         pop, roi=(680, max(105, row_y - 45), 1265, min(595, row_y + 65))
                     )
                     if "解锁" in lock_txt or "未解锁" in lock_txt:
-                        logger.warning("[通灵兽] 地点「%s」尚未解锁(%s)，自动回退至「%s」(%d小时)...", cand_loc, lock_txt, fallback_loc, expected_hours)
+                        logger.warning("[通灵兽] 地点「%s」尚未解锁(%s)，尝试回退下一候选地点...", cand_loc, lock_txt)
+                        fallback_note = f"「{cand_loc}」未解锁，自动回退"
                         break
 
-                    logger.info("[通灵兽] 选择巡逻地点「%s」(%d小时) %s...", cand_loc, expected_hours, tap_xy)
+                    logger.info("[通灵兽] 选择巡逻地点「%s」(%d小时) %s...", cand_loc, cand_hours, tap_xy)
                     self.nav.tap(tap_xy[0], tap_xy[1], wait=0.8, jitter=4)
                     pop = self.nav.capture()
-                    ok_sel, _ = self._selected_row_matches_target(pop, cand_loc, expected_hours)
-                    if ok_sel:
-                        return cand_loc, expected_hours, pop
-                    # Retry tapping the location row center once more if click missed due to scroll settle
-                    box2 = self.nav.vision.find_text(pop, cand_loc, roi=(0, 110, 340, 585))
-                    if box2 is not None:
-                        self.nav.tap(max(260, box2.cx + 220), box2.cy + 15, wait=0.8, jitter=4)
-                        pop = self.nav.capture()
-                        ok_sel2, _ = self._selected_row_matches_target(pop, cand_loc, expected_hours)
-                        if ok_sel2:
-                            return cand_loc, expected_hours, pop
-                    return cand_loc, expected_hours, pop
+                    ok_sel, _ = self._selected_row_matches_target(pop, cand_loc, cand_hours)
+                    if not ok_sel:
+                        box2 = self.nav.vision.find_text(pop, cand_loc, roi=(0, 110, 340, 585))
+                        if box2 is not None:
+                            self.nav.tap(max(260, box2.cx + 220), box2.cy + 15, wait=0.8, jitter=4)
+                            pop = self.nav.capture()
+
+                    # Check bottom-right action button: may show grey '未解锁' or '夜间巡逻开放时间：21:00至次日2:00'!
+                    act_txt = self.nav.vision.read_text_concat(pop, roi=(940, 595, 1272, 710))
+                    if "未解锁" in act_txt:
+                        logger.warning("[通灵兽] 选中「%s」后按钮显示未解锁，尝试回退下一候选地点...", cand_loc)
+                        fallback_note = f"「{cand_loc}」未解锁，自动回退"
+                        break
+                    if any(k in act_txt for k in ("开放时间", "21:00", "21：00", "次日2", "夜间巡逻开放")):
+                        logger.info(
+                            "[通灵兽] 「%s」夜间巡逻当前未开放(%s)，白天自动回退下一候选地点！",
+                            cand_loc,
+                            act_txt,
+                        )
+                        fallback_note = f"「{cand_loc}」非夜间时段(21:00-2:00)，白天自动改派"
+                        break
+                    return cand_loc, cand_hours, pop, fallback_note
 
                 if scroll_try < 2:
                     self.nav.swipe(300, 530, 300, 170, ms=420, wait=0.8)
                     pop = self.nav.capture()
 
-        # Last-resort duration keyword search across full width
-        dur_keywords = ["8小时", "夜间巡逻"] if expected_hours >= 8 else [f"{expected_hours}小时"]
-        dur_box = self.nav.vision.find_text(pop, dur_keywords, roi=(250, 110, 720, 585))
-        if dur_box is not None:
-            self.nav.tap(dur_box.cx, dur_box.cy, wait=0.8)
-            pop = self.nav.capture()
-            return f"{expected_hours}小时巡逻", expected_hours, pop
-
         # Fallback to top-row default if nothing matched
+        if self.nav.vision.find_text(pop, "忍村", roi=(0, 105, 260, 260)) is None:
+            self.nav.swipe(300, 180, 300, 560, ms=420, wait=0.7)
         self.nav.tap(300, 210, wait=0.6)
-        return "忍村(默认2小时)", 2, self.nav.capture()
+        return "忍村", 2, self.nav.capture(), fallback_note
 
     def _select_extra_food(self, pop: np.ndarray) -> Tuple[Optional[str], str, np.ndarray]:
         """Open the selected row's '+' extra-food popover and pick an in-stock non-jade extra food item.
@@ -860,8 +879,10 @@ class BeastPatrolTask(BaseTask):
             self.nav.return_home()
             return TaskResult(self.display_name, "error", "未能打开通灵兽巡逻地点选择界面")
 
-        # 3. Inside 通灵兽巡逻 selection list -> choose exact location/duration row & verify selection!
-        chosen_loc, chosen_hours, pop = self._select_patrol_row(target_loc, expected_hours)
+        # 3. Inside 通灵兽巡逻 selection list -> choose exact location row (auto-fallback if locked or non-night hours!)
+        chosen_loc, chosen_hours, pop, fallback_note = self._select_patrol_row(target_loc, expected_hours)
+        if fallback_note:
+            details.append(f"{fallback_note}至「{chosen_loc}」")
 
         # Optional extra food feeding (strictly checks bag inventory > 0 & icon color, NEVER spends jade!)
         if bool(p_cfg.get("extra_food", False)):
