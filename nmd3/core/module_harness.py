@@ -391,7 +391,6 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
     ],
     "beast_patrol": [
         ("daily.beast_patrol.location", "巡逻地点"),
-        ("daily.beast_patrol.duration_hours", "巡逻时长"),
         ("daily.beast_patrol.extra_food", "使用额外口粮"),
     ],
     "village_trial": [
@@ -492,13 +491,15 @@ MODULE_OPTION_WIDGETS: Dict[str, Dict[str, Any]] = {
     "daily.redeem_custom_url": {"kind": "text", "wide": True},
     "daily.beast_patrol.location": {
         "kind": "choice",
-        "choices": [(x, x) for x in ("忍村", "忍之谷", "竹叶寨", "雷王山", "雾之湖", "云之国")],
-        "width": 10,
-    },
-    "daily.beast_patrol.duration_hours": {
-        "kind": "choice",
-        "choices": [(2, "2小时"), (4, "4小时"), (8, "8小时(夜间)")],
-        "width": 12,
+        "choices": [
+            ("忍村", "忍村 (2小时·兽粮x2)"),
+            ("忍之谷", "忍之谷 (4小时·兽粮x4)"),
+            ("竹叶寨", "竹叶寨 (8小时夜间·兽粮x8)"),
+            ("雷王山", "雷王山 (4小时·兽粮x4)"),
+            ("雾之湖", "雾之湖 (2小时·兽粮x2)"),
+            ("云之国", "云之国 (需解锁云狐)"),
+        ],
+        "width": 22,
     },
     "daily.village_trial.resource_priority": {
         "kind": "slots",

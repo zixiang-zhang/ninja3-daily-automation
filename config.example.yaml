@@ -125,7 +125,6 @@ daily:
   beast_patrol:
     enabled: true
     location: 忍村
-    duration_hours: 2
     extra_food: false
   village_trial:
     enabled: true

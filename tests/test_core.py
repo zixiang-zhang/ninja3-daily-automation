@@ -1277,7 +1277,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                     app.vars[f"assembly.bounty.grade_{g}"].set(False)
                 app.vars["assembly.bounty.ss_plus_min_star_label"].set("2星")
                 app.vars["assembly.bounty.ss_plus_max_star_label"].set("5星")
-                app.vars["daily.beast_patrol.duration_label"].set("8小时(夜间)")
+                app.vars["daily.beast_patrol.location_label"].set("竹叶寨 (8小时夜间·兽粮x8)")
                 app.vars["daily.beast_patrol.extra_food"].set(True)
                 app.vars["assembly.bounty.team_mode_label"].set("自己创建队伍邀请族员好友")
                 app.vars["assembly.bounty.helper_enabled"].set(True)
@@ -1342,7 +1342,8 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert reloaded["assembly"]["bounty"]["target_grades"] == []
                 assert reloaded["assembly"]["bounty"]["ss_plus_min_star"] == 2
                 assert reloaded["assembly"]["bounty"]["ss_plus_max_star"] == 5
-                assert reloaded["daily"]["beast_patrol"]["duration_hours"] == 8
+                assert reloaded["daily"]["beast_patrol"]["location"] == "竹叶寨"
+                assert "duration_hours" not in reloaded["daily"]["beast_patrol"]
                 assert reloaded["daily"]["beast_patrol"]["extra_food"] is True
                 assert reloaded["assembly"]["bounty"]["team_mode"] == "create_room"
                 assert reloaded["assembly"]["bounty"]["helper_enabled"] is True
@@ -5275,18 +5276,15 @@ def test_cabin_confirm_and_beast_patrol_8h_extra_food():
     from types import SimpleNamespace
     from nmd3.tasks.cabin_patrol import BeastPatrolTask, NinjaCabinTrainingTask
 
-    # 1. BeastPatrol location-duration reconciliation & timer parsing
-    assert BeastPatrolTask.resolve_target_location("忍村", 8) == ("竹叶寨", 8)
-    assert BeastPatrolTask.resolve_target_location("忍之谷", 8) == ("竹叶寨", 8)
-    assert BeastPatrolTask.resolve_target_location("竹叶寨", 8) == ("竹叶寨", 8)
-    assert BeastPatrolTask.resolve_target_location("云之国", 8) == ("云之国", 8)
-    assert BeastPatrolTask.resolve_target_location("忍村", 4) == ("忍之谷", 4)
-    assert BeastPatrolTask.resolve_target_location("雷王山", 4) == ("雷王山", 4)
-    assert BeastPatrolTask.resolve_target_location("忍村", 2) == ("忍村", 2)
-    assert BeastPatrolTask.resolve_target_location("雾之湖", 2) == ("雾之湖", 2)
-    # Explicitly picking a non-default location while leaving default 2h honors that location's real duration
-    assert BeastPatrolTask.resolve_target_location("竹叶寨", 2) == ("竹叶寨", 8)
-    assert BeastPatrolTask.resolve_target_location("忍之谷", 2) == ("忍之谷", 4)
+    # 1. BeastPatrol fixed per-location duration mapping & timer parsing
+    assert BeastPatrolTask.resolve_target_location("忍村") == ("忍村", 2)
+    assert BeastPatrolTask.resolve_target_location("雾之湖") == ("雾之湖", 2)
+    assert BeastPatrolTask.resolve_target_location("忍之谷") == ("忍之谷", 4)
+    assert BeastPatrolTask.resolve_target_location("雷王山") == ("雷王山", 4)
+    assert BeastPatrolTask.resolve_target_location("竹叶寨") == ("竹叶寨", 8)
+    assert BeastPatrolTask.resolve_target_location("云之国") == ("云之国", 8)
+    assert BeastPatrolTask.resolve_target_location("竹叶寨 (8小时夜间·兽粮x8)") == ("竹叶寨", 8)
+    assert BeastPatrolTask.resolve_target_location("忍之谷 (4小时·兽粮x4)") == ("忍之谷", 4)
 
     assert BeastPatrolTask.parse_patrol_remaining_minutes("7小时59分后巡逻结束") == 479
     assert BeastPatrolTask.parse_patrol_remaining_minutes("1小时59分后巡逻结束") == 119
@@ -5399,10 +5397,13 @@ def test_pure_jade_reward_modal_and_arena_goal_logic(tmp_path):
     # 2. Legacy duel.arena.run_arena_enabled / run_count / max_weekly_runs / extra_runs config migration
     p1 = tmp_path / "legacy_off.yaml"
     p1.write_text(
+        "daily:\n  beast_patrol:\n    location: 忍村\n    duration_hours: 8\n"
         "duel:\n  arena:\n    run_arena_enabled: false\n    max_weekly_runs: 15\n    extra_runs: 2\n",
         encoding="utf-8",
     )
     c1 = load_config(p1)
+    assert c1["daily"]["beast_patrol"]["location"] == "竹叶寨"
+    assert "duration_hours" not in c1["daily"]["beast_patrol"]
     assert c1["duel"]["arena"]["first_group_entry"] is False
     assert c1["duel"]["arena"]["run_until_weekly_done"] is False
     for gone_k in ("run_arena_enabled", "run_count", "max_weekly_runs", "extra_runs", "rank_prestige_arena"):

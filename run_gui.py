@@ -1766,44 +1766,23 @@ class Nmd3AssistantGUI(tk.Tk):
         c3.register_toggle(
             CircleToggle(pat_row, "通灵兽喂龙巡逻", self._get_bool_var("daily.beast_patrol.enabled", d["beast_patrol"]["enabled"]), self.icons, t)
         ).pack(side="left", padx=(6, 10))
-        tk.Label(pat_row, text="地点:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-        v_pat_loc = self._get_str_var("daily.beast_patrol.location", d["beast_patrol"].get("location", "忍村"))
-        dur_rev = {2: "2小时", 4: "4小时", 8: "8小时(夜间)"}
-        v_pat_dur = self._get_str_var(
-            "daily.beast_patrol.duration_label",
-            dur_rev.get(int(d["beast_patrol"].get("duration_hours", 2)), "2小时"),
-        )
-        cb_pat_loc = self._make_combo(
+        tk.Label(pat_row, text="巡逻地点:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        _pat_loc_choices = [
+            "忍村 (2小时·兽粮x2)",
+            "忍之谷 (4小时·兽粮x4)",
+            "竹叶寨 (8小时夜间·兽粮x8)",
+            "雷王山 (4小时·兽粮x4)",
+            "雾之湖 (2小时·兽粮x2)",
+            "云之国 (需解锁云狐)",
+        ]
+        _pat_loc_rev = {lbl.split(" ", 1)[0]: lbl for lbl in _pat_loc_choices}
+        cur_pat_loc = str(d["beast_patrol"].get("location", "忍村") or "忍村").strip()
+        self._make_combo(
             pat_row,
-            v_pat_loc,
-            ["忍村", "忍之谷", "竹叶寨", "雷王山", "雾之湖", "云之国"],
-            width=8,
-        )
-        cb_pat_loc.pack(side="left", padx=(0, 10))
-        tk.Label(pat_row, text="时长:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
-        cb_pat_dur = self._make_combo(
-            pat_row,
-            v_pat_dur,
-            ["2小时", "4小时", "8小时(夜间)"],
-            width=10,
-        )
-        cb_pat_dur.pack(side="left")
-
-        _loc_to_dur = {"忍村": "2小时", "雾之湖": "2小时", "忍之谷": "4小时", "雷王山": "4小时", "竹叶寨": "8小时(夜间)", "云之国": "8小时(夜间)"}
-        _dur_to_default_loc = {"2小时": "忍村", "4小时": "忍之谷", "8小时(夜间)": "竹叶寨"}
-
-        def _sync_dur_from_loc(_ev=None):
-            want = _loc_to_dur.get(v_pat_loc.get())
-            if want and v_pat_dur.get() != want:
-                v_pat_dur.set(want)
-
-        def _sync_loc_from_dur(_ev=None):
-            cur_dur = v_pat_dur.get()
-            if _loc_to_dur.get(v_pat_loc.get()) != cur_dur and cur_dur in _dur_to_default_loc:
-                v_pat_loc.set(_dur_to_default_loc[cur_dur])
-
-        cb_pat_loc.bind("<<ComboboxSelected>>", _sync_dur_from_loc, add="+")
-        cb_pat_dur.bind("<<ComboboxSelected>>", _sync_loc_from_dur, add="+")
+            self._get_str_var("daily.beast_patrol.location_label", _pat_loc_rev.get(cur_pat_loc, _pat_loc_choices[0])),
+            _pat_loc_choices,
+            width=22,
+        ).pack(side="left")
 
         DashedDivider(c3.body, t, "忍村试炼 · 6格资源优先级扫荡")
         vt = d["village_trial"]
@@ -3407,9 +3386,9 @@ class Nmd3AssistantGUI(tk.Tk):
             if k == "daily.battlepass_mode_label":
                 target_cfg["daily"]["battlepass_mode"] = "all" if "所有" in str(val) else "daily_only"
                 continue
-            if k == "daily.beast_patrol.duration_label":
-                s_dur = str(val)
-                target_cfg["daily"]["beast_patrol"]["duration_hours"] = 8 if "8" in s_dur else (4 if "4" in s_dur else 2)
+            if k == "daily.beast_patrol.location_label":
+                s_loc = str(val).strip()
+                target_cfg["daily"]["beast_patrol"]["location"] = s_loc.split(" ", 1)[0] if s_loc else "忍村"
                 continue
             if k == "assembly.bounty.team_mode_label":
                 s = str(val)

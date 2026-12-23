@@ -338,8 +338,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "ninja_cabin_training": True,  # 小屋忍者修炼: 倒计时中绝不取消, 完成后领取并沿用原角色继续修炼
         "beast_patrol": {
             "enabled": True,
-            "location": "忍村",  # 忍村(2小时), 忍之谷(4小时), 竹叶寨(8小时), 雾之湖等
-            "duration_hours": 2,
+            "location": "忍村",  # 各地点固定时长与普通兽粮消耗: 忍村(2h·x2)/忍之谷(4h·x4)/竹叶寨(8h夜间·x8)/雷王山(4h·x4)/雾之湖(2h·x2)/云之国(需云狐)
             "extra_food": False,
         },
         # Village Trial (忍村试炼)
@@ -633,6 +632,19 @@ def load_config(path: str | Path) -> Dict[str, Any]:
     if isinstance(old_arena, dict) and old_arena.get("run_arena_enabled") is False:
         old_arena.setdefault("first_group_entry", False)
         old_arena.setdefault("run_until_weekly_done", False)
+    # 兼容旧版通灵兽配置迁移: 各地点固定时长，不再单独拆分 duration_hours
+    old_patrol = (user_cfg.get("daily") or {}).get("beast_patrol") if isinstance(user_cfg.get("daily"), dict) else None
+    if isinstance(old_patrol, dict) and "duration_hours" in old_patrol:
+        try:
+            old_dh = int(old_patrol.get("duration_hours", 2))
+        except (TypeError, ValueError):
+            old_dh = 2
+        cur_loc = str(old_patrol.get("location", "忍村") or "忍村").strip()
+        if cur_loc == "忍村":
+            if old_dh >= 8:
+                old_patrol["location"] = "竹叶寨"
+            elif old_dh >= 4:
+                old_patrol["location"] = "忍之谷"
     # 已删除任务/死键：旧 config/预设里残留的直接清掉，避免误导排查。
     for dotted in ("parity.daily_yulingfu", "parity.ninshu_qiwen",
                    "parrot.daily.jiren_xueying_signin", "parrot.region_shout",
@@ -642,6 +654,7 @@ def load_config(path: str | Path) -> Dict[str, Any]:
                    "emulator.expected_height", "parrot.duel.quiz_mode",
                    "daily.mystery_shop.buy_items.碎片",
                    "daily.mystery_shop.jade_buy_items.碎片",
+                   "daily.beast_patrol.duration_hours",
                    "duel.arena.run_arena_enabled",
                    "duel.arena.run_count",
                    "duel.arena.max_weekly_runs",

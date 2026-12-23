@@ -538,32 +538,21 @@ class BeastPatrolTask(BaseTask):
         return bool(self.cfg.get("daily", {}).get("beast_patrol", {}).get("enabled", True))
 
     @classmethod
-    def resolve_target_location(cls, location: str, duration_hours: int) -> Tuple[str, int]:
-        """Reconcile configured location + duration_hours against the game's fixed per-location durations.
+    def resolve_target_location(cls, location: str) -> Tuple[str, int]:
+        """Map a patrol location to its real in-game fixed duration.
 
-        In NMD3 each patrol row has a fixed duration (忍村=2h, 忍之谷=4h, 竹叶寨=8h夜间, 雷王山=4h, 雾之湖=2h):
-        - Explicitly requesting 8h (or 4h) while location is still default '忍村' selects 竹叶寨 (or 忍之谷).
-        - Explicitly picking a non-default location (e.g. '忍之谷'/'竹叶寨') while duration_hours is default 2 honors that location.
+        In NMD3 each patrol location has a fixed duration & normal-food cost (not separate toggles):
+        - 忍村 / 雾之湖: 2小时 (普通兽粮x2)
+        - 忍之谷 / 雷王山: 4小时 (普通兽粮x4)
+        - 竹叶寨: 8小时夜间巡逻 (普通兽粮x8)
+        - 云之国: 需解锁云狐 (8小时，未解锁自动回退竹叶寨)
         """
-        loc = str(location or "忍村").strip() or "忍村"
-        try:
-            dur_raw = int(duration_hours)
-        except (TypeError, ValueError):
-            dur_raw = 2
-        dur = 8 if dur_raw >= 8 else (4 if dur_raw >= 4 else 2)
-        loc_h = cls.LOCATION_HOURS.get(loc)
-        if dur >= 8:
-            if loc_h != 8:
-                return "竹叶寨", 8
-            return loc, 8
-        if dur == 4:
-            if loc_h != 4:
-                return "忍之谷", 4
-            return loc, 4
-        # dur == 2 (default): honor non-default location if explicitly chosen, else 忍村(2h)
-        if loc != "忍村" and loc_h is not None:
-            return loc, loc_h
-        return (loc if loc_h == 2 else "忍村"), 2
+        raw = str(location or "忍村").strip()
+        # Strip optional display suffix such as '竹叶寨 (8小时夜间·兽粮x8)'
+        for known in cls.LOCATION_HOURS:
+            if raw.startswith(known):
+                return known, cls.LOCATION_HOURS[known]
+        return "忍村", 2
 
     @staticmethod
     def parse_patrol_remaining_minutes(text: str) -> Optional[int]:
@@ -615,19 +604,30 @@ class BeastPatrolTask(BaseTask):
         txt = read_zones_safe(self.nav.vision, img, ((60, 15, 480, 125), (540, 160, 1265, 705)))
         return any(k in txt for k in ("开始巡逻", "普通巡逻", "夜间巡逻", "额外食物", "通灵兽巡逻"))
 
-    def _selected_row_matches_hours(self, pop: np.ndarray, expected_hours: int) -> Tuple[bool, Optional[object]]:
-        """Check the active selected row (identified by the '额外食物' label) matches expected_hours."""
+    def _selected_row_matches_target(
+        self, pop: np.ndarray, expected_loc: str, expected_hours: int
+    ) -> Tuple[bool, Optional[object]]:
+        """Verify the currently highlighted row (identified by '额外食物') matches the chosen location & duration."""
         ef = self.nav.vision.find_text(pop, ["额外食物", "添加食物"], roi=(1060, 105, 1275, 585))
         if ef is None:
             return False, None
-        row_y1 = max(105, ef.cy - 20)
-        row_y2 = min(595, ef.cy + 125)
+        row_y1 = max(105, ef.cy - 10)
+        row_y2 = min(595, ef.cy + 110)
         row_txt = self.nav.vision.read_text_concat(pop, roi=(0, row_y1, 760, row_y2))
+        if expected_loc:
+            if expected_loc in row_txt:
+                return True, ef
+            # Reject if another known location name is highlighted (e.g. 忍之谷 vs 雷王山 both 4h!)
+            if any(other != expected_loc and other in row_txt for other in self.LOCATION_HOURS):
+                return False, ef
         if f"{expected_hours}小时" in row_txt:
             return True, ef
         if expected_hours >= 8 and "夜间巡逻" in row_txt:
             return True, ef
         return False, ef
+
+    def _selected_row_matches_hours(self, pop: np.ndarray, expected_hours: int) -> Tuple[bool, Optional[object]]:
+        return self._selected_row_matches_target(pop, "", expected_hours)
 
     def _select_patrol_row(self, target_loc: str, expected_hours: int) -> Tuple[str, int, np.ndarray]:
         """Locate and select the requested patrol location/duration row, falling back cleanly if locked."""
@@ -670,20 +670,16 @@ class BeastPatrolTask(BaseTask):
                     logger.info("[通灵兽] 选择巡逻地点「%s」(%d小时) %s...", cand_loc, expected_hours, tap_xy)
                     self.nav.tap(tap_xy[0], tap_xy[1], wait=0.8, jitter=4)
                     pop = self.nav.capture()
-                    ok_dur, _ = self._selected_row_matches_hours(pop, expected_hours)
-                    if ok_dur:
+                    ok_sel, _ = self._selected_row_matches_target(pop, cand_loc, expected_hours)
+                    if ok_sel:
                         return cand_loc, expected_hours, pop
-                    # Retry tapping the duration label itself across full width (x=250..720, NEVER chop '夜间'!)
-                    dur_box = self.nav.vision.find_text(
-                        pop,
-                        (["8小时", "夜间巡逻"] if expected_hours >= 8 else [f"{expected_hours}小时"]),
-                        roi=(250, 110, 720, 585),
-                    )
-                    if dur_box is not None:
-                        self.nav.tap(dur_box.cx, dur_box.cy, wait=0.8, jitter=4)
+                    # Retry tapping the location row center once more if click missed due to scroll settle
+                    box2 = self.nav.vision.find_text(pop, cand_loc, roi=(0, 110, 340, 585))
+                    if box2 is not None:
+                        self.nav.tap(max(260, box2.cx + 220), box2.cy + 15, wait=0.8, jitter=4)
                         pop = self.nav.capture()
-                        ok_dur2, _ = self._selected_row_matches_hours(pop, expected_hours)
-                        if ok_dur2:
+                        ok_sel2, _ = self._selected_row_matches_target(pop, cand_loc, expected_hours)
+                        if ok_sel2:
                             return cand_loc, expected_hours, pop
                     return cand_loc, expected_hours, pop
 
@@ -805,10 +801,7 @@ class BeastPatrolTask(BaseTask):
     def run(self) -> TaskResult:
         p_cfg = self.cfg.get("daily", {}).get("beast_patrol", {})
         raw_loc = str(p_cfg.get("location", "忍村"))
-        raw_dur = int(p_cfg.get("duration_hours", 2))
-        target_loc, expected_hours = self.resolve_target_location(raw_loc, raw_dur)
-        if target_loc != raw_loc:
-            logger.info("[通灵兽] 按配置时长 %d小时 自动匹配巡逻地点: 「%s」->「%s」", expected_hours, raw_loc, target_loc)
+        target_loc, expected_hours = self.resolve_target_location(raw_loc)
 
         if not self.nav.goto_home_entry("patrol", wait=1.8, expected_pages={"patrol"}):
             return TaskResult(self.display_name, "error", "无法进入通灵兽界面")
@@ -879,6 +872,16 @@ class BeastPatrolTask(BaseTask):
         # Tap 开始巡逻 at (1121, 651)
         if not self.nav.tap_text("开始巡逻", roi=(950, 595, 1265, 705), wait=1.6, img=pop):
             self.nav.tap(1121, 651, wait=1.6)
+        # Guard against insufficient-food jade purchase prompt before dismissing rewards
+        chk_disp = self.nav.capture(handle_interrupts=False, check_drift=False)
+        chk_disp_txt = self.nav.vision.read_text_concat(chk_disp, roi=(220, 200, 1060, 560))
+        if any(k in chk_disp_txt for k in ("不足", "购买", "勾玉", "龙玉", "充值")):
+            logger.warning("[安全保护] 派遣巡逻触发兽粮不足/购买弹窗 (%s)，立即取消！", chk_disp_txt[:40])
+            cancel_d = self.nav.vision.find_text(chk_disp, ["取消"], roi=(280, 380, 650, 640))
+            self.nav.tap(cancel_d.cx if cancel_d else 470, cancel_d.cy if cancel_d else 528, wait=0.7, check_drift=False)
+            self.nav.return_home()
+            details.append("普通兽粮不足，已取消派遣(绝不花勾玉)")
+            return TaskResult(self.display_name, "ok", "；".join(details), details=details)
         self.nav.dismiss_reward_popups(2)
 
         # 4. Strict post-check: verify we exited selection list AND patrol timer matches expected duration!
