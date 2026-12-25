@@ -6043,13 +6043,19 @@ def test_3v3_full_flow_route_hook_boss_shop_reputation_and_alt_fixes(tmp_path: P
         def __init__(self, coins_txt):
             self.coins_txt = coins_txt
         def read_text_concat(self, img, roi=None):
+            if roi and roi[1] >= 400:
+                return ""
             return self.coins_txt
         def ocr(self, img, roi=None):
             return [
-                TextBox("345", 0.99, 240, 255, 290, 280), TextBox("能量奉献", 0.99, 255, 450, 335, 480),
-                TextBox("600", 0.99, 465, 255, 515, 280), TextBox("群体缴械", 0.99, 480, 450, 560, 480),
-                TextBox("550", 0.99, 690, 255, 740, 280), TextBox("勇气战鼓", 0.99, 705, 450, 785, 480),
-                TextBox("80", 0.99, 915, 255, 955, 280), TextBox("贪婪之壶", 0.99, 930, 450, 1010, 480),
+                TextBox("345", 0.99, 240, 255, 290, 280), TextBox("能量奉献", 0.99, 255, 445, 335, 475),
+                TextBox("自身忍术能量清空", 0.99, 240, 495, 355, 525),
+                TextBox("600", 0.99, 465, 255, 515, 280), TextBox("群体缴械", 0.99, 480, 445, 560, 475),
+                TextBox("禁止敌方所有玩家使用武器", 0.99, 460, 495, 580, 525),
+                TextBox("550", 0.99, 690, 255, 740, 280), TextBox("勇气战鼓", 0.99, 705, 445, 785, 475),
+                TextBox("我方全员攻击力提升14%", 0.99, 685, 495, 810, 525),
+                TextBox("80", 0.99, 915, 255, 955, 280), TextBox("贪婪之壶", 0.99, 930, 445, 1010, 475),
+                TextBox("消耗40金鱼币和最大生命值", 0.99, 910, 495, 1030, 525),
             ]
     blank = np.zeros((720, 1280, 3), dtype=np.uint8)
     snav = SimpleNamespace(
@@ -6058,14 +6064,188 @@ def test_3v3_full_flow_route_hook_boss_shop_reputation_and_alt_fixes(tmp_path: P
     )
     ca = CombatAdapter(snav)
     # 422 coins: only banned cards (345, 80) are <= 422 -> MUST buy nothing!
-    assert ca._handle_3v3_card_shop(blank, "test", set()) is False and shop_taps == []
+    ok_s, rem_s = ca._handle_3v3_card_shop(blank, "test", set())
+    assert ok_s is False and rem_s == 422 and shop_taps == []
     # 0 coins (flash): MUST buy nothing!
     snav.vision = _ShopVision("")
-    assert ca._handle_3v3_card_shop(blank, "test", set()) is False and shop_taps == []
-    # 697 coins: buys 群体缴械 (600, slot 2 -> x=521)
-    snav.vision = _ShopVision("697")
+    ok_s, rem_s = ca._handle_3v3_card_shop(blank, "test", set())
+    assert ok_s is False and rem_s == 0 and shop_taps == []
+    # 1200 coins: buys BOTH 群体缴械 (600) AND 勇气战鼓 (550) sequentially while skipping banned cards!
+    snav.vision = _ShopVision("1200")
     bought = set()
-    assert ca._handle_3v3_card_shop(blank, "test", bought) is True and shop_taps == [(521, 370)] and 1 in bought
+    ok1, rem1 = ca._handle_3v3_card_shop(blank, "test", bought)
+    assert ok1 is True and rem1 == 600 and shop_taps == [(520, 370)] and bought == {1}, (ok1, rem1, shop_taps, bought)
+    snav.vision = _ShopVision("")  # teammate toast hides coins -> uses fallback_coins=600!
+    ok2, rem2 = ca._handle_3v3_card_shop(blank, "test", bought, fallback_coins=rem1)
+    assert ok2 is True and rem2 == 50 and shop_taps == [(520, 370), (745, 370)] and bought == {1, 2}, (ok2, rem2, shop_taps, bought)
+
+    # 6b. Relay switch default OFF (duel.mode_3v3.relay_enabled == False) & strict 跳过 vs relay behavior
+    import yaml as _yaml
+    assert DEFAULT_CONFIG["duel"]["mode_3v3"]["relay_enabled"] is False
+    ex_cfg = _yaml.safe_load((BASE_DIR / "config.example.yaml").read_text(encoding="utf-8"))
+    assert ex_cfg["duel"]["mode_3v3"]["relay_enabled"] is False
+
+    # Synthetic pitch-black frame (dark-map 暗之狱 guard) MUST NOT trigger is_3v3_boss_battle!
+    assert CombatAdapter.is_3v3_boss_battle(blank) is False
+
+    # Verify allow_relay=False taps 跳过 immediately (ZERO backup ninja slot clicks!) vs allow_relay=True clicks (445,365)
+    for allow_r in (False, True):
+        r_actions = []
+        r_step = [0]
+        def _mk_nav(allow_flag):
+            class _RelayNav:
+                vision = SimpleNamespace(
+                    read_text_concat=lambda _i, roi=None: (
+                        "选择忍者接力 跳过" if r_step[0] == 0 else "3V3决斗场 返回队伍"
+                    )
+                )
+                adb = SimpleNamespace(
+                    screencap_fast=lambda: blank,
+                    screencap=lambda: blank,
+                    tap=lambda x, y, **kw: r_actions.append(("adb", x, y)),
+                )
+                def check_control(self): pass
+                def sleep(self, s): pass
+                def tap_text(self, kws, roi=None, wait=0.0, img=None, check_drift=True):
+                    r_actions.append(("tap_text", tuple(kws)))
+                    r_step[0] += 1
+                    return True
+                def tap(self, x, y, wait=0.0, check_drift=True):
+                    r_actions.append(("tap", x, y))
+                    r_step[0] += 1
+            return _RelayNav()
+        rnav = _mk_nav(allow_r)
+        assert CombatAdapter(rnav).run_3v3_until_settled(max_seconds=5, label="relay_t", allow_relay=allow_r) is True
+        if not allow_r:
+            assert r_actions == [("tap_text", ("跳过",))], r_actions
+        else:
+            assert r_actions == [("tap", 445, 365)], r_actions
+
+    # 6c. Live-captured Boss Ult/Slot + Floating Card Blessing + Runner Top-Left Ult + Card Shop frames (if present)
+    if (exp_dir / "verify_v2" / "boss_01_tick0.png").exists():
+        b_live = cv2.imread(str(exp_dir / "verify_v2" / "boss_01_tick0.png"))
+        assert CombatAdapter.is_3v3_boss_battle(b_live) is True
+        assert CombatAdapter.detect_3v3_boss_ult_ready_xy(b_live) == (76, 330)
+        assert CombatAdapter.is_3v3_slot_ready(b_live, 380, 622) is True
+        assert CombatAdapter.is_3v3_slot_ready(b_live, 520, 622) is True
+        assert CombatAdapter.is_3v3_slot_ready(b_live, 636, 622) is True
+    if (exp_dir / "match_run3" / "032_064.2s_combat_no_hud.png").exists():
+        b_mono = cv2.imread(str(exp_dir / "match_run3" / "032_064.2s_combat_no_hud.png"))
+        assert CombatAdapter.is_ult_monochrome_active(b_mono) is True
+        assert CombatAdapter.detect_3v3_boss_ult_ready_xy(b_mono) == (76, 330)
+    if (exp_dir / "match_run3" / "123_244.7s_combat_no_hud.png").exists():
+        b2_live = cv2.imread(str(exp_dir / "match_run3" / "123_244.7s_combat_no_hud.png"))
+        assert CombatAdapter.is_3v3_boss_battle(b2_live) is True
+        assert CombatAdapter.detect_3v3_boss_ult_ready_xy(b2_live) == (63, 218)
+        assert CombatAdapter.is_3v3_slot_ready(b2_live, 636, 622) is True
+    if (exp_dir / "match_run3" / "071_144.9s_combat_no_hud.png").exists() and (exp_dir / "match_run3" / "072_146.0s_combat_no_hud.png").exists():
+        f_b1 = cv2.imread(str(exp_dir / "match_run3" / "071_144.9s_combat_no_hud.png"))
+        f_b2 = cv2.imread(str(exp_dir / "match_run3" / "072_146.0s_combat_no_hud.png"))
+        assert len(CombatAdapter.detect_floating_card_blessing(f_b1)) >= 1
+        assert len(CombatAdapter.detect_floating_card_blessing(f_b2)) >= 1
+        assert CombatAdapter._has_runner_top_left_ult(f_b2) is False
+    if (exp_dir / "match_run3" / "075_151.1s_combat_no_hud.png").exists():
+        f_s2 = cv2.imread(str(exp_dir / "match_run3" / "075_151.1s_combat_no_hud.png"))
+        assert CombatAdapter._has_runner_top_left_ult(f_s2) is True
+        assert CombatAdapter.detect_floating_card_blessing(f_s2) == []
+
+    # 6d. Reputation summary fields (today_normal / today_passive / today_score_delta / today_exp_delta)
+    assert rep["today_normal"] == 2 and rep["today_score_delta"] == 0 and rep["today_exp_delta"] == 119, rep
+
+    # 6e. Full 2-Stage 3V3 state-machine test (Seg 1 -> Shop 1 -> Boss 1 w/ Ult cut-in debounce ->
+    #     Post-Boss-1 Floating '?' Blessing Jump -> Seg 2 -> Shop 2 -> Boss 2 -> Lobby) on real frames!
+    req_frames = [
+        exp_dir / "match_run3" / "001_002.2s_combat_hud_0s.png",
+        exp_dir / "match_run3" / "023_049.5s_mid_shop.png",
+        exp_dir / "match_run3" / "037_071.0s_combat_boss.png",
+        exp_dir / "match_run3" / "065_132.8s_combat_run.png",
+        exp_dir / "match_run3" / "072_146.0s_combat_no_hud.png",
+        exp_dir / "match_run3" / "075_151.1s_combat_no_hud.png",
+        exp_dir / "match_run3" / "101_215.5s_mid_shop.png",
+        exp_dir / "match_run3" / "123_244.7s_combat_no_hud.png",
+    ]
+    if all(p.exists() for p in req_frames):
+        im_s1, im_sh1, im_b1, im_cut, im_bl, im_s2, im_sh2, im_b2 = [cv2.imread(str(p)) for p in req_frames]
+        # Build sequence: Seg1 -> Shop1 -> Boss1 -> Ult cut-in (MUST NOT exit Boss1!) -> Boss1 ->
+        # Boss1 death + Floating Blessing (3 ticks) -> Seg2 ('速度提升') -> Shop2 -> Boss2 -> Return to 3V3 main!
+        timeline = [
+            (im_s1, ""),
+            (im_sh1, "卡片商店"),
+            (im_b1, "Lv.30 x5"),
+            (im_cut, "四周年 景优千舞"),   # 1-frame Ult cut-in MUST NOT prematurely trigger Seg 2!
+            (im_b1, "Lv.30 x2"),
+            (im_bl, ""),                   # Boss1 dead -> debounce + blessing frame
+            (im_bl, ""),
+            (im_bl, ""),                   # 3rd miss -> Boss1 exits, blessing jump fires!
+            (im_bl, ""),                   # Blessing jump frame
+            (im_s2, "速度提升"),            # Top-left runner Ult orb returns -> Seg 2 dispatches!
+            (im_sh2, "卡片商店"),
+            (im_b2, "Lv.30 x6"),
+            (blank, "3V3决斗场 返回队伍"),
+        ]
+        st_idx = [0]
+        seg_events = []
+        sim_taps = []
+        class _Sim2Vision:
+            def read_text_concat(self, img, roi=None):
+                cur_img, cur_txt = timeline[min(st_idx[0] - 1, len(timeline) - 1)]
+                if roi == (1055, 4, 1225, 58):
+                    return "700" if cur_img is im_sh1 else ("650" if cur_img is im_sh2 else "")
+                return cur_txt
+            def ocr(self, img, roi=None):
+                cur_img, _ = timeline[min(st_idx[0] - 1, len(timeline) - 1)]
+                if cur_img is im_sh1:
+                    return [
+                        TextBox("345", 0.99, 240, 255, 290, 280), TextBox("能量奉献", 0.99, 255, 445, 335, 475),
+                        TextBox("600", 0.99, 465, 255, 515, 280), TextBox("群体缴械", 0.99, 480, 445, 560, 475),
+                    ]
+                if cur_img is im_sh2:
+                    return [
+                        TextBox("600", 0.99, 465, 255, 515, 280), TextBox("群体缴械", 0.99, 480, 445, 560, 475),
+                        TextBox("80", 0.99, 915, 255, 955, 280), TextBox("贪婪之壶", 0.99, 930, 445, 1010, 475),
+                    ]
+                return []
+        class _Sim2Adb:
+            def screencap_fast(self):
+                i = min(st_idx[0], len(timeline) - 1)
+                st_idx[0] += 1
+                return timeline[i][0]
+            def screencap(self):
+                return blank
+            def tap(self, x, y, **kw):
+                sim_taps.append((st_idx[0] - 1, x, y))
+        sim_clock = [1000.0]
+        class _Sim2Nav:
+            vision = _Sim2Vision()
+            adb = _Sim2Adb()
+            def check_control(self): pass
+            def sleep(self, s): sim_clock[0] += max(0.8, s)
+            def save_shot(self, *a, **kw): pass
+        import nmd3.tasks.base as _base_mod
+        _orig_time = _base_mod.time.time
+        try:
+            _base_mod.time.time = lambda: sim_clock[0]
+            def _on_seg(seg, _t0):
+                seg_events.append((seg, st_idx[0] - 1))
+                sim_clock[0] += 20.0  # advance past 12s shop reset window between Shop 1 & Shop 2!
+                return True
+            ok_2s = CombatAdapter(_Sim2Nav()).run_3v3_until_settled(
+                max_seconds=300, label="sim2stage", save_settlement=False,
+                on_segment_start=_on_seg, allow_relay=False,
+            )
+            assert ok_2s is True
+            # Verify Segment 1 fired at frame 0, Ult cut-in (frame 3) did NOT fire Segment 2,
+            # and Segment 2 fired right at frame 9 (075_151.1s '速度提升')!
+            assert [e[0] for e in seg_events] == ["first", "second"], seg_events
+            assert seg_events[0][1] == 0 and seg_events[1][1] == 9, seg_events
+            # Verify Card Shop #1 (frame 1) AND Card Shop #2 (frame 10) BOTH bought 群体缴械 (x=520, y=370)!
+            shop_buys = [(idx, x, y) for idx, x, y in sim_taps if y == 370]
+            assert len(shop_buys) == 2 and shop_buys[0][0] == 1 and shop_buys[1][0] == 10, shop_buys
+            # Verify Boss 2 (frame 11) unleashed Boss Ult (63, 218) + Link/Card (636, 622)!
+            b2_taps = [(x, y) for idx, x, y in sim_taps if idx == 11]
+            assert (63, 218) in b2_taps and (636, 622) in b2_taps, b2_taps
+        finally:
+            _base_mod.time.time = _orig_time
 
     # 7. Returning/alt-account fixes:
     #    - Real Home with 圣诞礼包 icon is NOT promo_popup; 三千日答谢礼 IS promo_popup & never auto-picks 自选!

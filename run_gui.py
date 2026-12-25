@@ -2298,7 +2298,8 @@ class Nmd3AssistantGUI(tk.Tk):
         c3.register_toggle(CircleToggle(sr3, "赛季充电站奖励领取", self._get_bool_var("duel.mode_3v3.claim_charging", m3.get("claim_charging", True)), self.icons, t)).pack(side="left", padx=(0, 24))
         c3.register_toggle(CircleToggle(sr3, "仅领奖(不开匹配)", self._get_bool_var("duel.mode_3v3.claim_rewards_only", m3.get("claim_rewards_only", False)), self.icons, t)).pack(side="left")
         sr4 = tk.Frame(c3.body, bg=t["surface"]); sr4.pack(fill="x", pady=(2, 2))
-        c3.register_toggle(CircleToggle(sr4, "自动匹配打满每日任务(含领赛季宝箱+信誉记录)", self._get_bool_var("duel.mode_3v3.auto_match_enabled", m3.get("auto_match_enabled", False)), self.icons, t)).pack(side="left", padx=(8, 16))
+        c3.register_toggle(CircleToggle(sr4, "自动匹配打满每日任务(含领赛季宝箱+信誉记录)", self._get_bool_var("duel.mode_3v3.auto_match_enabled", m3.get("auto_match_enabled", False)), self.icons, t)).pack(side="left", padx=(8, 12))
+        c3.register_toggle(CircleToggle(sr4, "阵亡自动接力", self._get_bool_var("duel.mode_3v3.relay_enabled", m3.get("relay_enabled", False)), self.icons, t)).pack(side="left", padx=(0, 12))
         _labeled(sr4, "单次上限(场):", self._make_spin(sr4, self._get_int_var("duel.mode_3v3.max_matches", int(m3.get("max_matches", 8))), 1, 20, 1, 4), padx=(0, 4))
 
         c_route = SectionCard(

@@ -208,6 +208,7 @@ duel:
     claim_limited: true
     claim_charging: true
     auto_match_enabled: false
+    relay_enabled: false
     max_matches: 8
     enabled: false
     claim_rewards_only: false

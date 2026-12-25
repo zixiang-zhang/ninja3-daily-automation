@@ -1789,18 +1789,19 @@ class Mode3v3Task(BaseTask):
         return f"卡组{want}未确认切换（当前={active}，将在战前决策页复核）", False
 
     def _select_card_group_in_prep(self, prep_img, want: int) -> bool:
-        """Inside pre-match 决策时间 room, tap 我的卡牌 '>' (1185, 540), wait for sky-ship tabs 1..7,
-        select 卡组{want}, verify gold highlight, and return to 决策时间 cleanly via top-left back arrow."""
+        """Inside pre-match 决策时间 room, wait until 我的卡牌 blue bar is visible, tap the white '>' arrow
+        at (1205, 528), wait for sky-ship tabs 1..7, switch to configured 卡组{want}, verify bright gold
+        highlight, and return cleanly to 决策时间 via top-left back arrow (56, 46)."""
         txt = self.nav.vision.read_text_concat(prep_img)
         if "我的卡牌" not in txt:
             return False
-        logger.info("[3V3战前] 打开「我的卡牌 >」切换并核验卡组%d...", want)
-        self.nav.tap(1185, 540, wait=1.8, check_drift=False)
+        logger.info("[3V3战前] 点击「我的卡牌」右侧白色箭头 > (1205, 528)，切换并核验卡组%d...", want)
+        self.nav.tap(1205, 528, wait=2.2, check_drift=False)
         ok, active = self._switch_card_group_on_cards_screen(want)
         if ok:
-            logger.info("[3V3战前] ✓ 战前决策页已核验选中「卡组%d」！", want)
+            logger.info("[3V3战前] ✓ 战前决策页已视觉核验选中「卡组%d」！", want)
         else:
-            logger.info("[3V3战前] 卡组切换状态: 目标=%d, 当前=%s", want, active)
+            logger.warning("[3V3战前] 卡组切换未核验: 目标=%d, 当前=%s", want, active)
         # Return from 战斗卡牌 back to 决策时间 via top-left back arrow (56, 46)
         for _ in range(3):
             cur = self.nav.capture(check_drift=False)
@@ -1938,28 +1939,55 @@ class Mode3v3Task(BaseTask):
             return cur_diff
         if not self.nav.tap_text(["难度选择"], roi=(220, 635, 500, 718), wait=1.2, img=img, check_drift=False):
             self.nav.tap(367, 679, wait=1.2, check_drift=False)
+        # Live-verified 8-difficulty layout in 选择战场难度 (row pitch = 85px):
+        #   View 1 (top):    新手(139), 普通(224), 精锐(309), 困难(394), 危险(477)
+        #   View 2 (bottom): 危险(255), 噩梦(340), 无双(425), 天元(507)
+        # Calligraphy 困难 / 噩梦 / 无双 can fail OCR completely — anchor geometrically off 危险 / 精锐 / 天元!
         aliases = self.DIFFICULTY_OCR_ALIASES.get(want, (want,))
         popup = self.nav.capture(check_drift=False)
-        btn = self.nav.vision.find_text(popup, list(aliases), roi=(350, 90, 560, 560))
-        # High-tier difficulties (噩梦/无双/天元) sit below the initial scroll fold inside 选择战场难度!
-        if btn is None:
-            self.nav.adb.swipe(640, 480, 640, 200, duration_ms=360, delay_after=0.9)
+        row_cy: Optional[int] = None
+        if want in ("噩梦", "无双", "天元"):
+            self.nav.adb.swipe(640, 500, 640, 140, duration_ms=420, delay_after=1.0)
             popup = self.nav.capture(check_drift=False)
             btn = self.nav.vision.find_text(popup, list(aliases), roi=(350, 90, 560, 560))
-        if btn is None:
-            logger.warning("[3V3] 难度弹窗里没找到「%s」，保持当前难度「%s」。", want, cur_diff or "默认")
+            if btn is not None:
+                row_cy = btn.cy
+            else:
+                b_danger = self.nav.vision.find_text(popup, ["危险"], roi=(350, 180, 560, 320))
+                b_ty = self.nav.vision.find_text(popup, ["天元"], roi=(350, 440, 560, 560))
+                if b_danger is not None:
+                    offset = {"噩梦": 85, "无双": 170, "天元": 252}[want]
+                    row_cy = min(545, b_danger.cy + offset)
+                elif b_ty is not None:
+                    offset = {"噩梦": -168, "无双": -84, "天元": 0}[want]
+                    row_cy = max(120, b_ty.cy + offset)
+        else:
+            btn = self.nav.vision.find_text(popup, list(aliases), roi=(350, 90, 560, 560))
+            if btn is not None:
+                row_cy = btn.cy
+            else:
+                b_jr = self.nav.vision.find_text(popup, ["精锐"], roi=(350, 240, 560, 365))
+                b_danger = self.nav.vision.find_text(popup, ["危险"], roi=(350, 415, 560, 540))
+                top_idx = {"新手": 0, "普通": 1, "精锐": 2, "困难": 3, "危险": 4}.get(want)
+                if top_idx is not None and b_jr is not None:
+                    row_cy = max(110, min(540, b_jr.cy + (top_idx - 2) * 85))
+                elif top_idx is not None and b_danger is not None:
+                    row_cy = max(110, min(540, b_danger.cy + (top_idx - 4) * 85))
+
+        if row_cy is None:
+            logger.warning("[3V3] 难度弹窗里未定位到「%s」，保持当前难度「%s」。", want, cur_diff or "默认")
             self.nav.tap_text(["确定"], roi=(500, 600, 780, 710), wait=1.0, img=popup, check_drift=False)
             return cur_diff
         row_txt = self.nav.vision.read_text_concat(
-            popup, roi=(500, max(90, btn.cy - 38), 860, min(585, btn.cy + 38))
+            popup, roi=(500, max(90, row_cy - 38), 860, min(585, row_cy + 38))
         )
         if "无法选择" in row_txt:
-            logger.info("[3V3] 难度「%s」当前段位无法选择，保持当前可用难度「%s」。", want, cur_diff or "新手")
+            logger.info("[3V3] 难度「%s」(y=%d) 当前段位无法选择，保持当前可用难度「%s」。", want, row_cy, cur_diff or "新手")
             self.nav.tap_text(["确定"], roi=(500, 600, 780, 710), wait=1.0, img=popup, check_drift=False)
             return cur_diff
-        self.nav.tap(640, btn.cy, wait=0.7, check_drift=False)
+        self.nav.tap(640, row_cy, wait=0.7, check_drift=False)
         self.nav.tap_text(["确定"], roi=(500, 600, 780, 710), wait=1.1, img=popup, check_drift=False)
-        logger.info("[3V3] 已切换难度为「%s」。", want)
+        logger.info("[3V3] 已切换难度为「%s」(y=%d)。", want, row_cy)
         return want
 
     # Ranked-confirmation wording: seeing any of these means we are NOT in
@@ -2097,25 +2125,44 @@ class Mode3v3Task(BaseTask):
             return None
         return route
 
-    def _play_route_segment(self, difficulty: str, map_name: str, segment: str, t0: float) -> None:
-        """Play one route segment ('first' | 'second') with zero-jitter async stop-watcher."""
+    def _play_route_segment(self, difficulty: str, map_name: str, segment: str, t0: float) -> bool:
+        """Play one route segment ('first' | 'second') with zero-jitter async stop-watcher.
+        Returns True if a real route was loaded and executed, False if no route was available.
+        Stops immediately on: true Boss, 卡片商店, 选择忍者接力/跳过/观战 (death!), or settlement!
+        """
         route = self._resolve_route_for_segment(difficulty, map_name, segment)
         if route is None:
-            return
+            return False
         from nmd3.core.route import RoutePlayer
+        from nmd3.tasks.base import read_zones_safe
+
+        no_hud_streak = [0]
 
         def should_stop() -> str:
             self.nav.check_control()
             frame = self.nav.adb.screencap_fast()
             if route.stop_on_boss and self.combat.is_3v3_boss_battle(frame):
-                return "boss"
-            # Stop immediately on 卡片商店 or settlement (HUD gone)
+                # Secondary tight-ROI OCR verification so pitch-black/lava maps NEVER falsely abort a route!
+                if self.combat.is_3v3_boss_battle(frame, vision=self.nav.vision):
+                    return "boss"
+            # Stop immediately on 卡片商店, 选择忍者接力/跳过 (death!), 观战, or settlement (HUD gone)
             if not self.combat._has_bottom_run_controls(frame) and not self.combat.is_dragon_ride(frame):
-                top_txt = self.nav.vision.read_text_concat(frame, roi=(460, 15, 820, 125))
-                if "卡片商店" in top_txt:
+                no_hud_streak[0] += 1
+                zone_txt = read_zones_safe(
+                    self.nav.vision, frame, ((320, 15, 960, 245), (420, 560, 860, 718))
+                )
+                if "卡片商店" in zone_txt:
                     return "shop"
-                if any(k in top_txt for k in ("胜利", "失败", "结算", "表现评分", "MVP")):
+                if any(k in zone_txt for k in ("选择忍者接力", "忍者接力", "跳过")):
+                    return "relay"
+                if any(k in zone_txt for k in ("观战", "复活")):
+                    return "dead"
+                if any(k in zone_txt for k in ("胜利", "失败", "结算", "表现评分", "MVP", "点击任意位置继续")):
                     return "settlement"
+                if no_hud_streak[0] >= 5:
+                    return "no_hud"
+            else:
+                no_hud_streak[0] = 0
             return ""
 
         RoutePlayer(
@@ -2126,8 +2173,9 @@ class Mode3v3Task(BaseTask):
             touch_frame=self.nav.adb.inject_touch_frame,
             release_touches=self.nav.adb.release_route_touches,
             async_stop_watcher=True,
-            stop_check_interval=0.35,
+            stop_check_interval=0.30,
         ).play(t0=t0)
+        return True
 
     def _play_one_match(self, m3: Optional[dict] = None, card_group_verified: bool = False) -> bool:
         """Full 3V3 casual match flow:
@@ -2169,9 +2217,10 @@ class Mode3v3Task(BaseTask):
         match_map_name = ""
         match_difficulty = active_difficulty
         prep_done_clicked = False
-        # ALWAYS tap white '>' arrow (1185, 540) inside 决策时间 BEFORE clicking 完成 so the chosen 卡组N
+        # ALWAYS tap white '>' arrow (1205, 528) inside 决策时间 BEFORE clicking 完成 so the chosen 卡组N
         # actually enters this match (clicking 完成 hides the white '>' arrow!).
         prep_card_checked = False
+        prep_card_tries = 0
         queue_start = time.time()
         queue_timeout_sec = 210.0  # up to 3.5 min queue + 90s prep + loading
 
@@ -2220,14 +2269,30 @@ class Mode3v3Task(BaseTask):
                     match_difficulty = detect_difficulty(info_txt) or detect_difficulty(flat) or match_difficulty
                     if match_map_name:
                         logger.info("[3V3战前] 识别到本局战场：%s (%s)！", match_map_name, match_difficulty or active_difficulty)
+                # Read remaining prep countdown (top-center x=580..700, y=5..60)
+                cd_txt = self.nav.vision.read_text_concat(frame, roi=(580, 5, 700, 62))
+                m_cd = re.search(r"(\d+)", cd_txt or "")
+                cd_sec = int(m_cd.group(1)) if m_cd else 60
+                # NEVER blindly click 完成 before 我的卡牌 fades in and configured 卡组N is verified!
                 if not prep_card_checked:
-                    prep_card_checked = True
-                    self._select_card_group_in_prep(frame, want_card_group)
-                    continue
+                    if "我的卡牌" not in flat:
+                        if cd_sec > 10:
+                            logger.info("[3V3战前] 等待「我的卡牌」蓝条与白色箭头淡入完成(剩余%ds)...", cd_sec)
+                            self.nav.sleep(0.8)
+                            continue
+                        prep_card_checked = True
+                    else:
+                        prep_card_tries += 1
+                        if self._select_card_group_in_prep(frame, want_card_group):
+                            prep_card_checked = True
+                        elif prep_card_tries >= 3 or cd_sec <= 10:
+                            logger.warning("[3V3战前] 卡组%d切换尝试%d次仍未核验，继续准备防超时。", want_card_group, prep_card_tries)
+                            prep_card_checked = True
+                        continue
                 if not prep_done_clicked:
                     b_done = self.nav.vision.find_text(frame, ["完成"], roi=(920, 580, 1260, 718))
                     if b_done is not None:
-                        logger.info("[3V3战前] 点击「完成」(%d, %d)，等待 5-4-3-2-1 倒计时与读条进图...", b_done.cx, b_done.cy)
+                        logger.info("[3V3战前] 卡组核验完毕，点击「完成」(%d, %d)，等待 5-4-3-2-1 倒计时与读条进图...", b_done.cx, b_done.cy)
                         self.nav.tap(b_done.cx, b_done.cy, wait=1.0, check_drift=False)
                         prep_done_clicked = True
                         continue
@@ -2267,11 +2332,13 @@ class Mode3v3Task(BaseTask):
 
         # Live 3V3 match: Segment 1 & Segment 2 route hooks + 卡片商店 + strict Boss-only burst + 4-screen settlement!
         final_diff = match_difficulty or active_difficulty
+        allow_relay = bool(m3.get("relay_enabled", False))
         return self.combat.run_3v3_until_settled(
             max_seconds=360,
             label="3V3匹配",
             save_settlement=True,
             on_segment_start=lambda seg, t0: self._play_route_segment(final_diff, match_map_name, seg, t0),
+            allow_relay=allow_relay,
         )
 
     @staticmethod
@@ -2299,11 +2366,14 @@ class Mode3v3Task(BaseTask):
                     "exp_delta": int(m.group(5)),
                     "reason": m.group(6),
                 })
+        today_passive = sum(1 for r in rows if "消极" in r["reason"])
         return {
             "score": score,
             "today_matches": len(rows),
-            "today_passive": sum(1 for r in rows if "消极" in r["reason"]),
+            "today_normal": len(rows) - today_passive,
+            "today_passive": today_passive,
             "today_score_delta": sum(r["score_delta"] for r in rows),
+            "today_exp_delta": sum(r["exp_delta"] for r in rows),
             "rows": rows,
         }
 
@@ -2336,9 +2406,15 @@ class Mode3v3Task(BaseTask):
         self._close_3v3_panel("个人数据")
 
         if rep.get("score") is not None:
-            logger.info(
-                "[3V3信誉] 信誉分 %s，今日 %d 场，消极 %d 场，信誉分变化 %+d。",
-                rep["score"], rep["today_matches"], rep["today_passive"], rep["today_score_delta"],
+            log_fn = logger.warning if (rep.get("today_passive", 0) > 0 or rep.get("today_score_delta", 0) < 0) else logger.info
+            log_fn(
+                "[3V3每日信誉汇报] 当前信誉分=%s | 今日总场次=%d（正常%d / 消极%d）| 信誉分变化=%+d | 信誉经验变化=%+d",
+                rep["score"],
+                rep["today_matches"],
+                rep.get("today_normal", rep["today_matches"] - rep["today_passive"]),
+                rep["today_passive"],
+                rep["today_score_delta"],
+                rep.get("today_exp_delta", 0),
             )
             try:
                 import json as _json
@@ -2484,8 +2560,9 @@ class Mode3v3Task(BaseTask):
         rep_txt = ""
         if rep.get("score") is not None:
             rep_txt = (
-                f"；信誉分{rep['score']}，今日共{rep['today_matches']}场，"
-                f"消极{rep['today_passive']}场，信誉变化{rep['today_score_delta']:+d}"
+                f"；今日信誉汇报：信誉分{rep['score']}，今日{rep['today_matches']}场"
+                f"（正常{rep.get('today_normal', rep['today_matches'] - rep['today_passive'])}/消极{rep['today_passive']}），"
+                f"信誉{rep['today_score_delta']:+d}/经验{rep.get('today_exp_delta', 0):+d}"
             )
         self._ensure_on_3v3_main()
         self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)

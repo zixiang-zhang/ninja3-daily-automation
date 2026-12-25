@@ -425,6 +425,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "claim_limited": True,  # 限定活动奖励领取
             "claim_charging": True,  # 赛季充电站奖励领取
             "auto_match_enabled": False,  # 自动打匹配模式(绝不排位)直到每日任务全满
+            "relay_enabled": False,  # 3V3阵亡自动接力(默认关闭，未勾选绝不接力)
             "max_matches": 8,  # 单次最多打几场(防死循环)
         },
     },
