@@ -1075,6 +1075,12 @@ class GameNavigator:
                     fought = CombatAdapter(self).run_until_settled(
                         mode="auto", max_seconds=210, label=f"受邀参战({invite_label})"
                     )
+                    self.sleep(1.5)
+                    post = self.adb.screencap()
+                    if self.detect_page(post) in ("combat_settle", "combat_result", "reward_modal"):
+                        CombatAdapter(self)._clear_settlement_screens(
+                            f"受邀参战({invite_label})", post, save_settlement=True
+                        )
                     self.dismiss_reward_popups(3)
                     return self.adb.screencap()
 

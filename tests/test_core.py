@@ -5823,6 +5823,13 @@ def test_2026_12_25_update_dynamic_tabs_s0_arena_promo():
     # Accept OFF + Reject ON: Bounty REJECTED (拒绝)!
     assert _run_invite_case("来自好友 青灯·糖糖 A级每日悬赏", False, True) == [(471, 528)]
 
+    # 3h. Bounty MVP early-Ult 11 burst: detects WARNING!! red banner, holds 3式 until boss_exposed, fires 1式 -> 1式 -> 3式!
+    from nmd3.tasks.base import CombatAdapter
+    warn_img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    warn_img[250:410, 320:960] = (10, 15, 240)  # vivid crimson WARNING!! banner
+    assert CombatAdapter.has_boss_warning_banner(warn_img) is True
+    assert CombatAdapter.has_boss_warning_banner(blank) is False
+
     # 4. Holiday gift popup ('万事顺意礼包') with dimmed Home '通灵兽巡逻2次' MUST classify as promo_popup, NOT patrol!
     assert GameNavigator._looks_like_promo_gift_popup(
         "通灵兽巡逻2次 万事顺意礼包 距离活动结束：2天23小时 免费领取 ￥78购买 限购一次"
