@@ -809,12 +809,31 @@ class BattlePassTask(BaseTask):
         dark_ring = int((gray < 50).sum())
         return dark_ring >= 95
 
+    def _tap_bp_top_tab(self, tab_name: str, fallback_xy: Tuple[int, int], wait: float = 0.95) -> bool:
+        """OCR-locate Battle Pass top tab (试炼奖励 / 月度试炼 / 每日试炼) in top bar before tapping."""
+        cur = self.nav.capture()
+        tab_roi = (520, 45, 1265, 135)
+        box = self.nav.vision.find_text(cur, [tab_name], roi=tab_roi)
+        if box is not None:
+            self.nav.tap(box.cx, box.cy, wait=wait)
+            return True
+        bar_txt = self.nav.vision.read_text_concat(cur, roi=tab_roi)
+        if any(k in bar_txt for k in ("试炼奖励", "月度试炼", "每日试炼")):
+            logger.warning("[战令] 顶部页签栏(%s)未找到「%s」，拒绝盲点固定坐标。", bar_txt[:36], tab_name)
+            return False
+        self.nav.tap(fallback_xy[0], fallback_xy[1], wait=wait)
+        return True
+
     def _claim_monthly_trial_tab(self) -> int:
-        """Inside 战令 → 月度试炼 (925, 92): claim any completed monthly trial mission rewards in the same visit!"""
-        self.nav.tap(925, 92, wait=0.9)
+        """Inside 战令 → 月度试炼 (OCR-located top tab): claim any completed monthly trial mission rewards!"""
+        if not self._tap_bp_top_tab("月度试炼", (925, 92), wait=0.95):
+            return 0
+        chk = self.nav.capture()
+        if not self.nav.vision.has_text(chk, ["月度试炼", "本月", "试炼", "进度", "领取", "已完成", "前往"], roi=(250, 45, 1265, 700)):
+            return 0
         claimed = 0
         for _ in range(4):
-            cur = self.nav.capture()
+            cur = chk if claimed == 0 else self.nav.capture()
             boxes = self.nav.vision.find_all_text(cur, ["一键领取", "点击领取", "领取"], roi=(300, 140, 1255, 690))
             hit = False
             for b in boxes:
@@ -848,13 +867,13 @@ class BattlePassTask(BaseTask):
             break
 
         details = []
-        # Step 1: 每日试炼 (1150, 92) — claim any completed daily trial cards + ALL unlocked milestone chests (10~50)!
-        self.nav.tap(1150, 92, wait=1.0)
+        # Step 1: 每日试炼 (OCR-located top tab) — claim any completed daily trial cards + ALL unlocked milestone chests!
+        self._tap_bp_top_tab("每日试炼", (1150, 92), wait=1.0)
         img = self.nav.capture()
         progress_txt = self.nav.vision.read_text_concat(img, roi=(330, 580, 520, 695))
         if not progress_txt:
             self.nav.tap(180, 670, wait=0.6)
-            self.nav.tap(1150, 92, wait=1.1)
+            self._tap_bp_top_tab("每日试炼", (1150, 92), wait=1.1)
             img = self.nav.capture()
             progress_txt = self.nav.vision.read_text_concat(img, roi=(330, 580, 520, 695))
         if not progress_txt:
@@ -910,25 +929,20 @@ class BattlePassTask(BaseTask):
         else:
             logger.info("[战令一站式] ② 月度试炼：暂无待领项目，跳过。")
 
-        # Step 3: 试炼奖励 (695, 92) — one-click claim unlocked Battle Pass tier rewards ONLY when red badge exists!
+        # Step 3: 试炼奖励 (OCR-located top tab) — one-click claim unlocked Battle Pass tier rewards ONLY when red badge + OCR button!
         if self.cfg.get("daily", {}).get("battlepass_mode", "all") == "all":
             for _ in range(2):
-                self.nav.tap(695, 92, wait=0.95)
+                self._tap_bp_top_tab("试炼奖励", (695, 92), wait=0.95)
                 img = self.nav.capture()
                 if self.nav.vision.has_text(img, ["一键领取", "进阶战令", "获取经验"], roi=(450, 150, 1180, 718)):
                     break
             # Strictly x < 815 — NEVER touches yellow '进阶战令' (x=840..1030)!
-            # NOTE: On normal 试炼奖励 (bp_02_rewards.png), '一键领取' text ALWAYS renders even when nothing is
-            # claimable (dimmed blue, red_badge=False). Require red dot on button OR 试炼奖励 tab before tapping!
+            # Require red dot AND positive OCR of '一键领取'/'领取' (never blind-tap (642, 656) without OCR!).
             claim_box = self.nav.vision.find_text(img, ["一键领取", "领取"], roi=(480, 600, 815, 718))
             has_btn_badge = self.nav.vision.has_red_dot(img, (665, 608, 765, 675), min_pixels=25)
             has_tab_badge = self.nav.vision.has_red_dot(img, (720, 58, 800, 112), min_pixels=20)
-            if has_btn_badge or has_tab_badge:
-                tx, ty = (
-                    (claim_box.cx, claim_box.cy)
-                    if (claim_box and "已领取" not in claim_box.text and "进阶" not in claim_box.text)
-                    else (642, 656)
-                )
+            if (has_btn_badge or has_tab_badge) and claim_box is not None and "已领取" not in claim_box.text and "进阶" not in claim_box.text:
+                tx, ty = claim_box.cx, claim_box.cy
                 logger.info(
                     "[战令] 检测到「试炼奖励」可一键领取 (%d, %d, btn_dot=%s, tab_dot=%s)，点击领取...",
                     tx,
@@ -940,7 +954,7 @@ class BattlePassTask(BaseTask):
                 self.nav.dismiss_reward_popups(3)
                 details.append("已一键领取试炼奖励")
             else:
-                logger.info("[战令一站式] ③ 试炼奖励：当前无可领等级奖励(无红点)，跳过。")
+                logger.info("[战令一站式] ③ 试炼奖励：当前无可领等级奖励(无红点或无一键领取按钮)，跳过。")
 
         home_ok = self.nav.return_home()
         if not home_ok:
@@ -1006,7 +1020,13 @@ class LimitedEventTask(BaseTask):
                 return True, "累充页今日无可领免费奖励"
             logger.info("[累充每日] 检测到累计充值页免费「可领取」按钮 (txt=%s, red_dot=%s)，安全领取...", btn_txt, has_dot)
             box = self.nav.vision.find_text(frame, ["可领取", "免费领取", "领取"], roi=btn_roi)
-            tap_xy = (box.cx, box.cy) if box else (745, 240)
+            if box is not None:
+                tap_xy = (box.cx, box.cy)
+            elif has_dot and not self.nav.vision.has_paid_currency(frame, btn_roi, is_price_strip=False):
+                tap_xy = (745, 240)
+            else:
+                logger.warning("[累充每日] 未定位到「可领取」按钮且红点区未通过安全核验，拒绝盲点。")
+                return True, "累充每日免费奖励未定位到安全按钮(未核验)"
             self.nav.tap(tap_xy[0], tap_xy[1], wait=1.3)
             self.nav.dismiss_reward_popups(3)
             after = self.nav.capture()
@@ -1024,16 +1044,23 @@ class LimitedEventTask(BaseTask):
         if not self.nav.return_home():
             return TaskResult(self.display_name, "error", "无法返回主界面")
 
-        # Tap top seasonal/limited event banner around (505, 52)
-        self.nav.tap(505, 52, wait=1.3)
+        # Tap top seasonal/limited event banner around (505, 52) (seasonal banner changes skin name each patch!)
+        self.nav.tap(505, 52, wait=1.5)
         img = self.nav.capture(check_drift=False)
         if self.nav.is_home(img):
-            self.nav.tap(545, 52, wait=1.3)
+            self.nav.tap(545, 52, wait=1.5)
             img = self.nav.capture(check_drift=False)
             if self.nav.is_home(img):
-                # 横幅点不开：partial 不写 checkpoint，下次重试（不假装已巡检）。
                 return TaskResult(self.display_name, "partial",
                                   "顶部限时活动横幅未能打开，未核验完成，下次重试")
+        # Verify we actually opened the limited-event hub (not some unrelated page!)
+        pg_lim = self.nav.detect_page(img)
+        if pg_lim not in ("limited_event", "maotai"):
+            lim_chk_txt = self.nav.vision.read_text_concat(img, roi=(10, 80, 1265, 680))
+            if not any(k in lim_chk_txt for k in ("活动时间", "累计充值", "修罗", "特惠", "剩余", "限时")):
+                self.nav.return_home()
+                return TaskResult(self.display_name, "partial",
+                                  f"顶部限时活动横幅打开页面异常(page={pg_lim})，已安全退出未盲点")
 
         self.nav.set_expected_pages({"limited_event", "maotai"})
         details: List[str] = []
@@ -1051,54 +1078,71 @@ class LimitedEventTask(BaseTask):
                 cum_unverified = "未核验" in cum_msg
                 details.append(cum_msg)
 
-        # Step 1: Go STRAIGHT to the cum-recharge sidebar tab by its label
-        # (修罗之剑/累充/充值) instead of touring all 5 slots with a full-page
-        # OCR each — that tour cost ~30s (2026-12-17). Only if no label
-        # matches do we tour red-dot slots; no red dot anywhere = nothing
-        # claimable today, skip the tour entirely.
+        # Step 1: Dynamically OCR-scan the left sidebar (with downward scroll if >5 tabs!) to locate the
+        # cum-recharge tab (修罗/累充/充值/累积) by real OCR box coordinates instead of fixed SIDEBAR_SLOT_YS!
         if want_cum and not cum_checked:
-            labels = {}
-            red_slots = []
-            for sy in self.SIDEBAR_SLOT_YS:
-                labels[sy] = self.nav.vision.read_text_concat(img, roi=(15, sy - 42, 225, sy + 42))
-                if self.nav.vision.has_red_dot_badge(img, (180, max(90, sy - 65), 245, min(700, sy + 15)), threshold=0.58):
-                    red_slots.append(sy)
-            target_slots = [sy for sy, t in labels.items()
-                            if any(k in t for k in ("修罗", "累充", "充值", "累积"))]
-            if not target_slots:
-                target_slots = [sy for sy in red_slots
-                                if not any(skip in labels.get(sy, "") for skip in ("特惠", "猫太"))]
-            if not target_slots:
-                logger.info("[累充每日] 侧栏未找到累充页签（页签=%s），未核验。", list(labels.values()))
-                details.append("累充页未找到（未核验）")
-            for sy in target_slots:
-                if any(skip in labels.get(sy, "") for skip in ("特惠", "猫太")):
-                    continue
-                self.nav.tap(114, sy, wait=0.9)
-                cur = self.nav.capture()
-                is_cum_tab, cum_msg = self._try_claim_cum_recharge_daily(cur)
-                if is_cum_tab:
-                    cum_checked = True
-                    cum_unverified = "未核验" in cum_msg
-                    details.append(cum_msg)
+            seen_labels: List[str] = []
+            for scroll_try in range(2):
+                scan_img = img if scroll_try == 0 else self.nav.capture()
+                sidebar_boxes = self.nav.vision.ocr(scan_img, roi=(10, 95, 245, 695))
+                cand_tabs = []
+                for b in sidebar_boxes:
+                    bt = (b.text or "").strip()
+                    if not bt or re.fullmatch(r"[\d天小时分秒:：\-\s]+", bt):
+                        continue
+                    if bt not in seen_labels:
+                        seen_labels.append(bt)
+                    if any(skip in bt for skip in ("特惠", "猫太")):
+                        continue
+                    if any(k in bt for k in ("修罗", "累充", "充值", "累积")):
+                        cand_tabs.append((b.cx, b.cy, bt))
+                if not cand_tabs:
+                    # Fallback: only red-dot tabs whose text doesn't say 特惠/猫太
+                    for b in sidebar_boxes:
+                        bt = (b.text or "").strip()
+                        if not bt or any(skip in bt for skip in ("特惠", "猫太")) or re.fullmatch(r"[\d天小时分秒:：\-\s]+", bt):
+                            continue
+                        if self.nav.vision.has_red_dot_badge(
+                            scan_img, (175, max(90, b.cy - 55), 248, min(700, b.cy + 25)), threshold=0.58
+                        ):
+                            cand_tabs.append((b.cx, b.cy, bt))
+                for tx, ty, tname in cand_tabs:
+                    self.nav.tap(tx, ty, wait=1.3)
+                    cur = self.nav.capture()
+                    is_cum_tab, cum_msg = self._try_claim_cum_recharge_daily(cur)
+                    if not is_cum_tab:
+                        # Give heavy animated banner 1 extra beat before concluding not cum-recharge
+                        self.nav.sleep(0.8)
+                        cur = self.nav.capture()
+                        is_cum_tab, cum_msg = self._try_claim_cum_recharge_daily(cur)
+                    if is_cum_tab:
+                        cum_checked = True
+                        cum_unverified = "未核验" in cum_msg
+                        details.append(cum_msg)
+                        break
+                if cum_checked:
                     break
+                if scroll_try == 0:
+                    self.nav.swipe(115, 580, 115, 200, ms=450, wait=0.85)
             if not cum_checked:
-                logger.warning("[累充每日] 未识别到累计充值页（want_cum=%s，页签=%s）。",
-                               want_cum, list(labels.values()))
+                logger.warning("[累充每日] 未识别到累计充值页（want_cum=%s，页签=%s）。", want_cum, seen_labels)
+                details.append("累充页未找到（未核验）")
 
         # Step 2: General safe free claim scan on top limited-event screen (only when limited_event_claim=True!)
         limited_unverified = 0
         if want_limited:
-            # If Step 0/1 left us on the cum-recharge tab, hop to any non-paid red-dot sidebar tab so other free tabs aren't skipped!
+            # If Step 0/1 left us on the cum-recharge tab, hop to any non-paid red-dot sidebar tab dynamically via OCR!
             cur_step2 = self.nav.capture()
             cur_step2_txt = self.nav.vision.read_text_concat(cur_step2, roi=(250, 90, 1180, 700))
             if self._is_cum_recharge_page(cur_step2_txt):
-                for sy in self.SIDEBAR_SLOT_YS:
-                    s_lbl = self.nav.vision.read_text_concat(cur_step2, roi=(15, sy - 42, 225, sy + 42))
-                    if any(skip in s_lbl for skip in ("修罗", "累充", "充值", "累积", "特惠", "猫太")):
+                for b in self.nav.vision.ocr(cur_step2, roi=(10, 95, 245, 695)):
+                    s_lbl = (b.text or "").strip()
+                    if not s_lbl or any(skip in s_lbl for skip in ("修罗", "累充", "充值", "累积", "特惠", "猫太")):
                         continue
-                    if self.nav.vision.has_red_dot_badge(cur_step2, (180, max(90, sy - 65), 245, min(700, sy + 15)), threshold=0.58):
-                        self.nav.tap(114, sy, wait=0.9)
+                    if self.nav.vision.has_red_dot_badge(
+                        cur_step2, (175, max(90, b.cy - 55), 248, min(700, b.cy + 25)), threshold=0.58
+                    ):
+                        self.nav.tap(b.cx, b.cy, wait=1.1)
                         break
 
             for _ in range(4):
@@ -1198,7 +1242,11 @@ class RedeemCodeTask(BaseTask):
         if self._is_redeem_modal_open(img):
             return True
         for _ in range(2):
-            self.nav.tap(*self.BTN_REDEEM_ICON, wait=1.0, jitter=8)
+            rd_box = self.nav.vision.find_text(img, ["兑换码"], roi=(60, 420, 620, 660))
+            if rd_box is not None:
+                self.nav.tap(rd_box.cx, max(440, rd_box.cy - 18), wait=1.0, jitter=6)
+            else:
+                self.nav.tap(*self.BTN_REDEEM_ICON, wait=1.0, jitter=8)
             img = self.nav.capture()
             if self._is_redeem_modal_open(img):
                 return True
@@ -1790,8 +1838,9 @@ class RedDotSweepTask(BaseTask):
         if self.nav.detect_page(cur) != "chat":
             return [], []
 
-        # Switch to 家族 tab (275, 38) — also collapses 私聊 right avatar strip cleanly!
-        self.nav.tap(275, 38, wait=0.95, jitter=6)
+        # Switch to 家族 tab (OCR-located) — also collapses 私聊 right avatar strip cleanly!
+        if not self.nav.tap_text("家族", roi=(160, 6, 440, 72), wait=0.95, img=cur):
+            self.nav.tap(275, 38, wait=0.95, jitter=6)
         clan_img = self.nav.capture()
         if self.nav.detect_page(clan_img) != "chat":
             return [], []
@@ -1875,7 +1924,9 @@ class RedDotSweepTask(BaseTask):
             return TaskResult(self.display_name, "error", "无法打开主界面聊天窗口")
 
         self.nav.human_pause(0.35, 0.65)
-        self.nav.tap(*self.TAB_PRIVATE, wait=1.1, jitter=6)
+        chat_open = self.nav.capture()
+        if not self.nav.tap_text("私聊", roi=(10, 6, 260, 72), wait=1.1, img=chat_open):
+            self.nav.tap(*self.TAB_PRIVATE, wait=1.1, jitter=6)
 
         total_claimed = 0
         friends_checked = 0

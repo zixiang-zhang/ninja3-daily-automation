@@ -292,10 +292,16 @@ class GameNavigator:
         boxes = self._ocr_zones(img, layer2_rois)
         zone_txt = "".join(b.text for b in boxes) if boxes else self._read_zones(img, layer2_rois)
 
-        top_left = "".join(b.text for b in boxes if b.cy <= 115 and b.cx <= 540) if boxes else ""
+        top_left = "".join(b.text for b in boxes if b.cy <= 84 and b.cx <= 540) if boxes else ""
         top_bar = "".join(b.text for b in boxes if b.cy <= 125) if boxes else ""
         bot_bar = "".join(b.text for b in boxes if b.cy >= 585) if boxes else ""
         modal_hdr = "".join(b.text for b in boxes if 115 <= b.cy <= 230 and 300 <= b.cx <= 980) if boxes else ""
+
+        # Holiday / Promo / Update gift modal overlaid on dimmed Home (e.g. 万事顺意礼包 / 圣诞礼包 / 限购一次):
+        # MUST be classified BEFORE top_left checks so dimmed Home's rank tracker ('通灵兽巡逻2次' at y=93)
+        # NEVER hijacks a promo popup as 'patrol' or 'village_trial'!
+        if self._looks_like_promo_gift_popup(zone_txt, bot_bar):
+            return "promo_popup"
 
         # High-priority overlays/modals already visible in Top/Bot/Modal-Title strips
         if (
@@ -370,13 +376,17 @@ class GameNavigator:
             if any(k in bot_bar for k in ("召唤一次", "召唤十次", "每日首次免费", "炼化1次", "炼化10次")):
                 return "summon"
             # Patrol / Assembly / Workshop / Village Trial / Arena Shop / Squad titles
-            if "通灵兽巡逻" in top_left or "通灵兽" in top_left or "巡逻" in top_left:
+            # Exclude Home's top-left rank-quest tracker ('通灵兽巡逻2次' / '忍村试炼中通关1次')!
+            if (
+                any(k in top_left for k in ("通灵兽巡逻", "通灵兽", "巡逻"))
+                and not re.search(r"巡逻\s*\d+\s*次|还差", top_left)
+            ):
                 return "patrol"
             if "集会所" in top_left:
                 return "assembly"
             if any(k in top_left for k in ("创意工坊", "创意工")):
                 return "workshop"
-            if "忍村试炼" in top_left:
+            if "忍村试炼" in top_left and not re.search(r"通关\s*\d+\s*次|还差", top_left):
                 return "village_trial"
             if any(k in top_left for k in ("竞技场商店", "竞技师嘀")):
                 return "arena_shop"
@@ -426,6 +436,8 @@ class GameNavigator:
             return "arena_quiz"
         if "删除已读" in txt and "一键领取" in txt:
             return "mail"
+        if self._looks_like_promo_gift_popup(txt, bot_bar):
+            return "promo_popup"
 
         # Chat Drawer MUST be checked before Activity / Friends / Settings / Bounty / Shop / Summon,
         # because players & system broadcasts inside Chat frequently mention 每日签到/兑换码/悬赏令/神秘商店/添加好友!
@@ -546,7 +558,7 @@ class GameNavigator:
             return "summon"
         if any(k in txt for k in ("猫猫抽奖", "竞技场商店", "升组奖励")):
             return "arena_shop"
-        if any(k in txt for k in ("组别榜", "周常挑战", "经典模式", "当前排名奖励", "备战道具", "备战遒具", "随机祝福", "饭团选择")):
+        if any(k in txt for k in ("组别榜", "周常挑战", "经典模式", "当前排名奖励", "备战道具", "备战遒具", "随机祝福", "饭团选择", "忍王之旅", "参加小组赛", "赢取荣誉和奖励")):
             return "arena"
         if (
             "购买" not in txt
@@ -844,6 +856,159 @@ class GameNavigator:
         fn = getattr(self.vision, "find_close_x_button", None)
         return fn(img) if callable(fn) else None
 
+    PROMO_POPUP_STRONG_KEYWORDS = (
+        "万事顺意",
+        "圣诞礼包",
+        "节日礼包",
+        "尊享礼包",
+        "限时礼包",
+        "节日特惠",
+        "限购一次",
+        "今日不再提示",
+        "活动公告",
+        "版本公告",
+        "系统公告",
+        "更新公告",
+        "联动开启",
+    )
+
+    @classmethod
+    def _looks_like_promo_gift_popup(cls, txt: str, bot_bar: str = "") -> bool:
+        """True when a centered promo / holiday gift / ad / announcement popup is overlaid on dimmed Home.
+        Strictly excludes real Shop / Limited Event / Activity / BattlePass / Arena / Bounty screens!
+        """
+        s = re.sub(r"\s+", "", txt or "")
+        if not s:
+            return False
+        # Never hijack real functional screens that have their own navigation bars
+        if sum(1 for k in ("超值特惠", "外观商店", "限购商店", "神秘商店") if k in (bot_bar or s)) >= 2:
+            return False
+        if any(
+            k in s
+            for k in (
+                "每日签到", "本月累计签到", "雪临特惠", "武器魂匣商店", "修罗之剑",
+                "试炼奖励", "月度试炼", "每日试炼", "周常挑战", "每日悬赏", "召令悬赏",
+                "金钥宝库", "白银武库", "缘结神宫",
+            )
+        ):
+            return False
+        if any(k in s for k in cls.PROMO_POPUP_STRONG_KEYWORDS):
+            return True
+        if "距离活动结束" in s and any(
+            k in s for k in ("礼包", "豪礼", "小礼", "已售罄", "已售馨", "免费领取", "价值¥", "价值￥", "以上奖励任选")
+        ):
+            return True
+        return False
+
+    def _claim_free_in_promo_popup(self, img: np.ndarray) -> Tuple[int, np.ndarray]:
+        """Claim any strictly-verified FREE reward button inside a promo/holiday popup (e.g. 万事顺意礼包).
+        NEVER clicks any button/row containing ¥/￥/元/购买/充值/勾玉/龙玉/已售/已领!
+        Returns (claimed_count, latest_img).
+        """
+        claimed = 0
+        cur = img
+        for _ in range(3):
+            boxes = self.vision.find_all_text(
+                cur, ["免费领取", "免费领", "0元领取", "免费"], roi=(180, 120, 1215, 655)
+            )
+            target = None
+            for b in boxes:
+                bt = re.sub(r"\s+", "", b.text or "")
+                if not bt or any(
+                    bad in bt
+                    for bad in ("已售", "已领", "己领", "已购", "购买", "充值", "勾玉", "龙玉", "¥", "￥", "元", "不可", "未达成", "下次")
+                ):
+                    continue
+                btn_roi = (max(0, b.x1 - 45), max(0, b.y1 - 22), min(1280, b.x2 + 45), min(720, b.y2 + 22))
+                # Inspect the same gift row (keeping Y tight ±42px so an adjacent paid row like ¥78 never collides)
+                row_roi = (max(180, b.x1 - 240), max(120, b.y1 - 42), min(1215, b.x2 + 120), min(655, b.y2 + 42))
+                row_txt = re.sub(r"\s+", "", self.vision.read_text_concat(cur, roi=row_roi))
+                if any(bad in row_txt for bad in ("购买", "充值", "价值¥", "价值￥", "¥", "￥", "龙玉", "勾玉", "已售罄", "已售馨", "已领取")):
+                    continue
+                if re.search(r"\d+\s*元", row_txt):
+                    continue
+                if self.vision.has_paid_currency(cur, btn_roi, is_price_strip=False):
+                    continue
+                if not self.vision.is_safe_non_jade_roi(cur, btn_roi, strict_no_jade=True):
+                    continue
+                target = b
+                break
+            if target is None:
+                break
+            logger.info("[弹窗免费领] 检测到弹窗内免费奖励按钮「%s」(%d, %d)，先安全领取再关闭弹窗！", target.text, target.cx, target.cy)
+            self.tap(target.cx, target.cy, wait=1.1, check_drift=False)
+            self.dismiss_reward_popups(3)
+            cur = self.adb.screencap()
+            claimed += 1
+        return claimed, cur
+
+    def _claim_10day_popup_if_glowing(self, img: np.ndarray) -> Tuple[bool, np.ndarray]:
+        """If the '限定十抽签到领' 10-day login popup is open on Home, claim today's glowing yellow-orange card
+        (strictly avoiding blue locked future cards and any 补签/勾玉 text!), dismiss reward, then close via (35, 360).
+        """
+        cols = (245, 440, 635, 830, 1025)
+        rows = (370, 560)
+        cur = img
+        claimed = False
+        for ry in rows:
+            for cx in cols:
+                # Day header strip: unlocked claimable today card is bright warm YELLOW-GOLD (H=15..32, S>=110, V>=190),
+                # whereas locked future cards are cool BLUE (H=95..130) and already-claimed cards have a checkmark!
+                bar = cur[max(0, ry - 82) : max(1, ry - 45), max(0, cx - 72) : min(1280, cx + 72)]
+                if bar.size == 0:
+                    continue
+                bhsv = cv2.cvtColor(bar, cv2.COLOR_BGR2HSV)
+                gold_px = int(
+                    np.count_nonzero(
+                        (bhsv[:, :, 0] >= 12)
+                        & (bhsv[:, :, 0] <= 34)
+                        & (bhsv[:, :, 1] >= 100)
+                        & (bhsv[:, :, 2] >= 185)
+                    )
+                )
+                if gold_px < 1200:
+                    continue
+                # Ensure card isn't already checked (green/blue tick bottom-right) and has zero 补签/勾玉 wording!
+                sub = cur[ry + 35 : ry + 92, cx + 28 : cx + 88]
+                if sub.size > 0 and int((sub[:, :, 0] > 215).sum()) >= 550:
+                    continue
+                card_txt = self.vision.read_text_concat(
+                    cur, roi=(max(0, cx - 95), max(0, ry - 95), min(1280, cx + 95), min(720, ry + 100))
+                )
+                if any(bad in card_txt for bad in ("补签", "勾玉", "消耗", "¥", "￥", "已领")):
+                    continue
+                logger.info("[弹窗免费领] 检测到「限定十抽签到领」今日高亮免费卡 (%d, %d)，先领取再关闭！", cx, ry)
+                self.tap(cx, ry, wait=1.1, check_drift=False)
+                self.dismiss_reward_popups(3)
+                cur = self.adb.screencap()
+                claimed = True
+                break
+            if claimed:
+                break
+        # Close 10-day login popup cleanly by tapping outer left margin (35, 360)
+        self.tap(35, 360, wait=0.8, check_drift=False)
+        return True, self.adb.screencap()
+
+    def _dismiss_promo_popup(self, img: np.ndarray) -> Tuple[bool, np.ndarray]:
+        """Claim any strictly-verified free item inside a promo/holiday/ad popup, then close cleanly via X / 跳过."""
+        claimed, cur = self._claim_free_in_promo_popup(img)
+        if claimed > 0 and self._is_home_fast(cur):
+            return True, cur
+        x_pos = self._find_close_x(cur)
+        if x_pos is not None:
+            logger.info("[弹窗] 检测到活动/礼包/广告弹窗，视觉定位右上角 X %s 关闭...", x_pos)
+            self.tap(x_pos[0], x_pos[1], wait=1.0, check_drift=False)
+            return True, self.adb.screencap()
+        if self.tap_text(["跳过", "关闭", "我知道了"], roi=(750, 20, 1265, 220), wait=1.0, img=cur, check_drift=False):
+            logger.info("[弹窗] 检测到活动/广告弹窗，点击文字关闭按钮...")
+            return True, self.adb.screencap()
+        # Confirmed promo_popup whose stylized X wasn't matched: tap standard top-right modal X corner (1179, 133)
+        if self.detect_page(cur) == "promo_popup":
+            logger.info("[弹窗] 检测到限时礼包弹窗，点击右上角默认 X (1179, 133) 关闭...")
+            self.tap(1179, 133, wait=1.0, check_drift=False)
+            return True, self.adb.screencap()
+        return (claimed > 0), cur
+
     def _handle_global_popups_inner(self, img: np.ndarray) -> np.ndarray:
         for _ in range(3):
             handled = False
@@ -972,24 +1137,26 @@ class GameNavigator:
                 handled = True
                 continue
 
-            # Ad / Promo / Announcement modal on unknown overlay (e.g. 登录广告 / 活动公告 / 尊享礼包弹窗)
-            if any(
-                k in full_txt
-                for k in (
-                    "今日不再提示", "活动公告", "版本公告", "系统公告", "更新公告",
-                    "限时特惠", "立即前往", "查看详情", "广告", "尊享礼包", "限时up", "联动开启",
-                )
-            ) and self.detect_page(img) == "unknown":
-                x_pos = self._find_close_x(img)
-                if x_pos is not None:
-                    logger.info("[弹窗] 检测到广告/公告弹窗，视觉定位右上角 X %s 关闭...", x_pos)
-                    self.tap(x_pos[0], x_pos[1], wait=1.0)
-                    img = self.adb.screencap()
-                    handled = True
-                    continue
-                if "跳过" in full_txt and self.tap_text(["跳过"], roi=(900, 20, 1265, 160), wait=1.0, img=img):
-                    logger.info("[弹窗] 检测到广告弹窗，点击「跳过」关闭...")
-                    img = self.adb.screencap()
+            # Ad / Promo / Holiday Gift / Announcement modal (e.g. 万事顺意礼包 / 圣诞礼包 / 登录广告 / 活动公告):
+            # Claim any strictly-verified FREE reward inside first, then close via top-right X!
+            is_promo_cue = self._looks_like_promo_gift_popup(full_txt) or any(
+                k in full_txt for k in ("限时特惠", "立即前往", "查看详情", "广告", "限时up")
+            )
+            if is_promo_cue:
+                pg_now = self.detect_page(img)
+                if pg_now in ("promo_popup", "unknown"):
+                    closed_ok, img = self._dismiss_promo_popup(img)
+                    if closed_ok:
+                        handled = True
+                        continue
+
+            # 10-day login gift popup ('限定十抽签到领' / '连续登录累计可获得') overlaid directly on Home:
+            # (When NOT inside Summon page — SummonFreeTask handles its own 10-day popup!)
+            if ("限定十抽" in full_txt or "连续登录累计" in full_txt) and not any(
+                k in full_txt for k in ("召唤一次", "召唤十次", "武器回收", "兑换商店")
+            ):
+                closed_10, img = self._claim_10day_popup_if_glowing(img)
+                if closed_10:
                     handled = True
                     continue
 
@@ -1075,7 +1242,7 @@ class GameNavigator:
         return self.detect_page(img) == "home"
 
     # 识别为这些页面时先清全局弹窗再重新识别（弹窗盖住真实页面）。
-    _POPUP_PAGES = frozenset({"unknown", "reward_modal", "recharge_popup"})
+    _POPUP_PAGES = frozenset({"unknown", "reward_modal", "recharge_popup", "promo_popup"})
 
     def ensure_known_page(self, img: Optional[np.ndarray] = None) -> str:
         """页面状态机恢复：确认当前处于已知页面，返回最终页面名。
@@ -1181,11 +1348,17 @@ class GameNavigator:
                 self.sleep(0.65)
                 continue
 
+            # Promo / Holiday Gift / Ad overlay: claim any strictly-verified FREE button first, then close via X!
+            if page == "promo_popup":
+                self._dismiss_promo_popup(img)
+                continue
+
             # Unknown overlay with a crisp top-right '×' close button (pure-image login ads / promo posters /
-            # channel modals across Xiaomi, Huawei, vivo, OPPO, Official) -> close directly BEFORE combat/stuck logic!
+            # channel modals across Xiaomi, Huawei, vivo, OPPO, Official) -> claim free if present & close!
             if page == "unknown":
                 x_pos = self._find_close_x(img)
                 if x_pos is not None:
+                    self._claim_free_in_promo_popup(img)
                     logger.info("[回主界面] 检测到未知弹窗右上角 X %s，直接叉掉关闭...", x_pos)
                     self.tap(x_pos[0], x_pos[1], wait=1.0, check_drift=False)
                     continue
@@ -1256,18 +1429,28 @@ class GameNavigator:
                             return True
                 elif effective_stuck == 3:
                     if page == "unknown":
-                        # Try Pause icon (1242, 34) in case an animated combat/minigame screen missed HUD detection
-                        self.tap(1242, 34, wait=0.8, check_drift=False)
+                        # Only tap Pause (1242, 34) if screen looks like combat/minigame; otherwise check X / top-left back
+                        x_pos = self._find_close_x(img)
+                        if x_pos is not None:
+                            self.tap(x_pos[0], x_pos[1], wait=0.9, check_drift=False)
+                        else:
+                            self.tap(1242, 34, wait=0.8, check_drift=False)
                     else:
-                        for px, py, pw in ((55, 52, 0.8), (88, 62, 0.8), (640, 675, 0.6)):
+                        for px, py, pw in ((55, 52, 0.8), (88, 62, 0.8), (640, 35, 0.6)):
                             self.tap(px, py, wait=pw, check_drift=False)
                             if self.is_home():
                                 return True
                 elif effective_stuck == 4:
-                    for px, py, pw in ((1038, 655, 0.6), (330, 650, 0.6)):
-                        self.tap(px, py, wait=pw, check_drift=False)
-                        if self.is_home():
-                            return True
+                    # NEVER blindly tap bottom buy/summon zones (1038,655)/(330,650) on unknown pages!
+                    # Use safe margins & visual X only.
+                    x_pos = self._find_close_x(img)
+                    if x_pos is not None:
+                        self.tap(x_pos[0], x_pos[1], wait=0.8, check_drift=False)
+                    else:
+                        for px, py, pw in ((35, 360, 0.5), (640, 35, 0.5), (1180, 135, 0.6)):
+                            self.tap(px, py, wait=pw, check_drift=False)
+                            if self.is_home():
+                                return True
                 elif effective_stuck == 5:
                     # Dismiss unknown centered/bottom overlays (red envelope modal, task modal ×, cabin dispatch bar)
                     for px, py, pw in ((200, 360, 0.5), (640, 40, 0.5), (1190, 108, 0.5)):
@@ -1326,10 +1509,11 @@ class GameNavigator:
                     self.tap(1144, 148, wait=0.8)
                 continue
             if page == "chat":
-                # Switch to 家族 tab (275, 38) first so 私聊 avatar strip (x=733..872) & 地区 筛选 panel collapse,
-                # then tap empty blue sky at (775, 460) — verified never clicks through to Home icons!
-                self.tap(275, 38, wait=0.45)
-                self.tap(775, 460, wait=0.85)
+                # Switch to 家族 tab (OCR-located) first so 私聊 avatar strip & 地区 筛选 panel collapse,
+                # then tap safe sky OUTSIDE the chat drawer at (1100, 460) (775 was inside chat cards!).
+                if not self.tap_text("家族", roi=(180, 6, 420, 72), wait=0.45, img=img, check_drift=False):
+                    self.tap(275, 38, wait=0.45, check_drift=False)
+                self.tap(1100, 460, wait=0.85, check_drift=False)
                 continue
             if page == "mail":
                 self.tap(1170, 92, wait=0.8)
@@ -1356,7 +1540,7 @@ class GameNavigator:
                 continue
             if page == "summon":
                 if "限定十抽" in full_txt or "连续登录" in full_txt:
-                    self.tap(35, 360, wait=0.8)
+                    self._claim_10day_popup_if_glowing(img)
                 elif "咒印炼化" in full_txt or "勾玉炼化" in full_txt:
                     if _tap_top_left_back(60, 52, wait=1.45):
                         return True
@@ -1547,6 +1731,29 @@ class GameNavigator:
             self._expected_pages = saved_exp
         return dismissed
 
+    def _locate_home_entry_xy(self, entry_key: str, img: Optional[np.ndarray]) -> Tuple[int, int]:
+        """Resolve Home entry coordinates dynamically for left-panel icons that can shift across accounts
+        (e.g. returning-player accounts where 忍者小屋 moves to col-1 row-6 and 通灵兽 moves to col-2 row-1!).
+        Permanent static Home icons keep their exact HOME_COORDS.
+        """
+        default_xy = self.HOME_COORDS[entry_key]
+        if img is None:
+            return default_xy
+        if entry_key == "cabin":
+            b = self.vision.find_text(img, ["忍者小屋", "小屋"], roi=(5, 130, 230, 640))
+            if b is not None:
+                return (b.cx, max(165, b.cy - 22))
+        elif entry_key == "patrol":
+            b = self.vision.find_text(img, ["通灵兽"], roi=(80, 130, 230, 560))
+            if b is not None:
+                return (b.cx, max(165, b.cy - 22))
+            # While patrolling, the icon text changes from '通灵兽' to '03小时26分' (NOT '2天23小时' holiday packs!)
+            for cand in self.vision.ocr(img, roi=(80, 140, 230, 440)):
+                ct = re.sub(r"\s+", "", cand.text or "")
+                if "天" not in ct and re.search(r"\d{1,2}小时\d{1,2}分|\d{1,2}分\d{1,2}秒", ct):
+                    return (cand.cx, max(165, cand.cy - 22))
+        return default_xy
+
     def goto_home_entry(self, entry_key: str, wait: float = 1.6, expected_pages: Optional[Iterable[str]] = None) -> bool:
         """Ensure we are on Home screen, tap a named Home icon (retrying once if still on Home), and lock drift guard.
 
@@ -1555,7 +1762,7 @@ class GameNavigator:
         maotai 入口位置动态，不走图。
         """
         self.clear_expected_pages()
-        if entry_key in self.HOME_COORDS and entry_key not in ("maotai", "weapon", "treasure"):
+        if entry_key in self.HOME_COORDS and entry_key not in ("maotai", "weapon", "treasure", "cabin", "patrol"):
             from nmd3.core.page_graph import ENTRY_PAGE
             target_page = ENTRY_PAGE.get(entry_key, entry_key)
             try:
@@ -1573,7 +1780,6 @@ class GameNavigator:
         if entry_key not in self.HOME_COORDS:
             logger.error("未知主界面入口: %s（可用: %s）", entry_key, ", ".join(sorted(self.HOME_COORDS)))
             return False
-        x, y = self.HOME_COORDS[entry_key]
         for retry in range(4):
             # Re-verify we are STILL on Home right before tapping HOME_COORDS (prevents tapping Chat's 发送 at 678,650!).
             # On retry==0, reuse the frame return_home() JUST verified (<0.55s ago) to save a redundant 285ms capture.
@@ -1592,6 +1798,7 @@ class GameNavigator:
                     return False
                 continue
 
+            x, y = self._locate_home_entry_xy(entry_key, pre_img)
             self.tap(x, y, wait=wait, check_drift=False)
             # Fast-path landing check: ONE capture first; only wait_stable() if screen is still mid-transition ('unknown')!
             img = self.capture(handle_interrupts=True, check_drift=False)
@@ -1651,14 +1858,19 @@ class GameNavigator:
             if edge.swipe:
                 self.swipe(*edge.swipe, wait=0.9, check_drift=False)
             self.tap(edge.x, edge.y, wait=1.4, check_drift=False)
-            landed = self.detect_page(
-                self.capture(handle_interrupts=True, check_drift=False))
+            landed_img = self.capture(handle_interrupts=True, check_drift=False)
+            landed = self.detect_page(landed_img)
             if landed in ("unknown", edge.src):
                 # Slow scene fade-out (e.g. home -> cabin / clan) may still read as src at 1.4s -> wait for settle!
-                landed = self.detect_page(self.wait_stable(timeout=2.5, interval=0.35))
-            # clan_hub 在识别器里仍是 clan；scroll 识别器未覆盖
+                landed_img = self.wait_stable(timeout=2.5, interval=0.35)
+                landed = self.detect_page(landed_img)
+            # clan_hub 需核验确已进入家族右厅（蓝门/首领/可挑战），不能盲把任何 clan 都当作右厅！
             if edge.dst == "clan_hub" and landed == "clan":
-                landed = "clan_hub"
+                from nmd3.tasks.clan import ClanDailyTask
+                if ClanDailyTask._has_right_room_blue_portal(landed_img) or self.vision.has_text(
+                    landed_img, ["首领", "可挑战"], roi=(120, 90, 1265, 340)
+                ):
+                    landed = "clan_hub"
             if landed != edge.dst:
                 logger.warning(
                     "[页面图] 期望落到 %s，实际 %s，停下交回旧逻辑",
@@ -1742,7 +1954,12 @@ class GameNavigator:
 
         logger.info("[小队切换] 选中预设小队位置 %d (115, %d) 并点击「一键上阵」...", slot_index, tap_y)
         self.tap(115, tap_y, wait=0.7)
-        self.tap(1130, 682, wait=1.0)  # 一键上阵
+        after_sel = self.capture(check_drift=False)
+        if not self.tap_text(["一键上阵", "设为出战"], roi=(880, 610, 1275, 718), wait=1.0, img=after_sel):
+            logger.warning("[小队切换] 选中槽位 %d 后未识别到「一键上阵/设为出战」按钮，放弃盲点。", slot_index)
+            self.tap(60, 52, wait=1.2)
+            self.clear_expected_pages()
+            return False
         self.dismiss_reward_popups(1)
         self.tap(60, 52, wait=1.2)
         self.clear_expected_pages()

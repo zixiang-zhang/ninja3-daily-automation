@@ -287,19 +287,34 @@ class ArenaDailyTask(BaseTask):
         )
 
     @staticmethod
-    def is_already_in_weekly_group(img: np.ndarray, vision) -> bool:
-        """Detect whether the account has already entered this week's Arena leaderboard group.
-
-        Verified on real screenshots (exp_hub2_arena_inner.png / arena_exp_01_lobby.png / e11b_arena_inner.png):
-        - Already in group: left 组别榜 shows bright orange '当前排名奖励' banner (~24,000 orange px).
-        - Not yet in group: shows '未进组 / 暂无排名 / 参与...' with no orange reward banner.
+    def is_pre_group_splash(img: np.ndarray, vision) -> bool:
+        """True when Arena is on the weekly-reset pre-group splash screen (Figure 1: no leaderboard/weekly panel yet;
+        must run 1 match to join a 50-player group before Figure 2 leaderboard/weekly challenges unlock!).
         """
+        full_txt = vision.read_text_concat(img, roi=(60, 40, 1265, 710)) or ""
+        if any(k in full_txt for k in ("组别榜", "好友榜", "周常挑战", "当前排名奖励", "距离奖杯结算")):
+            return False
+        if any(k in full_txt for k in ("忍王之旅", "参加小组赛", "小组赛", "赢取荣誉和奖励", "未进组", "尚未进组")):
+            return True
+        return False
+
+    @classmethod
+    def check_weekly_group_state(cls, img: np.ndarray, vision) -> str:
+        """Classify weekly group status on an Arena screen: 'in_group' | 'not_in_group' | 'unknown'.
+
+        Verified against BOTH real Arena states (2026-12-25 user screenshots):
+        - Figure 1 (not_in_group): weekly-reset splash ('忍王之旅'/'参加小组赛'/'未进组', no 组别榜/周常挑战).
+        - Figure 2 (in_group): full Arena lobby with '组别榜'/'好友榜', '周常挑战', '当前排名奖励', '距离奖杯结算'.
+        - Transition/unloaded frames return 'unknown' so we NEVER falsely run 首次进组 on a loading screen!
+        """
+        if cls.is_pre_group_splash(img, vision):
+            return "not_in_group"
         roi = (105, 170, 685, 640)
         txt = vision.read_text_concat(img, roi=roi) or ""
         if any(k in txt for k in ("当前排名奖励", "排名奖励")):
-            return True
+            return "in_group"
         if any(k in txt for k in ("未进组", "尚未进组", "暂无排名", "加入分组", "参与竞技场")):
-            return False
+            return "not_in_group"
         sub = img[roi[1]:roi[3], roi[0]:roi[2]]
         if sub.size > 0:
             hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
@@ -312,8 +327,17 @@ class ArenaDailyTask(BaseTask):
                 )
             )
             if orange_px >= 6000:
-                return True
-        return False
+                return "in_group"
+        # Full Figure-2 lobby chrome (组别榜 / 好友榜 / 周常挑战 / 距离奖杯结算) ONLY unlocks after entering group!
+        lobby_txt = vision.read_text_concat(img, roi=(0, 80, 1265, 715)) or ""
+        if any(k in lobby_txt for k in ("组别榜", "好友榜", "周常挑战", "距离奖杯结算", "当前排名奖励")):
+            return "in_group"
+        return "unknown"
+
+    @classmethod
+    def is_already_in_weekly_group(cls, img: np.ndarray, vision) -> bool:
+        """True if the account is already in this week's Arena leaderboard group (Figure 2)."""
+        return cls.check_weekly_group_state(img, vision) == "in_group"
 
     def _pick_quiz_answer_ex(self, question: str, options: List[str]) -> Tuple[int, str]:
         """3-Tier Answer Engine:
@@ -534,10 +558,14 @@ class ArenaDailyTask(BaseTask):
                 for k in ("准备好了", "累计答对", "全部答完了", "开始答题", "进入问答", "明天再来", "问题已经")
             )
 
-        self.nav.tap(1090, 58, wait=1.6)
+        # OCR-locate 老板娘问答 top-right (falling back to calibrated (1090, 58) only if Arena lobby verified)
+        pre_q = self.nav.capture()
+        q_btn = self.nav.vision.find_text(pre_q, ["老板娘问答", "问答"], roi=(920, 0, 1275, 130))
+        q_xy = (q_btn.cx, q_btn.cy) if q_btn is not None else (1090, 58)
+        self.nav.tap(q_xy[0], q_xy[1], wait=1.6)
         img = self.nav.capture()
         if not _is_in_quiz(img):
-            self.nav.tap(1090, 58, wait=1.6)
+            self.nav.tap(q_xy[0], q_xy[1], wait=1.6)
             img = self.nav.capture()
         if not _is_in_quiz(img):
             return "未能进入老板娘问答页面(未核验)", False
@@ -757,11 +785,14 @@ class ArenaDailyTask(BaseTask):
         一键领取 cumulative chests ~(1180,575)). Only runs when the user
         explicitly checks 猫猫抽奖 in the GUI (default off, spends arena coins).
         Each draw is verified by the coin balance dropping by 200."""
-        self.nav.tap(1216, 58, wait=1.8)  # 竞技商店 entry in arena lobby
+        pre_s = self.nav.capture()
+        s_btn = self.nav.vision.find_text(pre_s, ["竞技商店", "商店"], roi=(1050, 0, 1275, 130))
+        s_xy = (s_btn.cx, s_btn.cy) if s_btn is not None else (1216, 58)
+        self.nav.tap(s_xy[0], s_xy[1], wait=1.8)  # 竞技商店 entry in arena lobby
         img = self.nav.capture()
         shop_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 560, 125), (860, 160, 1200, 365)))
         if not any(k in shop_txt for k in ("猫猫抽奖", "抽1次", "竞技场商店")):
-            self.nav.tap(1216, 58, wait=1.8)
+            self.nav.tap(s_xy[0], s_xy[1], wait=1.8)
             img = self.nav.capture()
             shop_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 560, 125), (860, 160, 1200, 365)))
             if not any(k in shop_txt for k in ("猫猫抽奖", "抽1次", "竞技场商店")):
@@ -785,12 +816,18 @@ class ArenaDailyTask(BaseTask):
                     logger.info("[猫猫抽奖] 竞技币已抽完（剩余%d，不足200）。", coins)
                 break
             if coins >= 1000:
-                btn = self.nav.vision.find_text(img, ["抽5次"], roi=(860, 360, 1200, 470))
-                tap_xy = (btn.cx, btn.cy) if btn else (1026, 412)
+                btn = self.nav.vision.find_text(img, ["抽5次"], roi=(840, 340, 1220, 490))
+                if btn is None:
+                    logger.warning("[猫猫抽奖] 未定位到「抽5次」按钮，停止盲点。")
+                    break
+                tap_xy = (btn.cx, btn.cy)
                 cost, label = 1000, "抽5次"
             else:
-                btn = self.nav.vision.find_text(img, ["抽1次"], roi=(860, 270, 1200, 365))
-                tap_xy = (btn.cx, btn.cy) if btn else (1026, 322)
+                btn = self.nav.vision.find_text(img, ["抽1次"], roi=(840, 250, 1220, 385))
+                if btn is None:
+                    logger.warning("[猫猫抽奖] 未定位到「抽1次」按钮，停止盲点。")
+                    break
+                tap_xy = (btn.cx, btn.cy)
                 cost, label = 200, "抽1次"
             before = coins
             self.nav.tap(tap_xy[0], tap_xy[1], wait=2.2)
@@ -831,7 +868,14 @@ class ArenaDailyTask(BaseTask):
             else:
                 chest_msg = "；累计箱无可领"
 
-        self.nav.tap(60, 52, wait=1.2)
+        # Back to Arena lobby and STRICTLY verify we exited 竞技商店 (prevents stale shop/loading frame leaking to Step 5!)
+        for _ in range(4):
+            self.nav.tap(60, 52, wait=1.2, check_drift=False)
+            cur_back = self.nav.capture(check_drift=False)
+            if self.nav.detect_page(cur_back) == "arena" or self.nav.vision.has_text(
+                cur_back, ["周常挑战", "经典模式", "组别榜", "距离奖杯结算"], roi=(0, 50, 1280, 718)
+            ):
+                break
         # Only a readable balance < 200 proves the coins are spent. An
         # unreadable balance (-1), a no-drop/anomaly stop, or exhausting
         # the 60-round cap with >= 200 left is 未核验, never 已抽完.
@@ -934,14 +978,55 @@ class ArenaDailyTask(BaseTask):
         Returns 'ok', 'no_ticket', 'jade_blocked', or 'not_started'.
         """
         if not already_in_prep:
-            if difficulty == "疾风模式":
+            cur_lobby = nav.capture(check_drift=False)
+            pre_group_view = cls.is_pre_group_splash(cur_lobby, nav.vision)
+            # Search FULL bottom half (x=200..1265, y=420..715) so BOTH Figure-1 pre-group centered buttons
+            # AND Figure-2 lobby bottom-right buttons are OCR-located accurately!
+            # Note: RapidOCR frequently misreads calligraphy '疾风' as '派风'/'临风', while '得分翻倍' is 99% clear.
+            mode_kws = ["疾风模式", "疾风", "得分翻倍"] if difficulty == "疾风模式" else ["经典模式", "经典"]
+            mode_box = nav.vision.find_text(cur_lobby, mode_kws, roi=(200, 420, 1265, 715))
+            if mode_box is not None:
+                tx = max(220, mode_box.cx - 45) if "得分翻倍" in mode_box.text else mode_box.cx
+                nav.tap(tx, mode_box.cy, wait=1.8)
+            elif pre_group_view:
+                # Calibrated Figure-1 centered buttons (media_1798166674754_514f843a.jpg)
+                nav.tap(665, 550 if difficulty == "疾风模式" else 602, wait=1.8)
+            elif difficulty == "疾风模式":
                 nav.tap(1085, 562, wait=1.8)
             else:
                 nav.tap(1085, 635, wait=1.8)
 
         prep = nav.capture()
         prep_right_roi = (740, 95, 1265, 710)
-        if not nav.vision.has_text(prep, ["开始游戏", "开始游", "备战道具", "饭团选择", "随机祝福"], roi=prep_right_roi):
+        prep_kws = ["开始游戏", "开始游", "备战道具", "饭团选择", "随机祝福"]
+        # Weekly-reset pre-group entry: handle optional intermediate group/tier picker or join-confirm modal
+        # (e.g. 选择组别/选择小组/确认进组/初阶/中阶/高阶/确定) before Prep screen opens.
+        for _pre_step in range(2):
+            if nav.vision.has_text(prep, prep_kws, roi=prep_right_roi):
+                break
+            mid_txt = nav.vision.read_text_concat(prep, roi=(140, 100, 1140, 680))
+            if any(bad in mid_txt for bad in ("饭团不足", "购买饭团", "勾玉购买", "体力不足")):
+                logger.warning("[安全保护] 竞技场进组前检测到饭团不足，取消购买暂退！")
+                if not nav.tap_text(["取消", "关闭"], roi=(320, 440, 660, 620), wait=0.9, img=prep, check_drift=False):
+                    nav.tap(470, 528, wait=0.9, check_drift=False)
+                return "no_ticket"
+            # Pick a group/confirm button strictly without paid currency
+            pick_btn = nav.vision.find_text(
+                prep,
+                ["确认进组", "加入小组", "进入小组", "开始挑战", "确定", "确认", "进入", "高阶", "中阶", "初阶", "经典模式", "经典"],
+                roi=(180, 220, 1120, 680),
+            )
+            if pick_btn is None:
+                break
+            p_roi = (max(0, pick_btn.x1 - 70), max(0, pick_btn.y1 - 25), min(1279, pick_btn.x2 + 70), min(719, pick_btn.y2 + 25))
+            if nav.vision.has_paid_currency(prep, p_roi, is_price_strip=False):
+                logger.warning("[安全拦截] 竞技场进组选择弹窗含付费标识(%s)，停止盲点！", pick_btn.text)
+                return "jade_blocked"
+            logger.info("[竞技场进组] 检测到中间选择/确认页，点击「%s」(%d, %d)继续进入备战...", pick_btn.text, pick_btn.cx, pick_btn.cy)
+            nav.tap(pick_btn.cx, pick_btn.cy, wait=1.5)
+            prep = nav.capture()
+
+        if not nav.vision.has_text(prep, prep_kws, roi=prep_right_roi):
             return "not_started"
 
         # Fast pre-check: if top-right 饭团 counter explicitly reads 0, exit Prep cleanly right away (0 Jade risk!)
@@ -1052,18 +1137,28 @@ class ArenaDailyTask(BaseTask):
         if not self.nav.enter_or_reuse_hub("duel", wait=1.5, expected_pages={"duel", "arena", "arena_quiz", "arena_shop"}):
             return TaskResult(self.display_name, "error", "无法进入决斗场")
 
-        # Open 竞技场 at (430, 400) and VERIFY entry before any blind taps.
+        # OCR-locate 竞技场 on Duel Hub (also check if Duel card already shows 当前排名第X名 -> already in group!)
+        duel_hint_in_group = False
         entered_arena = False
         img = None
         for _attempt in range(2):
-            self.nav.tap(430, 400, wait=2.0)
+            duel_img = self.nav.capture(check_drift=False)
+            duel_txt = self.nav.vision.read_text_concat(duel_img, roi=(140, 100, 1180, 700))
+            if "当前排名第" in duel_txt:
+                duel_hint_in_group = True
+            a_card = self.nav.vision.find_text(duel_img, ["竞技场"], roi=(100, 100, 900, 680))
+            if a_card is not None:
+                self.nav.tap(a_card.cx, min(460, max(240, a_card.cy + 160)), wait=2.0)
+            else:
+                self.nav.tap(430, 400, wait=2.0)
             # Clear any Monday weekly settlement / daily rank reward popup
             self.nav.dismiss_reward_popups(3)
             img = self.nav.capture(check_drift=False)
             page = self.nav.detect_page(img)
-            arena_txt = self.nav.vision.read_text_concat(img, roi=(60, 10, 1265, 500))
+            arena_txt = self.nav.vision.read_text_concat(img, roi=(60, 10, 1265, 700))
             if page in ("arena", "arena_quiz", "arena_shop") or any(
-                    k in arena_txt for k in ("周常挑战", "当前排名奖励", "组别榜", "经典模式")):
+                k in arena_txt for k in ("周常挑战", "当前排名奖励", "组别榜", "经典模式", "忍王之旅", "参加小组赛")
+            ):
                 entered_arena = True
                 break
             logger.warning("[竞技场一站式] 点击竞技场卡后未核验进页(page=%s)，%s",
@@ -1072,15 +1167,59 @@ class ArenaDailyTask(BaseTask):
             self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
             return TaskResult(self.display_name, "error",
                               "未能进入竞技场大厅（进页未核验），已中止未盲点")
-        logger.info("[竞技场一站式] 已核验进入竞技场大厅，开始逐项扫描：排行榜 → 周常挑战 → 老板娘问答 → 周常跑图...")
 
         details = []
         has_unverified = False
+        rice_ball_shortage = False
+        first_group_on = bool(a_cfg.get("first_group_entry", True))
+        difficulty = str(a_cfg.get("difficulty", "经典模式"))
+
+        # 0. Handle weekly-reset Pre-Group Splash (Figure 1: no 组别榜/周常挑战 yet, though 老板娘问答 & 竞技商店 ARE visible!)
+        still_pre_group = False
+        if self.is_pre_group_splash(img, self.nav.vision):
+            if not first_group_on:
+                still_pre_group = True
+                logger.info("[竞技场一站式] 检测到本周尚未进组（新周期重置页）且未勾选「首次进组」，跳过排行榜/周常，照常检查问答与猫猫抽奖。")
+                details.append("本周尚未进组(未勾选首次进组)")
+            else:
+                logger.info("[竞技场一站式] 检测到本周尚未进组（新周期重置页），选择「%s」跑 1 局进组以开启排行榜与周常...", difficulty)
+                res_fg0 = self._run_one_arena_match(a_cfg, difficulty, "竞技场首次进组")
+                if res_fg0 == "ok":
+                    details.append("已完成首次进组跑图x1")
+                    self.nav.dismiss_reward_popups(3)
+                    img = self.nav.capture(check_drift=False)
+                    # Clear any post-join group welcome prompt ('加入小组' / '确定') before scanning leaderboard
+                    if self.nav.vision.has_text(img, ["确定", "继续"], roi=(320, 440, 960, 680)) and not self.nav.vision.has_text(
+                        img, ["组别榜", "周常挑战"], roi=(0, 80, 1265, 520)
+                    ):
+                        self.nav.tap_text(["确定", "继续"], roi=(320, 440, 960, 680), wait=1.2, img=img, check_drift=False)
+                        img = self.nav.capture(check_drift=False)
+                elif res_fg0 == "no_ticket":
+                    # Rice balls temporarily 0: still complete zero-cost Quiz & Cat Lottery on Figure 1, then retry later!
+                    still_pre_group = True
+                    rice_ball_shortage = True
+                    details.append("本周尚未进组(饭团不足暂退，待饭团恢复再来进组)")
+                    logger.info("[竞技场一站式] 本周尚未进组且饭团不足，先完成0消耗的问答/猫猫抽奖，待饭团恢复再来进组。")
+                else:
+                    still_pre_group = True
+                    has_unverified = True
+                    details.append(f"本周首次进组未完成({res_fg0})")
+                    logger.warning("[竞技场一站式] 本周首次进组未完成(%s)，继续检查问答与猫猫抽奖后退出。", res_fg0)
+
+        # Record proven in-group state IMMEDIATELY on initial verified Figure-2 lobby (before Quiz/Cat Lottery!)
+        already_in_group = (not still_pre_group) and (
+            duel_hint_in_group or (self.check_weekly_group_state(img, self.nav.vision) == "in_group")
+        )
+        logger.info(
+            "[竞技场一站式] 已核验进入竞技场大厅(本周已进组=%s)，开始逐项扫描：排行榜 → 周常挑战 → 老板娘问答 → 周常跑图...",
+            already_in_group,
+        )
 
         # 1. Claim daily rank reward bar ('当前排名奖励 [宝箱] 现在点击领取!') anywhere in the leaderboard
-        if a_cfg.get("claim_daily_rank_reward", True):
+        if a_cfg.get("claim_daily_rank_reward", True) and not still_pre_group:
             rank_xy = self.find_daily_rank_reward_bar(img, self.nav.vision)
             if rank_xy is not None:
+                already_in_group = True  # Presence of 当前排名奖励 proves 100% we are in weekly group!
                 claimed_rank = False
                 for _attempt in range(2):
                     logger.info("[竞技场一站式] ① 检测到橙色「当前排名奖励」可领取 (%d, %d)，点击领取...", rank_xy[0], rank_xy[1])
@@ -1106,7 +1245,7 @@ class ArenaDailyTask(BaseTask):
         weekly_checked = False
         weekly_done_now = 0
         weekly_incomplete: List[str] = []
-        if a_cfg.get("claim_weekly_challenge", True):
+        if a_cfg.get("claim_weekly_challenge", True) and not still_pre_group:
             wc_claimed, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards(initial_img=img)
             weekly_checked = True
             if wc_claimed:
@@ -1150,30 +1289,28 @@ class ArenaDailyTask(BaseTask):
                 has_unverified = True
 
         # 5. Goal-driven Arena Running (按需跑图，跑满为止；饭团不足立即暂退做其他事，恢复后自动续跑!):
-        #    ① 首次进组 (first_group_entry): only run 1 match if NOT yet in weekly group (skip if 当前排名奖励 visible!)
+        #    ① 首次进组 (first_group_entry): ONLY run if NOT already in weekly group (already_in_group=False & confirmed!)
         #    ② 清完周常挑战 (run_until_weekly_done): loop until ALL 3/3 weekly challenges claimed (no manual run cap!)
-        #    (忍阶每日声望任务统一由「常规日常 → 忍阶声望与宝箱领取」管理，避免双开关重复)
-        rice_ball_shortage = False
-        first_group_on = bool(a_cfg.get("first_group_entry", True))
         run_until_weekly = bool(a_cfg.get("run_until_weekly_done", True))
-        difficulty = str(a_cfg.get("difficulty", "经典模式"))
         runs_done = 0
         stopped_reason = ""
         fatal_stop = False
 
-        if first_group_on or run_until_weekly:
+        if (first_group_on or run_until_weekly) and not still_pre_group:
             lobby_img = self.nav.capture()
 
-            # 5a. 首次进组: skip if already in group (orange 当前排名奖励 banner visible), else run 1 match
+            # 5a. 首次进组: skip if already in group (proven at entry/Step 1 OR Figure-2 lobby chrome visible!)
             if first_group_on:
-                if self.is_already_in_weekly_group(lobby_img, self.nav.vision):
-                    logger.info("[竞技场一站式] ⑤ 首次进组：本周已进组（检测到当前排名奖励），无需补跑。")
+                grp_state = "in_group" if already_in_group else self.check_weekly_group_state(lobby_img, self.nav.vision)
+                if grp_state == "in_group":
+                    logger.info("[竞技场一站式] ⑤ 首次进组：本周已进组（已核验排行榜/组别榜），无需补跑。")
                     details.append("本周已进组")
-                else:
+                elif grp_state == "not_in_group":
                     logger.info("[竞技场一站式] ⑤ 首次进组：检测到尚未进组，启动 1 局进组跑图 (%s)...", difficulty)
                     res_fg = self._run_one_arena_match(a_cfg, difficulty, "竞技场首次进组")
                     if res_fg == "ok":
                         runs_done += 1
+                        already_in_group = True
                         details.append("已完成首次进组跑图x1")
                         if a_cfg.get("claim_weekly_challenge", True) or run_until_weekly:
                             wc_fg, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
@@ -1189,6 +1326,8 @@ class ArenaDailyTask(BaseTask):
                     else:
                         fatal_stop = True
                         stopped_reason = "首次进组未能正常开局/结算"
+                else:
+                    logger.warning("[竞技场一站式] ⑤ 首次进组：未能确认当前是否已进组(大厅未加载完)，保守跳过不盲跑。")
 
             # 5b. 清完周常挑战 (3/3): run until all 3 done & claimed (only pauses on rice-ball shortage or abnormal safety fuse!)
             if run_until_weekly and not rice_ball_shortage and not fatal_stop:
@@ -1397,24 +1536,20 @@ class Mode3v3Task(BaseTask):
 
     def _tap_top_icon(self, label: str) -> bool:
         img = self.nav.capture(check_drift=False)
-        if self.nav.tap_text([label], roi=(520, 40, 1280, 180), wait=1.4, img=img, check_drift=False):
+        btn = self.nav.vision.find_text(img, [label], roi=(500, 35, 1280, 185))
+        if btn is not None:
+            self.nav.tap(btn.cx, btn.cy, wait=1.4, check_drift=False)
             return True
+        # NEVER blindly tap a dense top-icon slot and accept screen_diff > 4.0 as proof (could open 3V3商店!):
+        # only accept if the opened panel actually displays the target label text!
         xy = self.TOP_ICONS.get(label)
         if not xy:
             return False
-        # Blind fallback tap MUST be rechecked: only report success when
-        # the panel actually opened (label text now readable, or the
-        # screen changed substantially vs before the tap).
         self.nav.tap(xy[0], xy[1], wait=1.4, check_drift=False)
         after = self.nav.capture(check_drift=False)
         if label in self.nav.vision.read_text_concat(after):
             return True
-        try:
-            if self.nav.vision.screen_diff(img, after) > 4.0:
-                return True
-        except Exception:
-            pass
-        logger.warning("[3V3] 顶部图标「%s」兜底点击后未核验到面板打开，按未打开处理。", label)
+        logger.warning("[3V3] 顶部图标「%s」未核验到目标面板打开（拒绝按画面变动盲判），按未打开处理。", label)
         return False
 
     def _claim_rewards_and_chests(self) -> int:
@@ -1546,13 +1681,11 @@ class Mode3v3Task(BaseTask):
         ranked_kw = self._ranked_confirm_text(img)
         if ranked_kw:
             return self._abort_ranked(ranked_kw)
-        m_btn = self.nav.vision.find_text(img, ["匹配模式", "开始匹配", "快速匹配"], roi=(560, 420, 960, 580))
+        m_btn = self.nav.vision.find_text(img, ["匹配模式", "开始匹配", "快速匹配"], roi=(520, 400, 980, 610))
         if m_btn and "排位" not in m_btn.text:
             self.nav.tap(m_btn.cx, m_btn.cy, wait=2.0, check_drift=False)
-        elif self._is_3v3_main(img):
-            # Blind tap on the 匹配模式 button — verified right after.
-            self.nav.tap(*self.MATCH_MODE_XY, wait=2.0, check_drift=False)
         else:
+            logger.warning("[3V3] 未识别到「匹配模式」按钮，拒绝盲点固定坐标（防误触相邻排位模式）。")
             return False
         # Verify we actually entered 匹配模式 before touching 确认/准备.
         chk = self.nav.capture(check_drift=False)
@@ -1759,7 +1892,12 @@ class Mode3v3Task(BaseTask):
             # NOT be treated as closed; only failed entry + that text = closed.
             entered = False
             for _attempt in range(2):
-                self.nav.tap(785, 400, wait=2.0)
+                cur_d = self.nav.capture(check_drift=False)
+                c3 = self.nav.vision.find_text(cur_d, ["3V3", "3v3"], roi=(460, 90, 1180, 680))
+                if c3 is not None:
+                    self.nav.tap(c3.cx, min(460, max(260, c3.cy + 160)), wait=2.0)
+                else:
+                    self.nav.tap(785, 400, wait=2.0)
                 self.nav.dismiss_reward_popups(2)
                 img = self.nav.capture(check_drift=False)
                 if self._is_3v3_main(img):

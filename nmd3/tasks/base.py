@@ -555,8 +555,9 @@ class CombatAdapter:
             self.nav.save_shot(first_img, f"settle_{label}")
         saved_exp = self.nav._expected_pages
         self.nav.clear_expected_pages()
+        unrecognized_streak = 0
         try:
-            for _ in range(14):
+            for _ in range(16):
                 self.nav.sleep(0.95)
                 s_img = self.nav.adb.screencap()
                 s_txt = read_zones_safe(self.nav.vision, s_img, (self.SETTLE_TOP_ROI, self.SETTLE_BOT_ROI))
@@ -566,7 +567,8 @@ class CombatAdapter:
                     if not any(k in s_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续", "点击任意", "本局获得宝箱", "分享和收藏")):
                         return True
 
-                if "载入中" in s_txt:
+                if "载入中" in s_txt or "加载中" in s_txt:
+                    unrecognized_streak = 0
                     self.nav.sleep(0.7)
                     continue
 
@@ -579,11 +581,13 @@ class CombatAdapter:
 
                 # Relay modal that popped right at settlement -> tap 跳过 (NEVER pay jade!)
                 if "选择忍者接力" in s_txt:
+                    unrecognized_streak = 0
                     self.nav.tap(640, 695, wait=1.2, check_drift=False)
                     continue
 
                 # Arena post-run chest popup ('本局获得宝箱' -> '确定' at 640, 595)
                 if "本局获得宝箱" in s_txt:
+                    unrecognized_streak = 0
                     if not self.nav.tap_text(["确定", "确认"], roi=(460, 530, 820, 650), wait=1.2, img=s_img, check_drift=False):
                         self.nav.tap(640, 595, wait=1.2, check_drift=False)
                     continue
@@ -592,6 +596,7 @@ class CombatAdapter:
                 # 分享和收藏 because Workshop settlement shows 分享和收藏 at bottom-left AND 返回(771,574)+再来一局(1088,576)!
                 # STRICTLY tap LEFT '返回', NEVER '再来一次' / '再来一局'!
                 if any(k in s_txt for k in ("失败不消耗饭团", "再来一次", "再来一局")):
+                    unrecognized_streak = 0
                     if not self.nav.tap_text(["返回", "离开", "退出"], roi=(280, 420, 920, 650), wait=1.3, img=s_img, check_drift=False):
                         self.nav.tap(771 if "再来一局" in s_txt else 520, 574 if "再来一局" in s_txt else 505, wait=1.3, check_drift=False)
                     continue
@@ -601,6 +606,7 @@ class CombatAdapter:
                 # - Arena score screen ('最高分' / '经典模式' / '疾风模式' / '距离') has right '确定' at (1065, 658)!
                 # Search the FULL bottom bar (420..1255) first so BOTH Bounty & Arena exit immediately on attempt 1!
                 if "分享和收藏" in s_txt or ("最高分" in s_txt and ("距离" in s_txt or "忍币" in s_txt)):
+                    unrecognized_streak = 0
                     if self.nav.tap_text(["确定", "确认"], roi=(420, 540, 1255, 718), wait=1.3, img=s_img, check_drift=False):
                         continue
                     if self.nav.tap_text(["返回"], roi=(280, 520, 920, 660), wait=1.3, img=s_img, check_drift=False):
@@ -618,6 +624,7 @@ class CombatAdapter:
 
                 # Bounty / 3V3 drop overlay ('恭喜获得 / 点击空白处关闭')
                 if any(k in s_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续", "点击任意")):
+                    unrecognized_streak = 0
                     self.nav.tap(640, 665, wait=1.2, check_drift=False)
                     continue
 
@@ -631,10 +638,17 @@ class CombatAdapter:
                     # 付费弹窗未确认已退出结算层，不得恒报清理成功。
                     return False
                 if self.nav.tap_text(["返回大厅", "返回", "确定", "离开", "退出", "继续"], roi=(160, 460, 1240, 718), wait=1.3, img=s_img, check_drift=False):
+                    unrecognized_streak = 0
                     continue
 
                 if any(k in s_txt for k in ("伤害排行", "胜利", "失败", "每日悬赏", "召令悬赏", "悬赏成功", "悬赏失败", "分享和收藏")):
+                    unrecognized_streak = 0
                     self.nav.tap(640, 675, wait=1.2, check_drift=False)
+                    continue
+                # Tolerate brief black/fade transition frames while returning from combat to lobby!
+                unrecognized_streak += 1
+                if unrecognized_streak <= 3 and not self._looks_like_active_combat_hud(s_img):
+                    self.nav.sleep(0.75)
                     continue
                 break
             # 循环耗尽/未知画面 break 都不是清理成功证据：只有回到大厅页
@@ -745,37 +759,46 @@ class CombatAdapter:
                     ult_ready_since = 0.0
                     continue
 
-                # 3. Settlement / end-of-run detection
-                if any(
-                    k in txt
-                    for k in (
-                        "点击屏幕继续",
-                        "点击任意处继续",
-                        "点击任意位置",
-                        "点击空白处",
-                        "点击此处返回",
-                        "挑战结束",
-                        "战斗胜利",
-                        "挑战成功",
-                        "挑战失败",
-                        "战斗失败",
-                        "失败不消耗饭团",
-                        "再来一次",
-                        "再来一局",
-                        "再次挑战",
-                        "本次收集",
-                        "最高排名",
-                        "本次得分",
-                        "本局得分",
-                        "本局获得宝箱",
-                        "分享和收藏",
-                        "伤害排行",
-                        "悬赏成功",
-                        "悬赏失败",
-                        "恭喜获得",
-                        "返回大厅",
-                    )
-                ):
+                # 3. Settlement / end-of-run detection:
+                #    CRITICAL (verified on live Arena mid-run screenshot 20261225_104531_settle_竞技场首次进组.png):
+                #    Arena mid-run bonus mini-challenges (cutting bananas/coins) pop a yellow top banner '挑战成功'
+                #    WHILE combat HUD is still active! NEVER treat '挑战成功'/'挑战失败'/'战斗胜利' as end-of-match
+                #    settlement while HUD is active (or during Arena runs, which end via Relay/本局获得宝箱/分享和收藏)!
+                strong_settle_kws = (
+                    "点击屏幕继续",
+                    "点击任意处继续",
+                    "点击任意位置",
+                    "点击空白处",
+                    "点击此处返回",
+                    "挑战结束",
+                    "失败不消耗饭团",
+                    "再来一次",
+                    "再来一局",
+                    "再次挑战",
+                    "本局获得宝箱",
+                    "分享和收藏",
+                    "伤害排行",
+                    "悬赏成功",
+                    "悬赏失败",
+                    "返回大厅",
+                )
+                hud_gated_settle_kws = (
+                    "战斗胜利",
+                    "挑战成功",
+                    "挑战失败",
+                    "战斗失败",
+                    "本次收集",
+                    "最高排名",
+                    "本次得分",
+                    "本局得分",
+                    "恭喜获得",
+                )
+                is_strong_settle = any(k in txt for k in strong_settle_kws)
+                is_hud_gated_settle = (not hud_active) and (
+                    any(k in txt for k in hud_gated_settle_kws)
+                    and not (is_arena and any(k in txt for k in ("挑战成功", "挑战失败")))
+                )
+                if is_strong_settle or is_hud_gated_settle:
                     return self._clear_settlement_screens(label, img, save_settlement=save_settlement)
 
                 if "载入中" in txt:
@@ -1230,7 +1253,13 @@ class BaseTask(ABC):
                     )
                     self.nav.return_home(max_steps=14)
                     continue
-                logger.error("[页面纠偏失败] 模块「%s」连续偏离 %d 次，跳出本模块并退回主界面继续后续任务。", self.display_name, max_drift_retries)
+                logger.error(
+                    "[页面纠偏失败] 模块「%s」页面偏离第 %d 次（允许重试 %d 次，%s），跳出本模块并退回主界面继续后续任务。",
+                    self.display_name,
+                    drift_count,
+                    max_drift_retries,
+                    drift,
+                )
                 home_ok = False
                 try:
                     home_ok = bool(self.nav.return_home(max_steps=14))

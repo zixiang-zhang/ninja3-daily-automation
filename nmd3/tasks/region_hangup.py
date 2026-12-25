@@ -368,8 +368,8 @@ def claim_clan_red_envelope(nav, cx: int, cy: int, label: str = "家族红包") 
         logger.warning("[家族红包] 误入发红包弹窗，立即安全退出（绝不发送）！")
         nav.tap(640, 42, wait=0.7, check_drift=False)
         if nav.detect_page(nav.adb.screencap()) != "chat":
-            nav.adb.keyevent(4)
-            nav.sleep(0.6)
+            x_pos = nav._find_close_x(nav.adb.screencap()) if hasattr(nav, "_find_close_x") else None
+            nav.tap(x_pos[0] if x_pos else 1100, x_pos[1] if x_pos else 120, wait=0.6, check_drift=False)
         return False, "误入发红包界面已取消"
 
     # Check if the centered red-envelope result popup opened immediately (verified NMD3 behavior!)
@@ -744,7 +744,7 @@ class RegionHangupTask(BaseTask):
     INPUT_CHAT_BOX = (195, 682)  # <最多输入50个字符>
     IME_BAR_CONFIRM = (1175, 655)
     BTN_CHAT_SEND = (635, 682)  # Yellow 发送 button
-    CLOSE_CHAT_EMPTY_SKY = (775, 460)  # Verified safe blue sky right of chat drawer (never clicks through!)
+    CLOSE_CHAT_EMPTY_SKY = (1100, 460)  # Safe sky OUTSIDE chat drawer (775 was inside chat cards!)
 
     def is_enabled(self) -> bool:
         rcfg = self.cfg.get("region", {})
@@ -775,6 +775,17 @@ class RegionHangupTask(BaseTask):
         txt = self.nav.vision.read_text_concat(img, roi=(735, 195, 955, 365))
         return ("活动" in txt and "玩法" in txt) or ("3V3" in txt.upper() and "筛选" in txt)
 
+    def _locate_filter_radios(self, img: np.ndarray) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+        """Dynamically locate the 3V3 and 活动玩法 radio circle centers inside the expanded 筛选 panel
+        by OCRing the row labels (prevents version-added filter rows from leaving 3V3 ON!).
+        """
+        panel_roi = (735, 195, 975, 430)
+        b_3v3 = self.nav.vision.find_text(img, ["3V3", "3v3"], roi=panel_roi)
+        b_act = self.nav.vision.find_text(img, ["活动玩法", "活动"], roi=panel_roi)
+        r_3v3 = (max(748, b_3v3.x1 - 24), b_3v3.cy) if b_3v3 is not None else None
+        r_act = (max(748, b_act.x1 - 24), b_act.cy) if b_act is not None else None
+        return r_3v3, r_act
+
     def _ensure_region_filter_activity_only(self) -> bool:
         """Ensure Region Chat filter has 3V3=OFF (protects 3V3 credit!) and 活动玩法=ON.
 
@@ -790,25 +801,30 @@ class RegionHangupTask(BaseTask):
                 logger.warning("[地区挂机] 未检测到右侧筛选面板展开，筛选未确认，不加入招募卡片。")
                 return False
 
-        v3_on = self._is_radio_checked(img, *self.RADIO_3V3)
-        act_on = self._is_radio_checked(img, *self.RADIO_ACTIVITY)
-        logger.info("[地区挂机] 筛选面板状态: 3V3=%s, 活动玩法=%s", v3_on, act_on)
+        r_3v3, r_act = self._locate_filter_radios(img)
+        if r_3v3 is None or r_act is None:
+            logger.warning("[地区挂机] 筛选面板未同时定位到「3V3」与「活动玩法」项(3v3=%s, act=%s)，安全中止防误勾3V3！", r_3v3, r_act)
+            return False
+
+        v3_on = self._is_radio_checked(img, *r_3v3)
+        act_on = self._is_radio_checked(img, *r_act)
+        logger.info("[地区挂机] 筛选面板状态: 3V3=%s %s, 活动玩法=%s %s", v3_on, r_3v3, act_on, r_act)
 
         if v3_on:
             logger.info("[地区挂机] 自动取消勾选「3V3」筛选（严格保护3V3信誉分）...")
-            self.nav.tap(*self.RADIO_3V3, wait=0.7, jitter=4)
+            self.nav.tap(*r_3v3, wait=0.7, jitter=4)
             img = self.nav.capture(check_drift=False)
-            act_on = self._is_radio_checked(img, *self.RADIO_ACTIVITY)
+            act_on = self._is_radio_checked(img, *r_act)
 
         if not act_on:
             logger.info("[地区挂机] 自动开启勾选「活动玩法」筛选...")
-            self.nav.tap(*self.RADIO_ACTIVITY, wait=0.7, jitter=4)
+            self.nav.tap(*r_act, wait=0.7, jitter=4)
             img = self.nav.capture(check_drift=False)
 
         confirmed = (
             self._is_filter_panel_expanded(img)
-            and not self._is_radio_checked(img, *self.RADIO_3V3)
-            and self._is_radio_checked(img, *self.RADIO_ACTIVITY)
+            and not self._is_radio_checked(img, *r_3v3)
+            and self._is_radio_checked(img, *r_act)
         )
         if not confirmed:
             logger.warning("[地区挂机] 筛选状态未能确认（需3V3关/活动玩法开），不加入招募卡片。")
@@ -819,18 +835,29 @@ class RegionHangupTask(BaseTask):
         self.nav.tap(*self.BTN_FILTER_COLLAPSE, wait=0.55, jitter=4)
         return True
 
+    def _locate_region_tab_xy(self, img: np.ndarray) -> Tuple[int, int]:
+        """Locate the 4th Chat top tab (province/region name, e.g. 福建省/广东省/地区) dynamically via top-bar OCR."""
+        boxes = self.nav.vision.ocr(img, roi=(500, 6, 745, 72))
+        for b in boxes:
+            bt = re.sub(r"\s+", "", b.text or "")
+            if bt and not any(k in bt for k in ("私聊", "家族", "竞技场", "好友", "世界", "综合")):
+                return (b.cx, b.cy)
+        return self.TAB_REGION
+
     def _open_region_chat(self) -> Tuple[bool, str]:
         """Open (or seamlessly reuse!) 聊天 -> 4th tab (Region, province-agnostic) and return `(ok, region_name)`."""
         if not self.nav.enter_or_reuse_hub("chat", wait=1.25, expected_pages={"chat"}):
             return False, ""
         self.nav.human_pause(0.35, 0.65)
         # 点页签前先确认当前确在 chat 页（被切页后不按坐标盲点）。
-        if self.nav.detect_page(self.nav.capture(check_drift=False)) != "chat":
+        pre_chat = self.nav.capture(check_drift=False)
+        if self.nav.detect_page(pre_chat) != "chat":
             return False, ""
 
-        # Tap 4th top tab (province-agnostic fixed coordinates!), then verify.
+        # OCR-locate the 4th Region tab in the top bar before tapping, then verify.
         self._region_filter_confirmed = False
-        self.nav.tap(*self.TAB_REGION, wait=1.1, jitter=8)
+        reg_xy = self._locate_region_tab_xy(pre_chat)
+        self.nav.tap(reg_xy[0], reg_xy[1], wait=1.1, jitter=8)
         self.nav.human_pause(0.3, 0.55)
         img = self.nav.capture(check_drift=False)
         if self.nav.detect_page(img) != "chat":
@@ -851,9 +878,11 @@ class RegionHangupTask(BaseTask):
     def _confirm_region_channel(self, region_name: str = "") -> bool:
         """确认当前为地区频道：点页签前先确认 chat 页，点后页签名须含
         地区特征词或与已知 region_name 比对一致；否则不喊话/不盲加入。"""
-        if self.nav.detect_page(self.nav.capture(check_drift=False)) != "chat":
+        pre_c = self.nav.capture(check_drift=False)
+        if self.nav.detect_page(pre_c) != "chat":
             return False
-        self.nav.tap(*self.TAB_REGION, wait=0.9, jitter=8)
+        reg_xy = self._locate_region_tab_xy(pre_c)
+        self.nav.tap(reg_xy[0], reg_xy[1], wait=0.9, jitter=8)
         img = self.nav.capture(check_drift=False)
         if self.nav.detect_page(img) != "chat":
             return False
@@ -1313,9 +1342,11 @@ class RegionHangupTask(BaseTask):
                 # grab any unclaimed 忍币/勾玉红包, and if an active not-full 家族悬赏/家族BOSS is visible, join it!
                 if watch_clan and ("clan_boss" not in exhausted_cats) and (now - last_clan_peek_ts >= 25.0) and _should_continue():
                     last_clan_peek_ts = now
-                    if self.nav.detect_page(self.nav.capture(check_drift=False)) != "chat":
+                    peek_pre = self.nav.capture(check_drift=False)
+                    if self.nav.detect_page(peek_pre) != "chat":
                         continue
-                    self.nav.tap(*self.TAB_CLAN, wait=1.0, jitter=8)
+                    if not self.nav.tap_text("家族", roi=(160, 6, 440, 72), wait=1.0, img=peek_pre, check_drift=False):
+                        self.nav.tap(*self.TAB_CLAN, wait=1.0, jitter=8)
                     clan_img = self.nav.capture(check_drift=False)
                     # 1) Opportunistic Clan red envelopes
                     for ex, ey, elabel in find_clan_red_envelopes(clan_img, self.nav.vision)[:2]:
@@ -1344,8 +1375,10 @@ class RegionHangupTask(BaseTask):
                                 if not match[0].startswith("clan_bounty"):
                                     exhausted_cats.add(match[0])
                             break
-                    if _should_continue() and self.nav.detect_page(self.nav.capture(check_drift=False)) == "chat":
-                        self.nav.tap(*self.TAB_REGION, wait=0.9, jitter=8)  # 已确认 chat 页再点页签
+                    back_c = self.nav.capture(check_drift=False)
+                    if _should_continue() and self.nav.detect_page(back_c) == "chat":
+                        reg_xy2 = self._locate_region_tab_xy(back_c)
+                        self.nav.tap(reg_xy2[0], reg_xy2[1], wait=0.9, jitter=8)  # OCR定位地区页签再点
 
                 # Natural polling cadence (~2.5s ~ 3.8s between scans)
                 self.nav.human_pause(2.5, 3.8)

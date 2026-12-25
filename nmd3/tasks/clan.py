@@ -158,8 +158,10 @@ class ClanDailyTask(BaseTask):
 
         # STRICT SAFETY GUARD + POST-CHECK: free pray always allowed; extra jade prays ONLY if explicitly opted in!
         if want_free and (not has_jade) and ("0/5" in txt or "免费" in txt):
-            logger.info("[家族祈福] 检测到免费祈福 (%s)，执行祈福...", txt)
-            self.nav.tap(305, 650, wait=5.5)  # Wait for lottery wheel spin animation
+            p_box = self.nav.vision.find_text(img, ["祈福", "免费"], roi=btn_roi)
+            px, py = (p_box.cx, p_box.cy) if p_box is not None else (305, 650)
+            logger.info("[家族祈福] 检测到免费祈福 (%s)，点击 (%d, %d) 执行祈福...", txt, px, py)
+            self.nav.tap(px, py, wait=5.5)  # Wait for lottery wheel spin animation
             self.nav.dismiss_reward_popups(4)
             after_img = self.nav.capture()
             after_txt = self.nav.vision.read_text_concat(after_img, roi=area_roi)
@@ -196,7 +198,9 @@ class ClanDailyTask(BaseTask):
                     "[家族祈福] 按用户勾玉祈福配置执行额外祈福 (当前 %d/5 -> 目标 %d/5)...",
                     cur_n, target_total,
                 )
-                self.nav.tap(305, 650, wait=5.5)
+                p_box2 = self.nav.vision.find_text(cur, ["祈福"], roi=btn_roi)
+                px2, py2 = (p_box2.cx, p_box2.cy) if p_box2 is not None else (305, 650)
+                self.nav.tap(px2, py2, wait=5.5)
                 self.nav.dismiss_reward_popups(4)
                 after_j = self.nav.capture()
                 after_j_txt = self.nav.vision.read_text_concat(after_j, roi=area_roi)
@@ -1169,10 +1173,12 @@ class ClanDailyTask(BaseTask):
         if not self.nav.return_home():
             return "无法返回主界面检查家族战"
         img = self.nav.capture()
-        if not self.nav.vision.has_text(img, "家族战", roi=(80, 310, 210, 425)):
+        cw_box = self.nav.vision.find_text(img, ["家族战"], roi=(75, 160, 235, 620))
+        if cw_box is None:
             return "今日非家族战开放时间，跳过"
 
-        self.nav.tap(140, 365, wait=2.0)
+        # Dynamically tap OCR-located 家族战 icon center (NEVER blind-tap (140, 365) which collides with 猫太酬宾礼!)
+        self.nav.tap(cw_box.cx, max(160, cw_box.cy - 18), wait=2.0)
         t0 = _time.time()
         deadline = t0 + patrol_minutes * 60
         total_claimed = 0
@@ -1362,8 +1368,9 @@ class ClanDailyTask(BaseTask):
         card_note = self._maybe_equip_abyss_cards(c_cfg)
         logger.info("[深渊挑战] %s", card_note)
         img = self.nav.capture(check_drift=False)
-        if not self.nav.tap_text("深渊挑战", roi=(640, 490, 1080, 640), wait=1.8, img=img, check_drift=False):
-            self.nav.tap(860, 568, wait=1.8, check_drift=False)
+        if not self.nav.tap_text("深渊挑战", roi=(600, 460, 1140, 680), wait=1.8, img=img, check_drift=False):
+            self._safe_back_to_clan_hall(2)
+            return f"深渊冒险页未定位到「深渊挑战」入口（未盲点）；{card_note}"
 
         leave_if_leader = bool(c_cfg.get("abyss_auto_leave_if_leader", True))
         room_timeout = max(30, int(c_cfg.get("abyss_auto_leave_timeout_sec", 90)))

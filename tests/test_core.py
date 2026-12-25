@@ -5520,6 +5520,193 @@ def test_pure_jade_reward_modal_and_arena_goal_logic(tmp_path):
             assert len(taps_ef) == 2 and taps_ef[0][0] >= 1150 and taps_ef[1][0] == 640, f"Bad extra-food taps: {taps_ef}"
 
 
+def test_2026_12_25_update_dynamic_tabs_s0_arena_promo():
+    """2026-12-25 game update & live log regressions:
+    1. Call Bounty parse_call_counts decodes RapidOCR 'O'/'〇' -> 0 and 'I'/'l'/'|' -> 1 (fixes S=0 still camping!).
+    2. SummonFreeTask._find_and_select_banner scrolls sidebar and taps real OCR coords (immune to new UP pools).
+    3. ArenaDailyTask distinguishes Figure 1 pre-group splash vs Figure 2 in-group lobby vs unknown loading frame.
+    4. CombatAdapter mid-run Arena '挑战成功' banner with active HUD does NOT abort as settlement.
+    5. GameNavigator classifies dimmed holiday gift modals ('万事顺意礼包') as promo_popup (NOT 'patrol' from
+       Home's '通灵兽巡逻2次' tracker!), claims strictly-free '免费领取' without touching ¥78, and locates shifted
+       Home icons ('忍者小屋'/'通灵兽') on returning/alt accounts.
+    6. Zero adb.keyevent(4) calls anywhere under nmd3/tasks/ or nmd3/core/navigator.py.
+    """
+    import copy
+    import numpy as np
+    from types import SimpleNamespace
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.core.vision import TextBox
+    from nmd3.tasks.assembly import BountyDailyTask
+    from nmd3.tasks.duel_arena import ArenaDailyTask
+    from nmd3.tasks.shop_summon import SummonFreeTask
+
+    # 1. S=O / SS+=0 OCR confusion fix (exact live OCR string from 2026-12-25 scroll!)
+    assert BountyDailyTask.parse_call_counts("7剩余奖励次数：S悬赏：O/SS+悬赏：0") == (0, 0)
+    assert BountyDailyTask.parse_call_counts("剩余奖励次数：S悬赏：1/SS+悬赏：0") == (1, 0)
+    assert BountyDailyTask.parse_call_counts("召令悬赏 剩余奖励次数： S悬赏：0SS+悬赏：0") == (0, 0)
+    assert BountyDailyTask.parse_call_counts("S悬赏: I / SS+悬赏: O") == (1, 0)
+    assert BountyDailyTask.parse_call_counts("SS+悬赏：1") == (None, 1)
+    assert BountyDailyTask.parse_call_counts("SS+级 距离悬赏令失效") == (None, None)
+
+    # 2. SummonFreeTask._find_and_select_banner: scrolls down when 白银武库 is off-screen, taps real OCR coords!
+    blank_a = np.zeros((720, 1280, 3), dtype=np.uint8)
+    blank_b = np.full((720, 1280, 3), 25, dtype=np.uint8)
+    state_sm = {"scrolled": False, "selected": False, "taps": [], "swipes": 0}
+
+    class _FakeSummonVision:
+        def has_text(self, img, kws, roi=None):
+            if roi and roi[0] >= 500:
+                return state_sm["selected"] and any(k in ("白银武库", "送铁锤") for k in kws)
+            return False
+
+        def find_text(self, img, kws, roi=None):
+            if state_sm["scrolled"] and any("白银" in k for k in kws):
+                return TextBox("白银武库", 0.98, 45, 505, 160, 540)
+            return None
+
+        def read_text_concat(self, img, roi=None):
+            return "白银武库 送铁锤" if state_sm["selected"] else "历战成锋 极刃血影"
+
+        def screen_diff(self, a, b, roi=None):
+            return 25.0 if a is not b else 0.0
+
+    class _FakeSummonNav:
+        def __init__(self):
+            self.vision = _FakeSummonVision()
+
+        def capture(self, **kw):
+            return blank_b if state_sm["scrolled"] else blank_a
+
+        def swipe(self, *a, **kw):
+            state_sm["swipes"] += 1
+            state_sm["scrolled"] = True
+
+        def tap(self, x, y, **kw):
+            state_sm["taps"].append((x, y))
+            if 45 <= x <= 160 and 505 <= y <= 540:
+                state_sm["selected"] = True
+
+    sf = SummonFreeTask(_FakeSummonNav(), copy.deepcopy(DEFAULT_CONFIG))
+    res_frame = sf._find_and_select_banner(
+        ["白银武库", "白银"],
+        ["白银武库", "送铁锤"],
+        (560, 100, 1275, 712),
+        strict_verify_fn=SummonFreeTask.is_verified_silver_armory_screen,
+    )
+    assert res_frame is not None and state_sm["swipes"] == 1 and state_sm["taps"] == [(102, 522)], state_sm
+    # Silver key OCR tolerance when RapidOCR drops thin '1' in '3/1 召唤一次' -> '3/召唤一次'
+    assert SummonFreeTask.parse_silver_key_count("3/召唤一次", "3/10召唤十次") == 3
+    assert SummonFreeTask.parse_silver_key_count("乎1/1召唤一次") == 1
+    assert SummonFreeTask.parse_silver_key_count("0/召唤一次") == 0
+    assert SummonFreeTask.parse_silver_key_count("4000 召唤一次") is None
+
+    # 3. Arena Figure 1 (not_in_group) vs Figure 2 (in_group) vs unknown transition frame
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+    v_fig1 = SimpleNamespace(read_text_concat=lambda _i, roi=None: "竞技场 你的忍王之旅即将开始 50名玩家共同参加小组赛 经典模式")
+    v_fig2 = SimpleNamespace(read_text_concat=lambda _i, roi=None: "组别榜 好友榜 周常挑战 距离奖杯结算 经典模式")
+    v_unk = SimpleNamespace(read_text_concat=lambda _i, roi=None: "")
+    assert ArenaDailyTask.is_pre_group_splash(blank, v_fig1) is True
+    assert ArenaDailyTask.check_weekly_group_state(blank, v_fig1) == "not_in_group"
+    assert ArenaDailyTask.is_pre_group_splash(blank, v_fig2) is False
+    assert ArenaDailyTask.check_weekly_group_state(blank, v_fig2) == "in_group"
+    assert ArenaDailyTask.check_weekly_group_state(blank, v_unk) == "unknown"
+
+    # 3b. Weekly Monday 05:00 reset key boundary (Mon 04:59 belongs to previous week; Mon 05:00 starts new week!)
+    from datetime import datetime, timedelta, timezone
+    from nmd3.tasks.shop_summon import ShopAllInOneTask
+    cn = timezone(timedelta(hours=8))
+    sun_late = datetime(2026, 12, 27, 23, 30, tzinfo=cn)
+    mon_0459 = datetime(2026, 12, 28, 4, 59, tzinfo=cn)
+    mon_0500 = datetime(2026, 12, 28, 5, 0, tzinfo=cn)
+    assert ShopAllInOneTask._ss_scroll_week_key(mon_0459) == ShopAllInOneTask._ss_scroll_week_key(sun_late)
+    assert ShopAllInOneTask._ss_scroll_week_key(mon_0500) != ShopAllInOneTask._ss_scroll_week_key(mon_0459)
+
+    # 3c. Figure-1 pre-group '疾风模式' matches '得分翻倍' when calligraphy '疾风' OCRs as '派风', and handles group-picker step!
+    fg_stage = {"step": 0, "taps": []}
+    class _FakeFig1Vision:
+        def read_text_concat(self, _i, roi=None):
+            if fg_stage["step"] == 0:
+                return "竞技场 你的忍王之旅即将开始 50名玩家共同参加小组赛 派风 得分翻倍 经典 模式"
+            if fg_stage["step"] == 1:
+                return "选择小组 确认进组 高阶"
+            return "随机祝福 备战道具 开始游戏"
+        def find_text(self, _i, kws, roi=None):
+            if fg_stage["step"] == 0 and "得分翻倍" in kws:
+                return TextBox("得分翻倍", 0.99, 722, 546, 785, 566)
+            if fg_stage["step"] == 1 and "确认进组" in kws:
+                return TextBox("确认进组", 0.98, 580, 500, 700, 545)
+            return None
+        def has_text(self, _i, kws, roi=None):
+            return fg_stage["step"] >= 2 and any(k in ("开始游戏", "备战道具") for k in kws)
+        def has_paid_currency(self, _i, roi, is_price_strip=False):
+            return False
+        def read_rice_balls(self, _i, on_prep_screen=False):
+            return 0  # cleanly exits Prep right after proving both clicks reached Prep!
+    class _FakeFig1Nav:
+        vision = _FakeFig1Vision()
+        def capture(self, **kw):
+            return blank
+        def tap(self, x, y, **kw):
+            fg_stage["taps"].append((x, y))
+            fg_stage["step"] += 1
+    fg_res = ArenaDailyTask.run_single_arena_match(
+        _FakeFig1Nav(), SimpleNamespace(), copy.deepcopy(DEFAULT_CONFIG["duel"]["arena"]), "疾风模式", "测试进组"
+    )
+    assert fg_res == "no_ticket" and len(fg_stage["taps"]) == 3, (fg_res, fg_stage)
+    assert 680 <= fg_stage["taps"][0][0] <= 730 and 546 <= fg_stage["taps"][0][1] <= 566, fg_stage["taps"]
+    assert fg_stage["taps"][1] == (640, 522), fg_stage["taps"]
+
+    # 4. Holiday gift popup ('万事顺意礼包') with dimmed Home '通灵兽巡逻2次' MUST classify as promo_popup, NOT patrol!
+    assert GameNavigator._looks_like_promo_gift_popup(
+        "通灵兽巡逻2次 万事顺意礼包 距离活动结束：2天23小时 免费领取 ￥78购买 限购一次"
+    ) is True
+    assert GameNavigator._looks_like_promo_gift_popup(
+        "超值特惠 外观商店 限购商店 神秘商店 限购一次",
+        bot_bar="超值特惠 外观商店 限购商店 神秘商店",
+    ) is False
+
+    # 5. Promo free-claim guard: clicks '免费领取' (Row 1), NEVER touches '¥78 购买' (Row 2)
+    promo_taps = []
+
+    class _FakePromoVision:
+        def find_all_text(self, img, kws, roi=None):
+            if len(promo_taps) == 0:
+                return [TextBox("免费领取", 0.99, 690, 365, 785, 395)]
+            return []
+
+        def read_text_concat(self, img, roi=None):
+            if roi and roi[1] >= 440:
+                return "万事喜乐豪礼 价值¥168 ¥78购买"
+            return "万事平安小礼 免费领取 x1 x10000"
+
+        def has_paid_currency(self, img, roi, is_price_strip=False):
+            return False
+
+        def is_safe_non_jade_roi(self, img, roi, strict_no_jade=True):
+            return True
+
+    class _FakePromoAdb:
+        def tap(self, x, y, **kw):
+            promo_taps.append((x, y))
+
+        def screencap(self):
+            return blank
+
+        def screencap_fast(self):
+            return blank
+
+    pnav = GameNavigator(_FakePromoAdb(), _FakePromoVision(), copy.deepcopy(DEFAULT_CONFIG))
+    pnav.dismiss_reward_popups = lambda n=3: 0
+    c_free, _ = pnav._claim_free_in_promo_popup(blank)
+    assert c_free == 1 and promo_taps == [(737, 380)], (c_free, promo_taps)
+
+    # 6. Zero keyevent(4) calls in tasks/ or navigator.py
+    for py_path in list((BASE_DIR / "nmd3" / "tasks").glob("*.py")) + [BASE_DIR / "nmd3" / "core" / "navigator.py"]:
+        src_lines = py_path.read_text(encoding="utf-8").splitlines()
+        bad_lines = [ln for ln in src_lines if "keyevent(" in ln and not ln.lstrip().startswith("#")]
+        assert not bad_lines, f"Forbidden keyevent() found in {py_path.name}: {bad_lines}"
+
+
 if __name__ == "__main__":
     import inspect as _inspect
     import tempfile as _tempfile

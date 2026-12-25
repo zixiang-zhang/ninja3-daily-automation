@@ -712,11 +712,9 @@ class BeastPatrolTask(BaseTask):
                     self.nav.swipe(300, 530, 300, 170, ms=420, wait=0.8)
                     pop = self.nav.capture()
 
-        # Fallback to top-row default if nothing matched
-        if self.nav.vision.find_text(pop, "忍村", roi=(0, 105, 260, 260)) is None:
-            self.nav.swipe(300, 180, 300, 560, ms=420, wait=0.7)
-        self.nav.tap(300, 210, wait=0.6)
-        return "忍村", 2, self.nav.capture(), fallback_note
+        # Do NOT blindly tap (300, 210) if zero known locations matched OCR — return empty so caller aborts safely!
+        logger.warning("[通灵兽] 未在巡逻列表定位到任何候选地点，放弃盲点固定坐标。")
+        return "", 0, pop, fallback_note
 
     def _select_extra_food(self, pop: np.ndarray) -> Tuple[Optional[str], str, np.ndarray]:
         """Open the selected row's '+' extra-food popover and pick an in-stock non-jade extra food item.
@@ -861,9 +859,11 @@ class BeastPatrolTask(BaseTask):
                 details.append("已领取巡逻奖励")
                 continue
 
-            if "巡逻" in cur_btn or tap_round == 0:
-                logger.info("[通灵兽] 点击「巡逻」按钮 (%s)...", cur_btn or "1045,670")
-                self.nav.tap(1045, 670, wait=1.4)
+            if "巡逻" in cur_btn:
+                pat_box = self.nav.vision.find_text(cur, ["巡逻"], roi=btn_roi)
+                px, py = (pat_box.cx, pat_box.cy) if pat_box is not None else (1045, 670)
+                logger.info("[通灵兽] 点击「巡逻」按钮 (%s at %d,%d)...", cur_btn, px, py)
+                self.nav.tap(px, py, wait=1.4)
                 self.nav.dismiss_reward_popups(3)
                 after_tap = self.nav.capture()
                 if self._is_patrol_select_page(after_tap):
@@ -881,6 +881,9 @@ class BeastPatrolTask(BaseTask):
 
         # 3. Inside 通灵兽巡逻 selection list -> choose exact location row (auto-fallback if locked or non-night hours!)
         chosen_loc, chosen_hours, pop, fallback_note = self._select_patrol_row(target_loc, expected_hours)
+        if not chosen_loc:
+            self.nav.return_home()
+            return TaskResult(self.display_name, "error", "未在通灵兽巡逻列表定位到可用地点(未盲点)")
         if fallback_note:
             details.append(f"{fallback_note}至「{chosen_loc}」")
 
@@ -890,9 +893,11 @@ class BeastPatrolTask(BaseTask):
             if ef_note:
                 details.append(ef_note)
 
-        # Tap 开始巡逻 at (1121, 651)
+        # Require OCR 「开始巡逻」 before tapping (never blind-tap greyed-out/locked button!)
         if not self.nav.tap_text("开始巡逻", roi=(950, 595, 1265, 705), wait=1.6, img=pop):
-            self.nav.tap(1121, 651, wait=1.6)
+            self.nav.return_home()
+            details.append(f"选中「{chosen_loc}」后未找到「开始巡逻」按钮，放弃盲点")
+            return TaskResult(self.display_name, "partial", "；".join(details), details=details)
         # Guard against insufficient-food jade purchase prompt before dismissing rewards
         chk_disp = self.nav.capture(handle_interrupts=False, check_drift=False)
         chk_disp_txt = self.nav.vision.read_text_concat(chk_disp, roi=(220, 200, 1060, 560))

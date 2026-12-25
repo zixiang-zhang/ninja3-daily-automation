@@ -100,18 +100,29 @@ class WeekendEventTask(BaseTask):
         if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
-        # Swipe to Assembly page 2 (far right card x=975..1265 hosts the rotating Weekend Event!) if not already there
+        # Dynamically scan Assembly carousel for ANY rotating Weekend Event card (never blind-tap fixed X!)
+        matched_name = ""
+        card_box = None
+        is_settled = False
+        has_dot = False
         img = self.nav.capture()
-        if not self.nav.vision.has_text(img, ["忍村试炼", "创意工坊", "已结算", "已结束"] + list(self.KNOWN_EVENTS), roi=(400, 100, 1278, 695)):
-            self.nav.swipe(1100, 360, 200, 360, ms=450, wait=0.95)
-            img = self.nav.capture()
-        right_card_roi = (965, 100, 1278, 695)
-        card_txt = self.nav.vision.read_text_concat(img, roi=right_card_roi)
-        has_dot = self.nav.vision.has_red_dot_badge(img, (1210, 100, 1278, 175), threshold=0.58)
-        matched_name = next((ev for ev in self.KNOWN_EVENTS if ev in card_txt), "")
-        is_settled = "已结算" in card_txt or "已结束" in card_txt
+        for swipe_try in range(3):
+            card_box = self.nav.vision.find_text(img, list(self.KNOWN_EVENTS), roi=(140, 100, 1278, 695))
+            if card_box is not None:
+                matched_name = next((ev for ev in self.KNOWN_EVENTS if ev in card_box.text), card_box.text)
+                c_roi = (max(140, card_box.cx - 160), 100, min(1278, card_box.cx + 160), 695)
+                card_txt = self.nav.vision.read_text_concat(img, roi=c_roi)
+                is_settled = "已结算" in card_txt or "已结束" in card_txt
+                has_dot = self.nav.vision.has_red_dot_badge(img, (max(140, card_box.cx + 40), 100, min(1278, card_box.cx + 165), 185), threshold=0.58)
+                break
+            if swipe_try < 2:
+                prev_im = img
+                self.nav.swipe(1100, 360, 200, 360, ms=450, wait=0.95)
+                img = self.nav.capture()
+                if self.nav.vision.screen_diff(prev_im, img, roi=(150, 100, 1265, 660)) < 1.5:
+                    break
 
-        if not matched_name and not has_dot and not is_settled:
+        if card_box is None:
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             # 工作日无周末活动属预期跳过；周末找不到卡片可能是 OCR/页面
             # 变化，不能报 ok 写 checkpoint，报未核验下次重试。
@@ -121,10 +132,12 @@ class WeekendEventTask(BaseTask):
             return TaskResult(self.display_name, "ok", "非周末时段，集会所无周末活动，跳过")
 
         label = matched_name or "周末活动"
-        logger.info("[周末活动] 发现右侧活动卡片「%s」(红点=%s, 已结算=%s)，进入检查领奖...", label, has_dot, is_settled)
+        tap_x = min(1220, max(200, card_box.cx))
+        tap_y = min(500, max(320, card_box.cy + 160)) if card_box.cy < 300 else min(500, max(280, card_box.cy))
+        logger.info("[周末活动] 动态定位到活动卡片「%s」(%d, %d, 红点=%s, 已结算=%s)，进入检查领奖...", label, tap_x, tap_y, has_dot, is_settled)
         entered = False
         for _attempt in range(2):
-            self.nav.tap(1120, 400, wait=2.2)
+            self.nav.tap(tap_x, tap_y, wait=2.2)
             self.nav.dismiss_reward_popups(3)
             if self._verify_event_page(label):
                 entered = True

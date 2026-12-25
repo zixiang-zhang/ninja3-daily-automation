@@ -539,13 +539,17 @@ class SnowRealmDailyTask(SafeEventTask):
         return any(k in txt for k in ("点击邀请好友", "允许队员邀请好友", "队伍至少需要三人", "战斗部署"))
 
     def _claim_event_task_modal(self) -> int:
-        """进入活动主页右上角「任务」弹窗，领取所有可领奖励后关闭。"""
+        """进入活动主页右上角「任务」弹窗，核验打开后领取所有可领奖励并关闭（绝不盲点商店）。"""
         cur = self._capture_raw()
-        t_box = self.nav.vision.find_text(cur, "任务", roi=(1020, 20, 1170, 120))
-        if t_box:
-            self.nav.tap(t_box.cx, t_box.cy, wait=1.3, check_drift=False)
-        else:
-            self.nav.tap(*self.MULTI_TASK_BTN, wait=1.3, check_drift=False)
+        t_box = self.nav.vision.find_text(cur, "任务", roi=(920, 15, 1255, 150))
+        if t_box is None:
+            logger.warning("[%s] 未在右上角定位到「任务」按钮，拒绝盲点固定坐标。", self.display_name)
+            return 0
+        self.nav.tap(t_box.cx, t_box.cy, wait=1.3, check_drift=False)
+        chk = self._capture_raw()
+        if not self.nav.vision.has_text(chk, ["任务", "领取", "已领取", "前往", "进度"], roi=(160, 90, 1210, 680)):
+            logger.warning("[%s] 点击「任务」后未核验打开任务弹窗，安全跳过领取。", self.display_name)
+            return 0
         claimed, _paid, _unv = self._claim_with_scroll()
         # 关闭任务弹窗（视觉定位右上角 X，最多点 2 次直至回到雪落主页）
         for _ in range(2):
@@ -613,10 +617,11 @@ class SnowRealmDailyTask(SafeEventTask):
         if not self._enter_multi_lobby():
             return 0, False, "未能进入多人模式大厅"
 
-        # 仅在当前未处于「日常挑战」（即看不到造成伤害进度）时才切左侧页签，避免多余点击
+        # 仅在当前未处于「日常挑战」（即看不到造成伤害进度）时才切左侧页签（OCR定位，不盲点！）
         lob0 = self._capture_raw()
         if "造成伤害" not in self._page_text(lob0):
-            self.nav.tap(*self.MULTI_DAILY_TAB, wait=0.8, check_drift=False)
+            if not self.nav.tap_text(["日常挑战"], roi=(10, 120, 240, 520), wait=0.8, img=lob0, check_drift=False):
+                self.nav.tap(*self.MULTI_DAILY_TAB, wait=0.8, check_drift=False)
         played = 0
         max_seconds = self._cfg_int("max_run_seconds", 360, 30, 600)
         room_wait_sec = 60
@@ -674,9 +679,11 @@ class SnowRealmDailyTask(SafeEventTask):
                 if joined:
                     break
                 if attempt < 2:
-                    self.nav.tap(*self.MULTI_REFRESH_BTN, wait=3.0, check_drift=False)
+                    if not self.nav.tap_text(["刷新"], roi=(880, 220, 1200, 340), wait=3.0, img=lobby, check_drift=False):
+                        self.nav.tap(*self.MULTI_REFRESH_BTN, wait=3.0, check_drift=False)
                 else:
-                    self.nav.tap(*self.MULTI_CREATE_BTN, wait=1.8, check_drift=False)
+                    if not self.nav.tap_text(["创建队伍"], roi=(760, 560, 1220, 705), wait=1.8, img=lobby, check_drift=False):
+                        self.nav.tap(*self.MULTI_CREATE_BTN, wait=1.8, check_drift=False)
                     if self._is_multi_room(self._capture_raw()):
                         entered_room = True
 

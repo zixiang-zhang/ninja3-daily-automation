@@ -61,6 +61,7 @@ PAGES: Dict[str, str] = {
     "profile": "个人资料",
     "reward_modal": "奖励弹窗",
     "recharge_popup": "充值弹窗",
+    "promo_popup": "限时礼包弹窗",
     "combat_pause": "战斗暂停",
     "combat_confirm_exit": "退出战斗确认",
     "combat_relay": "选择忍者接力",
@@ -109,10 +110,10 @@ EDGES: List[Edge] = [
     for dst, x, y in _HOME_ENTRIES
 ] + [
     # 返回边：多数页面左上角返回箭头 (60,52)；activity 是弹窗页点右上角 X (1235,45)；
-    # chat 是左侧抽屉，点右侧安全空白蓝天 (775,460) 关闭，避免误点主界面右上角设置。
+    # chat 是左侧抽屉，点右侧安全空白蓝天 (1100,460) 关闭（775仍在抽屉消息区内会误点卡片！）。
     *[
         Edge(ENTRY_PAGE.get(dst, dst), "home",
-             1235 if dst in _CLOSE_X_PAGES else (775 if dst in _SAFE_SKY_CLOSE_PAGES else 60),
+             1235 if dst in _CLOSE_X_PAGES else (1100 if dst in _SAFE_SKY_CLOSE_PAGES else 60),
              45 if dst in _CLOSE_X_PAGES else (460 if dst in _SAFE_SKY_CLOSE_PAGES else 52),
              f"「{PAGES[dst]}」{'右上角X关闭' if dst in _CLOSE_X_PAGES else ('右侧空白处关闭' if dst in _SAFE_SKY_CLOSE_PAGES else '左上角返回')}",
              verified=dst in _VERIFIED_RETURNS)
