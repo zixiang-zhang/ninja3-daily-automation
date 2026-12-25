@@ -66,7 +66,7 @@ class WeekendEventTask(BaseTask):
             for b in boxes:
                 if any(bad in b.text for bad in ("已领取", "己领取", "已领", "不可领取", "未领取",
                                                  "已开启", "未开启", "购买", "充值", "勾玉", "龙玉",
-                                                 "前往", "解锁", "付费")):
+                                                 "前往", "解锁", "付费", "排位", "匹配", "挑战")):
                     continue
                 roi = (max(0, b.x1 - 45), max(0, b.y1 - 20), min(1280, b.x2 + 45), min(720, b.y2 + 20))
                 if self.nav.vision.has_paid_currency(cur, roi, is_price_strip=False):
@@ -100,26 +100,41 @@ class WeekendEventTask(BaseTask):
         if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
-        # Dynamically scan Assembly carousel for ANY rotating Weekend Event card (never blind-tap fixed X!)
+        # Dynamically scan Assembly carousel BOTH left and right (hub reuse may start scrolled right!)
         matched_name = ""
         card_box = None
         is_settled = False
         has_dot = False
         img = self.nav.capture()
+        def _scan_card(frame_img):
+            cb = self.nav.vision.find_text(frame_img, list(self.KNOWN_EVENTS), roi=(140, 100, 1278, 695))
+            if cb is None:
+                return None, "", False, False
+            mn = next((ev for ev in self.KNOWN_EVENTS if ev in cb.text), cb.text)
+            c_roi = (max(140, cb.cx - 160), 100, min(1278, cb.cx + 160), 695)
+            ct = self.nav.vision.read_text_concat(frame_img, roi=c_roi)
+            settled = "已结算" in ct or "已结束" in ct
+            dot = self.nav.vision.has_red_dot_badge(frame_img, (max(140, cb.cx + 40), 100, min(1278, cb.cx + 165), 185), threshold=0.58)
+            return cb, mn, settled, dot
+
         for swipe_try in range(3):
-            card_box = self.nav.vision.find_text(img, list(self.KNOWN_EVENTS), roi=(140, 100, 1278, 695))
+            card_box, matched_name, is_settled, has_dot = _scan_card(img)
             if card_box is not None:
-                matched_name = next((ev for ev in self.KNOWN_EVENTS if ev in card_box.text), card_box.text)
-                c_roi = (max(140, card_box.cx - 160), 100, min(1278, card_box.cx + 160), 695)
-                card_txt = self.nav.vision.read_text_concat(img, roi=c_roi)
-                is_settled = "已结算" in card_txt or "已结束" in card_txt
-                has_dot = self.nav.vision.has_red_dot_badge(img, (max(140, card_box.cx + 40), 100, min(1278, card_box.cx + 165), 185), threshold=0.58)
                 break
             if swipe_try < 2:
                 prev_im = img
                 self.nav.swipe(1100, 360, 200, 360, ms=450, wait=0.95)
                 img = self.nav.capture()
                 if self.nav.vision.screen_diff(prev_im, img, roi=(150, 100, 1265, 660)) < 1.5:
+                    break
+        if card_box is None:
+            # Swipe back right to page 1 in case prior Assembly task left carousel scrolled to the right end!
+            for _back in range(2):
+                prev_im = img
+                self.nav.swipe(200, 360, 1100, 360, ms=450, wait=0.95)
+                img = self.nav.capture()
+                card_box, matched_name, is_settled, has_dot = _scan_card(img)
+                if card_box is not None or self.nav.vision.screen_diff(prev_im, img, roi=(150, 100, 1265, 660)) < 1.5:
                     break
 
         if card_box is None:
@@ -169,20 +184,28 @@ class WeekendEventTask(BaseTask):
                 if self.nav.vision.has_red_dot(cur, sub_roi, min_pixels=18):
                     self.nav.tap(sub_box.cx, sub_box.cy, wait=1.2, check_drift=False)
                     if not self._verify_event_page(label):
-                        logger.warning("[周末活动] 点「%s」子页后页面复核不符，跳过该子页领取", sub_kw)
+                        logger.warning("[周末活动] 点「%s」子页后页面复核不符，尝试关闭子弹窗后跳过", sub_kw)
                         claim_unverified += 1
+                        sub_fail = self.nav.capture(check_drift=False)
+                        fx = self.nav._find_close_x(sub_fail) if hasattr(self.nav, "_find_close_x") else None
+                        if fx is not None:
+                            self.nav.tap(fx[0], fx[1], wait=0.8, check_drift=False)
                         cur = self.nav.capture(check_drift=False)
                         continue
                     more, unv = self._claim_visible_free_rewards(label)
                     claimed += more
                     claim_unverified += unv
-                    # Close modal/sub-page cleanly; if closing returns to assembly/home, stop scanning!
+                    # Close modal/sub-page cleanly (check modal X BEFORE event back-arrow (60,52)!)
                     sub_after = self.nav.capture(check_drift=False)
                     if self.nav.detect_page(sub_after) not in ("assembly", "home"):
                         close_btn = self.nav.vision.find_text(sub_after, ["关闭", "返回"], roi=(1020, 40, 1265, 190))
+                        fx = self.nav._find_close_x(sub_after) if hasattr(self.nav, "_find_close_x") else None
                         if close_btn:
                             self.nav.tap(close_btn.cx, close_btn.cy, wait=0.9, check_drift=False)
+                        elif fx is not None:
+                            self.nav.tap(fx[0], fx[1], wait=0.9, check_drift=False)
                         else:
+                            self.nav.tap(60, 52, wait=0.9, check_drift=False)
                             self.nav.tap(60, 52, wait=0.9, check_drift=False)
                     cur = self.nav.capture(check_drift=False)
                     if self.nav.detect_page(cur) in ("assembly", "home"):

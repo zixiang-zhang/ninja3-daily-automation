@@ -6159,7 +6159,8 @@ def test_3v3_full_flow_route_hook_boss_shop_reputation_and_alt_fixes(tmp_path: P
         else:
             assert r_actions == [("tap", 445, 365)], r_actions
 
-    # 6c. Live-captured Boss Ult/Slot + Floating Card Blessing + Runner Top-Left Ult + Card Shop frames (if present)
+    # 6c. Live-captured Boss Ult (rejects 70%/85% partial charge, accepts true 100% enlarged/2-btn Ult) +
+    #     Slot ready + Floating Card Blessing + Runner Top-Left Ult frames (if present)
     if (exp_dir / "verify_v2" / "boss_01_tick0.png").exists():
         b_live = cv2.imread(str(exp_dir / "verify_v2" / "boss_01_tick0.png"))
         assert CombatAdapter.is_3v3_boss_battle(b_live) is True
@@ -6170,12 +6171,26 @@ def test_3v3_full_flow_route_hook_boss_shop_reputation_and_alt_fixes(tmp_path: P
     if (exp_dir / "match_run3" / "032_064.2s_combat_no_hud.png").exists():
         b_mono = cv2.imread(str(exp_dir / "match_run3" / "032_064.2s_combat_no_hud.png"))
         assert CombatAdapter.is_ult_monochrome_active(b_mono) is True
-        assert CombatAdapter.detect_3v3_boss_ult_ready_xy(b_mono) == (76, 330)
+    if (exp_dir / "match_run3" / "060_123.5s_combat_boss.png").exists():
+        # 85%-charged small orb at (63,218) MUST return None (not full yet -> keep charging via weapons/link!)
+        b_85 = cv2.imread(str(exp_dir / "match_run3" / "060_123.5s_combat_boss.png"))
+        assert CombatAdapter.detect_3v3_boss_ult_ready_xy(b_85) is None
+    if (exp_dir / "match_run3" / "064_131.0s_combat_no_hud.png").exists():
+        # 100%-charged enlarged orb dropped to (76,330) right after weapon hit -> MUST fire immediately!
+        b_100 = cv2.imread(str(exp_dir / "match_run3" / "064_131.0s_combat_no_hud.png"))
+        assert CombatAdapter.detect_3v3_boss_ult_ready_xy(b_100) == (76, 330)
     if (exp_dir / "match_run3" / "123_244.7s_combat_no_hud.png").exists():
+        # 70%-charged small orb at (63,218) MUST return None, while Link/Card (636,622) fires to charge Ult!
         b2_live = cv2.imread(str(exp_dir / "match_run3" / "123_244.7s_combat_no_hud.png"))
         assert CombatAdapter.is_3v3_boss_battle(b2_live) is True
-        assert CombatAdapter.detect_3v3_boss_ult_ready_xy(b2_live) == (63, 218)
+        assert CombatAdapter.detect_3v3_boss_ult_ready_xy(b2_live) is None
         assert CombatAdapter.is_3v3_slot_ready(b2_live, 636, 622) is True
+    main_boss_img = BASE_DIR / "logs" / "boss_11_probe" / "t15.28_boss_hp.png"
+    if main_boss_img.exists():
+        # Main-account 2-button ninja (双焰小椒) full Ult at (74,376) + lower Ult orb casing detected on frame 0!
+        b_main = cv2.imread(str(main_boss_img))
+        assert CombatAdapter.detect_3v3_boss_ult_ready_xy(b_main) == (74, 376)
+        assert CombatAdapter._has_lower_ult_orb_casing(b_main) is True
     if (exp_dir / "match_run3" / "071_144.9s_combat_no_hud.png").exists() and (exp_dir / "match_run3" / "072_146.0s_combat_no_hud.png").exists():
         f_b1 = cv2.imread(str(exp_dir / "match_run3" / "071_144.9s_combat_no_hud.png"))
         f_b2 = cv2.imread(str(exp_dir / "match_run3" / "072_146.0s_combat_no_hud.png"))
@@ -6206,9 +6221,10 @@ def test_3v3_full_flow_route_hook_boss_shop_reputation_and_alt_fixes(tmp_path: P
         exp_dir / "match_run3" / "075_151.1s_combat_no_hud.png",
         exp_dir / "match_run3" / "101_215.5s_mid_shop.png",
         exp_dir / "match_run3" / "123_244.7s_combat_no_hud.png",
+        exp_dir / "match_run3" / "064_131.0s_combat_no_hud.png",
     ]
     if all(p.exists() for p in req_frames):
-        im_s1, im_sh1, im_b1, im_cut, im_bl, im_s2, im_sh2, im_b2 = [cv2.imread(str(p)) for p in req_frames]
+        im_s1, im_sh1, im_b1, im_cut, im_bl, im_s2, im_sh2, im_b2, im_b1_full = [cv2.imread(str(p)) for p in req_frames]
         # Build sequence: Seg1 -> Shop1 -> Boss1 -> Ult cut-in (MUST NOT exit Boss1!) -> Boss1 ->
         # Boss1 death + Floating Blessing (3 ticks) -> Seg2 ('速度提升') -> Shop2 -> Boss2 -> Return to 3V3 main!
         timeline = [
@@ -6223,7 +6239,8 @@ def test_3v3_full_flow_route_hook_boss_shop_reputation_and_alt_fixes(tmp_path: P
             (im_bl, ""),                   # Blessing jump frame
             (im_s2, "速度提升"),            # Top-left runner Ult orb returns -> Seg 2 dispatches!
             (im_sh2, "卡片商店"),
-            (im_b2, "Lv.30 x6"),
+            (im_b2, "Lv.30 x6"),           # Boss 2 at 70% energy -> fires Link/Card (636,622) to charge Ult!
+            (im_b1_full, "Lv.30 x2"),      # Energy now 100% full -> fires full Ult (76,330)!
             (blank, "3V3决斗场 返回队伍"),
         ]
         st_idx = [0]
@@ -6284,9 +6301,12 @@ def test_3v3_full_flow_route_hook_boss_shop_reputation_and_alt_fixes(tmp_path: P
             # Verify Card Shop #1 (frame 1) AND Card Shop #2 (frame 10) BOTH bought 群体缴械 (x=520, y=370)!
             shop_buys = [(idx, x, y) for idx, x, y in sim_taps if y == 370]
             assert len(shop_buys) == 2 and shop_buys[0][0] == 1 and shop_buys[1][0] == 10, shop_buys
-            # Verify Boss 2 (frame 11) unleashed Boss Ult (63, 218) + Link/Card (636, 622)!
-            b2_taps = [(x, y) for idx, x, y in sim_taps if idx == 11]
-            assert (63, 218) in b2_taps and (636, 622) in b2_taps, b2_taps
+            # Verify Boss 2 (frame 11 at 70% energy) fires Link/Card (636,622) to charge Ult without false full-Ult,
+            # and frame 12 (100% full enlarged orb) immediately fires full Ult (76,330)!
+            b2_charge_taps = [(x, y) for idx, x, y in sim_taps if idx == 11]
+            b2_full_taps = [(x, y) for idx, x, y in sim_taps if idx == 12]
+            assert (636, 622) in b2_charge_taps, b2_charge_taps
+            assert (76, 330) in b2_full_taps, b2_full_taps
         finally:
             _base_mod.time.time = _orig_time
 
@@ -6316,6 +6336,265 @@ def test_3v3_full_flow_route_hook_boss_shop_reputation_and_alt_fixes(tmp_path: P
     )
     m_xy = m_task._find_home_maotai_icon(blank)
     assert m_xy is not None and 210 <= m_xy[0] <= 250 and 190 <= m_xy[1] <= 220, m_xy
+
+
+def test_non_ideal_runtime_state_hardening(tmp_path: Path):
+    """Comprehensive regression tests for non-ideal runtime states across Core, Shop, Daily, Combat, Arena & Clan."""
+    import copy
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+    from nmd3.core.config import DEFAULT_CONFIG
+    from nmd3.core.gift_codes import classify_redeem_toast
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.core.resilience import CheckpointStore
+    from nmd3.core.vision import TextBox
+    from nmd3.tasks.base import CombatAdapter
+    from nmd3.tasks.clan import ClanDailyTask
+    from nmd3.tasks.duel_arena import ArenaDailyTask, Mode3v3Task
+    from nmd3.tasks.shop_summon import SummonFreeTask
+    from nmd3.tasks.village_trial import VillageTrialTask
+
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    # 1. CheckpointStore preserves intact file on Windows PermissionError/OSError (NEVER .corrupt-* backup!)
+    cp_path = tmp_path / "cp_lock.json"
+    cp_path.write_text(
+        json.dumps({"version": 1, "days": {"2026-12-25": {"mail_claim": {"status": "ok", "summary": "ok"}}}}),
+        encoding="utf-8",
+    )
+    orig_open = Path.open
+
+    def _raise_perm(self, *a, **kw):
+        if self == cp_path:
+            raise PermissionError("locked by antivirus")
+        return orig_open(self, *a, **kw)
+
+    Path.open = _raise_perm
+    try:
+        store = CheckpointStore(cp_path)
+        assert store.is_completed("mail_claim", day="2026-12-25") is False
+        store.mark_completed("daily_sign_in", summary="ok", day="2026-12-25")  # must refuse overwrite while locked
+    finally:
+        Path.open = orig_open
+    assert not list(tmp_path.glob("*.corrupt-*")), "Transient PermissionError must NOT quarantine valid checkpoint!"
+    saved = json.loads(cp_path.read_text(encoding="utf-8"))
+    assert "mail_claim" in saved["days"]["2026-12-25"] and "daily_sign_in" not in saved["days"]["2026-12-25"]
+
+    # 2. Gift-code toast classifier treats 未开始 & 频繁/网络 as retryable 'unknown' (never blacklisted!)
+    assert classify_redeem_toast("兑换码活动尚未开始，敬请期待")[0] == "unknown"
+    assert classify_redeem_toast("操作过于频繁，请稍后再试")[0] == "unknown"
+    assert classify_redeem_toast("网络超时，请检查连接")[0] == "unknown"
+    assert classify_redeem_toast("该兑换码已过期")[0] == "expired"
+
+    # 3. Navigator & Clan not-joined-clan guard + chat-before-promo priority
+    class _PageVis:
+        def __init__(self, txt: str):
+            self.txt = txt
+
+        def match_template(self, img, name, roi=None, threshold=0.8):
+            return None
+
+        def mean_brightness(self, img, roi=None):
+            return 120.0
+
+        def read_text_zones(self, img, rois, min_score=0.45):
+            return self.txt
+
+        def read_text_concat(self, img, roi=None):
+            return self.txt
+
+        def ocr_multi_roi(self, img, rois, min_score=0.45):
+            return [TextBox(self.txt, 0.99, 100, 100, 500, 140)]
+
+    no_clan_nav = GameNavigator(SimpleNamespace(), _PageVis("加入家族 创建家族 一键申请 家族商店 推荐家族"), copy.deepcopy(DEFAULT_CONFIG))
+    assert no_clan_nav.detect_page(blank) != "clan"
+    assert ClanDailyTask(no_clan_nav, copy.deepcopy(DEFAULT_CONFIG))._is_clan_hall(blank) is False
+
+    chat_promo_nav = GameNavigator(SimpleNamespace(), _PageVis("世界 地区 家族 好友 私聊 免费领取 限时礼包 发送"), copy.deepcopy(DEFAULT_CONFIG))
+    assert chat_promo_nav.detect_page(blank) == "chat"
+
+    # 4. Summon _dismiss_summon_result intercepts centered shortage modal BEFORE 'back on summon main' return!
+    summon_taps = []
+
+    class _ShortageSummonVis:
+        def read_text_concat(self, img, roi=None):
+            return "白银武库 召唤一次 忍币不足，是否消耗50勾玉继续召唤？"
+
+        def has_text(self, img, kws, roi=None):
+            t = self.read_text_concat(img, roi)
+            return any(k in t for k in kws)
+
+        def find_text(self, img, kws, roi=None):
+            return None
+
+    class _ShortageSummonNav:
+        def __init__(self):
+            self.vision = _ShortageSummonVis()
+
+        def capture(self, handle_interrupts=True, check_drift=True):
+            return blank
+
+        def tap(self, x, y, wait=0.0, check_drift=True):
+            summon_taps.append((x, y))
+
+        def tap_text(self, kws, roi=None, wait=0.0, img=None, check_drift=True):
+            if "取消" in kws:
+                summon_taps.append(("取消",))
+                return True
+            return False
+
+    assert SummonFreeTask(_ShortageSummonNav(), copy.deepcopy(DEFAULT_CONFIG))._dismiss_summon_result() is False
+    assert ("取消",) in summon_taps
+
+    # 5. VillageTrialTask._read_card_remaining returns None on empty OCR (never fakes 0!)
+    vt_nav = SimpleNamespace(vision=SimpleNamespace(read_text_concat=lambda img, roi=None: ""))
+    assert VillageTrialTask(vt_nav, copy.deepcopy(DEFAULT_CONFIG))._read_card_remaining(blank, 100, 300) is None
+
+    # 6. CombatAdapter monochrome Ult rejects flat dark-grey frames (std==0), accepts high-contrast ink frame!
+    flat_grey = np.full((720, 1280, 3), 65, dtype=np.uint8)
+    assert CombatAdapter.is_ult_monochrome_active(flat_grey) is False
+    ink_frame = np.full((720, 1280, 3), 210, dtype=np.uint8)
+    ink_frame[340:520, 260:920] = 20  # stark white sky + black silhouette (std > 80, sat = 0)
+    assert CombatAdapter.is_ult_monochrome_active(ink_frame) is True
+
+    # 7. CombatAdapter._perform_auto_combat_tick with hold_opening_runway=False (Clan Prep / Workshop) acts at t=2.5s!
+    prep_taps = []
+    prep_nav = SimpleNamespace(
+        adb=SimpleNamespace(tap=lambda x, y, **kw: prep_taps.append((x, y))),
+        vision=SimpleNamespace(read_text_concat=lambda img, roi=None: ""),
+    )
+    CombatAdapter(prep_nav)._perform_auto_combat_tick(
+        blank, tick=1, label="家族备战副本-消灭河豚", boss_exposed=False, hud_elapsed=2.5,
+        ult_burst_until=0.0, last_slot_tap={}, is_arena=False, hold_opening_runway=False,
+    )
+    assert len(prep_taps) >= 1, "Non-Boss minigame with hold_opening_runway=False must jump/act before 18s!"
+
+    # 8. CombatAdapter._clear_settlement_screens blocks premature LOBBY_PAGES return on 悬赏失败 and allows free 勾玉 drops!
+    settle_steps = [
+        ("bounty", "每日悬赏 悬赏失败 失败不消耗饭团 返回 再来一次"),
+        ("unknown", "恭喜获得 勾玉x10 点击空白处关闭"),
+        ("bounty", "每日悬赏 快捷加入 创建队伍"),
+    ]
+    settle_state = {"i": 0, "taps": []}
+
+    class _SettleNav:
+        def __init__(self):
+            self._expected_pages = None
+            self.adb = SimpleNamespace(screencap=self._cap)
+            self.vision = SimpleNamespace(
+                read_text_concat=lambda img, roi=None: settle_steps[min(settle_state["i"], len(settle_steps) - 1)][1],
+                read_text_zones=lambda img, rois: settle_steps[min(settle_state["i"], len(settle_steps) - 1)][1],
+                match_template=lambda *a, **kw: None,
+            )
+
+        def _cap(self):
+            return blank
+
+        def sleep(self, s):
+            pass
+
+        def save_shot(self, img, name):
+            pass
+
+        def clear_expected_pages(self):
+            pass
+
+        def set_expected_pages(self, p):
+            pass
+
+        def detect_page(self, img):
+            return settle_steps[min(settle_state["i"], len(settle_steps) - 1)][0]
+
+        def is_pure_reward_modal(self, txt):
+            return "恭喜获得" in txt
+
+        def tap(self, x, y, wait=0.0, check_drift=True):
+            settle_state["taps"].append((x, y))
+            settle_state["i"] += 1
+
+        def tap_text(self, kws, roi=None, wait=0.0, img=None, check_drift=True):
+            if "返回" in kws and "返回" in settle_steps[min(settle_state["i"], len(settle_steps) - 1)][1]:
+                settle_state["taps"].append(("返回",))
+                settle_state["i"] += 1
+                return True
+            return False
+
+    assert CombatAdapter(_SettleNav())._clear_settlement_screens("悬赏测试", blank, save_settlement=False) is True
+    assert ("返回",) in settle_state["taps"] and settle_state["i"] == 2
+
+    # 9. Mode3v3Task.parse_reputation catches 中途退出 / 挂机 as non-normal penalties
+    rep = Mode3v3Task.parse_reputation(
+        "信誉分：92 匹配赛今天10:05+0+1正常比赛结算 匹配赛今天10:20-5-2中途退出 匹配赛今天10:35-3-1挂机",
+        today="12-25",
+    )
+    assert rep["score"] == 92 and rep["today_matches"] == 3
+    assert rep["today_normal"] == 1 and rep["today_passive"] == 2 and rep["today_score_delta"] == -8
+
+    # 10. ArenaDailyTask._do_cat_lottery handles chests-only mode (draw_enabled=False) & 1.2万 + coin rebate
+    cat_state = {"coins_txt": "1.2万", "chest_claimed": False, "taps": []}
+
+    class _CatVis:
+        def read_text_concat(self, img, roi=None):
+            if roi == (1000, 650, 1220, 718):
+                return cat_state["coins_txt"]
+            return "竞技场商店 猫猫抽奖 抽1次 抽5次"
+
+        def read_text_zones(self, img, rois):
+            return "竞技场商店 猫猫抽奖 抽1次 抽5次"
+
+        def has_text(self, img, kws, roi=None):
+            return any(k in "周常挑战 抽5次 抽1次" for k in kws)
+
+        def find_text(self, img, kws, roi=None):
+            if "一键领取" in kws and not cat_state["chest_claimed"]:
+                return TextBox("一键领取", 0.99, 1140, 560, 1220, 595)
+            if "抽5次" in kws:
+                return TextBox("抽5次", 0.99, 980, 390, 1080, 430)
+            if "抽1次" in kws:
+                return TextBox("抽1次", 0.99, 980, 300, 1080, 340)
+            if "竞技商店" in kws:
+                return TextBox("竞技商店", 0.99, 1180, 35, 1250, 75)
+            return None
+
+    class _CatNav:
+        def __init__(self):
+            self.vision = _CatVis()
+
+        def capture(self, check_drift=True):
+            return blank
+
+        def detect_page(self, img):
+            return "arena"
+
+        def dismiss_reward_popups(self, n=2):
+            pass
+
+        def sleep(self, s):
+            pass
+
+        def tap_text(self, kws, roi=None, wait=0.0, img=None, check_drift=True):
+            return False
+
+        def tap(self, x, y, wait=0.0, check_drift=True):
+            cat_state["taps"].append((x, y))
+            if 1140 <= x <= 1220 and 555 <= y <= 605:
+                cat_state["chest_claimed"] = True
+            elif 960 <= x <= 1100 and 380 <= y <= 440:
+                # Simulate coin rebate (spent 1000, won 100 back -> net -900, drops below 200 to stop)
+                cat_state["coins_txt"] = "150"
+
+    msg_chests_only = ArenaDailyTask(_CatNav(), copy.deepcopy(DEFAULT_CONFIG))._do_cat_lottery(claim_chests=True, draw_enabled=False)
+    assert "已领累计箱(已核验)" in msg_chests_only and "未核验" not in msg_chests_only and cat_state["coins_txt"] == "1.2万"
+    cat_state["chest_claimed"] = False
+    msg_rebate = ArenaDailyTask(_CatNav(), copy.deepcopy(DEFAULT_CONFIG))._do_cat_lottery(claim_chests=True, draw_enabled=True)
+    assert "抽5次" in msg_rebate or "已抽5次" in msg_rebate or cat_state["coins_txt"] == "150"
+
+    # 11. ClanDailyTask._do_clan_war skips immediately on off_day without entering patrol loop
+    cw_task = ClanDailyTask(SimpleNamespace(), copy.deepcopy(DEFAULT_CONFIG))
+    cw_task._clan_war_schedule_state = lambda: ("off_day", None)
+    cw_msg = cw_task._do_clan_war()
+    assert "跳过" in cw_msg and "off_day" in cw_msg
 
 
 if __name__ == "__main__":

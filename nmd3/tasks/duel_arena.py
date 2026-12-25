@@ -594,6 +594,7 @@ class ArenaDailyTask(BaseTask):
         learned_new = 0
         total_expected: Optional[int] = None
         last_q_num: Optional[int] = None
+        last_bubble_norm: str = ""
         verified_done = False
         empty_polls = 0
 
@@ -624,7 +625,12 @@ class ArenaDailyTask(BaseTask):
                 total_expected = q_info[1]
 
             # If still displaying the green/red feedback of the question we JUST answered, wait for transition!
-            if q_num is not None and last_q_num is not None and q_num == last_q_num:
+            cur_bubble_norm = self._normalize_quiz_question(bubble_txt)
+            same_q = (
+                (q_num is not None and last_q_num is not None and q_num == last_q_num)
+                or (q_num is None and bool(last_bubble_norm) and cur_bubble_norm == last_bubble_norm)
+            )
+            if same_q:
                 empty_polls += 1
                 if empty_polls <= 6:
                     self.nav.sleep(0.7)
@@ -669,6 +675,8 @@ class ArenaDailyTask(BaseTask):
             answered += 1
             if q_num is not None:
                 last_q_num = q_num
+            if cur_bubble_norm:
+                last_bubble_norm = cur_bubble_norm
 
             # SELF-LEARNING FEEDBACK CAPTURE: inspect which option turned GREEN ✓ or RED ✗.
             # Poll a few frames: the green frame around the correct option can
@@ -692,9 +700,9 @@ class ArenaDailyTask(BaseTask):
                     logger.info("[老板娘自学习] 答错但未检出绿色对勾，各选项绿/红像素=%s", fb_counts)
                 correct_txt = opt_texts[g_idx] if (g_idx is not None and g_idx < len(opt_texts)) else None
                 wrong_txt = opt_texts[r_idx] if (r_idx is not None and r_idx < len(opt_texts)) else None
-                # Inference: with 3 options, if this wrong pick plus previously
-                # learned wrong options eliminate 2, the remaining one IS correct.
-                if correct_txt is None and wrong_txt:
+                # Inference: ONLY when ALL 3 option texts were read cleanly (non-empty) — prevents a missed
+                # OCR option from mis-eliminating the wrong choice and poisoning quiz_learned.json!
+                if correct_txt is None and wrong_txt and len(opt_texts) >= 3 and all(bool(t and t.strip()) for t in opt_texts):
                     rec = self._find_learned_record(self._normalize_quiz_question(bubble_txt))
                     known_wrong = {self._normalize_quiz_option(w) for w in (rec or {}).get("wrong", [])}
                     known_wrong.add(self._normalize_quiz_option(wrong_txt))
@@ -744,37 +752,40 @@ class ArenaDailyTask(BaseTask):
         chests_claimed = 0
         chest_img = self.nav.capture(check_drift=False)
         failed_slots: set[int] = set()
-        for _ in range(6):
-            glowing = [c for c in self.find_glowing_quiz_chests(chest_img) if c[0] not in failed_slots]
-            if not glowing:
-                break
-            slot_idx, cx, cy = glowing[0]
-            claimed_this = False
-            for _try in range(2):
-                logger.info("[老板娘问答] 检测到本周累计答题宝箱 #%d 发光可领 (%d, %d)，点击领取...", slot_idx, cx, cy)
-                self.nav.tap(cx, cy, wait=1.0, check_drift=False)
-                pop = self.nav.capture(check_drift=False)
-                claim_btn = self.nav.vision.find_text(pop, ["领取奖励", "领取"], roi=(320, 360, 960, 680))
-                if claim_btn and not any(bad in claim_btn.text for bad in ("已领取", "己领取")):
-                    self.nav.tap(claim_btn.cx, claim_btn.cy, wait=0.9, check_drift=False)
-                self.nav.dismiss_reward_popups(3)
-                chest_img = self.nav.capture(check_drift=False)
-                if not any(c[0] == slot_idx for c in self.find_glowing_quiz_chests(chest_img)):
-                    claimed_this = True
-                    chests_claimed += 1
-                    logger.info("[老板娘问答] ✓ 本周累计答题宝箱 #%d 领取并核验成功！", slot_idx)
+        if _is_in_quiz(chest_img):
+            for _ in range(6):
+                if not _is_in_quiz(chest_img):
                     break
-                # Dismiss any stray tooltip cleanly on upper-dark background, then recheck before retrying
-                self.nav.tap(500, 110, wait=0.6, check_drift=False)
-                chest_img = self.nav.capture(check_drift=False)
-                if not any(c[0] == slot_idx for c in self.find_glowing_quiz_chests(chest_img)):
-                    claimed_this = True
-                    chests_claimed += 1
-                    logger.info("[老板娘问答] ✓ 本周累计答题宝箱 #%d 领取并核验成功！", slot_idx)
+                glowing = [c for c in self.find_glowing_quiz_chests(chest_img) if c[0] not in failed_slots]
+                if not glowing:
                     break
-            if not claimed_this:
-                logger.warning("[老板娘问答] 宝箱 #%d 点击2次后仍发光，跳过避免死循环。", slot_idx)
-                failed_slots.add(slot_idx)
+                slot_idx, cx, cy = glowing[0]
+                claimed_this = False
+                for _try in range(2):
+                    logger.info("[老板娘问答] 检测到本周累计答题宝箱 #%d 发光可领 (%d, %d)，点击领取...", slot_idx, cx, cy)
+                    self.nav.tap(cx, cy, wait=1.0, check_drift=False)
+                    pop = self.nav.capture(check_drift=False)
+                    claim_btn = self.nav.vision.find_text(pop, ["领取奖励", "领取"], roi=(320, 360, 960, 680))
+                    if claim_btn and not any(bad in claim_btn.text for bad in ("已领取", "己领取")):
+                        self.nav.tap(claim_btn.cx, claim_btn.cy, wait=0.9, check_drift=False)
+                    self.nav.dismiss_reward_popups(3)
+                    chest_img = self.nav.capture(check_drift=False)
+                    if not any(c[0] == slot_idx for c in self.find_glowing_quiz_chests(chest_img)):
+                        claimed_this = True
+                        chests_claimed += 1
+                        logger.info("[老板娘问答] ✓ 本周累计答题宝箱 #%d 领取并核验成功！", slot_idx)
+                        break
+                    # Dismiss any stray tooltip cleanly on upper-dark background, then recheck before retrying
+                    self.nav.tap(500, 110, wait=0.6, check_drift=False)
+                    chest_img = self.nav.capture(check_drift=False)
+                    if not any(c[0] == slot_idx for c in self.find_glowing_quiz_chests(chest_img)):
+                        claimed_this = True
+                        chests_claimed += 1
+                        logger.info("[老板娘问答] ✓ 本周累计答题宝箱 #%d 领取并核验成功！", slot_idx)
+                        break
+                if not claimed_this:
+                    logger.warning("[老板娘问答] 宝箱 #%d 点击2次后仍发光，跳过避免死循环。", slot_idx)
+                    failed_slots.add(slot_idx)
 
         # Back to Arena main screen and STRICTLY verify we exited 老板娘问答 (1st tap may close chest tooltip!)
         # NB: Do NOT match "老板娘问答" here — that's the quiz screen's own title header!
@@ -792,19 +803,17 @@ class ArenaDailyTask(BaseTask):
 
         learn_note = f"，自学习沉淀{learned_new}题" if learned_new > 0 else ""
         chest_note = f"，领累计宝箱x{chests_claimed}" if chests_claimed > 0 else ""
-        if verified_done:
+        fail_chest_note = f"，{len(failed_slots)}个发光宝箱未领(未核验)" if failed_slots else ""
+        if verified_done and not failed_slots:
             if answered > 0:
                 tot = f"/{total_expected}" if total_expected else ""
                 return f"问答已全部答完并核验(本次答{answered}{tot}题{learn_note}{chest_note})", True
             return f"今日问答已核验全部答完{chest_note}", True
-        return f"问答未核验全部答完(本次仅答{answered}题{learn_note}{chest_note})", False
+        return f"问答未核验全部完成(本次答{answered}题{learn_note}{chest_note}{fail_chest_note})", False
 
-    def _do_cat_lottery(self, claim_chests: bool) -> str:
-        """竞技场商店猫猫抽奖: 200币抽1次 (verified layout 2026-12-17:
-        blue 200抽1次 button ~(1026,322), coin balance bottom-right,
-        一键领取 cumulative chests ~(1180,575)). Only runs when the user
-        explicitly checks 猫猫抽奖 in the GUI (default off, spends arena coins).
-        Each draw is verified by the coin balance dropping by 200."""
+    def _do_cat_lottery(self, claim_chests: bool, draw_enabled: bool = True) -> str:
+        """竞技场商店猫猫抽奖: 200币抽1次 / 1000币抽5次；支持仅领累计宝箱(draw_enabled=False)。
+        Only spends coins when draw_enabled=True (user explicitly enabled 猫猫抽奖)."""
         pre_s = self.nav.capture()
         s_btn = self.nav.vision.find_text(pre_s, ["竞技商店", "商店"], roi=(1050, 0, 1275, 130))
         s_xy = (s_btn.cx, s_btn.cy) if s_btn is not None else (1216, 58)
@@ -820,62 +829,61 @@ class ArenaDailyTask(BaseTask):
                 return "猫猫抽奖未能进入竞技场商店(未核验)"
 
         def read_coins(frame) -> int:
-            txt = self.nav.vision.read_text_concat(frame, roi=(1000, 650, 1220, 718))
+            txt = (self.nav.vision.read_text_concat(frame, roi=(1000, 650, 1220, 718)) or "").replace(",", "").replace("，", "")
+            m_wan = re.search(r"(\d+(?:\.\d+)?)\s*万", txt)
+            if m_wan:
+                return int(float(m_wan.group(1)) * 10000)
             m = re.search(r"(\d+)", txt)
             return int(m.group(1)) if m else -1
 
         coins = read_coins(img)
         done = 0
-        # Spend ALL arena coins (user choice 2026-12-17): draw until the
-        # balance is verified < 200. Prefer the 1000-coin 抽5次 button,
-        # fall back to 200-coin 抽1次. Every draw verified by balance drop.
-        logger.info("[猫猫抽奖] 按用户要求抽光竞技币（余额核验<200才算抽完）。")
-        for _ in range(60):
-            if coins < 200:
-                if coins >= 0:
-                    logger.info("[猫猫抽奖] 竞技币已抽完（剩余%d，不足200）。", coins)
-                break
-            if coins >= 1000:
-                btn = self.nav.vision.find_text(img, ["抽5次"], roi=(840, 340, 1220, 490))
-                if btn is None:
-                    logger.warning("[猫猫抽奖] 未定位到「抽5次」按钮，停止盲点。")
+        if draw_enabled:
+            # Spend ALL arena coins (user choice 2026-12-17): draw until the
+            # balance is verified < 200. Prefer 1000-coin 抽5次, fall back to
+            # 200-coin 抽1次. Accept any verified coin drop (handles coin rebates!).
+            logger.info("[猫猫抽奖] 按用户要求抽光竞技币（余额核验<200才算抽完）。")
+            for _ in range(60):
+                if coins < 200:
+                    if coins >= 0:
+                        logger.info("[猫猫抽奖] 竞技币已抽完（剩余%d，不足200）。", coins)
                     break
-                tap_xy = (btn.cx, btn.cy)
-                cost, label = 1000, "抽5次"
-            else:
-                btn = self.nav.vision.find_text(img, ["抽1次"], roi=(840, 250, 1220, 385))
-                if btn is None:
-                    logger.warning("[猫猫抽奖] 未定位到「抽1次」按钮，停止盲点。")
-                    break
-                tap_xy = (btn.cx, btn.cy)
+                btn = None
                 cost, label = 200, "抽1次"
-            before = coins
-            self.nav.tap(tap_xy[0], tap_xy[1], wait=2.2)
-            # Draw settlement popup can appear AFTER the first dismiss pass
-            # and covers the coin balance (2026-12-17: read -1, stopped after
-            # one 抽5次). Keep closing popups until back on the shop page
-            # with a readable balance.
-            img = self.nav.capture()
-            coins = read_coins(img)
-            for _settle in range(6):
-                if coins >= 0 and self.nav.vision.has_text(img, ["抽5次", "抽1次"], roi=(860, 260, 1200, 480)):
+                if coins >= 1000:
+                    btn = self.nav.vision.find_text(img, ["抽5次"], roi=(840, 340, 1220, 490))
+                    if btn is not None:
+                        cost, label = 1000, "抽5次"
+                if btn is None:
+                    btn = self.nav.vision.find_text(img, ["抽1次"], roi=(840, 250, 1220, 385))
+                    cost, label = 200, "抽1次"
+                if btn is None:
+                    logger.warning("[猫猫抽奖] 未定位到「抽5次/抽1次」按钮，停止盲点。")
                     break
-                self.nav.dismiss_reward_popups(2)
-                if self.nav.tap_text(["确定", "确认"], roi=(100, 540, 700, 718), wait=0.9, img=img, check_drift=False):
-                    pass
-                else:
-                    self.nav.sleep(0.8)
+                tap_xy = (btn.cx, btn.cy)
+                before = coins
+                self.nav.tap(tap_xy[0], tap_xy[1], wait=2.2)
                 img = self.nav.capture()
                 coins = read_coins(img)
-            if coins >= 0 and coins <= before - cost:
-                done += 5 if cost == 1000 else 1
-                logger.info("[猫猫抽奖] %s完成，竞技币 %d -> %d（累计抽%d次）。", label, before, coins, done)
-            elif coins == before:
-                logger.warning("[猫猫抽奖] 点击%s后竞技币未减少（%d），停止以免误点。", label, coins)
-                break
-            else:
-                logger.warning("[猫猫抽奖] 币读数异常 %d -> %d，停止抽奖。", before, coins)
-                break
+                for _settle in range(6):
+                    if coins >= 0 and self.nav.vision.has_text(img, ["抽5次", "抽1次"], roi=(860, 260, 1200, 480)):
+                        break
+                    self.nav.dismiss_reward_popups(2)
+                    if self.nav.tap_text(["确定", "确认"], roi=(100, 540, 700, 718), wait=0.9, img=img, check_drift=False):
+                        pass
+                    else:
+                        self.nav.sleep(0.8)
+                    img = self.nav.capture()
+                    coins = read_coins(img)
+                if 0 <= coins < before:
+                    done += 5 if cost == 1000 else 1
+                    logger.info("[猫猫抽奖] %s完成，竞技币 %d -> %d（累计抽%d次）。", label, before, coins, done)
+                elif coins == before:
+                    logger.warning("[猫猫抽奖] 点击%s后竞技币未减少（%d），停止以免误点。", label, coins)
+                    break
+                else:
+                    logger.warning("[猫猫抽奖] 币读数异常 %d -> %d，停止抽奖。", before, coins)
+                    break
 
         chest_msg = ""
         if claim_chests:
@@ -884,7 +892,11 @@ class ArenaDailyTask(BaseTask):
             if claim_btn:
                 self.nav.tap(claim_btn.cx, claim_btn.cy, wait=1.2)
                 self.nav.dismiss_reward_popups(2)
-                chest_msg = "；已点累计箱一键领取"
+                after_c = self.nav.capture()
+                if self.nav.vision.find_text(after_c, ["一键领取"], roi=(1050, 520, 1270, 640)) is not None:
+                    chest_msg = "；累计箱一键领取后按钮仍在(未核验)"
+                else:
+                    chest_msg = "；已领累计箱(已核验)"
             else:
                 chest_msg = "；累计箱无可领"
 
@@ -896,6 +908,8 @@ class ArenaDailyTask(BaseTask):
                 cur_back, ["周常挑战", "经典模式", "组别榜", "距离奖杯结算"], roi=(0, 50, 1280, 718)
             ):
                 break
+        if not draw_enabled:
+            return f"竞技商店累计箱检查完成{chest_msg}"
         # Only a readable balance < 200 proves the coins are spent. An
         # unreadable balance (-1), a no-drop/anomaly stop, or exhausting
         # the 60-round cap with >= 200 left is 未核验, never 已抽完.
@@ -1224,6 +1238,10 @@ class ArenaDailyTask(BaseTask):
                     still_pre_group = True
                     has_unverified = True
                     details.append(f"本周首次进组未完成({res_fg0})")
+                    chk_fg = self.nav.capture(check_drift=False)
+                    if self.nav.detect_page(chk_fg) == "home":
+                        logger.warning("[竞技场一站式] 首次进组异常后已回到主界面，中止后续竞技场子步骤防主界面误点。")
+                        return TaskResult(self.display_name, "partial", "；".join(details), details=details)
                     logger.warning("[竞技场一站式] 本周首次进组未完成(%s)，继续检查问答与猫猫抽奖后退出。", res_fg0)
 
         # Record proven in-group state IMMEDIATELY on initial verified Figure-2 lobby (before Quiz/Cat Lottery!)
@@ -1308,14 +1326,14 @@ class ArenaDailyTask(BaseTask):
                 else:
                     has_unverified = True
 
-        # 4. Cat Lottery (DEFAULT OFF — never spend Arena coins unless explicitly enabled!)
-        if not a_cfg.get("cat_lottery_enabled", False):
+        # 4. Cat Lottery & Cumulative Chests (supports chests-only mode when draw is unchecked!)
+        cat_draw_on = bool(a_cfg.get("cat_lottery_enabled", False))
+        cat_chests_on = bool(a_cfg.get("cat_lottery_claim_chests", False))
+        if not (cat_draw_on or cat_chests_on):
             logger.info("[竞技场一站式] ④ 竞技商店猫猫抽奖：未勾选，跳过（勾选后抽光竞技币）。")
-        if a_cfg.get("cat_lottery_enabled", False):
-            logger.info("[竞技场一站式] ④ 竞技商店猫猫抽奖：开始执行（抽光竞技币）...")
-            cat_msg = self._do_cat_lottery(
-                bool(a_cfg.get("cat_lottery_claim_chests", False)),
-            )
+        else:
+            logger.info("[竞技场一站式] ④ 竞技商店猫猫抽奖：开始执行（抽奖=%s，领累计箱=%s）...", cat_draw_on, cat_chests_on)
+            cat_msg = self._do_cat_lottery(cat_chests_on, draw_enabled=cat_draw_on)
             details.append(cat_msg)
             if "未核验" in cat_msg:
                 has_unverified = True
@@ -1411,7 +1429,7 @@ class ArenaDailyTask(BaseTask):
                             stopped_reason = "未能进入备战界面"
                             break
 
-                    if weekly_runs_done > 0:
+                    if weekly_runs_done > 0 and self.nav.detect_page(self.nav.capture(check_drift=False)) != "home":
                         wc_c2, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
                         if wc_c2:
                             details.append(f"周常领奖x{wc_c2}")
@@ -1803,9 +1821,11 @@ class Mode3v3Task(BaseTask):
         else:
             logger.warning("[3V3战前] 卡组切换未核验: 目标=%d, 当前=%s", want, active)
         # Return from 战斗卡牌 back to 决策时间 via top-left back arrow (56, 46)
+        # Guard against bounced screens (Home / 3V3 Main / Match Lobby) so back-taps never exit 3V3!
         for _ in range(3):
             cur = self.nav.capture(check_drift=False)
-            if "战场信息" in self.nav.vision.read_text_concat(cur):
+            cur_t = self.nav.vision.read_text_concat(cur)
+            if any(k in cur_t for k in ("战场信息", "决策时间", "单人匹配", "匹配中", "3V3决斗场", "返回队伍")) or self.nav.detect_page(cur) == "home":
                 break
             self.nav.tap(56, 46, wait=1.0, check_drift=False)
         return ok
@@ -2217,6 +2237,7 @@ class Mode3v3Task(BaseTask):
         match_map_name = ""
         match_difficulty = active_difficulty
         prep_done_clicked = False
+        prep_loading_extended = False
         # ALWAYS tap white '>' arrow (1205, 528) inside 决策时间 BEFORE clicking 完成 so the chosen 卡组N
         # actually enters this match (clicking 完成 hides the white '>' arrow!).
         prep_card_checked = False
@@ -2295,12 +2316,36 @@ class Mode3v3Task(BaseTask):
                         logger.info("[3V3战前] 卡组核验完毕，点击「完成」(%d, %d)，等待 5-4-3-2-1 倒计时与读条进图...", b_done.cx, b_done.cy)
                         self.nav.tap(b_done.cx, b_done.cy, wait=1.0, check_drift=False)
                         prep_done_clicked = True
+                        if not prep_loading_extended:
+                            queue_timeout_sec += 60.0  # Never abandon a match mid-countdown/loading (prevents AFK penalty!)
+                            prep_loading_extended = True
                         continue
                 self.nav.sleep(0.5)
                 continue
 
+            # Bounced all the way back to 3V3 Main ('返回队伍' / '匹配模式') after room dissolve/dodge? Re-enter Match Lobby!
+            if "3V3决斗场" in flat and any(k in flat for k in ("返回队伍", "匹配模式")):
+                logger.info("[3V3] 等待期间退回3V3主界面，重新点击匹配入口返回大厅...")
+                prep_done_clicked = False
+                prep_card_checked = False
+                prep_card_tries = 0
+                match_map_name = ""
+                queue_start = time.time()
+                if not self.nav.tap_text(["返回队伍", "匹配模式"], roi=(460, 420, 920, 560), wait=1.6, img=frame, check_drift=False):
+                    self.nav.tap(680, 490, wait=1.6, check_drift=False)
+                continue
+
             # Still in idle Match Lobby (not queued yet)? Click 单人匹配!
+            # Non-ideal guard: if another player dodged during 决策时间 and bounced us back to Lobby/Queue,
+            # reset prep_done_clicked / prep_card_checked / queue_start so re-matched room STILL switches deck & clicks 完成!
             if "单人匹配" in flat and "匹配中" not in flat and "预计时间" not in flat:
+                if prep_done_clicked or prep_card_checked or match_map_name:
+                    logger.info("[3V3] 检测到对局流局/退回匹配大厅，重置战前卡组与准备状态后重新匹配。")
+                    prep_done_clicked = False
+                    prep_card_checked = False
+                    prep_card_tries = 0
+                    match_map_name = ""
+                    queue_start = time.time()
                 b_solo = self.nav.vision.find_text(frame, ["单人匹配", "开始匹配"], roi=(450, 600, 880, 718))
                 if b_solo:
                     logger.info("[3V3] 点击「%s」(%d, %d) 开始排队...", b_solo.text, b_solo.cx, b_solo.cy)
@@ -2309,7 +2354,22 @@ class Mode3v3Task(BaseTask):
 
             # Queued and waiting cleanly — DO NOT tap anything while 匹配中!
             if "匹配中" in flat or "预计时间" in flat:
+                if prep_done_clicked or prep_card_checked or match_map_name:
+                    logger.info("[3V3] 检测到战前流局重新回到匹配队列，重置战前卡组与准备状态。")
+                    prep_done_clicked = False
+                    prep_card_checked = False
+                    prep_card_tries = 0
+                    match_map_name = ""
+                    queue_start = time.time()
                 self.nav.sleep(1.0)
+                continue
+
+            # Non-ideal network reconnect popup while queuing/loading
+            if any(k in flat for k in ("重新连接", "网络异常", "连接断开")) and not any(
+                paid in flat for paid in ("勾玉", "龙玉", "购买", "充值", "¥", "￥")
+            ):
+                logger.warning("[3V3] 匹配/读条期间检测到网络重连提示，点击安全重连...")
+                self.nav.tap_text(["重新连接", "重连", "确定", "重试"], roi=(340, 380, 940, 620), wait=1.5, img=frame, check_drift=False)
                 continue
 
             # Match-found confirm / accept popup (strictly NEVER 取消 / 拒绝 / 排位!)
@@ -2359,7 +2419,7 @@ class Mode3v3Task(BaseTask):
                 score = int(m_alt.group(1))
         rows = []
         has_older_date = False
-        pattern = r"(匹配赛|排位赛)(今天|\d{2}-\d{2})(\d{2}:\d{2})([+-]?\d+)([+-]?\d+)(正常比赛结算|消极比赛(?:[（(][^）)]*[）)])?)"
+        pattern = r"(匹配赛|排位赛)(今天|\d{2}-\d{2})(\d{2}:\d{2})([+-]?\d+)([+-]?\d+)(正常比赛结算|消极比赛(?:[（(][^）)]*[）)])?|中途退出|逃跑|挂机|违规)"
         for m in re.finditer(pattern, flat):
             day_tag = m.group(2)
             if day_tag in ("今天", today):
@@ -2373,7 +2433,7 @@ class Mode3v3Task(BaseTask):
                 })
             else:
                 has_older_date = True
-        today_passive = sum(1 for r in rows if "消极" in r["reason"])
+        today_passive = sum(1 for r in rows if r["reason"] != "正常比赛结算")
         return {
             "score": score,
             "today_matches": len(rows),
@@ -2404,7 +2464,14 @@ class Mode3v3Task(BaseTask):
             score = None
             for scroll_i in range(12):
                 log_img = self.nav.capture(check_drift=False)
-                page_rep = self.parse_reputation(self.nav.vision.read_text_concat(log_img), today_str)
+                # Crop to the centered 信誉分记录 modal table ROI to keep background text out
+                log_txt = self.nav.vision.read_text_concat(log_img, roi=(200, 145, 1085, 665))
+                page_rep = self.parse_reputation(log_txt, today_str)
+                if scroll_i == 0 and not page_rep.get("rows") and not page_rep.get("has_older_date"):
+                    self.nav.sleep(0.8)
+                    log_img = self.nav.capture(check_drift=False)
+                    log_txt = self.nav.vision.read_text_concat(log_img, roi=(200, 145, 1085, 665))
+                    page_rep = self.parse_reputation(log_txt, today_str)
                 if score is None and page_rep.get("score") is not None:
                     score = page_rep["score"]
                 added = 0
@@ -2419,7 +2486,7 @@ class Mode3v3Task(BaseTask):
                     break
                 # Slow inertia-free drag (~2 rows per step with 1+ row overlap) so zero today matches are skipped!
                 self.nav.adb.swipe(620, 555, 620, 370, duration_ms=700, delay_after=0.8)
-            today_passive = sum(1 for r in all_rows if "消极" in r["reason"])
+            today_passive = sum(1 for r in all_rows if r["reason"] != "正常比赛结算")
             rep = {
                 "score": score,
                 "today_matches": len(all_rows),
@@ -2511,11 +2578,12 @@ class Mode3v3Task(BaseTask):
                 if self._is_3v3_main(img):
                     entered = True
                     break
-            if not entered and "下次开启时间" in self.nav.vision.read_text_concat(
-                img, roi=(540, 480, 1020, 708)
+            if not entered and any(
+                k in self.nav.vision.read_text_concat(img, roi=(340, 320, 1080, 708))
+                for k in ("下次开启时间", "休赛期", "赛季结算中", "暂未开放", "未开放")
             ):
                 self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
-                return TaskResult(self.display_name, "ok", "3V3当前未开放（点击未进入且显示下次开启时间），跳过")
+                return TaskResult(self.display_name, "ok", "3V3当前未开放/休赛期，跳过")
             if not entered:
                 logger.warning("[3V3] 点击3V3卡片后未核验进入3V3主界面，中止（不报领取0项）。")
                 self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)

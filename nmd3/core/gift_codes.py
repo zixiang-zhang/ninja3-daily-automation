@@ -166,10 +166,9 @@ def fetch_bwiki_gift_codes(
                     merged.append(entry)
         except Exception as e:
             logger.warning("[兑换码] BWIKI ask 接口拉取失败: %s", e)
-            # Same host: a connect/TLS timeout will repeat for the 2nd query
-            # and the HTML fallback (2026-12-17: 3x ~15s = 47s wasted).
-            # Fail fast and let the local ledger / permanent codes carry on.
-            if isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError)):
+            # Python 3.9: socket.timeout is NOT a subclass of TimeoutError/URLError — include socket.timeout & OSError!
+            import socket as _socket
+            if isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError, _socket.timeout, OSError)):
                 logger.warning("[兑换码] BWIKI 网络不可达，跳过其余 BWIKI 请求（本地台账去重继续）。")
                 return merged
 
@@ -290,8 +289,12 @@ def collect_candidate_codes(
             _add(entry, "custom_url")
 
     # 3. Live BWIKI Semantic MediaWiki API (weekly + special + active long-term)
+    stats["bwiki_ok"] = 1
     if auto_fetch:
-        for entry in fetch_bwiki_gift_codes(timeout=timeout):
+        bwiki_entries = fetch_bwiki_gift_codes(timeout=timeout)
+        if not bwiki_entries:
+            stats["bwiki_ok"] = 0
+        for entry in bwiki_entries:
             _add(entry, "bwiki")
 
     # 4. Built-in permanent codes fallback (tried once per account, then skipped forever via ledger)
@@ -331,7 +334,12 @@ def classify_redeem_toast(toast_text: str) -> Tuple[str, str]:
     ):
         return "used", txt
 
-    if any(k in txt for k in ("过期", "已失效", "失效", "超出有效期", "已结束", "未开始", "不在有效期")):
+    # Retryable / non-final notices: pre-announced ('未开始') or transient throttling ('频繁/稍后/繁忙/网络/超时')
+    # MUST return 'unknown' so GiftCodeLedger NEVER permanently blacklists valid codes!
+    if any(k in txt for k in ("未开始", "频繁", "稍后", "繁忙", "网络", "超时")):
+        return "unknown", txt
+
+    if any(k in txt for k in ("过期", "已失效", "失效", "超出有效期", "已结束", "不在有效期")):
         return "expired", txt
 
     if any(k in txt for k in ("无效", "不存在", "错误", "不正确", "格式", "渠道", "无法兑换", "失败")):

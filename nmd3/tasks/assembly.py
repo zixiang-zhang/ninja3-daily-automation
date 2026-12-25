@@ -693,16 +693,27 @@ class BountyDailyTask(BaseTask):
                 p1 in ("unknown", "combat_relay", "combat_settle", "combat_result", "combat_pause")
                 or self.combat._looks_like_active_combat_hud(img)
             )
+            # Non-ideal center modal guard: kicked / team dissolved / rice-ball shortage / daily cap!
+            modal_txt = self.nav.vision.read_text_concat(img, roi=(240, 180, 1040, 560))
+            if any(k in modal_txt for k in ("踢出", "请离", "已解散", "队伍解散", "房主已离开", "饭团不足", "购买饭团", "已达上限", "次数不足", "无法加入")):
+                logger.warning("[%s] 队内检测到异常提示(%s)，立即关闭并退出等待！", label, modal_txt[:35])
+                if any(p in modal_txt for p in ("购买", "饭团不足", "消耗", "勾玉")):
+                    self.nav.tap_text(["取消", "关闭", "返回"], roi=(260, 420, 960, 640), wait=0.9, img=img, check_drift=False)
+                else:
+                    self.nav.tap_text(["确定", "确认", "我知道了", "取消", "关闭"], roi=(260, 420, 1020, 640), wait=0.9, img=img, check_drift=False)
+                return False
+
             if not in_room and in_combat_candidate:
-                # Confirm on a second frame so a transient toast/kick-back-to-bounty never triggers false combat start!
+                # Confirm on a second frame with POSITIVE combat HUD / combat_* page (never bare unknown!)
                 self.nav.sleep(0.35)
                 img2 = self._fast_cap()
                 p2 = self.nav.detect_page(img2)
                 if (
                     not (self._is_in_bounty_team_room(img2) or self._find_green_ready_button(img2) is not None)
                     and (
-                        p2 in ("unknown", "combat_relay", "combat_settle", "combat_result", "combat_pause")
+                        p2 in ("combat_relay", "combat_settle", "combat_result", "combat_pause")
                         or self.combat._looks_like_active_combat_hud(img2)
+                        or self.nav.vision.has_text(img2, ["载入中", "加载中"], roi=(320, 240, 960, 560))
                     )
                 ):
                     logger.info("[%s] 检测到悬赏战斗开始！", label)
@@ -731,11 +742,13 @@ class BountyDailyTask(BaseTask):
                     # Anti-cancel rules live inside _tap_ready_immediately (tap once; re-tap only on positive '准备' read)
                     self._tap_ready_immediately(img, label)
 
-                # If we are the leader ('开始挑战' / '开始战斗') -> start!
-                btn_start = self.nav.vision.find_text(img, ["开始挑战", "开始战斗"], roi=(500, 480, 1265, 715))
-                if btn_start:
-                    logger.info("[%s] 检测到开始按钮「%s」，启动悬赏战斗...", label, btn_start.text)
-                    self.nav.tap(btn_start.cx, btn_start.cy, wait=2.0)
+                # If we are the leader ('开始挑战' / '开始战斗' / '出发') -> start (skip if teammates not ready!)
+                room_bar_txt = self.nav.vision.read_text_concat(img, roi=(420, 480, 1265, 715))
+                if not any(w in room_bar_txt for w in ("队员未准备", "至少需要", "未就绪")):
+                    btn_start = self.nav.vision.find_text(img, ["开始挑战", "开始战斗", "出发"], roi=(500, 480, 1265, 715))
+                    if btn_start:
+                        logger.info("[%s] 检测到开始按钮「%s」，启动悬赏战斗...", label, btn_start.text)
+                        self.nav.tap(btn_start.cx, btn_start.cy, wait=2.0)
 
             # Poll fast until ready confirmed; calmer once ready
             self.nav.sleep(0.25 if not ready_confirmed else 0.8)
@@ -747,8 +760,9 @@ class BountyDailyTask(BaseTask):
         if not self.nav.tap_text(["离开队伍", "退出队伍"], roi=(20, 0, 420, 710), wait=1.0, img=img):
             self.nav.tap(60, 52, wait=1.0)
         confirm = self.nav.capture(check_drift=False)
-        if self.nav.vision.has_text(confirm, ["离开队伍", "确定退出", "确认离开"], roi=(320, 220, 960, 580)):
-            self.nav.tap_text(["确定", "确认"], roi=(620, 440, 960, 600), wait=1.0, img=confirm)
+        if self.nav.vision.has_text(confirm, ["离开队伍", "确定退出", "确认离开", "解散队伍", "退出队伍", "确定", "确认"], roi=(280, 200, 1000, 620)):
+            if not self.nav.vision.has_text(confirm, ["购买", "勾玉", "龙玉", "充值"], roi=(280, 200, 1000, 620)):
+                self.nav.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1000, 620), wait=1.0, img=confirm)
         return False
 
     def _is_daily_board(self, img: np.ndarray) -> bool:
@@ -856,10 +870,14 @@ class BountyDailyTask(BaseTask):
                     cur_board = self._fast_cap()
                     if self.nav.tap_text("创建队伍", roi=(740, 600, 1020, 718), wait=0.4, img=cur_board, check_drift=False):
                         first_room_img = self._wait_leave_daily_board(3.5)
-                        if first_room_img is not None:
+                        if first_room_img is not None and (
+                            self._is_in_bounty_team_room(first_room_img)
+                            or self._find_green_ready_button(first_room_img) is not None
+                        ):
                             self._invite_clan_and_friends_in_room(first_room_img)
                             joined = True
                             break
+                        first_room_img = None
                 # 1. Primary: tap '快捷加入' (1115, 668), then WAIT (tap nothing) until we leave the board
                 self.nav.adb.tap(1115, 668, jitter=2, delay_after=0.0)
                 first_room_img = self._wait_leave_daily_board(3.0)
@@ -1292,9 +1310,14 @@ class BountyDailyTask(BaseTask):
                             rs_now,
                             rss_now,
                         )
-                        self.nav.tap(60, 52, wait=1.5, check_drift=False)
-                        hall_chk = self.nav.capture(check_drift=False)
-                        if self._is_bounty_hall(hall_chk):
+                        hall_chk = None
+                        for _back_try in range(3):
+                            self.nav.tap(60, 52, wait=1.5, check_drift=False)
+                            cand_h = self.nav.capture(check_drift=False)
+                            if self._is_bounty_hall(cand_h):
+                                hall_chk = cand_h
+                                break
+                        if hall_chk is not None:
                             _, h_s, h_ss = self.read_hall_remaining_counts(hall_chk, self.nav.vision)
                             if h_s is not None:
                                 rs_now = h_s
@@ -1311,9 +1334,14 @@ class BountyDailyTask(BaseTask):
                             if not (need_s_h or need_ss_h):
                                 logger.info("[召令悬赏] 目标额度已全部打完！(S=%s, SS+=%s)", rem_s, rem_ss)
                                 break
-                            # Still have remaining quota -> re-unroll 召令悬赏 scroll and resume!
+                            # Still have remaining quota -> re-unroll 召令悬赏 scroll and verify before filtering!
                             self.nav.tap(920, 400, wait=0.4)
                             self._wait_call_scroll_unrolled(timeout=6.0)
+                            need_sync = True
+                            continue
+                        # If we exited the scroll onto Hall/unknown without reading Hall, skip filter on wrong page!
+                        chk_after_b = self.nav.capture(check_drift=False)
+                        if not self._is_call_board(chk_after_b):
                             need_sync = True
                             continue
                     if rs_now is not None and (rem_s is None or rs_now <= rem_s):
@@ -1995,15 +2023,29 @@ class BountyDailyTask(BaseTask):
                 details.append(f"SS+悬赏(剩余:{rem_ss_hall if rem_ss_hall is not None else '?'})留待「尾置无限专蹲SS+」处理")
 
         # Step 4.5: Optional clear own S bounty scrolls in 我的召令悬赏
+        own_rice_short = False
         if b_cfg.get("clear_own_s_bounty", False):
             own_msg = self._clear_own_s_bounty(b_cfg)
             details.append(own_msg)
-            if any(k in own_msg for k in ("未核验", "未满3人", "未能")):
+            if "饭团不足" in own_msg:
+                own_rice_short = True
                 has_unverified = True
+            elif any(k in own_msg for k in ("未核验", "未满3人", "未能")):
+                has_unverified = True
+
+        # Step 4.8: Re-check 200 Dragon Blood chest after S / Own-S bounties if Step 3 hadn't reached 2/2 yet!
+        if b_cfg.get("claim_200_dragon_blood", True) and not any("200龙血" in d and "已领" in d for d in details):
+            if any("打完" in d or "抢打" in d or "成功" in d or "完成" in d for d in details):
+                blood_msg2 = self._claim_200_dragon_blood_chest()
+                if blood_msg2 and "已领" in blood_msg2:
+                    details.append(f"战后补领:{blood_msg2}")
 
         self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
         status = "partial" if has_unverified else "ok"
-        return TaskResult(self.display_name, status, "；".join(details), details=details)
+        res_out = TaskResult(self.display_name, status, "；".join(details), details=details)
+        if own_rice_short:
+            res_out.needs_rice_ball_retry = True
+        return res_out
 
 
 class CallBountyCampTask(BaseTask):

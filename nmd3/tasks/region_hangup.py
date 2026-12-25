@@ -1133,22 +1133,34 @@ class RegionHangupTask(BaseTask):
                     return "completed", f"完成 {label} 战斗与结算"
                 return "unsettled", f"{label} 战斗未正常结算"
 
-            # Press green 准备 button cleanly (NEVER click 取消准备 / 已准备 / 取消!)
+            # Press green 准备 button cleanly (NEVER click 取消准备 / 已准备 / 取消!),
+            # and confirm button flipped to '取消准备'/'已准备' before locking pressed_ready=True!
             if not pressed_ready:
                 btn_roi = (920, 560, 1265, 705)
                 btn_txt = self.nav.vision.read_text_concat(cur, roi=btn_roi)
-                if "取消" not in btn_txt and "已准备" not in btn_txt:
+                if "取消" in btn_txt or "已准备" in btn_txt:
+                    pressed_ready = True
+                    logger.info("[组队房间] 已核验右下角按钮为「%s」(已准备就绪)！", btn_txt[:10])
+                elif (time.time() - locals().get("last_ready_tap_ts", 0.0)) >= 2.5:
                     ready_box = self.nav.vision.find_text(cur, ["准备", "出战", "开始挑战"], roi=btn_roi)
                     if ready_box and "取消" not in ready_box.text and "已准备" not in ready_box.text:
-                        self.nav.tap(ready_box.cx, ready_box.cy, wait=0.7, jitter=6, humanize=False)
-                        pressed_ready = True
-                        logger.info("[组队房间] 已点击「%s」完成准备！", ready_box.text)
+                        self.nav.tap(ready_box.cx, ready_box.cy, wait=0.8, jitter=6, humanize=False)
+                        last_ready_tap_ts = time.time()
+                        chk_r = self.nav.capture(check_drift=False)
+                        chk_bt = self.nav.vision.read_text_concat(chk_r, roi=btn_roi)
+                        if "取消" in chk_bt or "已准备" in chk_bt:
+                            pressed_ready = True
+                        logger.info("[组队房间] 已点击「%s」(核验已准备=%s)！", ready_box.text, pressed_ready)
                         continue
                     green_pt = self._find_green_ready_button(cur)
                     if green_pt is not None:
-                        self.nav.tap(green_pt[0], green_pt[1], wait=0.7, jitter=6, humanize=False)
-                        pressed_ready = True
-                        logger.info("[组队房间] 已点击绿色准备按钮 %s 完成准备！", green_pt)
+                        self.nav.tap(green_pt[0], green_pt[1], wait=0.8, jitter=6, humanize=False)
+                        last_ready_tap_ts = time.time()
+                        chk_r = self.nav.capture(check_drift=False)
+                        chk_bt = self.nav.vision.read_text_concat(chk_r, roi=btn_roi)
+                        if "取消" in chk_bt or "已准备" in chk_bt:
+                            pressed_ready = True
+                        logger.info("[组队房间] 已点击绿色准备按钮 %s (核验已准备=%s)！", green_pt, pressed_ready)
                         continue
             self.nav.sleep(0.8)
 
@@ -1292,7 +1304,13 @@ class RegionHangupTask(BaseTask):
                 allow_fb = idle_timeout_min > 0 and (now - last_activity_ts) >= idle_timeout_min * 30.0
 
                 # Scan current Region Chat cards (newest at bottom first);
-                # 筛选未确认时不加入任何地区卡片（防误入3V3）。
+                # 筛选未确认时不加入任何地区卡片（防误入3V3）；先尝试补确认一次，仍失败则跳出避免0卡空转！
+                if enabled_cats and not self._region_filter_confirmed:
+                    self._region_filter_confirmed = self._ensure_region_filter_activity_only()
+                    if not self._region_filter_confirmed:
+                        logger.warning("[地区挂机] 地区筛选仍未核验「仅活动」，中止防空转与误入3V3。")
+                        break
+                    cur = self.nav.capture(check_drift=False)
                 cards = self._extract_chat_cards(cur) if self._region_filter_confirmed else []
                 joined_any = False
                 for card in cards:
@@ -1372,8 +1390,7 @@ class RegionHangupTask(BaseTask):
                                 last_activity_ts = time.time()
                             elif outcome == "cap_reached":
                                 cap_notes.append(note)
-                                if not match[0].startswith("clan_bounty"):
-                                    exhausted_cats.add(match[0])
+                                exhausted_cats.add(match[0])
                             break
                     back_c = self.nav.capture(check_drift=False)
                     if _should_continue() and self.nav.detect_page(back_c) == "chat":

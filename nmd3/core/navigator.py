@@ -192,8 +192,14 @@ class GameNavigator:
                 if self._stop_check and self._stop_check():
                     raise StopRequested("用户请求停止任务")
                 time.sleep(0.3)
+            # Re-check stop immediately after pause clears (GUI stop sets stop_event then clears pause_event!)
+            if self._stop_check and self._stop_check():
+                raise StopRequested("用户请求停止任务")
+            paused_dur = time.time() - pause_started
             if self._task_deadline is not None:
-                self._task_deadline += time.time() - pause_started
+                self._task_deadline += paused_dur
+            # Shift freeze detector anchor so resuming after >=3min pause never false-kills the game!
+            self._last_change_ts += paused_dur
         if self._task_deadline is not None and time.time() >= self._task_deadline:
             raise TaskTimeoutError(self._task_deadline_label, self._task_timeout_sec)
 
@@ -302,9 +308,9 @@ class GameNavigator:
         modal_hdr = "".join(b.text for b in boxes if 115 <= b.cy <= 230 and 300 <= b.cx <= 980) if boxes else ""
 
         # Holiday / Promo / Update gift modal overlaid on dimmed Home (e.g. 万事顺意礼包 / 圣诞礼包 / 限购一次):
-        # MUST be classified BEFORE top_left checks so dimmed Home's rank tracker ('通灵兽巡逻2次' at y=93)
-        # NEVER hijacks a promo popup as 'patrol' or 'village_trial'!
-        if self._looks_like_promo_gift_popup(zone_txt, bot_bar):
+        # MUST be classified BEFORE top_left checks, EXCEPT never hijack Chat drawer if Chat top tabs are visible!
+        is_chat_top = "私聊" in top_bar and any(k in top_bar for k in ("家族", "竞技场", "世界", "综合"))
+        if (not is_chat_top) and self._looks_like_promo_gift_popup(zone_txt, bot_bar):
             return "promo_popup"
 
         # High-priority overlays/modals already visible in Top/Bot/Modal-Title strips
@@ -441,17 +447,16 @@ class GameNavigator:
             return "arena_quiz"
         if "删除已读" in txt and "一键领取" in txt:
             return "mail"
-        if self._looks_like_promo_gift_popup(txt, bot_bar):
-            return "promo_popup"
-
-        # Chat Drawer MUST be checked before Activity / Friends / Settings / Bounty / Shop / Summon,
-        # because players & system broadcasts inside Chat frequently mention 每日签到/兑换码/悬赏令/神秘商店/添加好友!
+        # Chat Drawer MUST be checked before promo_popup / Activity / Friends / Settings / Bounty / Shop / Summon,
+        # because players & system broadcasts inside Chat frequently mention 活动公告/圣诞礼包/每日签到/兑换码/悬赏令!
         if (
             any(k in txt for k in ("世界频道", "综合频道", "50个字符", "已开启筛选"))
             or ("私聊" in txt and ("发送" in txt or "家族" in txt or "竞技场" in txt or "世界" in txt))
             or ("发送" in txt and "世界" in txt and "家族" in txt)
         ):
             return "chat"
+        if self._looks_like_promo_gift_popup(txt, bot_bar):
+            return "promo_popup"
 
         # Rank & Battle Pass MUST be checked before Activity / Friends, because daily/monthly quest lists
         # mention 每日签到 / 收取饭团 / 悬赏令 / 家族祈福 / 3V3!
@@ -541,12 +546,14 @@ class GameNavigator:
 
         # Clan BEFORE Shop/Summon: clan hall/boss/pray screens contain 召唤/金钥匙 wording
         # that otherwise misclassifies as "summon" (2026-12-17 clan drift loop).
+        # Exclude unjoined clan-recruitment list ('加入家族'/'创建家族'/'一键申请').
         if any(k in txt for k in ("家族祈福", "今日已祈福")):
             return "clan_pray"
         if any(k in txt for k in ("家族首领", "首领击杀")):
             return "clan_boss"
-        if any(k in txt for k in ("在线成员", "在线咸员", "家族换装", "家族荣誉", "家族荣老", "家族秧", "家族商店")) or (
-            "声望" in txt and any(k in txt for k in ("副本", "已刷新", "巳刷新", "公告"))
+        if not any(no_c in txt for no_c in ("加入家族", "创建家族", "申请加入", "一键申请", "推荐家族")) and (
+            any(k in txt for k in ("在线成员", "在线咸员", "家族换装", "家族荣誉", "家族荣老", "家族秧", "家族商店"))
+            or ("声望" in txt and any(k in txt for k in ("副本", "已刷新", "巳刷新", "公告")))
         ):
             return "clan"
         if any(k in txt for k in ("备战副本", "深渊冒险", "全族进度", "个人累计进度")):
@@ -970,10 +977,15 @@ class GameNavigator:
                     for bad in ("已售", "已领", "己领", "已购", "购买", "充值", "勾玉", "龙玉", "¥", "￥", "元", "不可", "未达成", "下次")
                 ):
                     continue
+                # Restrict bare "免费" (without 领取/领) to short button-sized labels so descriptive prose is never clicked
+                if not any(k in bt for k in ("免费领取", "免费领", "0元领取")) and len(bt) > 6:
+                    continue
                 btn_roi = (max(0, b.x1 - 45), max(0, b.y1 - 22), min(1280, b.x2 + 45), min(720, b.y2 + 22))
-                # Inspect the same gift row (keeping Y tight ±42px so an adjacent paid row like ¥78 never collides)
-                row_roi = (max(180, b.x1 - 240), max(120, b.y1 - 42), min(1215, b.x2 + 120), min(655, b.y2 + 42))
+                # Inspect the same gift row + slightly below (y2+95) to catch vertical paid-card prices underneath!
+                row_roi = (max(180, b.x1 - 240), max(120, b.y1 - 42), min(1215, b.x2 + 120), min(685, b.y2 + 95))
                 row_txt = re.sub(r"\s+", "", self.vision.read_text_concat(cur, roi=row_roi))
+                if getattr(self.vision, "last_ocr_failed", False):
+                    continue
                 if any(bad in row_txt for bad in ("购买", "充值", "价值¥", "价值￥", "¥", "￥", "龙玉", "勾玉", "已售罄", "已售馨", "已领取")):
                     continue
                 if re.search(r"\d+\s*元", row_txt):
@@ -1142,6 +1154,13 @@ class GameNavigator:
                     self.dismiss_reward_popups(3)
                     return self.adb.screencap()
 
+                # Zero-quota / no-reward confirmation dialog ('今日奖励次数已用完，继续参加不会获得奖励') -> cancel immediately!
+                if any(k in mid_txt for k in ("次数已用完", "不会获得奖励", "无奖励", "已达上限")):
+                    logger.info("[接受邀请] 提示今日奖励次数已用完(%s)，点击取消避免白打！", mid_txt[:30])
+                    if not self.tap_text(["取消", "关闭"], roi=(220, 420, 740, 640), wait=0.9, img=cur, check_drift=False):
+                        self.tap(470, 528, wait=0.9, check_drift=False)
+                    return self.adb.screencap()
+
                 # Join failed / room dissolved / expired -> return cleanly
                 if any(k in mid_txt for k in ("队伍已满", "人数已满", "已经开始战斗", "队伍已解散", "加入失败", "邀请已过期")):
                     logger.info("[接受邀请] 进房提示「%s」，返回原流程。", mid_txt[:30])
@@ -1167,9 +1186,12 @@ class GameNavigator:
                     self.sleep(1.5)
                     continue
 
-                # Left room without HUD (e.g. dissolved back to Bounty/Clan/Home)
+                # Left room without HUD (e.g. dissolved/expired back to ANY non-room page: Home/Shop/Bounty/Clan/Mail/Cabin/Chat)
                 pg = self.detect_page(cur)
-                if pg in ("home", "clan", "clan_boss", "assembly", "duel", "arena"):
+                if pg in (
+                    "home", "clan", "clan_boss", "assembly", "duel", "arena",
+                    "bounty", "shop", "mail", "cabin", "chat", "village_trial", "summon", "rank", "battlepass", "friends",
+                ):
                     return cur
                 self.sleep(1.5)
 
@@ -1179,7 +1201,9 @@ class GameNavigator:
                 self.tap(60, 52, wait=1.2, check_drift=False)
                 pop = self.adb.screencap()
                 pop_t = re.sub(r"\s+", "", self.vision.read_text_concat(pop, roi=(220, 140, 1060, 620)))
-                if any(k in pop_t for k in ("离开队伍", "退出队伍", "确定", "确认")):
+                if any(k in pop_t for k in ("离开队伍", "退出队伍", "解散队伍")) and not any(
+                    k in pop_t for k in ("不会获得奖励", "次数已用完", "购买", "消耗")
+                ):
                     self.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1040, 640), wait=1.0, img=pop, check_drift=False)
             return self.adb.screencap()
         finally:
@@ -1269,7 +1293,7 @@ class GameNavigator:
             # Coarse-to-fine: only inspect centered dialog message box when a dialog button/modal title cue is present!
             if any(
                 cue in full_txt
-                for cue in ("确定", "确认", "取消", "重连", "重试", "退出", "再玩", "提示", "下线", "登录", "断开", "异常", "不足", "修炼", "购买", "龙玉", "充值")
+                for cue in ("确定", "确认", "取消", "重连", "连接", "重试", "超时", "维护", "知道", "退出", "再玩", "提示", "下线", "登录", "断开", "异常", "不足", "修炼", "购买", "龙玉", "充值")
             ):
                 full_txt = f"{full_txt} {self.vision.read_text_concat(img, roi=self.DIALOG_MSG_ROI)}"
 
@@ -1365,19 +1389,32 @@ class GameNavigator:
             # Sensitive confirmation guards (NEVER cancel training or buy rice balls with jade!)
             if any(k in full_txt for k in ("取消修炼", "饭团不足", "购买饭团")):
                 logger.warning("[安全护栏] 检测到敏感确认框，自动点取消！")
-                self.tap(470, 528, wait=0.8)
+                if not self.tap_text(["取消", "关闭"], roi=(220, 420, 720, 640), wait=0.8, img=img):
+                    self.tap(470, 528, wait=0.8)
                 img = self.adb.screencap()
                 handled = True
                 continue
 
-            # Kicked offline / reconnect / login prompt
-            if any(k in full_txt for k in ("其他设备登录", "异地登录", "已被迫下线", "顶号")):
+            # Kicked offline / maintenance / reconnect / login prompt
+            if any(k in full_txt for k in ("其他设备登录", "异地登录", "已被迫下线", "被迫下线", "强制下线", "其他地方登录", "顶号")):
                 logger.warning("[顶号检测] 账号在其他设备登录，触发顶号冷却机制！")
                 raise KickedOfflineError(full_txt)
 
-            if any(k in full_txt for k in ("网络异常", "重新连接", "连接断开", "服务器断开")):
-                logger.warning("[断线重连] 检测到网络断开提示，尝试点击确定重连...")
-                if not self.tap_text(["确定", "重连", "重试"], roi=(300, 440, 980, 620), wait=3.0, img=img):
+            if any(k in full_txt for k in ("服务器维护", "停服维护", "系统维护", "例行维护", "维护公告")):
+                logger.warning("[服务器维护] 检测到停服维护公告，暂停点击进入游戏并等待 15s...")
+                self.sleep(15.0)
+                img = self.adb.screencap()
+                break
+
+            if any(
+                k in full_txt
+                for k in (
+                    "网络异常", "重新连接", "连接断开", "连接已断开", "断开连接",
+                    "服务器断开", "请求超时", "连接超时", "网络超时", "网络连接失败", "网络不稳定",
+                )
+            ):
+                logger.warning("[断线重连] 检测到网络断开/超时提示，尝试点击确定/重连...")
+                if not self.tap_text(["确定", "重新连接", "重连", "重试", "重新登录"], roi=(260, 420, 1020, 640), wait=3.0, img=img):
                     self.tap(640, 528, wait=3.0)
                 img = self.adb.screencap()
                 handled = True
@@ -1437,8 +1474,8 @@ class GameNavigator:
                 img = self.adb.screencap()
                 handled = True
                 continue
-            if "载入中" in full_txt and not is_in_game_prep:
-                logger.info("[登录恢复] 游戏载入中，等待 3.0s...")
+            if any(k in full_txt for k in ("载入中", "加载中", "连接中", "重连中")) and not is_in_game_prep:
+                logger.info("[登录恢复] 游戏载入/重连中，等待 3.0s...")
                 self.sleep(3.0)
                 img = self.adb.screencap()
                 handled = True
@@ -1557,24 +1594,9 @@ class GameNavigator:
             logger.debug("[回主界面 step=%d] 当前页面=%s stuck=%d streak=%d", step + 1, page, stuck_count, same_page_streak)
 
             # Never tap top-left while a loading transition is in progress!
-            if any(k in full_txt for k in ("载入中", "加载中")):
+            if any(k in full_txt for k in ("载入中", "加载中", "连接中", "重连中")):
                 self.sleep(0.65)
                 continue
-
-            # Promo / Holiday Gift / Ad overlay: claim any strictly-verified FREE button first, then close via X!
-            if page == "promo_popup":
-                self._dismiss_promo_popup(img)
-                continue
-
-            # Unknown overlay with a crisp top-right '×' close button (pure-image login ads / promo posters /
-            # channel modals across Xiaomi, Huawei, vivo, OPPO, Official) -> claim free if present & close!
-            if page == "unknown":
-                x_pos = self._find_close_x(img)
-                if x_pos is not None:
-                    self._claim_free_in_promo_popup(img)
-                    logger.info("[回主界面] 检测到未知弹窗右上角 X %s，直接叉掉关闭...", x_pos)
-                    self.tap(x_pos[0], x_pos[1], wait=1.0, check_drift=False)
-                    continue
 
             # Active combat escape: tap Pause (1242, 34) at most 2 times — multiplayer raids (e.g. 雪落忍界多人)
             # have NO pause button at (1242, 34) (that's the teammate damage list), so don't spam it forever!
@@ -1586,6 +1608,79 @@ class GameNavigator:
                     logger.info("[回主界面] 战斗画面无暂停按钮(多人副本/实时对战中)，暂停盲点等待本局自然结束...")
                     self.sleep(2.5)
                 continue
+
+            # Stagnation breaker MUST run BEFORE promo_popup / unknown+X / per-page handlers so NO decorative X,
+            # unclosable promo, or static text can EVER trap return_home() for all max_steps!
+            if effective_stuck >= 2:
+                logger.info(
+                    "[回主界面] 检测到画面停滞(page=%s, stuck=%d, streak=%d)，尝试多位置关闭...",
+                    page,
+                    stuck_count,
+                    same_page_streak,
+                )
+                if effective_stuck == 2:
+                    x_pos = self._find_close_x(img, threshold=0.48)
+                    if x_pos is not None:
+                        logger.info("[回主界面] 停滞画面检出弹窗右上角 X %s，优先叉掉...", x_pos)
+                        self.tap(x_pos[0], x_pos[1], wait=0.9, check_drift=False)
+                        if self.is_home():
+                            return True
+                    for px, py, pw in ((60, 52, 0.8), (35, 360, 0.5), (1170, 92, 0.5), (1235, 45, 0.5)):
+                        self.tap(px, py, wait=pw, check_drift=False)
+                        if self.is_home():
+                            return True
+                elif effective_stuck == 3:
+                    if page == "unknown":
+                        x_pos = self._find_close_x(img)
+                        if x_pos is not None:
+                            self.tap(x_pos[0], x_pos[1], wait=0.9, check_drift=False)
+                        else:
+                            self.tap(1242, 34, wait=0.8, check_drift=False)
+                    else:
+                        for px, py, pw in ((55, 52, 0.8), (88, 62, 0.8), (640, 35, 0.6)):
+                            self.tap(px, py, wait=pw, check_drift=False)
+                            if self.is_home():
+                                return True
+                elif effective_stuck == 4:
+                    x_pos = self._find_close_x(img)
+                    if x_pos is not None:
+                        self.tap(x_pos[0], x_pos[1], wait=0.8, check_drift=False)
+                    else:
+                        for px, py, pw in ((35, 360, 0.5), (640, 35, 0.5), (1180, 135, 0.6)):
+                            self.tap(px, py, wait=pw, check_drift=False)
+                            if self.is_home():
+                                return True
+                elif effective_stuck == 5:
+                    for px, py, pw in ((200, 360, 0.5), (640, 40, 0.5), (1190, 108, 0.5)):
+                        self.tap(px, py, wait=pw, check_drift=False)
+                        if self.is_home():
+                            return True
+                elif effective_stuck >= 6:
+                    x_pos = self._find_close_x(img)
+                    if x_pos is not None:
+                        self.tap(x_pos[0], x_pos[1], wait=0.9, check_drift=False)
+                    else:
+                        self.tap(60, 52, wait=1.0, check_drift=False)
+                continue
+
+            # Promo / Holiday Gift / Ad overlay: claim any strictly-verified FREE button first, then close via X!
+            if page == "promo_popup":
+                self._dismiss_promo_popup(img)
+                continue
+
+            # Unknown overlay with a crisp top-right '×' close button -> claim free if present, re-check Home, then close!
+            if page == "unknown":
+                x_pos = self._find_close_x(img)
+                if x_pos is not None:
+                    claimed_u, cur_u = self._claim_free_in_promo_popup(img)
+                    if claimed_u > 0:
+                        if self._is_home_fast(cur_u):
+                            return True
+                        x_pos = self._find_close_x(cur_u)
+                    if x_pos is not None:
+                        logger.info("[回主界面] 检测到未知弹窗右上角 X %s，直接叉掉关闭...", x_pos)
+                        self.tap(x_pos[0], x_pos[1], wait=1.0, check_drift=False)
+                    continue
 
             # Mid-battle buff picker during unpausable multiplayer raid -> pick one so the match doesn't stall
             if page == "combat_buff_pick":
@@ -1603,12 +1698,6 @@ class GameNavigator:
             if any(k in full_txt for k in ("再玩一", "再玩")) or ("退出游戏" in full_txt and "小米" in full_txt):
                 if not self.tap_text(["再玩一", "再玩", "继续游戏"], roi=(620, 520, 1080, 690), wait=0.9, img=img):
                     self.tap(840, 608, wait=0.9)
-                continue
-            # Combat settlement / 3V3 result screens inside return_home: advance via 确定/继续/返回 cleanly!
-            if page == "combat_result":
-                if self.tap_text(["确定", "继续", "返回", "点击任意位置继续"], roi=(200, 420, 1255, 718), wait=1.3, img=img, check_drift=False):
-                    continue
-                self.tap(640, 260, wait=1.2, check_drift=False)
                 continue
 
             if "退出游戏" in full_txt:
@@ -1632,66 +1721,6 @@ class GameNavigator:
                 ):
                     logger.info("[回主界面] 检测到未知页面安全文字退出按钮，已点击关闭。")
                     continue
-
-            # Stagnation breaker MUST run BEFORE per-page handlers so NO single page branch
-            # (e.g. battlepass/shop/summon/chat) can EVER trap return_home() in an infinite loop!
-            if effective_stuck >= 2:
-                logger.info(
-                    "[回主界面] 检测到画面停滞(page=%s, stuck=%d, streak=%d)，尝试多位置关闭...",
-                    page,
-                    stuck_count,
-                    same_page_streak,
-                )
-                if effective_stuck == 2:
-                    # First check for any visible modal '×' (lower threshold 0.48 catches dark-outlined white cartoon X on cream parchment e.g. 祈愿武器!)
-                    x_pos = self._find_close_x(img, threshold=0.48)
-                    if x_pos is not None:
-                        logger.info("[回主界面] 停滞画面检出弹窗右上角 X %s，优先叉掉...", x_pos)
-                        self.tap(x_pos[0], x_pos[1], wait=0.9, check_drift=False)
-                        if self.is_home():
-                            return True
-                    for px, py, pw in ((60, 52, 0.8), (35, 360, 0.5), (1170, 92, 0.5), (1235, 45, 0.5)):
-                        self.tap(px, py, wait=pw, check_drift=False)
-                        if self.is_home():
-                            return True
-                elif effective_stuck == 3:
-                    if page == "unknown":
-                        # Only tap Pause (1242, 34) if screen looks like combat/minigame; otherwise check X / top-left back
-                        x_pos = self._find_close_x(img)
-                        if x_pos is not None:
-                            self.tap(x_pos[0], x_pos[1], wait=0.9, check_drift=False)
-                        else:
-                            self.tap(1242, 34, wait=0.8, check_drift=False)
-                    else:
-                        for px, py, pw in ((55, 52, 0.8), (88, 62, 0.8), (640, 35, 0.6)):
-                            self.tap(px, py, wait=pw, check_drift=False)
-                            if self.is_home():
-                                return True
-                elif effective_stuck == 4:
-                    # NEVER blindly tap bottom buy/summon zones (1038,655)/(330,650) on unknown pages!
-                    # Use safe margins & visual X only.
-                    x_pos = self._find_close_x(img)
-                    if x_pos is not None:
-                        self.tap(x_pos[0], x_pos[1], wait=0.8, check_drift=False)
-                    else:
-                        for px, py, pw in ((35, 360, 0.5), (640, 35, 0.5), (1180, 135, 0.6)):
-                            self.tap(px, py, wait=pw, check_drift=False)
-                            if self.is_home():
-                                return True
-                elif effective_stuck == 5:
-                    # Dismiss unknown centered/bottom overlays (red envelope modal, task modal ×, cabin dispatch bar)
-                    for px, py, pw in ((200, 360, 0.5), (640, 40, 0.5), (1190, 108, 0.5)):
-                        self.tap(px, py, wait=pw, check_drift=False)
-                        if self.is_home():
-                            return True
-                elif effective_stuck >= 6:
-                    # 绝不发 Android keyevent(4)（小米等渠道会直接弹窗或退出游戏！），改用视觉找右上角 X + 顶部返回
-                    x_pos = self._find_close_x(img)
-                    if x_pos is not None:
-                        self.tap(x_pos[0], x_pos[1], wait=0.9, check_drift=False)
-                    else:
-                        self.tap(60, 52, wait=1.0, check_drift=False)
-                continue
 
             # Page-specific exact exit actions
             if page == "combat_confirm_exit":
@@ -1855,7 +1884,10 @@ class GameNavigator:
         "取消修炼", "放弃修炼", "中断修炼",
     )
 
-    REWARD_TITLE_KEYWORDS = ("恭喜获得", "获得奖励", "签到成功", "领取成功")
+    REWARD_TITLE_KEYWORDS = (
+        "恭喜获得", "获得奖励", "签到成功", "领取成功",
+        "每周结算", "赛季结算", "段位结算", "小组赛结算",
+    )
     STRICT_SPEND_OR_CANCEL_KEYWORDS = (
         "购买", "购买饭团", "饭团不足", "是否消耗", "消耗", "勾玉不足",
         "龙玉不足", "补签", "购买次数", "购买奖励次数", "确认购买", "是否购买",
@@ -1895,11 +1927,9 @@ class GameNavigator:
         try:
             for _ in range(max_clicks):
                 img = self.adb.screencap_fast()
-                # Fast <3ms exit: clean Home screen has no blocking reward popup
-                if (
-                    self.vision.match_template(img, "home_shop", roi=(500, 590, 640, 710), threshold=0.80)
-                    and self.vision.match_template(img, "home_mail", roi=(1110, 10, 1185, 75), threshold=0.72)
-                ):
+                # Fast <3ms exit: brightness-guarded clean Home screen has no blocking reward popup
+                # (raw match_template alone is brightness-invariant and wrongly matches dimmed modals!)
+                if self._is_home_fast(img):
                     break
                 # Yellow '确定' template alone is NOT proof of a reward popup:
                 # purchase confirmations & cancel-training modals use the same button.

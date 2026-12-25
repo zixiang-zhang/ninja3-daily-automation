@@ -388,26 +388,29 @@ class CombatAdapter:
         if img is None or img.size == 0 or img.shape[0] < 530 or img.shape[1] < 930:
             return False
         bg = cv2.cvtColor(img[160:520, 260:920], cv2.COLOR_BGR2HSV)
+        v_ch = bg[:, :, 2]
+        if float(v_ch.mean()) < 28.0 or float(v_ch.std()) < 18.0:
+            return False
         low_sat = int(np.count_nonzero(bg[:, :, 1] <= 32))
         return (low_sat / max(1, bg[:, :, 1].size)) >= 0.72
 
     @classmethod
     def detect_3v3_boss_ult_ready_xy(cls, img: np.ndarray) -> Optional[Tuple[int, int]]:
-        """Detect a 100%-charged Ultimate orb across ALL 3 left-column Boss layouts:
-        - (63, 218): 1-button ninja in 3V3 Boss fight (e.g. 伊鹤; calibrated full=w7..w8 vs empty=w0..w2)
-        - (74, 376): 2-button ninja with Character Skill above Ult (e.g. 双焰小椒; full=w4+y9=13)
-        - (76, 330): mid-left Ult / enlarged active Ult orb position
+        """Detect a TRUE 100%-charged Ultimate orb across ALL 3 left-column Boss layouts:
+        - (76, 330): enlarged 100%-ready Ult orb (1-button ninja pops down here when full, e.g. boss_01_tick0/064)
+        - (74, 376): 2-button ninja with Character Skill above Ult (e.g. 双焰小椒 t15.28: w4+y9=13)
+        - (63, 218): small top-row orb ONLY accepted when >=11/12 sectors glow (rejects 70% w7 & 85% w9!)
         """
         if img is None or img.size == 0 or img.shape[0] < 450 or img.shape[1] < 160:
             return None
         candidates = (
-            (cls.ULTIMATE_XY, cls._ULT_SECTORS),
-            (cls.ULTIMATE_3V3_BOSS_XY, cls._ULT_3V3_BOSS_SECTORS),
-            (cls.ULTIMATE_MID_LOW_XY, cls._ULT_SECTORS),
+            (cls.ULTIMATE_XY, cls._ULT_SECTORS, 7, 10),
+            (cls.ULTIMATE_MID_LOW_XY, cls._ULT_SECTORS, 7, 11),
+            (cls.ULTIMATE_3V3_BOSS_XY, cls._ULT_3V3_BOSS_SECTORS, 11, 12),
         )
         best_xy = None
         best_score = 0
-        for (cx, cy), sectors in candidates:
+        for (cx, cy), sectors, min_w, min_sum in candidates:
             half = 62
             if cy - half < 0 or cy + half > img.shape[0] or cx - half < 0 or cx + half > img.shape[1]:
                 continue
@@ -416,12 +419,22 @@ class CombatAdapter:
             y_m = (up[:, :, 0] >= 12) & (up[:, :, 0] <= 42) & (up[:, :, 1] >= 110) & (up[:, :, 2] >= 180)
             ws = sum(1 for m in sectors if int(np.count_nonzero(m & w_m)) >= 10)
             ys = sum(1 for m in sectors if int(np.count_nonzero(m & y_m)) >= 10)
-            if ws >= 6 or (ws + ys) >= 11:
+            if ws >= min_w or (ws + ys) >= min_sum:
                 score = ws * 2 + ys
                 if score > best_score:
                     best_score = score
                     best_xy = (cx, cy)
         return best_xy
+
+    @classmethod
+    def _has_lower_ult_orb_casing(cls, img: np.ndarray) -> bool:
+        """True if a 2-button ninja (e.g. 双焰小椒) renders its Ult orb down at (74, 376) below Character Skill (60, 212)."""
+        if img is None or img.size == 0 or img.shape[0] < 440 or img.shape[1] < 140:
+            return False
+        sub = cv2.cvtColor(img[320:432, 18:130], cv2.COLOR_BGR2HSV)
+        dark = int(np.count_nonzero(sub[:, :, 2] <= 55))
+        vivid = int(np.count_nonzero((sub[:, :, 1] >= 90) & (sub[:, :, 2] >= 110)))
+        return dark >= 2200 and vivid >= 700
 
     @classmethod
     def is_3v3_slot_ready(cls, img: np.ndarray, cx: int, cy: int) -> bool:
@@ -515,8 +528,11 @@ class CombatAdapter:
         # Normal bright HUD: both have crisp white icons (>=650px) inside translucent dark discs (>=3500px)
         if fw >= 650 and jw >= 650 and fd >= 3500 and jd >= 3500:
             return True
-        # Darkened Ult overlay (e.g. arena_exp_10_run_90s): both discs are very dark (>=5500px) with Ult ring visible
-        if fd >= 5500 and jd >= 5500 and cls.is_ultimate_ready(img):
+        # Darkened Ult overlay (e.g. arena_exp_10_run_90s or active monochrome Ult with visible white Flip/Jump glyphs)
+        if fd >= 5500 and jd >= 5500 and (
+            cls.is_ultimate_ready(img)
+            or (fw >= 180 and jw >= 180 and cls.is_ult_monochrome_active(img))
+        ):
             return True
         return False
 
@@ -558,6 +574,7 @@ class CombatAdapter:
         last_any_weapon_ts: float = 0.0,
         bounty_mvp_burst: bool = False,
         mvp_state: Optional[Dict[str, Any]] = None,
+        hold_opening_runway: bool = True,
     ) -> Tuple[float, float, float]:
         """Execute 1 low-latency combat cycle tailored for Bounty MVP Burst, General Boss, OR Arena:
         - Bounty MVP (`bounty_mvp_burst=True`, e.g. 每日悬赏/召令悬赏/受邀悬赏):
@@ -574,21 +591,33 @@ class CombatAdapter:
         now = time.time()
         ms = mvp_state if mvp_state is not None else {}
 
-        # 0. Bounty / Boss opening coin runway BEFORE trigger:
-        #    - For Bounty MVP burst: detect crimson 'WARNING!!' banner (~9.0s before Boss HP bar) and trigger
-        #      early Ult at WARNING + 2.2s so 1式 -> 1式 finishes right as Boss becomes hittable!
+        # 0. Pre-scan Ultimate readiness first so early-Ult window knows whether Ult is truly charged!
+        ult_xy = self.detect_ultimate_ready_xy(img, is_bounty=(not is_arena))
+        ult_ready = ult_xy is not None
+
+        #    Bounty / Boss opening coin runway BEFORE trigger:
+        #    - For Bounty MVP burst: detect crimson 'WARNING!!' banner and trigger early Ult once Ult is
+        #      ready (or 2.0s after WARNING as fallback) so 1式 -> 1式 finishes right as Boss becomes hittable!
+        #    - For non-Boss minigames (家族备战副本 / 工坊 / 家族战团队战), hold_opening_runway=False so they
+        #      NEVER freeze for 18s waiting for a non-existent Boss HP bar!
         early_ult_window = False
         if bounty_mvp_burst and not is_arena:
             if ms.get("warning_ts", 0.0) == 0.0 and self.has_boss_warning_banner(img):
                 ms["warning_ts"] = now
                 logger.info(
-                    "[%s] [悬赏抢MVP] 检测到 Boss WARNING!! 预警(t=%.2fs)，延迟 0.3s 提前开大打11连招并留3式等露血！",
+                    "[%s] [悬赏抢MVP] 检测到 Boss WARNING!! 预警(t=%.2fs)，待大招满能后提前开大打11连招并留3式等露血！",
                     label, hud_elapsed,
                 )
             warn_ts = float(ms.get("warning_ts", 0.0))
-            early_ult_window = (warn_ts > 0.0) and ((now - warn_ts) >= 0.3)
+            early_ult_window = (warn_ts > 0.0) and ((now - warn_ts) >= 0.3) and (
+                ult_ready or (now - warn_ts) >= 2.0
+            )
 
-        if not is_arena and not (boss_exposed or early_ult_window or hud_elapsed >= 18.0 or now < ult_burst_until):
+        if (
+            not is_arena
+            and hold_opening_runway
+            and not (boss_exposed or early_ult_window or hud_elapsed >= 18.0 or now < ult_burst_until)
+        ):
             return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
         # 1. Pre-scan ready skill slots & front-corridor danger (used by Arena skill conservation!)
@@ -601,8 +630,6 @@ class CombatAdapter:
         danger_ahead = self.has_danger_ahead(img) if is_arena else False
 
         # 2. Ultimate readiness & smart conservation/firing trigger (supports top-left (63,67), mid-low (74,376) & mid (76,330)!)
-        ult_xy = self.detect_ultimate_ready_xy(img, is_bounty=(not is_arena))
-        ult_ready = ult_xy is not None
         locked_ult_xy = ms.get("ult_xy") if (now < ult_burst_until and ms.get("ult_xy")) else None
         active_ult_xy = locked_ult_xy or ult_xy or (
             self.ULTIMATE_TOP_XY if (not is_arena and self._has_top_left_ult_orb(img)) else (
@@ -697,8 +724,8 @@ class CombatAdapter:
                                 elif (now - hold_since) >= 4.5:
                                     logger.info("[%s] [悬赏11爆发] 3式等待4.5s兜底释放(%d,%d)！", label, active_ult_xy[0], active_ult_xy[1])
                                     self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.04)
-                        elif boss_exposed and sub_stage == 0 and (now - ult_opened_ts) >= 2.2:
-                            # Non-Shuangjiao single/continuous Ult fallback once Boss HP bar is visible
+                        elif boss_exposed and sub_stage < 2 and (now - ult_opened_ts) >= 2.2:
+                            # Non-Shuangjiao single/continuous Ult or missed 2nd fork orb fallback once Boss HP bar is visible
                             self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.04)
                 else:
                     # General Boss / Arena multi-stage Ult: other Boss activities prefer high-damage 2式 (22连招)
@@ -707,9 +734,24 @@ class CombatAdapter:
                         self.nav.adb.tap(sx_u, sy_u, jitter=5, delay_after=0.05)
                     else:
                         self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.05)
-            elif not is_arena and (boss_exposed or early_ult_window or hud_elapsed >= 18.0):
-                # Foolproof Bounty Boss DPS safeguard: probe-tap real Ult orb every 0.9s once Boss/WARNING triggers!
-                if (now - last_slot_tap.get("__ult_probe__", 0.0)) >= 0.9:
+            elif not is_arena and (boss_exposed or early_ult_window or (hold_opening_runway and hud_elapsed >= 18.0)):
+                # Foolproof Bounty Boss DPS safeguard: probe-tap real Ult orb every 0.9s once Boss/WARNING triggers,
+                # and ONLY enter the 13s burst lock if Ult actually activated (monochrome ink or fork sub-orbs visible)!
+                sub_probe = self.detect_ult_sub_orbs(img)
+                ult_activated_now = bool(sub_probe) or self.is_ult_monochrome_active(img)
+                if ult_activated_now and bounty_mvp_burst:
+                    ult_burst_until = now + 13.0
+                    ms["ult_opened_ts"] = now
+                    ms["sub_stage"] = 0
+                    ms["last_sub_tap_ts"] = 0.0
+                    ms["hold_3rd_since"] = 0.0
+                    ms["burst_3rd_logged"] = False
+                    if sub_probe:
+                        sx_u, sy_u = sub_probe[0]
+                        ms["sub_stage"] = 1
+                        ms["last_sub_tap_ts"] = now
+                        self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.04)
+                elif (now - last_slot_tap.get("__ult_probe__", 0.0)) >= 0.9:
                     if last_slot_tap.get("__ult_probe__", 0.0) == 0.0:
                         logger.info(
                             "[%s] %s尝试释放忍术大招(%d,%d)抢伤害/MVP！",
@@ -718,13 +760,6 @@ class CombatAdapter:
                             active_ult_xy[0],
                             active_ult_xy[1],
                         )
-                        if bounty_mvp_burst:
-                            ult_burst_until = now + 13.0
-                            ms["ult_opened_ts"] = now
-                            ms["sub_stage"] = 0
-                            ms["last_sub_tap_ts"] = 0.0
-                            ms["hold_3rd_since"] = 0.0
-                            ms["burst_3rd_logged"] = False
                     self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.04)
                     last_slot_tap["__ult_probe__"] = now
 
@@ -794,10 +829,29 @@ class CombatAdapter:
 
         return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
-    # Tight settlement/relay OCR strips (1280x720) — covers bottom-left 分享和收藏 (x=50) & Workshop 返回/再来一局 (y=574)!
-    SETTLE_TOP_ROI = (240, 20, 1140, 210)
+    # Tight settlement/relay OCR strips (1280x720) — covers 选择忍者接力(y=140..235), 分享和收藏(x=50), Workshop 返回/再来一局(y=574)!
+    SETTLE_TOP_ROI = (240, 20, 1140, 245)
     SETTLE_BOT_ROI = (0, 520, 1275, 718)
     SETTLE_MID_ROI = (260, 220, 1020, 560)
+    # Settlement overlays that can coexist with LOBBY_PAGES keywords (e.g. 每日悬赏/召令悬赏/家族首领 settlement):
+    SETTLE_OVERLAY_BLOCKERS = (
+        "恭喜获得",
+        "点击空白处",
+        "点击屏幕继续",
+        "点击任意",
+        "本局获得宝箱",
+        "分享和收藏",
+        "悬赏成功",
+        "悬赏失败",
+        "伤害排行",
+        "失败不消耗饭团",
+        "战斗胜利",
+        "战斗失败",
+        "挑战成功",
+        "挑战失败",
+        "再来一次",
+        "再来一局",
+    )
 
     def _clear_settlement_screens(self, label: str, first_img: np.ndarray, save_settlement: bool = True) -> bool:
         """Exit ALL layers of post-combat screens (恭喜获得 / 本局获得宝箱 / 经典模式得分 / 失败不消耗饭团)."""
@@ -808,17 +862,17 @@ class CombatAdapter:
         self.nav.clear_expected_pages()
         unrecognized_streak = 0
         try:
-            for _ in range(16):
+            for _ in range(18):
                 self.nav.sleep(0.95)
                 s_img = self.nav.adb.screencap()
                 s_txt = read_zones_safe(self.nav.vision, s_img, (self.SETTLE_TOP_ROI, self.SETTLE_BOT_ROI))
                 cur_page = self.nav.detect_page(s_img)
 
                 if cur_page in self.LOBBY_PAGES:
-                    if not any(k in s_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续", "点击任意", "本局获得宝箱", "分享和收藏")):
+                    if not any(k in s_txt for k in self.SETTLE_OVERLAY_BLOCKERS):
                         return True
 
-                if "载入中" in s_txt or "加载中" in s_txt:
+                if any(k in s_txt for k in ("载入中", "加载中", "连接中", "同步中")):
                     unrecognized_streak = 0
                     self.nav.sleep(0.7)
                     continue
@@ -830,10 +884,19 @@ class CombatAdapter:
                 ):
                     s_txt = f"{s_txt} {self.nav.vision.read_text_concat(s_img, roi=self.SETTLE_MID_ROI)}"
 
+                # Mid-settlement network lag / reconnect modal (non-ideal WiFi jitter)
+                if any(k in s_txt for k in ("网络异常", "重新连接", "连接断开", "连接超时", "连接失败")):
+                    if not any(paid in s_txt for paid in ("勾玉", "龙玉", "购买", "充值", "¥", "￥")):
+                        unrecognized_streak = 0
+                        logger.warning("[%s] 结算期间检测到网络异常提示，尝试安全重连...", label)
+                        self.nav.tap_text(["重新连接", "重连", "重试", "确定"], roi=(320, 380, 960, 640), wait=1.5, img=s_img, check_drift=False)
+                        continue
+
                 # Relay modal that popped right at settlement -> tap 跳过 (NEVER pay jade!)
                 if "选择忍者接力" in s_txt:
                     unrecognized_streak = 0
-                    self.nav.tap(640, 695, wait=1.2, check_drift=False)
+                    if not self.nav.tap_text(["跳过"], roi=(420, 580, 860, 718), wait=1.2, img=s_img, check_drift=False):
+                        self.nav.tap(640, 695, wait=1.2, check_drift=False)
                     continue
 
                 # Arena post-run chest popup ('本局获得宝箱' -> '确定' at 640, 595)
@@ -873,15 +936,23 @@ class CombatAdapter:
                             self.nav.tap(648, 678, wait=1.3, check_drift=False)
                     continue
 
-                # Bounty / 3V3 drop overlay ('恭喜获得 / 点击空白处关闭')
-                if any(k in s_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续", "点击任意")):
+                # Bounty / 3V3 drop overlay ('恭喜获得 / 点击空白处关闭') or rank-up / new-record celebration
+                if any(k in s_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续", "点击任意", "忍阶提升", "段位提升", "历史新高", "新纪录")):
                     unrecognized_streak = 0
                     self.nav.tap(640, 665, wait=1.2, check_drift=False)
                     continue
 
-                is_paid_settle = (
+                is_pure_reward = (
+                    hasattr(self.nav, "is_pure_reward_modal")
+                    and self.nav.is_pure_reward_modal(s_txt)
+                )
+                is_paid_settle = (not is_pure_reward) and (
                     (hasattr(self.nav, "looks_like_purchase_dialog") and self.nav.looks_like_purchase_dialog(s_txt))
-                    or any(k in s_txt for k in ("购买饭团", "饭团不足", "是否消耗", "消耗勾玉", "消耗龙玉", "补签", "确认购买", "购买", "龙玉", "勾玉", "充值", "¥", "￥"))
+                    or any(k in s_txt for k in ("购买饭团", "饭团不足", "是否消耗", "消耗勾玉", "消耗龙玉", "补签", "确认购买", "立即购买", "购买", "充值", "¥", "￥"))
+                    or (
+                        any(c in s_txt for c in ("勾玉", "龙玉"))
+                        and any(w in s_txt for w in ("不足", "消耗", "花费", "支付", "使用", "复活", "接力", "确认"))
+                    )
                 )
                 if is_paid_settle:
                     logger.warning("[结算] 检测到购买/消耗确认框，拒绝点确定，改点取消/返回。")
@@ -934,6 +1005,12 @@ class CombatAdapter:
             if bounty_mvp_burst is not None
             else ((not is_arena) and ("悬赏" in (label or "")))
         )
+        # Only hold the 18s opening Boss runway on real Boss/Bounty/Abyss runs — NOT on Clan Prep minigames,
+        # Workshop maps, or Clan War team battles where no Boss HP bar appears at start!
+        use_opening_runway = (not is_arena) and (
+            use_mvp_burst
+            or any(k in (label or "") for k in ("悬赏", "首领", "BOSS", "Boss", "boss", "深渊"))
+        )
         limit_desc = "不限时(直至角色阵亡正常结算)" if max_seconds <= 0 else f"{max_seconds}s"
         logger.info(
             "[%s] 已进入战斗 (模式=%s, 竞技场=%s, 悬赏抢MVP11爆发=%s, 时长=%s)...",
@@ -951,6 +1028,7 @@ class CombatAdapter:
         last_ocr_ts: float = 0.0
         last_slot_tap: Dict[str, float] = {}
         mvp_state: Dict[str, Any] = {}
+        relay_attempts: int = 0
         ocr_interval = 1.1 if is_arena else (2.8 if use_mvp_burst else 1.6)
 
         while max_seconds <= 0 or (time.time() - start < max_seconds):
@@ -960,7 +1038,8 @@ class CombatAdapter:
 
             # Only detect Dragon Ride in Arena (Bounty permanently displays a flaming Ult orb at top-left (63,67)!)
             dragon_active = self.is_dragon_ride(img) if is_arena else False
-            hud_active = dragon_active or self._looks_like_active_combat_hud(img)
+            mono_ult_active = saw_combat_or_settle and (now < ult_burst_until) and self.is_ult_monochrome_active(img)
+            hud_active = dragon_active or self._looks_like_active_combat_hud(img) or mono_ult_active
             boss_exposed = False if dragon_active else self.has_boss_hp_bar(img)
             if hud_active:
                 saw_combat_or_settle = True
@@ -983,7 +1062,7 @@ class CombatAdapter:
                     )
                     cur_page = self.nav.detect_page(img)
                 if cur_page in self.LOBBY_PAGES:
-                    if not any(k in txt for k in ("恭喜获得", "点击空白处", "本局获得宝箱", "分享和收藏")):
+                    if not any(k in txt for k in self.SETTLE_OVERLAY_BLOCKERS):
                         if saw_combat_or_settle:
                             logger.info("[%s] 已自动回到页面 %s，战斗结束。", label, cur_page)
                             return True
@@ -1003,19 +1082,37 @@ class CombatAdapter:
                     continue
 
                 # 2. Relay screen ('选择忍者接力'): exact measured slot Xs (445, 640, 835)!
+                #    Cycles slots on retry (max 3 tries) in case preferred backup ninja is unavailable/dead,
+                #    supports free team-relay in Bounty/Abyss (when no paid jade text), and cancels jade shortages!
                 if "选择忍者接力" in txt:
                     saw_combat_or_settle = True
                     slot_idx = max(1, min(3, int(relay_slot))) - 1 if relay_slot > 0 else -1
-                    relay_x = self.RELAY_SLOT_XS[slot_idx] if slot_idx >= 0 else 445
-                    if relay_slot > 0 and allow_free_relay and "每日首次接力免费" in txt:
-                        logger.info("[%s] 检测到「每日首次接力免费」，立即点击位置%d (%d,365) 接力续跑！", label, relay_slot, relay_x)
-                        self.nav.tap(relay_x, 365, wait=1.8, check_drift=False)
-                    elif relay_slot > 0 and allow_paid_relay:
-                        logger.info("[%s] 按用户「允许勾玉接力」配置点击位置%d (%d,365) 接力！", label, relay_slot, relay_x)
-                        self.nav.tap(relay_x, 365, wait=1.8, check_drift=False)
+                    cur_idx = (slot_idx + relay_attempts) % len(self.RELAY_SLOT_XS) if slot_idx >= 0 else 0
+                    relay_x = self.RELAY_SLOT_XS[cur_idx]
+                    has_paid_relay_cue = (
+                        any(k in txt for k in ("勾玉", "消耗", "购买", "充值", "龙玉"))
+                        and ("每日首次接力免费" not in txt)
+                    )
+                    can_free_relay = (
+                        relay_slot > 0
+                        and allow_free_relay
+                        and (("每日首次接力免费" in txt) or ((not is_arena) and (not has_paid_relay_cue)))
+                    )
+                    if relay_attempts < 3 and (can_free_relay or (relay_slot > 0 and allow_paid_relay)):
+                        relay_attempts += 1
+                        mode_tag = "免费接力" if can_free_relay else "勾玉接力"
+                        logger.info("[%s] 检测到接力界面(%s)，点击位置%d (%d,365) 接力续跑(第%d次)！", label, mode_tag, cur_idx + 1, relay_x, relay_attempts)
+                        self.nav.tap(relay_x, 365, wait=1.5, check_drift=False)
+                        chk_r = self.nav.adb.screencap_fast()
+                        chk_rt = self.nav.vision.read_text_concat(chk_r, roi=self.SETTLE_MID_ROI)
+                        if any(k in chk_rt for k in ("勾玉不足", "龙玉不足", "充值", "确认购买", "是否消耗")):
+                            logger.warning("[%s] 接力触发扣费/余额不足弹窗，立即取消并跳过接力！", label)
+                            self.nav.tap_text(["取消", "返回", "关闭"], roi=(260, 420, 960, 660), wait=0.9, img=chk_r, check_drift=False)
+                            relay_attempts = 3
                     else:
                         logger.info("[%s] 检测到接力界面，点击「跳过」(0勾玉) 进入结算...", label)
-                        self.nav.tap(640, 695, wait=1.3, check_drift=False)
+                        if not self.nav.tap_text(["跳过"], roi=(420, 580, 860, 718), wait=1.3, img=img, check_drift=False):
+                            self.nav.tap(640, 695, wait=1.3, check_drift=False)
                     ult_burst_until = 0.0
                     ult_ready_since = 0.0
                     continue
@@ -1090,6 +1187,7 @@ class CombatAdapter:
                     last_any_weapon_ts=last_any_weapon_ts,
                     bounty_mvp_burst=use_mvp_burst,
                     mvp_state=mvp_state,
+                    hold_opening_runway=use_opening_runway,
                 )
                 tick += 1
                 self.nav.sleep(
@@ -1157,13 +1255,12 @@ class CombatAdapter:
     SHOP_CARD_XS = (296, 521, 748, 972)
 
     @classmethod
-    def parse_3v3_shop_cards(cls, img: np.ndarray, vision) -> Tuple[int, List[Dict[str, Any]]]:
-        """Parse current Goldfish Coins and the 4 card slots on the 3V3 卡片商店 screen.
-        Strictly separates card title (y=434..482) from card description (y=484..575) so descriptions
-        NEVER overwrite card names (live-verified 12/12 on match_run3 Shop #1 & Shop #2 frames!).
-        """
+    def _parse_3v3_shop_cards_with_flag(cls, img: np.ndarray, vision) -> Tuple[int, bool, List[Dict[str, Any]]]:
+        """Internal parser returning ``(coins, coin_read_ok, cards)`` so literal '0' coins is NEVER
+        overwritten by stale ``fallback_coins`` while transient OCR misses still fall back safely."""
         coin_txt = vision.read_text_concat(img, roi=(1055, 4, 1225, 58))
         m_coin = re.search(r"(\d+)", coin_txt or "")
+        coin_read_ok = m_coin is not None
         coins = int(m_coin.group(1)) if m_coin else 0
 
         boxes = vision.ocr(img, roi=(160, 225, 1110, 580))
@@ -1205,6 +1302,15 @@ class CombatAdapter:
                     "name": name,
                     "desc": desc,
                 })
+        return coins, coin_read_ok, cards
+
+    @classmethod
+    def parse_3v3_shop_cards(cls, img: np.ndarray, vision) -> Tuple[int, List[Dict[str, Any]]]:
+        """Parse current Goldfish Coins and the 4 card slots on the 3V3 卡片商店 screen.
+        Strictly separates card title (y=434..482) from card description (y=484..575) so descriptions
+        NEVER overwrite card names (live-verified 12/12 on match_run3 Shop #1 & Shop #2 frames!).
+        """
+        coins, _ok, cards = cls._parse_3v3_shop_cards_with_flag(img, vision)
         return coins, cards
 
     def _handle_3v3_card_shop(
@@ -1217,9 +1323,9 @@ class CombatAdapter:
         """Auto-pick the best affordable non-banned card in 3V3 卡片商店 (works in Shop #1 AND Shop #2!).
         Returns ``(bought_any: bool, remaining_coins_estimate: int)``.
         """
-        coins, cards = self.parse_3v3_shop_cards(img, self.nav.vision)
-        if coins <= 0 and fallback_coins > 0:
-            # Brief teammate buff toast may cover top-right coins for 1 frame; keep prior shop balance
+        coins, coin_read_ok, cards = self._parse_3v3_shop_cards_with_flag(img, self.nav.vision)
+        if (not coin_read_ok) and fallback_coins > 0:
+            # Brief teammate buff toast covered top-right coins -> keep prior shop balance (never override literal 0!)
             coins = fallback_coins
         if not cards:
             return False, coins
@@ -1260,53 +1366,73 @@ class CombatAdapter:
         last_slot_tap: Dict[str, float],
         probe_idx: int,
     ) -> Tuple[float, int]:
-        """Universal strictly Boss-only 3V3 combat cycle (supports 1-button AND 2-button ninjas like 双焰小椒):
-        - Detects charged Ultimate across ALL 3 left positions ((63,218), (74,376), (76,330)), enters
-          multi-stage Ult loop (including monochrome ink overlay detection + active orb at (76,330) + 2式 sub-orbs).
-        - Detects & fires ALL 5 bottom slots: 主武器(380,622), 副武器/赛季武器(520,622), 连携/卡牌1(636,622),
-          卡牌2/流派(745,622), 召唤兽(900,626) + left 角色小技能(60,212) when ninja has 2 left buttons!
-        - Synergy burst: immediately follows Ultimate / Primary Weapon with 连携(636,622) & 副武器(520,622)
-          so +300 ATK Link buff stacks cleanly!
+        """Universal strictly Boss-only 3V3 combat cycle handling BOTH full-Ult AND uncharged-Ult entry:
+        - Phase 1 (能量未满攒能期): when Ult < 100%, NEVER falsely lock into Ult-spam! Aggressively fires
+          主武器(380,622), 副武器/赛季武器(520,622), 连携/卡牌1(636,622), 卡牌2/流派(745,622), 召唤兽(900,626),
+          plus 2-button 角色小技能(60,212) (unlocked immediately on frame 0!) to charge Ult energy fast!
+        - Phase 2 (满能爆发期): the instant true 100% Ult lights up at (76,330)/(74,376) (or 12/12 full (63,218)),
+          unleashes Ultimate + stacks 连携/副武器, enters multi-stage tapping (water-ink monochrome + 2式 sub-orbs).
+          If an Ult tap does NOT activate monochrome ink/sub-orbs within 1.35s (e.g. silenced/stunned/not full),
+          immediately cancels ult_burst_until and returns to weapon/link energy charging!
         - Active jump/flip dodging ONLY while Boss is in the battlefield.
         """
         now = time.time()
         mono_ult = self.is_ult_monochrome_active(img)
-        if mono_ult and now >= ult_burst_until:
-            logger.info("[%s] [3V3 Boss] 检测到忍术大招水墨生效，进入分段大招连点！", label)
-            ult_burst_until = now + 9.0
+        sub_hits = self.detect_ult_sub_orbs(img) if (mono_ult or now < ult_burst_until) else []
+        if mono_ult or sub_hits:
+            last_slot_tap["__ult_confirmed__"] = 1.0
+            if now >= ult_burst_until:
+                logger.info("[%s] [3V3 Boss] 检测到忍术大招水墨生效，进入分段大招连点！", label)
+                ult_burst_until = now + 9.0
+
+        # Non-ideal guard: if Ult was tapped >= 1.35s ago but neither monochrome ink nor sub-orbs appeared
+        # (e.g., energy wasn't actually 100% / blocked by enemy card / Boss hit-stun), cancel fake Ult lock immediately!
+        ult_tapped_ts = float(last_slot_tap.get("__ult_tapped_ts__", 0.0))
+        if (
+            now < ult_burst_until
+            and float(last_slot_tap.get("__ult_confirmed__", 0.0)) < 0.5
+            and ult_tapped_ts > 0.0
+            and (now - ult_tapped_ts) >= 1.35
+        ):
+            logger.info("[%s] [3V3 Boss] 大招点击后1.35s未检测到水墨生效（能量未满/被控），切回武器与连携继续攒能！", label)
+            ult_burst_until = 0.0
+            last_slot_tap["__ult_tapped_ts__"] = 0.0
 
         # 1. Ultimate detection across ALL 3 left positions + active multi-stage tapping
         ult_xy = self.detect_3v3_boss_ult_ready_xy(img)
         fired_major_burst = False
-        if ult_xy is not None and not mono_ult:
-            if now >= ult_burst_until:
-                logger.info("[%s] [3V3 Boss] 大招已满(%d,%d)，立即开大并叠加连携/武器爆发！", label, ult_xy[0], ult_xy[1])
-                ult_burst_until = now + 9.0
-                last_slot_tap["__ult_origin_y__"] = float(ult_xy[1])
+        in_active_ult = mono_ult or (now < ult_burst_until)
+        if ult_xy is not None and not mono_ult and now >= ult_burst_until:
+            logger.info("[%s] [3V3 Boss] 大招能量已满(%d,%d)，立即开大并叠加连携/武器爆发！", label, ult_xy[0], ult_xy[1])
+            ult_burst_until = now + 9.0
+            last_slot_tap["__ult_origin_y__"] = float(ult_xy[1])
+            last_slot_tap["__ult_tapped_ts__"] = now
+            last_slot_tap["__ult_confirmed__"] = 0.0
             self.nav.adb.tap(ult_xy[0], ult_xy[1], jitter=3, delay_after=0.04)
             last_slot_tap["__3v3_ult__"] = now
             fired_major_burst = True
-        elif mono_ult or now < ult_burst_until:
+            in_active_ult = True
+        elif in_active_ult:
             # Active Ult phase: sub-orbs (185,250)/(205,405) take priority (prefer 2式 for peak Boss DPS);
             # otherwise tap enlarged active Ult orb at (76,330) (live-verified on 032_064.2s!)
-            sub_hits = self.detect_ult_sub_orbs(img)
             if sub_hits:
                 sx_u, sy_u = sub_hits[-1] if len(sub_hits) >= 2 else sub_hits[0]
                 logger.info("[%s] [3V3 Boss] 点击大招分段子球(%d,%d)！", label, sx_u, sy_u)
                 self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.04)
             else:
-                self.nav.adb.tap(self.ULTIMATE_XY[0], self.ULTIMATE_XY[1], jitter=4, delay_after=0.04)
-        elif (now - last_slot_tap.get("__3v3_ult__", 0.0)) >= 1.5:
-            # Boss is visibly on screen: alternate gentle Ult probe between (63,218) and (74,376) so BOTH
-            # 1-button (伊鹤) and 2-button (双焰小椒) ninjas never stall even with unusual Ult ring skins!
-            ult_probe_seq = (self.ULTIMATE_3V3_BOSS_XY, self.ULTIMATE_MID_LOW_XY)
+                tap_u = ult_xy or self.ULTIMATE_XY
+                self.nav.adb.tap(tap_u[0], tap_u[1], jitter=4, delay_after=0.04)
+        elif (now - last_slot_tap.get("__3v3_ult__", 0.0)) >= 2.6:
+            # Gentle low-frequency safety Ult probe ONLY every 2.6s (never wastes charging ticks spamming empty Ult!)
+            ult_probe_seq = (self.ULTIMATE_XY, self.ULTIMATE_MID_LOW_XY)
             u_idx = int(last_slot_tap.get("__ult_probe_i__", 0))
             ux, uy = ult_probe_seq[u_idx % len(ult_probe_seq)]
             last_slot_tap["__ult_probe_i__"] = u_idx + 1
-            self.nav.adb.tap(ux, uy, jitter=3, delay_after=0.04)
+            self.nav.adb.tap(ux, uy, jitter=3, delay_after=0.03)
             last_slot_tap["__3v3_ult__"] = now
 
-        # 2. ALL 5 bottom Boss skill slots: 主武器 / 副武器(赛季) / 连携(卡牌1) / 卡牌2(流派) / 召唤兽
+        # 2. ALL 5 bottom Boss skill slots: 主武器 / 副武器(赛季武器) / 连携(战斗卡牌1) / 卡牌2(流派) / 召唤兽
+        #    When Ult is NOT full yet, firing these aggressively builds Ult energy + deals Boss damage!
         boss_slots = (
             ("主武器", self.PRIMARY_WEAPON_XY),
             ("副武器/赛季武器", (520, 622)),
@@ -1319,7 +1445,8 @@ class CombatAdapter:
             if (now - last_slot_tap.get(name, 0.0)) < 1.5:
                 continue
             if self.is_3v3_slot_ready(img, sx, sy):
-                logger.info("[%s] [3V3 Boss] 释放「%s」(%d,%d)！", label, name, sx, sy)
+                phase_tag = "攒能释放" if not in_active_ult else "爆发叠加"
+                logger.info("[%s] [3V3 Boss] [%s]「%s」(%d,%d)！", label, phase_tag, name, sx, sy)
                 self.nav.adb.tap(sx, sy, jitter=3, delay_after=0.04)
                 last_slot_tap[name] = time.time()
                 fired_any = True
@@ -1333,16 +1460,23 @@ class CombatAdapter:
                     self.nav.adb.tap(sx, sy, jitter=3, delay_after=0.03)
                     last_slot_tap[syn_name] = time.time()
 
-        # Left Character Skill (60, 212) for 2-button ninjas (e.g. 双焰小椒火球/踢击 when Ult sits at y>=300)
-        if not mono_ult and float(last_slot_tap.get("__ult_origin_y__", 0.0)) >= 300.0:
+        # Left Character Skill (60, 212) for 2-button ninjas (e.g. 双焰小椒):
+        # Unlocked on Frame 0 (even when Ult < 100%!) whenever lower Ult orb casing is detected at (74, 376)!
+        is_two_btn_ninja = (
+            float(last_slot_tap.get("__ult_origin_y__", 0.0)) >= 350.0
+            or self._has_lower_ult_orb_casing(img)
+        )
+        if not mono_ult and is_two_btn_ninja:
             if (now - last_slot_tap.get("角色小技能", 0.0)) >= 2.0 and self.is_3v3_slot_ready(img, *self.CHARACTER_SKILL_XY):
-                logger.info("[%s] [3V3 Boss] 释放「角色小技能」(%d,%d)！", label, *self.CHARACTER_SKILL_XY)
+                logger.info("[%s] [3V3 Boss] 释放「角色小技能」(%d,%d) 攒能输出！", label, *self.CHARACTER_SKILL_XY)
                 self.nav.adb.tap(self.CHARACTER_SKILL_XY[0], self.CHARACTER_SKILL_XY[1], jitter=3, delay_after=0.04)
                 last_slot_tap["角色小技能"] = time.time()
                 fired_any = True
 
-        # Staggered Boss-only safety probe across all 5 bottom slots (1 slot per ~0.95s)
-        if not fired_any and not mono_ult and (now - last_slot_tap.get("__boss_probe__", 0.0)) >= 0.95:
+        # Faster staggered safety probe while energy-charging (0.65s) vs normal (0.95s) so exotic weapon/link skins
+        # NEVER sit idle when Ult energy is still charging!
+        probe_gap = 0.65 if not in_active_ult else 0.95
+        if not fired_any and not mono_ult and (now - last_slot_tap.get("__boss_probe__", 0.0)) >= probe_gap:
             name, (sx, sy) = boss_slots[probe_idx % len(boss_slots)]
             probe_idx += 1
             self.nav.adb.tap(sx, sy, jitter=3, delay_after=0.03)
@@ -1472,6 +1606,8 @@ class CombatAdapter:
         last_slot_tap: Dict[str, float] = {}
         last_ocr_ts = 0.0
         saw_combat = False
+        lobby_no_hud_ticks = 0
+        spectating = False
         in_boss = False
         boss_count_seen = 0
         boss_absent_streak = 0
@@ -1494,14 +1630,15 @@ class CombatAdapter:
             now = time.time()
 
             # 1. Fast visual checks (<1ms): HUD controls + monochrome Ult + runner Ult + strict 3V3 Boss detector
-            mono_ult = self.is_ult_monochrome_active(img)
-            hud_active = (
+            #    When spectating teammates after skipping relay (allow_relay=False), NEVER fire Boss/Route/Blessing!
+            mono_ult = (not spectating) and self.is_ult_monochrome_active(img)
+            hud_active = (not spectating) and (
                 self._has_bottom_run_controls(img)
                 or self.is_dragon_ride(img)
                 or (in_boss and mono_ult)
             )
-            boss_visual = self.is_3v3_boss_battle(img)
-            runner_tl_ult = (not in_boss or not boss_visual) and self._has_runner_top_left_ult(img)
+            boss_visual = (not spectating) and self.is_3v3_boss_battle(img)
+            runner_tl_ult = (not spectating) and (not in_boss or not boss_visual) and self._has_runner_top_left_ult(img)
 
             # Confirm Boss transitions with tight Boss-bar OCR + Ult cut-in debounce (ZERO premature Boss exit!)
             if boss_visual and not in_boss:
@@ -1530,26 +1667,33 @@ class CombatAdapter:
                         boss_absent_streak = 0
                         boss_absent_since = 0.0
                     else:
-                        if boss_absent_since == 0.0:
-                            boss_absent_since = now
-                        boss_absent_streak += 1
-                        if (runner_tl_ult and hud_active) or (boss_absent_streak >= 3 and (now - boss_absent_since) >= 1.6):
-                            in_boss = False
-                            ult_burst_until = 0.0
+                        # Freeze Boss exit counter while 选择忍者接力 overlay covers Boss 1 so backup relay
+                        # does NOT falsely mark Boss 1 as defeated and bump boss_count_seen to 2!
+                        relay_chk_txt = self.nav.vision.read_text_concat(img, roi=(360, 120, 920, 245))
+                        if "接力" in relay_chk_txt:
                             boss_absent_streak = 0
                             boss_absent_since = 0.0
-                            if boss_count_seen == 1 and not seg2_dispatched:
-                                boss1_end_ts = now
-                                post_boss1_blessing_active = True
-                                logger.info(
-                                    "[%s] 第 1 个 Boss 已击杀，进入战后漂浮卡牌祝福拾取与后半段(阶段二)衔接监视！",
-                                    label,
-                                )
-                            else:
-                                logger.info(
-                                    "[%s] 第 %d 个 Boss 阶段结束，切回跑图/结算监视（停止一切大招与武器释放）！",
-                                    label, boss_count_seen,
-                                )
+                        else:
+                            if boss_absent_since == 0.0:
+                                boss_absent_since = now
+                            boss_absent_streak += 1
+                            if (runner_tl_ult and hud_active) or (boss_absent_streak >= 3 and (now - boss_absent_since) >= 1.6):
+                                in_boss = False
+                                ult_burst_until = 0.0
+                                boss_absent_streak = 0
+                                boss_absent_since = 0.0
+                                if boss_count_seen == 1 and not seg2_dispatched:
+                                    boss1_end_ts = now
+                                    post_boss1_blessing_active = True
+                                    logger.info(
+                                        "[%s] 第 1 个 Boss 已击杀，进入战后漂浮卡牌祝福拾取与后半段(阶段二)衔接监视！",
+                                        label,
+                                    )
+                                else:
+                                    logger.info(
+                                        "[%s] 第 %d 个 Boss 阶段结束，切回跑图/结算监视（停止一切大招与武器释放）！",
+                                        label, boss_count_seen,
+                                    )
 
             # 1.5 Post-Boss-1 Floating Card Blessing(s) & Catch-Up Floating Cards catcher!
             #     Runs ONLY during the flat safe post-Boss-1 corridor BEFORE Segment 2 route starts
@@ -1609,12 +1753,41 @@ class CombatAdapter:
                     if saw_combat:
                         logger.info("[%s] 已自动回到3V3界面，本局结束。", label)
                         return True
+                    lobby_no_hud_ticks += 1
+                    if (lobby_no_hud_ticks >= 5 and (now - start) >= 6.0) or lobby_no_hud_ticks >= 8:
+                        logger.warning("[%s] 始终停留在3V3大厅/匹配页且未见战斗HUD，判定对局流局/未开局，提前退出。", label)
+                        return False
                     self.nav.sleep(0.5)
                     continue
 
+                # Mid-match network reconnect popup (non-ideal WiFi jitter): tap safe reconnect button!
+                if any(k in top_mid_txt for k in ("重新连接", "网络异常", "连接断开", "连接失败")):
+                    if not any(paid in top_mid_txt for paid in ("勾玉", "龙玉", "购买", "充值", "¥", "￥")):
+                        logger.warning("[%s] 检测到局内网络波动提示(%s)，尝试重连...", label, top_mid_txt[:30])
+                        self.nav.tap_text(["重新连接", "重连", "确定", "重试"], roi=(340, 380, 940, 620), wait=1.5, img=img, check_drift=False)
+                        continue
+
+                # Non-ideal Stage-2 fallback: if teammates insta-killed Boss 1 before we saw Boss 1 HP bar,
+                # detecting '速度提升' after 35s still dispatches Segment 2 cleanly!
+                if (
+                    (not spectating)
+                    and seg1_dispatched
+                    and (not seg2_dispatched)
+                    and (not in_boss)
+                    and (now - start) >= 35.0
+                    and ("速度提升" in top_mid_txt)
+                ):
+                    boss_count_seen = max(1, boss_count_seen)
+                    post_boss1_blessing_active = False
+                    seg2_dispatched = True
+                    logger.info("[%s] 检测到「速度提升」（即使Boss 1已由队友秒杀），立刻切换阶段二（后半段跑图）！", label)
+                    if on_segment_start is not None:
+                        seg2_has_route = bool(on_segment_start("second", (cap_t0 + cap_t1) / 2))
+                        continue
+
                 # Mid-match 卡片商店 (5s countdown — works identically in BOTH Shop #1 and Shop #2!):
                 # Buy ALL affordable safe cards (up to 4) while 金鱼币 is enough!
-                if "卡片商店" in top_mid_txt:
+                if (not spectating) and ("卡片商店" in top_mid_txt):
                     saw_combat = True
                     if (now - last_shop_ts) > 12.0:
                         shop_bought_slots.clear()
@@ -1625,9 +1798,18 @@ class CombatAdapter:
                             img, label, shop_bought_slots, fallback_coins=last_shop_coins
                         )
                         last_shop_coins = est_coins
-                        self.nav.sleep(0.32 if bought_ok else 0.45)
+                        self.nav.sleep(0.32 if bought_ok else 0.22)
                     else:
-                        self.nav.sleep(0.45)
+                        self.nav.sleep(0.40)
+                    continue
+
+                # Spectating teammate after death? Stop any combat clicks and wait cleanly for settlement!
+                if (not hud_active) and any(k in top_mid_txt for k in ("观战中", "切换视角")):
+                    if not spectating:
+                        logger.info("[%s] 当前处于观战状态，停止操作静候队友结束与结算。", label)
+                    spectating = True
+                    in_boss = False
+                    self.nav.sleep(0.8)
                     continue
 
                 # 3V3 Relay (选择忍者接力): STRICTLY obey user's relay_enabled switch!
@@ -1638,16 +1820,27 @@ class CombatAdapter:
                         logger.info("[%s] 检测到接力界面，未勾选「阵亡自动接力」，立即点击「跳过」跳过读秒（绝不接力）！", label)
                         if not self.nav.tap_text(["跳过"], roi=(420, 560, 860, 718), wait=1.0, img=img, check_drift=False):
                             self.nav.tap(640, 695, wait=1.0, check_drift=False)
+                        spectating = True
+                        in_boss = False
+                        ult_burst_until = 0.0
                     elif any(paid in top_mid_txt for paid in ("勾玉", "消耗", "购买", "消费", "龙玉")):
                         logger.info("[%s] 检测到付费接力(%s)，点击「跳过」(0勾玉)！", label, top_mid_txt[:30])
                         if not self.nav.tap_text(["跳过"], roi=(420, 560, 860, 718), wait=1.0, img=img, check_drift=False):
                             self.nav.tap(640, 695, wait=1.0, check_drift=False)
+                        spectating = True
+                        in_boss = False
+                        ult_burst_until = 0.0
                     else:
                         relay_idx = int(last_slot_tap.get("__relay_idx__", 0))
                         rx = self.RELAY_SLOT_XS[relay_idx % len(self.RELAY_SLOT_XS)]
-                        last_slot_tap["__relay_idx__"] = relay_idx + 1
                         logger.info("[%s] 检测到3V3小队接力(已勾选接力)，点击位置%d (%d,365) 切备用忍者继续战斗！", label, (relay_idx % 3) + 1, rx)
                         self.nav.tap(rx, 365, wait=1.4, check_drift=False)
+                        # Backup ninja enters with 0% Ult & potentially different skill layout -> reset combat state!
+                        last_slot_tap.clear()
+                        last_slot_tap["__relay_idx__"] = relay_idx + 1
+                        ult_burst_until = 0.0
+                        boss_absent_streak = 0
+                        boss_absent_since = 0.0
                     continue
 
                 # 3V3 Settlement detection (strictly when NOT in active combat HUD!)

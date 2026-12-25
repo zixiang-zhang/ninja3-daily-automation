@@ -618,6 +618,13 @@ class RoutePlayer:
                             logger.info("[跑法] 校准点「%s」漂移 %.2fs，已纠偏。", cp.label, drift)
                 event_time, event = timeline[ai]
                 remaining = event_time - now
+                if remaining < -self.max_drift:
+                    logger.warning(
+                        "[跑法] 动作 #%d 滞后 %.2fs 超限(可能ADB短暂卡顿)，中止回放避免错拍乱点！",
+                        ai + 1,
+                        -remaining,
+                    )
+                    return "drift"
                 if remaining <= 0.002:
                     ai += 1
                     if self.route.touch_frames:
@@ -633,9 +640,12 @@ class RoutePlayer:
         finally:
             watcher_done.set()
             if watcher_thread is not None:
-                watcher_thread.join(timeout=1.5)
+                watcher_thread.join(timeout=2.5)
             if self.route.touch_frames and self.release_touches is not None:
-                self.release_touches()
+                try:
+                    self.release_touches()
+                except Exception as exc:
+                    logger.debug("[跑法] release_touches 清理异常(已忽略，不掩盖上层停止/顶号信号): %s", exc)
 
 
 # ------------------------------------------------- map-aware route picking

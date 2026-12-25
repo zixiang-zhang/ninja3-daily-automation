@@ -27,6 +27,7 @@ import logging
 import os
 import tempfile
 import threading
+import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Union
@@ -84,27 +85,39 @@ class CheckpointStore:
         logger.warning("[checkpoint] 文件损坏，已备份为 %s 并重建空记录。", backup)
         return backup
 
-    def _load(self) -> Dict[str, Any]:
-        """读取全部记录；不存在返回空结构，损坏则备份后返回空结构。"""
+    def _load(self, raise_on_io: bool = False) -> Dict[str, Any]:
+        """读取全部记录；不存在返回空结构，JSON损坏才备份并重建；
+        Windows 杀软/索引器短暂文件锁 (OSError) 最多重试 3 次，绝不误判损坏并抹除今日已完成记录！
+        """
         if not self.path.exists():
             return {"version": 1, "days": {}}
-        try:
-            with self.path.open("r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, dict) or not isinstance(data.get("days"), dict):
-                raise ValueError(f"checkpoint 结构异常: {type(data).__name__}")
-            # 逐桶清洗：非 dict 的桶/记录直接丢弃，避免后续 KeyError。
-            days: Dict[str, Any] = {}
-            for day_key, bucket in data["days"].items():
-                if isinstance(bucket, dict):
-                    days[str(day_key)] = {
-                        str(tid): rec for tid, rec in bucket.items() if isinstance(rec, dict)
-                    }
-            return {"version": 1, "days": days}
-        except (OSError, ValueError) as exc:
-            logger.warning("[checkpoint] 读取失败(%s): %s", self.path, exc)
-            self._backup_corrupt()
-            return {"version": 1, "days": {}}
+        raw_exc: Optional[OSError] = None
+        for attempt in range(3):
+            try:
+                with self.path.open("r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict) or not isinstance(data.get("days"), dict):
+                    raise ValueError(f"checkpoint 结构异常: {type(data).__name__}")
+                days: Dict[str, Any] = {}
+                for day_key, bucket in data["days"].items():
+                    if isinstance(bucket, dict):
+                        days[str(day_key)] = {
+                            str(tid): rec for tid, rec in bucket.items() if isinstance(rec, dict)
+                        }
+                return {"version": 1, "days": days}
+            except (ValueError, UnicodeDecodeError) as exc:
+                logger.warning("[checkpoint] 读取失败(%s): %s", self.path, exc)
+                self._backup_corrupt()
+                return {"version": 1, "days": {}}
+            except OSError as exc:
+                raw_exc = exc
+                if attempt < 2:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+        logger.warning("[checkpoint] 文件暂时被占用无法读取(%s)，保留原文件不覆盖: %s", self.path, raw_exc)
+        if raise_on_io and raw_exc is not None:
+            raise raw_exc
+        return {"version": 1, "days": {}}
 
     # ---------- 查询 ----------
 
@@ -113,7 +126,7 @@ class CheckpointStore:
     ) -> Optional[Dict[str, Any]]:
         """返回指定日期该任务的完成记录；未完成返回 None。"""
         with self._lock:
-            data = self._load()
+            data = self._load(raise_on_io=False)
         rec = data["days"].get(self._day_key(day), {}).get(str(task_id))
         if isinstance(rec, dict) and rec.get("status") == "ok":
             return rec
@@ -131,18 +144,21 @@ class CheckpointStore:
         summary: str = "",
         day: Optional[Union[str, date]] = None,
     ) -> bool:
-        """记录任务 ok 完成。成功返回 True；写失败只告警返回 False，
-        绝不让 checkpoint 落盘问题把已完成的任务变成失败。"""
+        """记录任务 ok 完成。成功返回 True；写失败或文件锁只告警返回 False，
+        绝不覆写冲掉今日其他已完成记录，也不让 checkpoint 落盘问题把已完成的任务变成失败。"""
         day_key = self._day_key(day)
         with self._lock:
-            data = self._load()  # 每次重读，避免覆盖其他进程/实例的记录
+            try:
+                data = self._load(raise_on_io=True)  # 文件短暂被锁时宁可放弃本次写入也绝不覆写清零！
+            except OSError as exc:
+                logger.warning("[checkpoint] 读取被锁跳过本次落盘(%s)，保护已有记录: %s", self.path, exc)
+                return False
             bucket = data["days"].setdefault(day_key, {})
             bucket[str(task_id)] = {
                 "status": "ok",
                 "completed_at": datetime.now().isoformat(timespec="seconds"),
                 "summary": str(summary or "")[:200],
             }
-            # 只保留最近 _MAX_DAY_BUCKETS 个日期桶（ISO 日期字符串可直接排序）。
             if len(data["days"]) > _MAX_DAY_BUCKETS:
                 for old_key in sorted(data["days"])[: len(data["days"]) - _MAX_DAY_BUCKETS]:
                     del data["days"][old_key]
@@ -156,7 +172,15 @@ class CheckpointStore:
                         json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=True)
                         f.flush()
                         os.fsync(f.fileno())
-                    os.replace(tmp_name, self.path)
+                    for rep_i in range(3):
+                        try:
+                            os.replace(tmp_name, self.path)
+                            break
+                        except PermissionError:
+                            if rep_i < 2:
+                                time.sleep(0.05 * (rep_i + 1))
+                                continue
+                            raise
                 except BaseException:
                     try:
                         os.unlink(tmp_name)

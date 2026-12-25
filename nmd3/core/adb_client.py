@@ -379,6 +379,7 @@ class AdbClient:
         with self._shell_lock:
             self._last_shell_unknown = False
             if not self._ensure_shell_unlocked(serial):
+                self._connected = False
                 return None
             assert self._shell_proc is not None and self._shell_proc.stdin is not None and self._shell_queue is not None
             q = self._shell_queue
@@ -398,6 +399,7 @@ class AdbClient:
                 self._shell_proc.stdin.flush()
             except Exception:
                 self._close_shell_unlocked()
+                self._connected = False
                 return None
             # From here the command is on the wire: any failure to see the
             # done-marker means "unknown", not "not executed".
@@ -409,15 +411,18 @@ class AdbClient:
                 if rem <= 0:
                     logger.debug("persistent adb shell timeout on: %s", cmd)
                     self._close_shell_unlocked()
+                    self._connected = False
                     return None
                 try:
                     raw_line = q.get(timeout=rem)
                 except queue.Empty:
                     logger.debug("persistent adb shell queue timeout on: %s", cmd)
                     self._close_shell_unlocked()
+                    self._connected = False
                     return None
                 if raw_line is None:
                     self._close_shell_unlocked()
+                    self._connected = False
                     return None
                 text_line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
                 if marker in text_line:
@@ -632,6 +637,7 @@ class AdbClient:
                 logger.info("自动连接到通用 ADB 设备: %s", self.serial)
 
         self.close_shell()
+        self._touch_device = None
         if ":" in self.serial:  # network serial; USB serials need no connect
             res = self._run_adb(["connect", self.serial], check=False, timeout=10.0)
             out = (res.stdout + res.stderr).decode("utf-8", errors="replace")
@@ -827,7 +833,13 @@ class AdbClient:
             except Exception as e:
                 logger.warning("screencap PNG attempt %d failed: %s", attempt + 1, e)
                 self._connected = False
-                serial = self.connect()
+                try:
+                    time.sleep(0.4)
+                    serial = self.connect()
+                except Exception as conn_e:
+                    logger.warning("screencap PNG reconnect attempt %d failed: %s", attempt + 1, conn_e)
+                    if attempt == 1:
+                        raise
 
         if not raw.startswith(b"\x89PNG"):
             tmp = Path(tempfile.gettempdir()) / f"_nmd3_cap_{random.randint(1000, 9999)}.png"
@@ -851,18 +863,30 @@ class AdbClient:
         serial = self.ensure_connected()
         if self._raw_cap_supported:
             try:
-                return self._screencap_raw(serial)
+                img = self._screencap_raw(serial)
+                self._raw_bad_header_streak = 0
+                return img
             except ValueError as e:
-                logger.debug("RAW screencap header incompatible (%s), switching permanently to PNG.", e)
-                self._raw_cap_supported = False
+                # Only permanently disable RAW mode after 2 consecutive non-empty bad headers
+                # (a single short/empty blip during ADB restart is transient, not incompatible hardware!)
+                if "short raw" not in str(e):
+                    self._raw_bad_header_streak = getattr(self, "_raw_bad_header_streak", 0) + 1
+                    if self._raw_bad_header_streak >= 2:
+                        logger.debug("RAW screencap header incompatible (%s), switching permanently to PNG.", e)
+                        self._raw_cap_supported = False
             except Exception as e:
                 logger.debug("RAW screencap transient error (%s), retrying once before PNG fallback...", e)
                 try:
                     self._connected = False
                     serial = self.connect()
-                    return self._screencap_raw(serial)
-                except ValueError:
-                    self._raw_cap_supported = False
+                    img = self._screencap_raw(serial)
+                    self._raw_bad_header_streak = 0
+                    return img
+                except ValueError as e2:
+                    if "short raw" not in str(e2):
+                        self._raw_bad_header_streak = getattr(self, "_raw_bad_header_streak", 0) + 1
+                        if self._raw_bad_header_streak >= 2:
+                            self._raw_cap_supported = False
                 except Exception:
                     pass
         return self._screencap_png(serial)
@@ -1080,8 +1104,17 @@ class AdbClient:
 
     def is_game_foreground(self) -> bool:
         focus = self.get_foreground_focus()
-        # Allow channel SDK overlay windows (e.g. 小米游戏中心 exit dialog) so handle_global_popups can tap 再玩一会
-        if any(k in focus for k in ("ninjamustdie3", "xiaomi.gamecenter", "migamesdk")):
+        # Transient empty dumpsys or Activity-transition null focus is inconclusive — avoid false relaunch storm!
+        if not focus.strip() or ("mCurrentFocus=null" in focus and "launcher" not in focus.lower()):
+            return True
+        # Allow channel SDK overlay windows (Xiaomi/Huawei/OPPO/vivo/Bilibili/TapTap/UC) so handle_global_popups can close them
+        if any(
+            k in focus.lower()
+            for k in (
+                "ninjamustdie3", "xiaomi.gamecenter", "migamesdk",
+                "huawei", "hms", "nearme", "heytap", "vivo", "bsgamesdk", "taptap", "honor", "uc.gamesdk",
+            )
+        ):
             return True
         if self.game_package:
             return self.game_package in focus

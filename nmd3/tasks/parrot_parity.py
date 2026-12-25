@@ -703,10 +703,15 @@ class SnowRealmDailyTask(SafeEventTask):
                 if self._is_multi_lobby(rimg):
                     break  # 被踢或房主解散，回到大厅重找
                 btn_roi = (920, 600, 1260, 710)
-                if self.nav.vision.find_text(rimg, ["开始战斗", "开始挑战", "开始"], roi=btn_roi):
+                room_mid_txt = self.nav.vision.read_text_concat(rimg, roi=(180, 120, 1180, 640))
+                need_more_players = any(k in room_mid_txt for k in ("至少需要", "人数不足", "队员未准备"))
+                if (not need_more_players) and self.nav.vision.find_text(rimg, ["开始战斗", "开始挑战", "开始"], roi=btn_roi):
                     self.nav.tap_text(["开始战斗", "开始挑战", "开始"], roi=btn_roi, wait=2.0, img=rimg, check_drift=False)
-                    started_combat = True
-                    break
+                    if not self._is_multi_room(self._capture_raw()):
+                        started_combat = True
+                        break
+                    self.nav.sleep(1.5)
+                    continue
                 if self.nav.vision.find_text(rimg, ["准备"], roi=btn_roi) and not self.nav.vision.find_text(rimg, ["取消准备"], roi=btn_roi):
                     self.nav.tap_text(["准备"], roi=btn_roi, wait=1.2, img=rimg, check_drift=False)
                 time.sleep(2.0)

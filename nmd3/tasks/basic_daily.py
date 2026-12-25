@@ -38,17 +38,20 @@ class MailClaimTask(BaseTask):
         read_cnt = 0
         cur = self.nav.capture()
         for _scroll_pass in range(3):
+            tried_ys = set()
             for _round in range(6):
                 if _round > 0:
                     cur = self._fast_cap()
                 tapped_row = False
                 for ry in self.MAIL_ROW_YS:
+                    if ry in tried_ys:
+                        continue  # Avoid infinite re-tap if bag is full and red dot persists on same row!
                     # Red dot sits at top-right of each left-list mail card (x=358..404, y=ry-36..ry+8)
                     dot_roi = (358, max(120, ry - 38), 404, min(615, ry + 10))
                     if self.nav.vision.has_red_dot(cur, dot_roi, min_pixels=18):
                         logger.info("[邮件] 检测到未读邮件红点 (y=%d)，点击阅读并检查附件...", ry)
+                        tried_ys.add(ry)
                         self.nav.tap(235, ry, wait=0.75, jitter=8)
-                        read_cnt += 1
                         tapped_row = True
                         # If right mail body happens to have an individual '领取' button, claim it safely!
                         body_img = self.nav.capture()
@@ -56,10 +59,13 @@ class MailClaimTask(BaseTask):
                         if claim_btn and "已领取" not in claim_btn.text:
                             self.nav.tap(claim_btn.cx, claim_btn.cy, wait=0.9)
                             self.nav.dismiss_reward_popups(2)
+                        after_row = self._fast_cap()
+                        if not self.nav.vision.has_red_dot(after_row, dot_roi, min_pixels=18):
+                            read_cnt += 1
+                        cur = after_row
                         break
                 if not tapped_row:
                     break
-            # 每页清完都继续下滑到画面不变为止，第六行以下未读不漏扫（纯像素 diff 避免冗余全屏 OCR）
             prev = cur
             self.nav.swipe(235, 540, 235, 190, ms=420, wait=0.65)
             cur = self._fast_cap()
@@ -148,6 +154,16 @@ class DailySignInTask(BaseTask):
             self.nav.clear_expected_pages()
             self.nav.return_home()
             return TaskResult(self.display_name, "error", "未识别到「本月累计签到」计数，拒绝假成功")
+        # Month-end guard: if player already signed every day of this month (CN game day), finish cleanly!
+        import calendar as _calendar
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        _game_cn = _dt.now(_tz(_td(hours=8))) - _td(hours=5)
+        _days_in_month = _calendar.monthrange(_game_cn.year, _game_cn.month)[1]
+        if days_before >= _days_in_month:
+            self.nav.clear_expected_pages()
+            self.nav.tap(1235, 45, wait=0.8)
+            self.nav.return_home()
+            return TaskResult(self.display_name, "ok", f"本月签到已全满 ({days_before}/{_days_in_month} 次)")
         target_day = days_before + 1
         target_row = (target_day - 1) // 5  # 0-based row (0=1..5, 1=6..10, 2=11..15...)
         target_col = (target_day - 1) % 5
@@ -185,15 +201,26 @@ class DailySignInTask(BaseTask):
                         logger.info("[每日签到] 通过上方 %s 定位到 %s (%d, %d)，点击签到...", above_txt, target_txt, tap_xy[0], tap_xy[1])
 
             if tap_xy is not None:
+                # Pre-tap paid-补签 guard: if the target card already says '补签' / shows jade cost, NEVER click it!
+                card_roi = (max(250, tap_xy[0] - 95), max(260, tap_xy[1] - 95), min(1265, tap_xy[0] + 95), min(715, tap_xy[1] + 95))
+                card_txt = self.nav.vision.read_text_concat(cur, roi=card_roi)
+                if "补签" in card_txt:
+                    logger.info("[每日签到] 目标卡 %s 为付费「补签」卡，说明今日已签到，安全跳过不点击！", target_txt)
+                    self.nav.clear_expected_pages()
+                    self.nav.tap(1235, 45, wait=0.8)
+                    self.nav.return_home()
+                    return TaskResult(self.display_name, "ok", f"今日已签到(本月累计 {days_before} 次，已跳过付费补签卡 {target_txt})")
                 self.nav.tap(tap_xy[0], tap_xy[1], wait=1.3)
                 pop = self.nav.capture(handle_interrupts=False, check_drift=False)
                 pop_top = self.nav.vision.read_text_concat(pop, roi=(320, 20, 960, 200))
                 pop_mid = self.nav.vision.read_text_concat(pop, roi=(280, 220, 1000, 560))
                 if any(k in pop_top for k in ("恭喜获得", "获得奖励", "签到成功", "领取成功")):
                     got_reward = True
-                if any(k in pop_mid for k in ("补签", "消耗勾玉", "勾玉")):
+                # Require explicit spend/makeup wording (NOT bare '勾玉', which appears in Day 5/10/15/20/25 reward previews!)
+                if any(k in pop_mid for k in ("补签", "消耗勾玉", "花费勾玉", "是否消耗", "勾玉不足")):
                     saw_paid_prompt = True
-                    self.nav.tap_text(["取消", "关闭"], roi=(260, 420, 720, 640), wait=0.8, img=pop, check_drift=False)
+                    if not self.nav.tap_text(["取消", "关闭"], roi=(260, 420, 720, 640), wait=0.8, img=pop, check_drift=False):
+                        self.nav.tap(470, 528, wait=0.8, check_drift=False)
                 self.nav.dismiss_reward_popups(3)
                 tapped_card = True
                 break
@@ -222,7 +249,13 @@ class DailySignInTask(BaseTask):
                 "ok",
                 f"签到成功！本月累计签到 {days_before} → {days_after if days_after >= 0 else target_day} 次 ({target_txt})",
             )
-        if tapped_card and not saw_paid_prompt and days_after == days_before and days_before >= 1:
+        if tapped_card and days_after == days_before and days_before >= 1:
+            if saw_paid_prompt:
+                return TaskResult(
+                    self.display_name,
+                    "ok",
+                    f"今日已签到(本月累计 {days_before} 次，已拦截付费补签弹窗)",
+                )
             return TaskResult(
                 self.display_name,
                 "ok",
@@ -298,8 +331,10 @@ class FriendRiceBallTask(BaseTask):
             else:
                 details.append(f"收取弹窗: {header_after or header_before}")
 
-            # Close popup by tapping outside left margin
-            self.nav.tap(60, 50, wait=0.8)
+            # Close popup by tapping outside left margin ONLY if popup is still open
+            # (tapping (60, 50) when popup already closed hits Friends back-arrow and crashes want_send!)
+            if "收取饭团" in header_after or "今日已领取" in header_after:
+                self.nav.tap(60, 50, wait=0.8)
 
         # Step 2: Optional extra send to friends in friend list who have bright orange send arrow
         sent_count = 0
@@ -685,7 +720,10 @@ class RankPrestigeTask(BaseTask):
                 claimed_in_place = False
                 navigated_away = False
                 for q_txt, btn_txt, tap_xy in quests:
-                    if any(k in btn_txt for k in ("领取", "完成")) and not any(bad in btn_txt for bad in ("已领取", "己领取", "前往")):
+                    if (
+                        any(k in btn_txt for k in ("领取", "点击完成"))
+                        and not any(bad in btn_txt for bad in ("已领取", "己领取", "已完成", "未完成", "不可领取", "前往"))
+                    ):
                         logger.info("[忍阶每日任务] 任务「%s」可直接领取 (%s)，原地点击领取！", q_txt, btn_txt)
                         self.nav.tap(tap_xy[0], tap_xy[1], wait=1.0)
                         self.nav.dismiss_reward_popups(2)
@@ -867,59 +905,79 @@ class BattlePassTask(BaseTask):
             break
 
         details = []
-        # Step 1: 每日试炼 (OCR-located top tab) — claim any completed daily trial cards + ALL unlocked milestone chests!
-        self._tap_bp_top_tab("每日试炼", (1150, 92), wait=1.0)
+        # Step 1: 每日试炼 (OCR-located top tab) — verify tab actually opened (season-end may hide 每日试炼;
+        # NEVER tap DAILY_CHESTS onto 试炼奖励's 进阶战令/购买等级!).
+        opened_daily = self._tap_bp_top_tab("每日试炼", (1150, 92), wait=1.0)
         img = self.nav.capture()
         progress_txt = self.nav.vision.read_text_concat(img, roi=(330, 580, 520, 695))
-        if not progress_txt:
-            self.nav.tap(180, 670, wait=0.6)
-            self._tap_bp_top_tab("每日试炼", (1150, 92), wait=1.1)
-            img = self.nav.capture()
-            progress_txt = self.nav.vision.read_text_concat(img, roi=(330, 580, 520, 695))
-        if not progress_txt:
+        on_reward_tab = self.nav.vision.has_text(img, ["进阶战令", "购买等级"], roi=(620, 560, 1265, 718))
+        if (not opened_daily) or on_reward_tab or (not progress_txt):
+            if not on_reward_tab:
+                self.nav.tap(180, 670, wait=0.6)
+                opened_daily = self._tap_bp_top_tab("每日试炼", (1150, 92), wait=1.1)
+                img = self.nav.capture()
+                progress_txt = self.nav.vision.read_text_concat(img, roi=(330, 580, 520, 695))
+                on_reward_tab = self.nav.vision.has_text(img, ["进阶战令", "购买等级"], roi=(620, 560, 1265, 718))
+
+        m_prog = None
+        if opened_daily and (not on_reward_tab) and progress_txt:
+            details.append(progress_txt if "进度" in progress_txt else f"今日试炼进度: {progress_txt}")
+            m_prog = re.search(r"(\d+)", progress_txt)
+            prog_val = int(m_prog.group(1)) if m_prog else 0
+            if not m_prog:
+                details.append("每日试炼进度未读到，宝箱未核验")
+
+            # Claim ALL individual daily trial tasks showing '领取' (up to 8 tasks!)
+            daily_tasks_claimed = 0
+            for _ in range(8):
+                d_boxes = self.nav.vision.find_all_text(img, ["点击领取", "领取"], roi=(320, 150, 1250, 555))
+                d_box = next(
+                    (b for b in d_boxes if not any(bad in b.text for bad in ("已领取", "己领取", "不可领取", "未领取", "不可", "已完成", "前往"))),
+                    None,
+                )
+                if d_box:
+                    d_roi = (max(0, d_box.x1 - 60), max(0, d_box.y1 - 25), min(1280, d_box.x2 + 60), min(720, d_box.y2 + 25))
+                    if not self.nav.vision.is_safe_non_jade_roi(img, d_roi, strict_no_jade=self.nav.strict_no_jade):
+                        logger.warning("[战令] 每日试炼领取按钮附近检出付费标识，安全跳过。")
+                        break
+                    self.nav.tap(d_box.cx, d_box.cy, wait=0.8)
+                    self.nav.dismiss_reward_popups(2)
+                    daily_tasks_claimed += 1
+                    img = self.nav.capture()
+                else:
+                    break
+
+            # Re-read daily progress AFTER claiming daily trial quests so newly unlocked milestone chests are claimed!
+            if daily_tasks_claimed > 0:
+                new_prog_txt = self.nav.vision.read_text_concat(img, roi=(330, 580, 520, 695))
+                m_new = re.search(r"(\d+)", new_prog_txt or "")
+                if m_new:
+                    m_prog = m_new
+                    prog_val = int(m_new.group(1))
+                    progress_txt = new_prog_txt
+
+            # Tap all unlocked & unclaimed daily milestone chests (10, 20, 30, 40, 50)
+            chest_claimed = 0
+            for cx, req_pts in self.DAILY_CHESTS:
+                if prog_val < req_pts:
+                    continue
+                if not self._is_bp_chest_claimed(img, cx):
+                    self.nav.tap(cx, 615, wait=0.85)
+                    self.nav.dismiss_reward_popups(2)
+                    chest_claimed += 1
+                    img = self.nav.capture()
+            if chest_claimed:
+                logger.info("[战令一站式] ① 每日试炼：%s，已领取活跃宝箱 %d 个！", progress_txt, chest_claimed)
+                details.append(f"领取每日试炼宝箱 {chest_claimed} 次")
+            else:
+                logger.info("[战令一站式] ① 每日试炼：%s，已解锁宝箱均已领完。", progress_txt)
+        elif not opened_daily:
+            logger.info("[战令一站式] ① 每日试炼：当前未找到「每日试炼」页签（可能赛季已结束），直接跳过查领试炼奖励。")
+            details.append("每日试炼页签不可用（已安全跳过）")
+            m_prog = True  # Season ended -> don't false-downgrade to partial
+        else:
             self.nav.return_home()
             return TaskResult(self.display_name, "error", "未能打开战令「每日试炼」页，拒绝假成功")
-        details.append(progress_txt if "进度" in progress_txt else f"今日试炼进度: {progress_txt}")
-        m_prog = re.search(r"(\d+)", progress_txt)
-        # 进度读不到时绝不假设满进度点全部宝箱（2026-12-20 全量审查）
-        prog_val = int(m_prog.group(1)) if m_prog else 0
-        if not m_prog:
-            details.append("每日试炼进度未读到，宝箱未核验")
-
-        # Claim any individual daily trial tasks showing '领取' (skip already-claimed rows using find_all_text!)
-        for _ in range(4):
-            d_boxes = self.nav.vision.find_all_text(img, ["点击领取", "领取"], roi=(320, 150, 1250, 555))
-            d_box = next(
-                (b for b in d_boxes if not any(bad in b.text for bad in ("已领取", "己领取", "不可领取", "未领取", "不可", "已完成", "前往"))),
-                None,
-            )
-            if d_box:
-                # 每日领取同样做付费护栏，防「勾玉领取」类合并文案误花
-                d_roi = (max(0, d_box.x1 - 60), max(0, d_box.y1 - 25), min(1280, d_box.x2 + 60), min(720, d_box.y2 + 25))
-                if not self.nav.vision.is_safe_non_jade_roi(img, d_roi, strict_no_jade=self.nav.strict_no_jade):
-                    logger.warning("[战令] 每日试炼领取按钮附近检出付费标识，安全跳过。")
-                    break
-                self.nav.tap(d_box.cx, d_box.cy, wait=0.8)
-                self.nav.dismiss_reward_popups(2)
-                img = self.nav.capture()
-            else:
-                break
-
-        # Tap all unlocked & unclaimed daily milestone chests (10, 20, 30, 40, 50) using dark-outline checkmark check
-        chest_claimed = 0
-        for cx, req_pts in self.DAILY_CHESTS:
-            if prog_val < req_pts:
-                continue
-            if not self._is_bp_chest_claimed(img, cx):
-                self.nav.tap(cx, 615, wait=0.85)
-                self.nav.dismiss_reward_popups(2)
-                chest_claimed += 1
-                img = self.nav.capture()
-        if chest_claimed:
-            logger.info("[战令一站式] ① 每日试炼：%s，已领取活跃宝箱 %d 个！", progress_txt, chest_claimed)
-            details.append(f"领取每日试炼宝箱 {chest_claimed} 次")
-        else:
-            logger.info("[战令一站式] ① 每日试炼：%s，已解锁宝箱均已领完。", progress_txt)
 
         # Step 2: 月度试炼 (925, 92) — check & claim any completed monthly trial points in the SAME visit!
         monthly_claimed = self._claim_monthly_trial_tab()
@@ -1001,12 +1059,14 @@ class LimitedEventTask(BaseTask):
         unclaimed: List[Tuple[int, int, str]] = []
         for b in sorted(boxes, key=lambda x: x.cy):
             bt = (b.text or "").strip()
-            if not bt or len(bt) < 2 or any(bad in bt for bad in ("前往", "获取", "幻化", "已领")):
+            if not bt or len(bt) < 2 or any(
+                bad in bt for bad in ("前往", "获取", "幻化", "已领", "解锁", "开放", "秘闻", "礼物", "活动时间", "已达成")
+            ):
                 continue
             x1 = min(1260, max(0, b.x2 - 8))
             x2 = min(1160, b.x2 + 120)
             y1 = max(260, b.y1 - 12)
-            y2 = min(530, b.y2 + 12)
+            y2 = min(600, b.y2 + 12)
             if x2 <= x1 or y2 <= y1:
                 continue
             sub = img[y1:y2, x1:x2]
@@ -1311,7 +1371,7 @@ class LimitedEventTask(BaseTask):
                     ):
                         continue
                     tab_dot_roi = (170, max(85, b.cy - 68), 248, min(710, b.cy + 22))
-                    has_dot = self.nav.vision.has_red_dot(bot_sb, tab_dot_roi, min_pixels=25)
+                    has_dot = self.nav.vision.has_red_dot_badge(bot_sb, tab_dot_roi, threshold=0.58)
                     if not has_dot:
                         continue
                     logger.info("[限时活动] 左侧栏下方发现带红点活动页签「%s」(%d, %d)，切换核验免费奖励...", s_lbl, b.cx, b.cy)
@@ -1324,17 +1384,20 @@ class LimitedEventTask(BaseTask):
                             claimed_limited += lore_c
                             details.append(f"武器秘闻免费领x{lore_c}")
                     elif not self._is_cum_recharge_page(pg_txt) and not any(k in pg_txt for k in ("猫太酬宾", "猫太")):
-                        # Standard free claim button on any other newly-scrolled limited tab
+                        # Standard free claim button on any other newly-scrolled limited tab (strict filter + verify!)
                         for b_c in self.nav.vision.find_all_text(
                             pg_img, ["免费领取", "点击领取", "一键领取", "领取"], roi=(220, 100, 1265, 700)
                         ):
-                            if any(bad in b_c.text for bad in ("已领取", "己领取", "不可领取", "购买", "充值", "龙玉", "勾玉", "前往", "¥", "￥")):
+                            if any(bad in b_c.text for bad in ("已领取", "己领取", "不可领取", "未领取", "解锁", "累充", "首充", "购买", "充值", "龙玉", "勾玉", "前往", "¥", "￥")):
                                 continue
                             b_roi = (max(0, b_c.x1 - 90), max(0, b_c.y1 - 35), min(1280, b_c.x2 + 90), min(720, b_c.y2 + 35))
                             if self.nav.vision.is_safe_non_jade_roi(pg_img, b_roi, strict_no_jade=self.nav.strict_no_jade):
                                 self.nav.tap(b_c.cx, b_c.cy, wait=1.1)
-                                self.nav.dismiss_reward_popups(2)
-                                claimed_limited += 1
+                                pop_c = self.nav.dismiss_reward_popups(2)
+                                after_lim = self.nav.capture()
+                                still_same = self.nav.vision.find_text(after_lim, [b_c.text], roi=b_roi)
+                                if pop_c > 0 or still_same is None:
+                                    claimed_limited += 1
                                 break
 
             details.append(f"限时活动巡检领取 {claimed_limited} 项（已核验）")
@@ -1404,6 +1467,8 @@ class RedeemCodeTask(BaseTask):
 
             ok = self.nav.adb.input_unicode_text(code)
             if not ok:
+                # Dismiss IME bar cleanly before returning False so subsequent codes don't stall on open keyboard!
+                self.nav.tap(*self.IME_BAR_CONFIRM, wait=0.5, jitter=6)
                 return False
             # Pause briefly like a human confirming what was pasted into the bottom bar
             self.nav.human_pause(0.55, 0.95)
@@ -1496,6 +1561,12 @@ class RedeemCodeTask(BaseTask):
             len(pending),
         )
         if not pending:
+            if auto_fetch and not src_stats.get("bwiki_ok", True):
+                return TaskResult(
+                    self.display_name,
+                    "partial",
+                    "BWIKI 拉取失败且本地无其他待兑码（不写今日完成标记，待网络恢复后自动重试）",
+                )
             return TaskResult(
                 self.display_name,
                 "ok",

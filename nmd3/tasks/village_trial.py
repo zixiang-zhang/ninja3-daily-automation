@@ -114,9 +114,9 @@ class VillageTrialTask(BaseTask):
         peaks.sort(key=lambda item: item[0], reverse=True)
         return peaks
 
-    def _read_card_remaining(self, img: np.ndarray, x1: int, x2: int) -> int:
-        rem_roi = (x1, 495, x2, 578)
-        txt = self.nav.vision.read_text_concat(img, roi=rem_roi)
+    def _read_card_remaining(self, img: np.ndarray, x1: int, x2: int) -> Optional[int]:
+        """Read '剩余次数:N' on a card footer. Returns None when OCR fails (never faking 0!)."""
+        txt = self.nav.vision.read_text_concat(img, roi=(x1, 495, x2, 578))
         m = re.search(r"(\d+)", txt)
         if m:
             return int(m.group(1))
@@ -133,7 +133,7 @@ class VillageTrialTask(BaseTask):
             m2 = re.search(r"(\d+)", txt2)
             if m2:
                 return int(m2.group(1))
-        return 0
+        return None
 
     def _read_selected_remaining(self, img: np.ndarray) -> Optional[int]:
         """Read the brown pill '剩余挑战次数: N' right above '出发' at (975, 560, 1265, 608)."""
@@ -239,17 +239,17 @@ class VillageTrialTask(BaseTask):
                 cards = self._find_visible_cards(cur, target_res)
                 for cx, x1, x2, score in cards:
                     card_rem = self._read_card_remaining(cur, x1, x2)
-                    if card_rem <= 0:
+                    if card_rem is not None and card_rem <= 0:
                         continue
 
                     floor_name = self._read_card_floor_name(cur, x1, x2)
                     logger.info(
-                        "[忍村试炼] 命中目标资源「%s」-> %s (cx=%d, 相似度=%.2f, 剩余次数=%d)",
+                        "[忍村试炼] 命中目标资源「%s」-> %s (cx=%d, 相似度=%.2f, 剩余次数=%s)",
                         target_res,
                         floor_name,
                         cx,
                         score,
-                        card_rem,
+                        card_rem if card_rem is not None else "?",
                     )
                     # Select floor card cleanly at its dynamic center cx
                     self.nav.tap(cx, 360, wait=1.0)
@@ -264,7 +264,7 @@ class VillageTrialTask(BaseTask):
                     # Sweep ALL remaining attempts on this BOSS floor using '扫荡' ONLY!
                     sweeps_done = 0
                     stagnant_tries = 0
-                    max_loops = max(card_rem, 3) + 1
+                    max_loops = max(card_rem or 0, 3) + 1
                     for _ in range(max_loops):
                         rice_before = self._read_rice_balls(sel_img)
                         if rice_before is not None and rice_before < 5:
@@ -275,7 +275,7 @@ class VillageTrialTask(BaseTask):
                         rem_before = self._read_selected_remaining(sel_img)
                         if rem_before is None:
                             rem_before = self._read_card_remaining(sel_img, x1, x2)
-                        if rem_before <= 0:
+                        if rem_before is None or rem_before <= 0:
                             break
 
                         sweep_xy = self._find_sweep_button_xy(sel_img)
@@ -295,8 +295,11 @@ class VillageTrialTask(BaseTask):
                         after_txt = self.nav.vision.read_text_concat(after_tap, roi=(260, 210, 1020, 540))
 
                         # CRITICAL JADE SAFETY GUARD: if rice balls insufficient popup appears, CANCEL immediately!
-                        if any(k in after_txt for k in ("饭团不足", "购买饭团", "体力不足")) or self.nav.vision.has_jade_icon(
-                            after_tap, (480, 460, 960, 600), min_pixels=60
+                        # Exclude '恭喜获得' reward drops (green 风纹石/风锤 items can trigger green jade pixel detector!).
+                        is_reward_drop = any(r in after_txt for r in ("恭喜获得", "获得奖励", "点击空白处"))
+                        if any(k in after_txt for k in ("饭团不足", "购买饭团", "体力不足")) or (
+                            (not is_reward_drop)
+                            and self.nav.vision.has_jade_icon(after_tap, (480, 460, 960, 600), min_pixels=60)
                         ):
                             logger.warning("[安全保护] 饭团不足，取消购买并停止忍村试炼扫荡！")
                             self.nav.tap(470, 528, wait=0.8, check_drift=False)  # 取消
@@ -314,21 +317,22 @@ class VillageTrialTask(BaseTask):
                             rem_after = self._read_card_remaining(sel_img, x1, x2)
                         rice_after = self._read_rice_balls(sel_img)
 
-                        verified_decrement = (rem_after < rem_before) or (
-                            rice_before is not None and rice_after is not None and rice_after < rice_before
+                        verified_decrement = (
+                            (rem_after is not None and rem_after < rem_before)
+                            or (rice_before is not None and rice_after is not None and rice_after < rice_before)
                         )
                         if verified_decrement:
                             sweeps_done += 1
                             stagnant_tries = 0
                             logger.info(
-                                "[忍村试炼] %s 扫荡核验成功 (剩余 %d -> %d, 饭团 %s -> %s)。",
+                                "[忍村试炼] %s 扫荡核验成功 (剩余 %d -> %s, 饭团 %s -> %s)。",
                                 floor_name,
                                 rem_before,
                                 rem_after,
                                 rice_before,
                                 rice_after,
                             )
-                            if rem_after <= 0:
+                            if rem_after is not None and rem_after <= 0:
                                 break
                         else:
                             stagnant_tries += 1

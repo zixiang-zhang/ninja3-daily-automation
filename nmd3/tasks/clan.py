@@ -62,6 +62,11 @@ class ClanDailyTask(BaseTask):
         if any(
             sub in txt
             for sub in (
+                "加入家族",
+                "创建家族",
+                "申请加入",
+                "一键申请",
+                "推荐家族",
                 "家族首领",
                 "本周已完成首领击杀",
                 "首领击杀",
@@ -156,8 +161,17 @@ class ClanDailyTask(BaseTask):
         want_free = bool(self.cfg.get("clan", {}).get("pray_free", True))
         allow_jade = extra_jade_prays > 0
 
+        def _parse_pray_count(s: str) -> Optional[int]:
+            m_p = re.search(r"([0-5O〇o])\s*/\s*5", s or "")
+            if not m_p:
+                return None
+            raw_d = m_p.group(1)
+            return 0 if raw_d in ("O", "〇", "o") else int(raw_d)
+
+        cur_pray_cnt = _parse_pray_count(txt)
+
         # STRICT SAFETY GUARD + POST-CHECK: free pray always allowed; extra jade prays ONLY if explicitly opted in!
-        if want_free and (not has_jade) and ("0/5" in txt or "免费" in txt):
+        if want_free and (not has_jade) and (cur_pray_cnt == 0 or "免费" in txt):
             p_box = self.nav.vision.find_text(img, ["祈福", "免费"], roi=btn_roi)
             px, py = (p_box.cx, p_box.cy) if p_box is not None else (305, 650)
             logger.info("[家族祈福] 检测到免费祈福 (%s)，点击 (%d, %d) 执行祈福...", txt, px, py)
@@ -165,15 +179,13 @@ class ClanDailyTask(BaseTask):
             self.nav.dismiss_reward_popups(4)
             after_img = self.nav.capture()
             after_txt = self.nav.vision.read_text_concat(after_img, roi=area_roi)
-            if (
-                self.nav.vision.has_jade_icon(after_img, btn_roi, min_pixels=70)
-                or "0/5" not in after_txt
-                or "已祈福" in after_txt
-            ):
+            after_cnt = _parse_pray_count(after_txt)
+            after_has_jade = self.nav.vision.has_jade_icon(after_img, btn_roi, min_pixels=70)
+            if after_has_jade or (after_cnt is not None and after_cnt >= 1):
                 msg = "免费祈福已完成(已核验)"
             else:
-                msg = f"免费祈福未核验完成(仍为:{after_txt})"
-        elif has_jade or "祈福" in txt:
+                msg = f"免费祈福未核验完成(仍为:{after_txt or '空OCR'})"
+        elif has_jade or (cur_pray_cnt is not None and cur_pray_cnt >= 1):
             logger.info("[家族祈福] 今日免费祈福已完成或需勾玉 (%s, jade=%s)，安全跳过。", txt, has_jade)
             msg = "今日免费祈福已完成(已核验跳过勾玉)"
         else:
@@ -249,24 +261,11 @@ class ClanDailyTask(BaseTask):
                     return "家族首领奖励点击后未核验领取"
                 return "已领取家族首领奖励（已核验）"
 
-        if "本周已完成首领击杀" in mid_txt or "已击杀" in mid_txt:
+        if any(k in mid_txt for k in ("本周已完成首领击杀", "已击杀", "今日已挑战", "剩余挑战次数:0", "剩余挑战次数：0", "未召唤", "暂无首领")):
             self._safe_back_to_clan_hall(1)
-            return "本周首领已击杀"
+            return "家族首领本周已击杀或今日无剩余次数/未召唤"
 
-        # If boss challenge is active (e.g. 挑战 / 开始挑战), enter auto combat
-        btn = self.nav.vision.find_text(img, ["挑战", "开始挑战", "进入"], roi=(200, 480, 850, 690))
-        if btn and not self.nav.vision.has_jade_icon(img, (btn.x1 - 50, btn.y1 - 20, btn.x2 + 50, btn.y2 + 20)):
-            self.nav.tap(btn.cx, btn.cy, wait=3.0)
-            settled = self.combat.run_until_settled(mode="auto", max_seconds=150, label="家族首领")
-            self._safe_back_to_clan_hall(2)
-            if not settled:
-                return "家族首领自动战斗未正常结算（未核验）"
-            return "已参与家族首领(自动战斗，已结算)"
-
-        # 2026-12-20 实机：首领页常态是「已召唤X(普通)」+黄色「创建队伍」
-        # 按钮（约475,610），旧代码找不到挑战就报「已检查」跳过，首领
-        # 从未真正打过。防御式补齐：创建队伍 -> 只点明确开始按钮 ->
-        # 自动战斗 -> 结算确定；未知画面离开房间不乱点（房内流程未实机）。
+        # Prefer explicit 创建队伍 BEFORE generic 挑战 (so '剩余挑战次数' header never shadows 创建队伍!)
         create_btn = self.nav.vision.find_text(img, "创建队伍", roi=(200, 480, 850, 690))
         if create_btn is not None:
             if self.nav.vision.has_jade_icon(
@@ -285,6 +284,20 @@ class ClanDailyTask(BaseTask):
             if outcome.startswith("wait_timeout"):
                 return f"已创建家族首领队伍并发送族员邀请+家族聊天招募，{outcome.split(':', 1)[-1]}，已安全退房"
             return f"家族首领创建队伍后{outcome}（未核验）"
+
+        # Direct challenge button fallback (exclude '挑战次数'/'挑战时间' labels!)
+        btn = None
+        for cand in self.nav.vision.find_all_text(img, ["开始挑战", "挑战", "进入"], roi=(200, 480, 850, 690)):
+            if not any(bad in cand.text for bad in ("次数", "时间", "记录", "排行", "已挑战")):
+                btn = cand
+                break
+        if btn and not self.nav.vision.has_jade_icon(img, (btn.x1 - 50, btn.y1 - 20, btn.x2 + 50, btn.y2 + 20)):
+            self.nav.tap(btn.cx, btn.cy, wait=3.0)
+            settled = self.combat.run_until_settled(mode="auto", max_seconds=150, label="家族首领")
+            self._safe_back_to_clan_hall(2)
+            if not settled:
+                return "家族首领自动战斗未正常结算（未核验）"
+            return "已参与家族首领(自动战斗，已结算)"
 
         self._safe_back_to_clan_hall(1)
         return "家族首领状态未核验（无领取/挑战/创建队伍入口）"
@@ -384,8 +397,14 @@ class ClanDailyTask(BaseTask):
                 ((0, 0, 1280, 240), (0, 240, 1280, 480), (0, 480, 1280, 720)),
             )
             t = re.sub(r"\s+", "", txt)
+            if fought and (
+                self._is_clan_hall(img)
+                or any(k in t for k in ("本周已完成首领击杀", "首领击杀", "领取奖励"))
+                or ("家族首领" in t and "创建队伍" in t)
+            ):
+                return "fought"
             if "家族首领" in t and "创建队伍" in t:
-                return "fought" if fought else "未能进入房间"
+                return "未能进入房间"
             if any(k in t for k in ("购买", "消耗勾玉", "饭团不足", "确认购买")):
                 self.nav.save_shot(img, "clan_boss_room_purchase_guard", subfolder="errors")
                 self.nav.tap_text(["取消", "关闭", "返回"], roi=(160, 420, 1120, 718),
@@ -413,9 +432,9 @@ class ClanDailyTask(BaseTask):
                 continue
 
             # Check clickable Start button in bottom-right (enabled by the game once 2/3/5 required teammates are ready!)
-            bot_right_txt = re.sub(r"\s+", "", self.nav.vision.read_text_concat(img, roi=(900, 560, 1275, 715)))
+            # Check FULL screen text for '未就绪'/'至少需要'/'队员未准备' so centered warning prevents false Start taps!
             start_btn = None
-            if not any(wait_k in bot_right_txt for wait_k in ("未就绪", "至少需要")):
+            if not any(wait_k in t for wait_k in ("未就绪", "至少需要", "队员未准备", "人数不足")):
                 for b in self.nav.vision.ocr(img, roi=(880, 560, 1275, 715)):
                     bt = re.sub(r"\s+", "", b.text or "")
                     if bt in ("开始挑战", "开始战斗", "开始", "出战", "确认出战", "出发"):
@@ -429,12 +448,13 @@ class ClanDailyTask(BaseTask):
                         img, roi, strict_no_jade=self.nav.strict_no_jade):
                     return "开始按钮附近检出勾玉"
                 start_taps += 1
-                if start_taps > 4:
+                if start_taps > 4 and broadcast_count > 0:
                     self._leave_clan_boss_room()
                     return "开始按钮多次点击未进战斗已离开"
-                logger.info("[家族首领] 人数已达标且就绪！点击开始按钮「%s」(%d, %d)...", start_btn.text, start_btn.cx, start_btn.cy)
-                self.nav.tap(start_btn.cx, start_btn.cy, wait=2.5, jitter=3, check_drift=False)
-                continue
+                if start_taps <= 4:
+                    logger.info("[家族首领] 人数已达标且就绪！点击开始按钮「%s」(%d, %d)...", start_btn.text, start_btn.cx, start_btn.cy)
+                    self.nav.tap(start_btn.cx, start_btn.cy, wait=2.5, jitter=3, check_drift=False)
+                    continue
 
             # In Clan Boss waiting room: invite online clanmates & broadcast to Family Chat, then wait patiently!
             in_room = any(k in t for k in ("点击邀请族员", "战斗部署", "未就绪", "队伍至少需要", "家族Boss", "家族BOSS", "邀请族员"))
@@ -600,16 +620,31 @@ class ClanDailyTask(BaseTask):
                     module_done = True
                     break
 
-                # Claim any claimable tier first (领取 button, never 已领取).
-                claim_btn = None
-                for b in self.nav.vision.find_all_text(pop, ["领取"], roi=(600, 240, 1020, 540)):
-                    if "已领取" not in b.text:
-                        claim_btn = b
+                # Claim ALL claimable tiers inside one open popup (strictly excluding 已领取/不可领取/未领取/未达成)!
+                claimed_in_popup = 0
+                for _claim_i in range(5):
+                    claim_btn = None
+                    for b in self.nav.vision.find_all_text(pop, ["领取"], roi=(600, 240, 1020, 540)):
+                        if not any(bad in b.text for bad in ("已领取", "己领取", "已领", "不可领取", "未领取", "无法领取", "未达成")):
+                            claim_btn = b
+                            break
+                    if claim_btn is None:
                         break
-                if claim_btn is not None:
                     logger.info("[备战副本] %s 有可领取奖励档，点击领取...", name)
                     self.nav.tap(claim_btn.cx, claim_btn.cy, wait=1.2)
                     self.nav.dismiss_reward_popups(2)
+                    claimed_in_popup += 1
+                    pop = self.nav.capture(check_drift=False)
+                    pop_txt = self.nav.vision.read_text_concat(pop, roi=(260, 200, 1040, 560))
+                    rows, claimed, complete = self._parse_prep_reward_status(pop_txt)
+                    if complete:
+                        break
+                if complete:
+                    self._close_prep_rewards()
+                    summaries.append(f"{name}奖励全部已领取")
+                    module_done = True
+                    break
+                if claimed_in_popup > 0:
                     self._close_prep_rewards()
                     continue
 
@@ -1016,10 +1051,12 @@ class ClanDailyTask(BaseTask):
             if "hall" in flags:
                 btn = self.nav.vision.find_text(
                     img, "进入战场", roi=(450, 560, 830, 720))
-                bx, by = (btn.cx, btn.cy) if btn is not None else (640, 645)
+                if btn is None:
+                    logger.info("[家族战] 家族战大厅当前无「进入战场」按钮，停止盲点。")
+                    return False
                 logger.info("[家族战] 在家族战大厅，点击「进入战场」进列表页 (%d,%d)...",
-                            bx, by)
-                self.nav.tap(bx, by, wait=2.2, jitter=3, check_drift=False)
+                            btn.cx, btn.cy)
+                self.nav.tap(btn.cx, btn.cy, wait=2.2, jitter=3, check_drift=False)
                 continue
             if "reward_popup" in flags:
                 return False  # 交给巡逻领箱处理弹窗
@@ -1137,9 +1174,13 @@ class ClanDailyTask(BaseTask):
                                          img=img, check_drift=False):
                     self.nav.sleep(1.5)
                 continue
-            # 明确的开始类按钮（精确匹配，避免误点「准备阶段」文案）
+            if any(k in t for k in ("人数已满", "队伍已满", "战场已满", "已达上限", "已结束", "无法参战", "未满足", "无参战资格")):
+                logger.warning("[家族战] 无法进入团队战(%s)，关闭提示返回列表。", t[:35])
+                self.nav.tap_text(["确定", "确认", "关闭", "返回"], roi=(240, 400, 1040, 680), wait=1.2, img=img, check_drift=False)
+                return "failed"
+            # 明确的开始类按钮（限定右下角操作区 + 精确匹配，避免误点玩家昵称或「准备阶段」文案）
             start_btn = None
-            for b in self.nav.vision.ocr(img):
+            for b in self.nav.vision.ocr(img, roi=(840, 520, 1275, 718)):
                 bt = re.sub(r"\s+", "", b.text or "")
                 if bt in ("准备", "开始", "开始战斗", "出战", "进入战斗", "确认出战"):
                     start_btn = b
@@ -1255,6 +1296,8 @@ class ClanDailyTask(BaseTask):
         sched_state, mins_until = self._clan_war_schedule_state()
         logger.info("[家族战] 中国时区时段=%s（距20:00开始约%s分钟），自动参战团队战=%s",
                     sched_state, mins_until, auto_join)
+        if sched_state == "off_day" or (sched_state == "before_start" and mins_until is not None and mins_until > 15):
+            return f"当前非家族战开放窗口({sched_state}，距开战{mins_until}分钟)，跳过"
         participated = False
         join_attempts = 0
         join_unverified = False
@@ -1543,6 +1586,12 @@ class ClanDailyTask(BaseTask):
                 # an "unknown" landing used to be accepted blindly and the next
                 # capture then drifted (2026-12-17: read as summon, looped 5x).
                 _img = self.nav.capture(check_drift=False)
+                _no_clan_txt = read_zones_safe(self.nav.vision, _img, ((60, 10, 720, 140), (140, 500, 1140, 715)))
+                if any(k in _no_clan_txt for k in ("加入家族", "创建家族", "申请加入", "一键申请", "推荐家族")):
+                    logger.info("[家族一站式] 当前账号尚未加入家族，跳过家族大厅日常。")
+                    details.append("未加入家族，跳过家族日常")
+                    self.nav.return_home()
+                    return
                 _page = self.nav.detect_page(_img)
                 if _page in ("clan", "clan_pray", "clan_boss", "clan_prep", "profile") or self._is_clan_hall(_img):
                     entered_clan = True

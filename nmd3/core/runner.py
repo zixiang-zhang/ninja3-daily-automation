@@ -357,6 +357,8 @@ class DailyRunner:
         results: List[TaskResult] = []
         stopped = False
         target_set = set(only_task_ids) if only_task_ids else None
+        if target_set is None:
+            self._pending_rice_ball_ids.clear()
         mode = mode_label or ("单模块调试" if target_set else "一键执行日常")
 
         try:
@@ -577,6 +579,7 @@ class DailyRunner:
             # mail / friends / shop / battlepass / events or let natural regeneration tick!) finish, re-check Home
             # rice balls and circle back to finish any deferred Arena / Rank-Arena tasks!
             if deferred_rice_ball and not cascade_aborted:
+                prev_rb: Optional[int] = None
                 for retry_round in range(5):
                     # Filter out tasks that were already finished during tail-camping timed maintenance!
                     deferred_rice_ball = [
@@ -613,6 +616,7 @@ class DailyRunner:
                             raise
                         except Exception as exc:
                             logger.exception("[饭团调度] 续跑模块 %s 异常: %s", cls.task_id, exc)
+                            still_deferred.append((res_idx, cls))
                             self.nav.return_home(max_steps=8)
                             continue
                         prev_res = results[res_idx]
@@ -624,6 +628,11 @@ class DailyRunner:
                             still_deferred.append((res_idx, cls))
                         elif cls.task_id in self._pending_rice_ball_ids:
                             self._pending_rice_ball_ids.remove(cls.task_id)
+                    # Stop spinning immediately if rice balls did not decrease and no task completed
+                    if prev_rb is not None and cur_rb >= prev_rb and len(still_deferred) >= len(deferred_rice_ball):
+                        logger.info("[饭团调度] 本轮复跑无进度推进(饭团=%d)，暂缓后续复跑留待24h巡检。", cur_rb)
+                        break
+                    prev_rb = cur_rb
                     deferred_rice_ball = still_deferred
                 if getattr(self.nav, "_pending_rank_quests", None):
                     _maybe_run_rank_return_claim("饭团恢复续跑完毕")
@@ -644,7 +653,7 @@ class DailyRunner:
                     pass
                 except Exception:
                     pass
-            res_after = self._safe_read_resources()
+            res_after = {} if stopped else self._safe_read_resources()
             self.adb.close_shell()
             if results:
                 rec = self.history.append_run(
@@ -687,35 +696,36 @@ class DailyRunner:
         logger.info("启动 24小时无人值守定时模式 (每 %d 分钟智能红点/饭团恢复/晚21点排行奖励巡检，每日 %02d:%02d 全量重置)", poll_min, reset_h, reset_m)
 
         while True:
-            self.nav.check_control()
-            now = datetime.now()
-            cn_now = datetime.now(cn_tz)
-            effective_day = (now - timedelta(hours=reset_h, minutes=reset_m)).strftime("%Y-%m-%d")
-
             try:
+                self.nav.check_control()
+                now = datetime.now()
+                cn_now = datetime.now(cn_tz)
+                effective_day = (now - timedelta(hours=reset_h, minutes=reset_m)).strftime("%Y-%m-%d")
+
                 if last_full_day != effective_day and not (
                     full_attempt_day == effective_day and full_attempts >= 2
                 ):
-                    # Cap full-run attempts per game day: a mid-run crash must
-                    # not replay the whole (partly non-idempotent) daily list
-                    # every poll cycle all night.
                     if full_attempt_day != effective_day:
                         full_attempt_day = effective_day
                         full_attempts = 0
-                    full_attempts += 1
-                    logger.info("[定时调度] 开始新一轮全量日常任务 (游戏日: %s, 第%d次尝试)", effective_day, full_attempts)
+                        pending_rice_ball_ids = []
+                        self._pending_rice_ball_ids.clear()
+                    started_cn = datetime.now(cn_tz)
+                    logger.info("[定时调度] 开始新一轮全量日常任务 (游戏日: %s, 第%d次尝试)", effective_day, full_attempts + 1)
                     day_results = self.run_once(mode_label="24h定时全量")
-                    if _is_in_arena_21h_window(datetime.now(cn_tz)):
+                    # Only count attempt toward daily cap if at least 1 real task ran (don't burn retries on 05:05 maintenance/ADB blip!)
+                    if any(r.status != "skipped" for r in day_results):
+                        full_attempts += 1
+                    arena_res = [r for r in day_results if name_to_id.get(r.name) == "arena_daily"]
+                    if _is_in_arena_21h_window(started_cn) and arena_res and all(r.status != "error" for r in arena_res):
                         arena_21h_claimed_day = effective_day
                     pending_rice_ball_ids = [
                         name_to_id[r.name]
                         for r in day_results
-                        if r.needs_rice_ball_retry and r.name in name_to_id
+                        if r.needs_rice_ball_retry and r.name in name_to_id and name_to_id[r.name] in self._pending_rice_ball_ids
                     ]
                     if pending_rice_ball_ids:
                         logger.info("[定时调度] 本轮以下模块因饭团不足暂留，饭团自然恢复后将自动续跑: %s", pending_rice_ball_ids)
-                    # partial/error 不算当天全量完成：不标记 last_full_day，
-                    # 后续巡检轮次在尝试上限内补跑（checkpoint 跳过已 ok 项）。
                     incomplete = [r.name for r in day_results if r.status in ("partial", "error")]
                     if incomplete:
                         logger.info("[定时调度] 本轮仍有未完成模块 %s，不标记全量完成，将补跑", incomplete)
@@ -726,8 +736,6 @@ class DailyRunner:
                     poll_cycle += 1
                     self.prepare()
                     home_img = self.nav.capture(check_drift=False)
-                    # Every evening at 21:00 China time, Arena daily rank reward unlocks!
-                    # If today's full run happened before 21:00, auto-trigger Arena once after 21:00 to claim it.
                     a_cfg = self.cfg.get("duel", {}).get("arena", {})
                     if (
                         a_cfg.get("enabled", True)
@@ -744,13 +752,12 @@ class DailyRunner:
                         if all(r.status != "error" for r in r21):
                             arena_21h_claimed_day = effective_day
                         home_img = self.nav.capture(check_drift=False)
-                    # Check if any deferred Arena / Rank-Arena task is waiting for rice balls to regenerate!
                     if pending_rice_ball_ids:
                         cur_rb = self.vision.read_rice_balls(home_img)
                         if cur_rb is not None and cur_rb >= 1:
                             logger.info(
                                 "[定时调度] 检测到饭团已恢复 (当前=%s)，自动续跑未完竞技场任务: %s",
-                                cur_rb if cur_rb is not None else "可用",
+                                cur_rb,
                                 pending_rice_ball_ids,
                             )
                             retry_results = self.run_once(
@@ -761,7 +768,7 @@ class DailyRunner:
                             pending_rice_ball_ids = [
                                 name_to_id[r.name]
                                 for r in retry_results
-                                if r.needs_rice_ball_retry and r.name in name_to_id
+                                if (r.needs_rice_ball_retry or r.status == "error") and r.name in name_to_id
                             ]
                             home_img = self.nav.capture(check_drift=False)
 
@@ -778,39 +785,49 @@ class DailyRunner:
                         self.run_once(only_task_ids=["ninja_cabin_training"], mode_label="24h定时巡检", force=False)
                     elif not pending_rice_ball_ids:
                         logger.info("[智能红点巡检] 主界面无新红点，本轮零打扰跳过。")
+
+                logger.info("[定时调度] 本轮完成，等待 %d 分钟后再次巡检...", poll_min)
+                # Idle wait + invite peek MUST remain inside try/except KickedOfflineError/StopRequested!
+                if bool(self.cfg.get("safety", {}).get("auto_accept_clan_bounty_invite", True)):
+                    sleep_end = time.time() + poll_min * 60
+                    while time.time() < sleep_end:
+                        self.nav.sleep(min(4.0, max(0.2, sleep_end - time.time())))
+                        try:
+                            peek = self.adb.screencap_fast()
+                            if peek is not None and peek.size > 0 and self.vision.match_template(
+                                peek, "btn_reject", roi=(340, 470, 610, 590), threshold=0.78
+                            ):
+                                self.nav.handle_global_popups(peek)
+                        except (StopRequested, KickedOfflineError):
+                            raise
+                        except Exception:
+                            pass
+                else:
+                    self.nav.sleep(poll_min * 60)
             except KickedOfflineError:
                 logger.warning("[顶号重登] 检测到顶号，将休眠 %d 分钟后自动重登...", kicked_min)
-                self.nav.sleep(kicked_min * 60)
-                self.adb.force_stop_game()
-                self.nav.sleep(3.0)
-                self.adb.launch_game()
-                self.nav.sleep(10.0)
+                try:
+                    self.nav.sleep(kicked_min * 60)
+                    self.adb.force_stop_game()
+                    self.nav.sleep(3.0)
+                    self.adb.launch_game()
+                    self.nav.sleep(10.0)
+                except StopRequested:
+                    logger.info("定时调度已按用户请求停止。")
+                    return
+                except Exception as relog_e:
+                    logger.warning("[顶号重登] 重启游戏过程异常，下轮继续重试: %s", relog_e)
                 continue
             except StopRequested:
                 logger.info("定时调度已按用户请求停止。")
                 return
             except Exception as e:
                 logger.exception("[定时调度] 本轮巡检出现异常，将在下个周期自动重试: %s", e)
-
-            logger.info("[定时调度] 本轮完成，等待 %d 分钟后再次巡检...", poll_min)
-            # When auto-accepting clan/bounty invites, peek every 4s using zero-OCR template match (<40ms)
-            # so incoming friend/clan invites are caught immediately even during 24h idle sleep!
-            if bool(self.cfg.get("safety", {}).get("auto_accept_clan_bounty_invite", True)):
-                sleep_end = time.time() + poll_min * 60
-                while time.time() < sleep_end:
-                    self.nav.sleep(min(4.0, max(0.2, sleep_end - time.time())))
-                    try:
-                        peek = self.adb.screencap_fast()
-                        if peek is not None and peek.size > 0 and self.vision.match_template(
-                            peek, "btn_reject", roi=(340, 470, 610, 590), threshold=0.78
-                        ):
-                            self.nav.handle_global_popups(peek)
-                    except (StopRequested, KickedOfflineError):
-                        raise
-                    except Exception:
-                        pass
-            else:
-                self.nav.sleep(poll_min * 60)
+                try:
+                    self.nav.sleep(min(60.0, poll_min * 60))
+                except StopRequested:
+                    logger.info("定时调度已按用户请求停止。")
+                    return
 
     @staticmethod
     def _log_summary(

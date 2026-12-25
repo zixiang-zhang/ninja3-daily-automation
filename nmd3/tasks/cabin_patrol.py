@@ -263,13 +263,17 @@ class NinjaCabinTrainingTask(BaseTask):
             if m_sec and 0 <= int(m_sec.group(1)) <= 59:
                 return True, has_dot, f"{int(m_sec.group(1))}秒"
 
-        # If no red dot and raw text still contains time units/digits, stay conservative (never cancel active training!)
+        # If no red dot and raw text still contains time units/digits, OR OCR failed / shows no idle/finished cue,
+        # fail CLOSED as running so we NEVER tap active training and trigger the cancel-training prompt!
         combined = f"{clean_txt} {raw_txt}".strip()
         if (not has_dot) and (
             any(u in combined for u in ("小时", "分钟", "秒"))
             or bool(re.search(r"\d+\s*[:时分]", combined))
+            or bool(getattr(vision, "last_ocr_failed", False))
+            or (not combined)
+            or (not any(idle_k in combined for idle_k in ("忍者修炼", "修炼完", "完成", "领取", "空闲")))
         ):
-            return True, has_dot, (clean_txt or raw_txt)
+            return True, has_dot, (clean_txt or raw_txt or "倒计时未读出-保守保护")
 
         label = "可领取/可修炼" if has_dot else (raw_txt or clean_txt or "空闲")
         return False, has_dot, label
@@ -348,12 +352,29 @@ class NinjaCabinTrainingTask(BaseTask):
         self.nav.dismiss_reward_popups(3)
         pop = self.nav.capture()
 
+        # Helper: check if confirming 5-rice-ball modal popped '饭团不足 / 购买饭团' -> cancel immediately!
+        def _handle_low_rice_modal(frame_img: np.ndarray) -> bool:
+            c_txt = self.nav.vision.read_text_concat(frame_img, roi=(200, 180, 1080, 560))
+            if any(k in c_txt for k in ("饭团不足", "购买饭团", "体力不足")):
+                logger.info("[忍者小屋] 饭团不足(需5饭团)，自动点取消跳过开启新一轮修炼（绝不花勾玉买饭团）！")
+                cancel_box = self.nav.vision.find_text(frame_img, ["取消"], roi=(280, 380, 650, 640))
+                if cancel_box is not None:
+                    self.nav.tap(cancel_box.cx, cancel_box.cy, wait=0.8, check_drift=False)
+                else:
+                    self.nav.tap(470, 528, wait=0.8, check_drift=False)
+                self.nav.tap(640, 300, wait=0.6, check_drift=False)
+                return True
+            return False
+
         # If back in cabin without training dispatch modal, check confirm popup or tap (320, 650) once more
         started = False
         low_rice = False
         confirmed_early, pop = self._confirm_rice_training_modal(pop)
         if confirmed_early:
-            started = True
+            if _handle_low_rice_modal(pop):
+                low_rice = True
+            else:
+                started = True
         elif not self.is_dispatch_modal_open(pop, self.nav.vision):
             running_mid, _, mid_timer = self.read_cabin_training_status(pop, self.nav.vision)
             if running_mid:
@@ -369,11 +390,14 @@ class NinjaCabinTrainingTask(BaseTask):
                 return TaskResult(self.display_name, "ok", "修炼进行中，已保护取消")
             confirmed_2, pop = self._confirm_rice_training_modal(pop)
             if confirmed_2:
-                started = True
+                if _handle_low_rice_modal(pop):
+                    low_rice = True
+                else:
+                    started = True
 
         # Explicitly match & re-select our previously trained ninja in the '选择忍者' bar (scrolls all pages until end!)
         select_mismatch = False
-        if not started and target_portrait is not None and self.is_dispatch_modal_open(pop, self.nav.vision):
+        if (not started) and (not low_rice) and target_portrait is not None and self.is_dispatch_modal_open(pop, self.nav.vision):
             matched_slot = None
             bx1, by1, bx2, by2 = self.NINJA_BAR_ROI
             for scroll_i in range(10):
@@ -404,7 +428,10 @@ class NinjaCabinTrainingTask(BaseTask):
                 # Some versions pop a small confirm dialog directly after selecting a character
                 confirmed_sel, pop = self._confirm_rice_training_modal(pop)
                 if confirmed_sel:
-                    started = True
+                    if _handle_low_rice_modal(pop):
+                        low_rice = True
+                    else:
+                        started = True
             else:
                 # We HAVE a remembered character, but couldn't find them in the entire list -> NEVER blindly train Slot #1!
                 select_mismatch = True
@@ -426,7 +453,7 @@ class NinjaCabinTrainingTask(BaseTask):
 
         # On training dispatch screen (dbg_cabin_modal.png): tap 🍙5 开始修炼
         # NOTE: NEVER match the static label '修炼完成后可获得' at y=592..614! Yellow button sits strictly in y=628..708!
-        if not started:
+        if (not started) and (not low_rice):
             btn = self.nav.vision.find_text(pop, ["开始修炼", "立即修炼"], roi=(980, 625, 1265, 710))
             tap_start_xy = None
             if btn and "取消" not in btn.text and "完成后" not in btn.text:
@@ -603,6 +630,17 @@ class BeastPatrolTask(BaseTask):
         combined = f"{timer_txt} {right_btn}".strip()
         if any(u in combined for u in ("巡逻中", "小时", "分", "秒", "后巡", "巡逻结束")) or re.search(r"\d+\s*[:时分]", combined):
             clean = re.sub(r"\s+", "", timer_txt or combined)
+            # Treat explicit 0小时0分 / 0分0秒 / 0分 as finished (NOT still patrolling!)
+            m_hm = re.search(r"(\d+)\s*小时\s*(\d+)\s*分", clean)
+            m_ms = re.search(r"(\d+)\s*分\s*(\d+)\s*秒", clean)
+            m_h = re.search(r"(\d+)\s*小时", clean)
+            m_m = re.search(r"(\d+)\s*分", clean)
+            if m_hm and int(m_hm.group(1)) == 0 and int(m_hm.group(2)) == 0:
+                return False, right_btn or timer_txt
+            if m_ms and int(m_ms.group(1)) == 0 and int(m_ms.group(2)) == 0:
+                return False, right_btn or timer_txt
+            if (not m_hm) and (not m_ms) and m_m and not m_h and int(m_m.group(1)) == 0:
+                return False, right_btn or timer_txt
             m_t = re.search(r"(\d+\s*小时\s*\d+\s*分|\d+\s*小时|\d+\s*分\s*\d+\s*秒|\d+\s*分)", clean)
             pretty = f"{m_t.group(1)}后巡逻结束" if m_t else (timer_txt or combined)
             return True, pretty
@@ -691,20 +729,31 @@ class BeastPatrolTask(BaseTask):
                         if box2 is not None:
                             self.nav.tap(max(260, box2.cx + 220), box2.cy + 15, wait=0.8, jitter=4)
                             pop = self.nav.capture()
+                            ok_sel, _ = self._selected_row_matches_target(pop, cand_loc, cand_hours)
 
-                    # Check bottom-right action button: may show grey '未解锁' or '夜间巡逻开放时间：21:00至次日2:00'!
+                    # Widen bottom bar check to x=460..1272 so wide '夜间巡逻开放时间：21:00至次日2:00' / '未解锁' is never clipped!
+                    wide_act = self.nav.vision.read_text_concat(pop, roi=(460, 595, 1272, 710))
                     act_txt = self.nav.vision.read_text_concat(pop, roi=(940, 595, 1272, 710))
-                    if "未解锁" in act_txt:
+                    if "未解锁" in wide_act or "解锁" in act_txt:
                         logger.warning("[通灵兽] 选中「%s」后按钮显示未解锁，尝试回退下一候选地点...", cand_loc)
                         fallback_note = f"「{cand_loc}」未解锁，自动回退"
                         break
-                    if any(k in act_txt for k in ("开放时间", "21:00", "21：00", "次日2", "夜间巡逻开放")):
+                    if any(k in wide_act for k in ("开放时间", "21:00", "21：00", "次日2", "夜间巡逻开放", "未开放")):
                         logger.info(
                             "[通灵兽] 「%s」夜间巡逻当前未开放(%s)，白天自动回退下一候选地点！",
                             cand_loc,
-                            act_txt,
+                            wide_act,
                         )
                         fallback_note = f"「{cand_loc}」非夜间时段(21:00-2:00)，白天自动改派"
+                        break
+                    # If tapping a locked/closed row failed to move highlight off default 忍村 (2h), fallback cleanly!
+                    if not ok_sel:
+                        logger.warning("[通灵兽] 点击「%s」后选中行未切换(可能未解锁/未开放)，回退下一候选地点...", cand_loc)
+                        fallback_note = f"「{cand_loc}」不可选，自动回退"
+                        break
+                    if "开始巡逻" not in act_txt:
+                        logger.warning("[通灵兽] 选中「%s」后右下角未见「开始巡逻」(%s)，回退下一候选地点...", cand_loc, act_txt[:30])
+                        fallback_note = f"「{cand_loc}」当前不可派遣，自动回退"
                         break
                     return cand_loc, cand_hours, pop, fallback_note
 
@@ -836,6 +885,7 @@ class BeastPatrolTask(BaseTask):
 
         # 2. Tap bottom-right button (may claim finished patrol reward FIRST, then need a 2nd tap to open 巡逻 list!)
         opened_select = False
+        claim_taps = 0
         for tap_round in range(5):
             cur = self.nav.capture()
             if self._is_patrol_select_page(cur):
@@ -848,15 +898,17 @@ class BeastPatrolTask(BaseTask):
                 return TaskResult(self.display_name, "ok", "；".join(details), details=details)
 
             cur_btn = self.nav.vision.read_text_concat(cur, roi=btn_roi)
-            if any(k in cur_btn for k in ("领取", "完成", "奖励")) and "已领取巡逻奖励" not in details:
+            if any(k in cur_btn for k in ("领取", "完成", "奖励")) and claim_taps < 2:
                 logger.info("[通灵兽] 检测到巡逻奖励可领取 (%s)，点击领取...", cur_btn)
+                claim_taps += 1
                 claim_box = self.nav.vision.find_text(cur, ["领取巡逻奖励", "领取奖励", "领取"], roi=btn_roi)
                 if claim_box:
                     self.nav.tap(claim_box.cx, claim_box.cy, wait=1.5)
                 else:
                     self.nav.tap(1045, 670, wait=1.5)
                 self.nav.dismiss_reward_popups(3)
-                details.append("已领取巡逻奖励")
+                if "已领取巡逻奖励" not in details:
+                    details.append("已领取巡逻奖励")
                 continue
 
             if "巡逻" in cur_btn:
