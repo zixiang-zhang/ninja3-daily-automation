@@ -981,6 +981,103 @@ class LimitedEventTask(BaseTask):
         return bool(d.get("limited_event_claim", True) or d.get("cum_recharge_daily", True))
 
     @staticmethod
+    def _is_weapon_lore_page(page_txt: str) -> bool:
+        """True on new/illusion weapon lore story-reward events (e.g. 雪原剑客行: '不为人知的忍界秘闻，将带来惊喜的礼物')."""
+        t = re.sub(r"\s+", "", page_txt or "")
+        return any(k in t for k in ("忍界秘闻", "惊喜的礼物", "秘闻")) or (
+            "前往获取" in t and any(k in t for k in ("幻化", "剑客行"))
+        )
+
+    @staticmethod
+    def find_unclaimed_weapon_lore_rows(img: np.ndarray, vision) -> List[Tuple[int, int, str]]:
+        """Locate ONLY unclaimed chapter strips on a weapon-lore event page (e.g. 雪原剑客行).
+        Calibrated on real screenshots: claimed rows have 3 crimson claw-slashes ('///', red_slash=234..326 px)
+        right beside the chapter title; unclaimed rows have a reward icon & red_slash=0..55 px (< 140).
+        NEVER clicks already-claimed rows (avoids replaying story cutscene!) and NEVER clicks '前往获取'.
+        """
+        if img is None or img.size == 0:
+            return []
+        boxes = vision.ocr(img, roi=(640, 275, 1080, 585))
+        unclaimed: List[Tuple[int, int, str]] = []
+        for b in sorted(boxes, key=lambda x: x.cy):
+            bt = (b.text or "").strip()
+            if not bt or len(bt) < 2 or any(bad in bt for bad in ("前往", "获取", "幻化", "已领")):
+                continue
+            x1 = min(1260, max(0, b.x2 - 8))
+            x2 = min(1160, b.x2 + 120)
+            y1 = max(260, b.y1 - 12)
+            y2 = min(530, b.y2 + 12)
+            if x2 <= x1 or y2 <= y1:
+                continue
+            sub = img[y1:y2, x1:x2]
+            if sub.size == 0:
+                continue
+            hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+            red_slash = int(
+                np.count_nonzero(
+                    ((hsv[:, :, 0] <= 10) | (hsv[:, :, 0] >= 170))
+                    & (hsv[:, :, 1] >= 130)
+                    & (hsv[:, :, 2] >= 110)
+                )
+            )
+            if red_slash >= 140:
+                continue  # Already claimed ('///' red claw-slashes) -> NEVER click into story replay!
+            unclaimed.append((b.cx, b.cy, bt))
+        return unclaimed
+
+    def _claim_weapon_lore_chapters(self, initial_img: np.ndarray, tab_has_red_dot: bool) -> int:
+        """Claim all unclaimed free lore chapters on a weapon-lore event page (skipping cutscenes safely).
+        When the left sidebar tab has NO red dot AND no unclaimed rows, performs ZERO clicks (never replays story!).
+        """
+        if not tab_has_red_dot:
+            return 0
+        claimed = 0
+        saved_exp = self.nav._expected_pages
+        for _ in range(5):
+            cur = initial_img if claimed == 0 else self.nav.capture(check_drift=False)
+            rows = self.find_unclaimed_weapon_lore_rows(cur, self.nav.vision)
+            if not rows:
+                break
+            tx, ty, title = rows[0]
+            logger.info("[限时武器秘闻] 发现未领免费奖励章节「%s」(%d, %d)，进入快速跳过剧情并领取...", title, tx, ty)
+            self.nav.clear_expected_pages()
+            try:
+                self.nav.tap(tx, ty, wait=1.3, check_drift=False)
+                got_this = False
+                for _step in range(18):
+                    st = self.nav.adb.screencap()
+                    top_t = self.nav.vision.read_text_concat(st, roi=(250, 20, 1180, 260))
+                    mid_t = self.nav.vision.read_text_concat(st, roi=(220, 220, 1100, 620))
+                    # Reward popup appeared!
+                    if any(k in f"{top_t} {mid_t}" for k in ("恭喜获得", "获得奖励", "领取成功")):
+                        self.nav.dismiss_reward_popups(3)
+                        got_this = True
+                        break
+                    # Back on weapon-lore event page after finishing story?
+                    if self._is_weapon_lore_page(f"{top_t} {mid_t}"):
+                        break
+                    # Prefer explicit '跳过' button (top-right or bottom-right) during story cutscene
+                    skip_b = self.nav.vision.find_text(st, ["跳过", "跳过剧情"], roi=(880, 10, 1275, 160))
+                    if skip_b is not None:
+                        self.nav.tap(skip_b.cx, skip_b.cy, wait=0.9, check_drift=False)
+                        continue
+                    # Advance dialogue cleanly (safe lower-right dialogue box)
+                    self.nav.tap(960, 560, wait=0.55, check_drift=False)
+                self.nav.dismiss_reward_popups(2)
+                after = self.nav.adb.screencap()
+                rows_after = self.find_unclaimed_weapon_lore_rows(after, self.nav.vision)
+                if got_this or len(rows_after) < len(rows):
+                    claimed += 1
+                    logger.info("[限时武器秘闻] ✓ 章节「%s」免费奖励已领取并核验！", title)
+                else:
+                    logger.warning("[限时武器秘闻] 章节「%s」未核验到领取，停止重复点进剧情。", title)
+                    break
+            finally:
+                if saved_exp is not None:
+                    self.nav.set_expected_pages(saved_exp)
+        return claimed
+
+    @staticmethod
     def _is_cum_recharge_page(page_txt: str) -> bool:
         """Cumulative-recharge page cues, space-insensitive.
 
@@ -1194,6 +1291,47 @@ class LimitedEventTask(BaseTask):
                     break
                 if not clicked or limited_unverified:
                     break
+            # Also scroll the left sidebar DOWN once to inspect bottom limited tabs (e.g. 新/幻化武器秘闻「雪原剑客行」):
+            # ONLY enter tabs that have a red dot (never click claimed weapon-lore rows into story replay!)
+            if not limited_unverified:
+                cur_sb = self.nav.capture()
+                self.nav.swipe(115, 580, 115, 180, ms=450, wait=0.9)
+                bot_sb = self.nav.capture()
+                for b in self.nav.vision.ocr(bot_sb, roi=(10, 95, 245, 705)):
+                    s_lbl = (b.text or "").strip()
+                    if (
+                        not s_lbl
+                        or re.fullmatch(r"[\d天小时分秒:：\-\s]+", s_lbl)
+                        or any(skip in s_lbl for skip in ("修罗", "累充", "充值", "累积", "特惠", "猫太"))
+                    ):
+                        continue
+                    tab_dot_roi = (170, max(85, b.cy - 68), 248, min(710, b.cy + 22))
+                    has_dot = self.nav.vision.has_red_dot(bot_sb, tab_dot_roi, min_pixels=25)
+                    if not has_dot:
+                        continue
+                    logger.info("[限时活动] 左侧栏下方发现带红点活动页签「%s」(%d, %d)，切换核验免费奖励...", s_lbl, b.cx, b.cy)
+                    self.nav.tap(b.cx, b.cy, wait=1.2)
+                    pg_img = self.nav.capture()
+                    pg_txt = self.nav.vision.read_text_concat(pg_img, roi=(250, 90, 1180, 620))
+                    if self._is_weapon_lore_page(pg_txt):
+                        lore_c = self._claim_weapon_lore_chapters(pg_img, tab_has_red_dot=True)
+                        if lore_c > 0:
+                            claimed_limited += lore_c
+                            details.append(f"武器秘闻免费领x{lore_c}")
+                    elif not self._is_cum_recharge_page(pg_txt) and not any(k in pg_txt for k in ("猫太酬宾", "猫太")):
+                        # Standard free claim button on any other newly-scrolled limited tab
+                        for b_c in self.nav.vision.find_all_text(
+                            pg_img, ["免费领取", "点击领取", "一键领取", "领取"], roi=(220, 100, 1265, 700)
+                        ):
+                            if any(bad in b_c.text for bad in ("已领取", "己领取", "不可领取", "购买", "充值", "龙玉", "勾玉", "前往", "¥", "￥")):
+                                continue
+                            b_roi = (max(0, b_c.x1 - 90), max(0, b_c.y1 - 35), min(1280, b_c.x2 + 90), min(720, b_c.y2 + 35))
+                            if self.nav.vision.is_safe_non_jade_roi(pg_img, b_roi, strict_no_jade=self.nav.strict_no_jade):
+                                self.nav.tap(b_c.cx, b_c.cy, wait=1.1)
+                                self.nav.dismiss_reward_popups(2)
+                                claimed_limited += 1
+                                break
+
             details.append(f"限时活动巡检领取 {claimed_limited} 项（已核验）")
             if limited_unverified:
                 details.append(f"{limited_unverified} 次限时活动领取点击未核验到账")

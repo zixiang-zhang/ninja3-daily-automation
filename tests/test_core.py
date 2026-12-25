@@ -5842,6 +5842,23 @@ def test_2026_12_25_update_dynamic_tabs_s0_arena_promo():
     assert SummonFreeTask._10day_card_gold_pixels(ten_pop, 440, 370) == 0
     assert SummonFreeTask._10day_card_gold_pixels(ten_pop, 635, 560) == 0
 
+    # 3j. Limited-event weapon-lore page (雪原剑客行 etc.): skips claimed red-slash rows, detects unclaimed rows!
+    from nmd3.tasks.basic_daily import LimitedEventTask
+    assert LimitedEventTask._is_weapon_lore_page("不为人知的忍界秘闻，将带来惊喜的礼物。 前往获取") is True
+    lore_img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    # Row 1 claimed (crimson claw-slashes right of title x=890..990, y=295..335)
+    lore_img[295:335, 900:960] = (15, 20, 220)
+    # Row 2 unclaimed (zero red pixels right of title x=935..1040, y=355..390)
+    v_lore = SimpleNamespace(
+        ocr=lambda _i, roi=None: [
+            TextBox("白雪隐寒芒", 0.98, 750, 300, 892, 330),
+            TextBox("踏雪寻白狼", 0.98, 790, 355, 935, 385),
+            TextBox("前往获取", 0.99, 800, 515, 905, 545),
+        ]
+    )
+    uncl = LimitedEventTask.find_unclaimed_weapon_lore_rows(lore_img, v_lore)
+    assert len(uncl) == 1 and uncl[0][2] == "踏雪寻白狼", uncl
+
     # 4. Holiday gift popup ('万事顺意礼包') with dimmed Home '通灵兽巡逻2次' MUST classify as promo_popup, NOT patrol!
     assert GameNavigator._looks_like_promo_gift_popup(
         "通灵兽巡逻2次 万事顺意礼包 距离活动结束：2天23小时 免费领取 ￥78购买 限购一次"
