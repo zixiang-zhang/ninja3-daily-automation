@@ -1075,14 +1075,32 @@ class GameNavigator:
                     fought = CombatAdapter(self).run_until_settled(
                         mode="auto", max_seconds=210, label=f"受邀参战({invite_label})"
                     )
-                    self.sleep(1.5)
-                    post = self.adb.screencap()
-                    if self.detect_page(post) in ("combat_settle", "combat_result", "reward_modal"):
-                        CombatAdapter(self)._clear_settlement_screens(
-                            f"受邀参战({invite_label})", post, save_settlement=True
-                        )
+                    # ⑤ 战斗结束领取奖励：多轮巡检延迟弹出的伤害排行/宝箱/恭喜获得并全部领完关闭
+                    for _post_i in range(3):
+                        self.sleep(1.1)
+                        post = self.adb.screencap()
+                        pg_post = self.detect_page(post)
+                        post_txt = self.vision.read_text_concat(post, roi=(140, 20, 1140, 700))
+                        if pg_post in ("combat_settle", "combat_result", "reward_modal") or any(
+                            k in post_txt for k in ("恭喜获得", "伤害排行", "点击空白处", "分享和收藏", "本局获得宝箱", "领取奖励")
+                        ):
+                            CombatAdapter(self)._clear_settlement_screens(
+                                f"受邀参战({invite_label})", post, save_settlement=True
+                            )
+                            self.dismiss_reward_popups(3)
+                            continue
+                        if pg_post == "home":
+                            break
+                        if _post_i >= 1:
+                            break
                     self.dismiss_reward_popups(3)
-                    return self.adb.screencap()
+                    # ⑥ 退出：若战后停留在悬赏/家族首领大厅等中转页，统一干净退回主界面
+                    final_img = self.adb.screencap()
+                    if not self._is_home_fast(final_img) and self.detect_page(final_img) != "home":
+                        self.return_home(max_steps=8)
+                        final_img = self.adb.screencap()
+                    logger.info("[接受邀请] 「%s」完整闭环结束（同意→进房→准备→战斗→领奖→退出）。", invite_label)
+                    return final_img
 
                 bot_txt = re.sub(r"\s+", "", self.vision.read_text_concat(cur, roi=(880, 560, 1275, 715)))
                 mid_txt = re.sub(r"\s+", "", self.vision.read_text_concat(cur, roi=(140, 120, 1140, 560)))
