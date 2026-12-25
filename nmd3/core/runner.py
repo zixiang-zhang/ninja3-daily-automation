@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Type
 
@@ -674,14 +674,22 @@ class DailyRunner:
         last_full_day: Optional[str] = None
         full_attempt_day: Optional[str] = None
         full_attempts = 0
+        arena_21h_claimed_day: Optional[str] = None
         poll_cycle = 0
         pending_rice_ball_ids: List[str] = []
         name_to_id = {cls.display_name: cls.task_id for cls in TASK_CLASSES}
-        logger.info("启动 24小时无人值守定时模式 (每 %d 分钟智能红点/饭团恢复巡检，每日 %02d:%02d 全量重置)", poll_min, reset_h, reset_m)
+        cn_tz = timezone(timedelta(hours=8))
+
+        def _is_in_arena_21h_window(cn_dt: datetime) -> bool:
+            """Arena daily rank reward unlocks daily at 21:00 China time (claimable 21:00 ~ next day 05:04)."""
+            return cn_dt.hour >= 21 or (cn_dt.hour < reset_h) or (cn_dt.hour == reset_h and cn_dt.minute < reset_m)
+
+        logger.info("启动 24小时无人值守定时模式 (每 %d 分钟智能红点/饭团恢复/晚21点排行奖励巡检，每日 %02d:%02d 全量重置)", poll_min, reset_h, reset_m)
 
         while True:
             self.nav.check_control()
             now = datetime.now()
+            cn_now = datetime.now(cn_tz)
             effective_day = (now - timedelta(hours=reset_h, minutes=reset_m)).strftime("%Y-%m-%d")
 
             try:
@@ -697,6 +705,8 @@ class DailyRunner:
                     full_attempts += 1
                     logger.info("[定时调度] 开始新一轮全量日常任务 (游戏日: %s, 第%d次尝试)", effective_day, full_attempts)
                     day_results = self.run_once(mode_label="24h定时全量")
+                    if _is_in_arena_21h_window(datetime.now(cn_tz)):
+                        arena_21h_claimed_day = effective_day
                     pending_rice_ball_ids = [
                         name_to_id[r.name]
                         for r in day_results
@@ -716,6 +726,24 @@ class DailyRunner:
                     poll_cycle += 1
                     self.prepare()
                     home_img = self.nav.capture(check_drift=False)
+                    # Every evening at 21:00 China time, Arena daily rank reward unlocks!
+                    # If today's full run happened before 21:00, auto-trigger Arena once after 21:00 to claim it.
+                    a_cfg = self.cfg.get("duel", {}).get("arena", {})
+                    if (
+                        a_cfg.get("enabled", True)
+                        and a_cfg.get("claim_daily_rank_reward", True)
+                        and _is_in_arena_21h_window(cn_now)
+                        and arena_21h_claimed_day != effective_day
+                    ):
+                        logger.info("[定时调度] 已过每晚21:00竞技场排名奖励发放时间，自动前往领取每日排名奖励...")
+                        r21 = self.run_once(
+                            only_task_ids=["arena_daily"],
+                            mode_label="24h晚21点领竞技场排行奖励",
+                            force=True,
+                        )
+                        if all(r.status != "error" for r in r21):
+                            arena_21h_claimed_day = effective_day
+                        home_img = self.nav.capture(check_drift=False)
                     # Check if any deferred Arena / Rank-Arena task is waiting for rice balls to regenerate!
                     if pending_rice_ball_ids:
                         cur_rb = self.vision.read_rice_balls(home_img)

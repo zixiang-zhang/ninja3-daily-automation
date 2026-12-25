@@ -5656,6 +5656,16 @@ def test_2026_12_25_update_dynamic_tabs_s0_arena_promo():
     assert 680 <= fg_stage["taps"][0][0] <= 730 and 546 <= fg_stage["taps"][0][1] <= 566, fg_stage["taps"]
     assert fg_stage["taps"][1] == (640, 522), fg_stage["taps"]
 
+    # 3d. Daily rank reward bar MUST reject pre-21:00 countdowns ('10小时08分', '45分', '30秒') & accept '现在点击领取!'
+    orange_img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    orange_img[420:465, 160:860] = (15, 165, 255)  # BGR vivid orange bar (HSV H≈19, S≈240, V=255)
+    v_cd_hr = SimpleNamespace(read_text_concat=lambda _i, roi=None: "当前排名奖励 x1325 10小时08分", find_all_text=lambda *_a, **_k: [])
+    v_cd_min = SimpleNamespace(read_text_concat=lambda _i, roi=None: "当前排名奖励 x1325 45分", find_all_text=lambda *_a, **_k: [])
+    v_claim = SimpleNamespace(read_text_concat=lambda _i, roi=None: "当前排名奖励 现在点击领取!", find_all_text=lambda *_a, **_k: [])
+    assert ArenaDailyTask.find_daily_rank_reward_bar(orange_img, v_cd_hr) is None
+    assert ArenaDailyTask.find_daily_rank_reward_bar(orange_img, v_cd_min) is None
+    assert ArenaDailyTask.find_daily_rank_reward_bar(orange_img, v_claim) is not None
+
     # 4. Holiday gift popup ('万事顺意礼包') with dimmed Home '通灵兽巡逻2次' MUST classify as promo_popup, NOT patrol!
     assert GameNavigator._looks_like_promo_gift_popup(
         "通灵兽巡逻2次 万事顺意礼包 距离活动结束：2天23小时 免费领取 ￥78购买 限购一次"

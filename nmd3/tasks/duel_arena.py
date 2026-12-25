@@ -517,17 +517,36 @@ class ArenaDailyTask(BaseTask):
                 if best_run is not None:
                     y1 = 190 + best_run[0]
                     y2 = 190 + best_run[1]
+                    # Reject pre-21:00 countdown bar via its blue clock icon (x=630..760) AND countdown OCR ('10小时08分' / '45分' / '30秒')!
+                    clock_patch = img[y1:y2, 620:770]
+                    has_blue_clock = False
+                    if clock_patch.size > 0:
+                        chsv = cv2.cvtColor(clock_patch, cv2.COLOR_BGR2HSV)
+                        blue_px = int(
+                            np.count_nonzero(
+                                (chsv[:, :, 0] >= 95)
+                                & (chsv[:, :, 0] <= 130)
+                                & (chsv[:, :, 1] >= 110)
+                                & (chsv[:, :, 2] >= 130)
+                            )
+                        )
+                        has_blue_clock = blue_px >= 260
                     band_txt = vision.read_text_concat(
                         img, roi=(145, max(180, y1 - 4), 875, min(650, y2 + 4))
                     )
-                    if not any(bad in band_txt for bad in ("小时", "分钟", "已领取", "己领取")):
+                    is_countdown = bool(re.search(r"\d+\s*(?:小时|分钟|分|秒)", band_txt)) or any(
+                        bad in band_txt for bad in ("小时", "分钟", "已领取", "己领取")
+                    )
+                    if not has_blue_clock and not is_countdown:
                         if any(ok in band_txt for ok in ("排名奖励", "当前排名", "领取", "点击", "结算")) or not band_txt.strip():
                             return (510, (y1 + y2) // 2)
 
         # Fallback: full-leaderboard OCR search (excluding claimed / countdown text)
         boxes = vision.find_all_text(img, ["现在点击领取", "点击领取", "领取", "结算"], roi=(145, 190, 880, 645))
         for b in boxes:
-            if not any(bad in b.text for bad in ("已领取", "己领取", "距离", "小时", "分钟")):
+            if not re.search(r"\d+\s*(?:小时|分钟|分|秒)", b.text) and not any(
+                bad in b.text for bad in ("已领取", "己领取", "距离", "小时", "分钟")
+            ):
                 return (b.cx, b.cy)
         return None
 
@@ -1216,14 +1235,24 @@ class ArenaDailyTask(BaseTask):
         )
 
         # 1. Claim daily rank reward bar ('当前排名奖励 [宝箱] 现在点击领取!') anywhere in the leaderboard
+        #    (Available daily starting at 21:00 China time; before 21:00 shows countdown & opens '排名奖励规则' if clicked.)
         if a_cfg.get("claim_daily_rank_reward", True) and not still_pre_group:
             rank_xy = self.find_daily_rank_reward_bar(img, self.nav.vision)
             if rank_xy is not None:
                 already_in_group = True  # Presence of 当前排名奖励 proves 100% we are in weekly group!
                 claimed_rank = False
+                opened_rules_popup = False
                 for _attempt in range(2):
                     logger.info("[竞技场一站式] ① 检测到橙色「当前排名奖励」可领取 (%d, %d)，点击领取...", rank_xy[0], rank_xy[1])
                     self.nav.tap(rank_xy[0], rank_xy[1], wait=1.2)
+                    after_rank = self.nav.capture(check_drift=False)
+                    rules_txt = self.nav.vision.read_text_concat(after_rank, roi=(500, 120, 1120, 460))
+                    if any(k in rules_txt for k in ("排名奖励规则", "晚上9点", "根据你的排名发放")):
+                        logger.info("[竞技场一站式] ① 未到每晚21:00领奖时间（弹出排名奖励规则），关闭规则弹窗跳过。")
+                        self.nav.tap(90, 360, wait=0.9, check_drift=False)
+                        img = self.nav.capture(check_drift=False)
+                        opened_rules_popup = True
+                        break
                     self.nav.dismiss_reward_popups(3)
                     img = self.nav.capture()
                     next_xy = self.find_daily_rank_reward_bar(img, self.nav.vision)
@@ -1231,7 +1260,9 @@ class ArenaDailyTask(BaseTask):
                         claimed_rank = True
                         break
                     rank_xy = next_xy
-                if claimed_rank:
+                if opened_rules_popup:
+                    pass
+                elif claimed_rank:
                     logger.info("[竞技场一站式] ① 排行榜每日奖励：已领取并核验！")
                     details.append("已领排行榜奖励")
                 else:
@@ -1239,7 +1270,7 @@ class ArenaDailyTask(BaseTask):
                     has_unverified = True
                     details.append("排行榜奖励点击后仍在（未核验）")
             else:
-                logger.info("[竞技场一站式] ① 排行榜每日奖励：暂无待领奖励，跳过。")
+                logger.info("[竞技场一站式] ① 排行榜每日奖励：未到每晚21:00领奖时间或今日已领，跳过。")
 
         # 2. Claim completed Weekly Challenge rewards on right panel (900, 170, 1255, 465)
         weekly_checked = False
