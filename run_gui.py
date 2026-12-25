@@ -1730,6 +1730,10 @@ class Nmd3AssistantGUI(tk.Tk):
         self._make_entry(rd_in, self._get_str_var("daily.redeem_custom_url", str(d.get("redeem_custom_url", ""))), width=18).pack(
             side="left", fill="x", expand=True
         )
+        self._make_note(
+            c2.body,
+            "※ BWIKI 为 B站国内直连站点，无需科学上网（开全局代理反而可能超时）；兑换码由社区维护更新通常略有延迟，新码急用可直接填在左侧「手动补充码」。",
+        ).pack(fill="x", padx=6, pady=(2, 0))
 
         # ----- Card 3: 养成巡逻与忍村试炼 -----
         grow_keys = [
@@ -1879,7 +1883,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         c1 = SectionCard(
             page,
-            "商店一站式 (同入口无重复退出)",
+            "商店一站式",
             self.icons,
             t,
             master_var=v_shop,
