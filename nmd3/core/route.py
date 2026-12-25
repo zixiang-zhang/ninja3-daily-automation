@@ -526,9 +526,11 @@ class RoutePlayer:
         should_stop: Optional[Callable[[], str]] = None,
         checkpoint_drift: Optional[Callable[[RouteCheckpoint], Optional[float]]] = None,
         max_drift: float = 1.2,
-        poll_sec: float = 0.05,
+        poll_sec: float = 0.008,
         touch_frame: Optional[Callable[[RouteTouchFrame], None]] = None,
         release_touches: Optional[Callable[[], None]] = None,
+        async_stop_watcher: bool = True,
+        stop_check_interval: float = 0.35,
     ):
         self.route, self.tap, self.swipe = route, tap, swipe
         self.should_stop = should_stop or (lambda: "")
@@ -536,9 +538,16 @@ class RoutePlayer:
         self.max_drift, self.poll_sec = max_drift, poll_sec
         self.touch_frame = touch_frame
         self.release_touches = release_touches
+        self.async_stop_watcher = async_stop_watcher
+        self.stop_check_interval = max(0.1, float(stop_check_interval))
 
     def play(self, t0: Optional[float] = None) -> str:
-        """Returns why replay ended: finished | boss | settlement | drift | stopped."""
+        """Returns why replay ended: finished | boss | settlement | shop | drift | stopped.
+
+        When ``async_stop_watcher=True`` and ``should_stop`` is provided, stop checks
+        run on a background daemon thread so slow screencap calls (~280ms) NEVER stall
+        the timed-tap action loop!
+        """
         if self.route.touch_frames and self.touch_frame is None:
             raise RuntimeError("此跑法包含触控或键盘轨迹，但当前回放设备未提供输入注入器。")
         start = t0 if t0 is not None else time.monotonic()
@@ -551,13 +560,45 @@ class RoutePlayer:
         checkpoints = sorted(self.route.checkpoints, key=lambda c: c.t)
         ai = ci = 0
         logger.info(
-            "[跑法] 开始回放「%s」%d 个操作，预计 %.1fs。",
-            self.route.name, self.route.action_count, self.route.duration,
+            "[跑法] 开始回放「%s」(%s) %d 个操作，预计 %.1fs。",
+            self.route.name,
+            "后半段" if str(self.route.segment or "").lower() == "second" else "前半段",
+            self.route.action_count,
+            self.route.duration,
         )
+
+        stop_reason_box: List[str] = [""]
+        stop_exc_box: List[Optional[BaseException]] = [None]
+        watcher_done = threading.Event()
+        watcher_thread: Optional[threading.Thread] = None
+
+        if self.async_stop_watcher and self.should_stop is not None:
+            def _watch():
+                while not watcher_done.is_set():
+                    try:
+                        r = self.should_stop()
+                    except BaseException as exc:
+                        stop_exc_box[0] = exc
+                        stop_reason_box[0] = "stopped"
+                        return
+                    if r:
+                        stop_reason_box[0] = r
+                        return
+                    watcher_done.wait(self.stop_check_interval)
+
+            watcher_thread = threading.Thread(target=_watch, daemon=True)
+            watcher_thread.start()
+
         next_stop_check = start
         try:
             while ai < len(timeline):
-                if time.monotonic() >= next_stop_check:
+                if watcher_thread is not None:
+                    if stop_exc_box[0] is not None:
+                        raise stop_exc_box[0]
+                    if stop_reason_box[0]:
+                        logger.info("[跑法] 回放交接：%s。", stop_reason_box[0])
+                        return stop_reason_box[0]
+                elif time.monotonic() >= next_stop_check:
                     reason = self.should_stop()
                     next_stop_check = time.monotonic() + 0.25
                     if reason:
@@ -571,12 +612,13 @@ class RoutePlayer:
                         drift = self.checkpoint_drift(cp)
                         if drift is not None:
                             if abs(drift) > self.max_drift:
-                                logger.warning("[跑法] 校准点「%s」漂移 %.2fs 超限，放弃回放切自动战斗。", cp.label, drift)
+                                logger.warning("[跑法] 校准点「%s」漂移 %.2fs 超限，放弃回放交接后续战斗。", cp.label, drift)
                                 return "drift"
                             offset -= drift
                             logger.info("[跑法] 校准点「%s」漂移 %.2fs，已纠偏。", cp.label, drift)
                 event_time, event = timeline[ai]
-                if event_time <= now:
+                remaining = event_time - now
+                if remaining <= 0.002:
                     ai += 1
                     if self.route.touch_frames:
                         self.touch_frame(event)
@@ -585,10 +627,13 @@ class RoutePlayer:
                     else:
                         self.tap(event.x, event.y)
                     continue
-                time.sleep(self.poll_sec)
-            logger.info("[跑法] 「%s」回放完成，交接自动战斗。", self.route.name)
+                time.sleep(min(self.poll_sec, max(0.001, remaining * 0.6)))
+            logger.info("[跑法] 「%s」回放完成，交接后续阶段。", self.route.name)
             return "finished"
         finally:
+            watcher_done.set()
+            if watcher_thread is not None:
+                watcher_thread.join(timeout=1.5)
             if self.route.touch_frames and self.release_touches is not None:
                 self.release_touches()
 
@@ -642,19 +687,17 @@ def detect_map_name(text: str, known=None) -> str:
 
 
 def resolve_route(mode: str, map_name: str, style: str = "",
-                  root: Optional[Path] = None, difficulty: str = "", owner_pref: str = "") -> Optional[Path]:
-    """Choose the route file for a recognised map.
+                  root: Optional[Path] = None, difficulty: str = "", owner_pref: str = "",
+                  segment: str = "first") -> Optional[Path]:
+    """Choose the route file for a recognised map, difficulty, and segment ('first' | 'second').
 
     Priority: user's own recording for this map+style > user's own for this
     map (any style) > bundled default for this map+style > bundled default
     for this map. Templates never resolve (they must be recorded over).
-
-    Real-match replay starts at the map's first segment, so second-segment
-    routes never resolve here; without a recognised map AND difficulty no
-    route is picked at all (fall back to auto-combat instead of guessing).
     """
     map_name = (map_name or "").strip()
     difficulty = (difficulty or "").strip()
+    want_seg = str(segment or "first").strip().lower()
     if not map_name or not difficulty:
         return None
     candidates = []
@@ -665,7 +708,8 @@ def resolve_route(mode: str, map_name: str, style: str = "",
             continue
         if r.is_template or (map_name and r.map_name != map_name):
             continue
-        if str(r.segment or "").strip().lower() not in ("", "first"):
+        r_seg = str(r.segment or "").strip().lower() or "first"
+        if r_seg != want_seg:
             continue
         if difficulty and r.difficulty and r.difficulty != difficulty:
             continue
@@ -686,14 +730,188 @@ def resolve_route(mode: str, map_name: str, style: str = "",
     return max(candidates, key=lambda c: c[0])[1]
 
 
+# ---------- Clean External Route Provider Hook (用户跑法接入标准接口) ----------
+# Canonical 1280x720 3V3 action aliases so users can write/import human-readable delay-tap scripts!
+ACTION_ALIASES_3V3: dict[str, tuple[int, int]] = {
+    "跳": (1090, 622), "跳跃": (1090, 622), "jump": (1090, 622), "w": (1090, 622),
+    "滑": (190, 622), "下滑": (190, 622), "下翻": (190, 622), "翻": (190, 622), "flip": (190, 622), "slide": (190, 622), "s": (190, 622),
+    "主武器": (380, 622), "武器": (380, 622), "weapon": (380, 622),
+    "赛季武器": (522, 619), "赛季": (522, 619), "副武器": (522, 619),
+    "卡牌": (636, 622), "卡": (636, 622), "card": (636, 622),
+    "通灵": (900, 626), "召唤兽": (900, 626), "beast": (900, 626),
+    "大招": (63, 218), "忍术": (63, 218), "ult": (63, 218),
+}
+
+# Optional Python callback: provider(difficulty, map_name, segment) -> Optional[Route | Path]
+_CUSTOM_3V3_ROUTE_PROVIDER: Optional[Callable[[str, str, str], Optional[object]]] = None
+
+
+def register_3v3_route_provider(
+    provider: Optional[Callable[[str, str, str], Optional[object]]]
+) -> None:
+    """Register a custom route provider hook ``(difficulty, map_name, segment) -> Route | Path | None``.
+
+    When set, 3V3 automatic matching calls this hook at the start of Segment 1 ('first') and
+    Segment 2 ('second') before falling back to ``routes/`` directory auto-resolution.
+    Pass ``None`` to unregister.
+    """
+    global _CUSTOM_3V3_ROUTE_PROVIDER
+    _CUSTOM_3V3_ROUTE_PROVIDER = provider
+
+
+def get_3v3_route_provider() -> Optional[Callable[[str, str, str], Optional[object]]]:
+    return _CUSTOM_3V3_ROUTE_PROVIDER
+
+
+def parse_delay_route_text(text: str) -> List[RouteAction]:
+    """Parse delay-tap (延迟点击) OR absolute-timestamp route text into sorted ``RouteAction`` list.
+
+    Supported line formats (comments starting with ``#`` or ``//`` are ignored):
+      1. Relative delay + action alias:
+         ``delay 500 跳`` / ``延迟 320 下滑`` / ``+0.5s 跳`` / ``sleep(400)`` + ``tap(1090, 622)``
+      2. Relative delay + coordinates:
+         ``delay 500 1090 622`` / ``延迟500ms 190,622``
+      3. Absolute timestamp + action alias:
+         ``1.25 跳`` / ``2.40s 下滑``
+      4. Absolute timestamp + coordinates (or swipe):
+         ``1.25 1090 622`` / ``1.25,1090,622`` / ``2.0 190 622 190 500``
+    """
+    actions: List[RouteAction] = []
+    cur_t = 0.0
+    for raw_line in (text or "").splitlines():
+        line = re.sub(r"(#|//).*$", "", raw_line).strip()
+        if not line:
+            continue
+        low = line.lower()
+
+        # Standalone sleep/delay line: e.g. "sleep(500)" / "delay 500" / "延迟 500ms" / "等待 0.5s"
+        m_only_sleep = re.fullmatch(
+            r"(?:sleep|delay|wait|延迟|延时|等待)\s*[\(\s:：]?\s*(\d+(?:\.\d+)?)\s*(ms|毫秒|s|秒)?\s*\)?;?",
+            low,
+        )
+        if m_only_sleep:
+            val = float(m_only_sleep.group(1))
+            unit = m_only_sleep.group(2) or ("ms" if val >= 20 else "s")
+            cur_t += (val / 1000.0) if unit in ("ms", "毫秒") else val
+            continue
+
+        # Combined relative delay + action on one line: e.g. "延迟 500 跳", "+320ms 下滑", "delay 400 tap 1090 622"
+        m_rel = re.match(
+            r"^(?:delay|wait|sleep|延迟|延时|等待|\+)\s*[\(\s:：]?\s*(\d+(?:\.\d+)?)\s*(ms|毫秒|s|秒)?[\)\s,;：]+(.+)$",
+            line,
+            flags=re.IGNORECASE,
+        )
+        if m_rel:
+            val = float(m_rel.group(1))
+            unit = (m_rel.group(2) or "").lower()
+            if not unit:
+                unit = "ms" if val >= 20 else "s"
+            cur_t += (val / 1000.0) if unit in ("ms", "毫秒") else val
+            rest = m_rel.group(3).strip()
+            # Check alias first
+            matched_alias = None
+            for alias, xy in sorted(ACTION_ALIASES_3V3.items(), key=lambda kv: -len(kv[0])):
+                if alias in rest.lower():
+                    matched_alias = xy
+                    break
+            nums = re.findall(r"-?\d+(?:\.\d+)?", rest)
+            if len(nums) >= 4:
+                actions.append(RouteAction(t=round(cur_t, 4), kind="swipe", x=int(float(nums[0])), y=int(float(nums[1])),
+                                           x2=int(float(nums[2])), y2=int(float(nums[3]))))
+            elif len(nums) >= 2:
+                actions.append(RouteAction(t=round(cur_t, 4), kind="tap", x=int(float(nums[0])), y=int(float(nums[1]))))
+            elif matched_alias is not None:
+                actions.append(RouteAction(t=round(cur_t, 4), kind="tap", x=matched_alias[0], y=matched_alias[1]))
+            continue
+
+        # Standalone tap/click line using accumulated cur_t: e.g. "tap(1090, 622)" / "click 190 622" / "点 跳"
+        m_tap_only = re.match(r"^(?:tap|click|press|点|点击)\s*[\(\s:：]?\s*(.+?)\)?\s*;?$", line, flags=re.IGNORECASE)
+        if m_tap_only:
+            rest = m_tap_only.group(1).strip()
+            nums = re.findall(r"-?\d+(?:\.\d+)?", rest)
+            if len(nums) >= 4:
+                actions.append(RouteAction(t=round(cur_t, 4), kind="swipe", x=int(float(nums[0])), y=int(float(nums[1])),
+                                           x2=int(float(nums[2])), y2=int(float(nums[3]))))
+                continue
+            if len(nums) >= 2:
+                actions.append(RouteAction(t=round(cur_t, 4), kind="tap", x=int(float(nums[0])), y=int(float(nums[1]))))
+                continue
+            for alias, xy in sorted(ACTION_ALIASES_3V3.items(), key=lambda kv: -len(kv[0])):
+                if alias in rest.lower():
+                    actions.append(RouteAction(t=round(cur_t, 4), kind="tap", x=xy[0], y=xy[1]))
+                    break
+            continue
+
+        # Absolute timestamp + alias: e.g. "1.25 跳" or "1250ms 下滑"
+        m_abs_alias = re.match(r"^(\d+(?:\.\d+)?)\s*(ms|毫秒|s|秒)?[\s,;]+([^\d\s].*)$", line, flags=re.IGNORECASE)
+        if m_abs_alias:
+            val = float(m_abs_alias.group(1))
+            unit = (m_abs_alias.group(2) or "s").lower()
+            t_sec = (val / 1000.0) if unit in ("ms", "毫秒") else val
+            rest = m_abs_alias.group(3).strip().lower()
+            for alias, xy in sorted(ACTION_ALIASES_3V3.items(), key=lambda kv: -len(kv[0])):
+                if alias in rest:
+                    cur_t = t_sec
+                    actions.append(RouteAction(t=round(t_sec, 4), kind="tap", x=xy[0], y=xy[1]))
+                    break
+            continue
+
+        # Classic absolute timestamp + coords: "t x y" or "t,x,y" or "t x y x2 y2"
+        nums = re.findall(r"-?\d+(?:\.\d+)?", line)
+        if len(nums) < 3:
+            continue
+        t, x, y = float(nums[0]), int(float(nums[1])), int(float(nums[2]))
+        cur_t = t
+        if len(nums) >= 5:
+            actions.append(RouteAction(t=round(t, 4), kind="swipe", x=x, y=y,
+                                       x2=int(float(nums[3])), y2=int(float(nums[4]))))
+        else:
+            actions.append(RouteAction(t=round(t, 4), kind="tap", x=x, y=y))
+    return actions
+
+
+def _parse_ldplayer_record_json(data: dict) -> List[RouteAction]:
+    """Convert LDPlayer operation recorder (.record JSON) into canonical 1280x720 RouteActions."""
+    ops = data.get("operations")
+    if not isinstance(ops, list) or not ops:
+        return []
+    rec_info = data.get("recordInfo") or {}
+    res_w = int(rec_info.get("resolutionWidth") or BASE_W)
+    res_h = int(rec_info.get("resolutionHeight") or BASE_H)
+    sx = BASE_W / max(1, res_w)
+    sy = BASE_H / max(1, res_h)
+    actions: List[RouteAction] = []
+    t_first: Optional[float] = None
+    for op in ops:
+        if not isinstance(op, dict):
+            continue
+        op_id = str(op.get("operationId") or "")
+        if "MouseDown" not in op_id and "TouchDown" not in op_id and "Click" not in op_id and op_id != "PutMultiTouch":
+            continue
+        pts = op.get("points") or []
+        if not pts or not isinstance(pts[0], dict):
+            continue
+        if op_id == "PutMultiTouch" and int(pts[0].get("state", 1)) != 1:
+            continue
+        timing_ms = float(op.get("timing", 0))
+        if t_first is None:
+            t_first = timing_ms
+        t_sec = max(0.0, (timing_ms - t_first) / 1000.0)
+        x = int(round(float(pts[0].get("x", 0)) * sx))
+        y = int(round(float(pts[0].get("y", 0)) * sy))
+        actions.append(RouteAction(t=round(t_sec, 4), kind="tap", x=x, y=y))
+    return actions
+
+
 def import_route_file(src: Path, name: str, difficulty: str, map_name: str,
-                      style: str, root: Optional[Path] = None) -> Route:
+                      style: str, root: Optional[Path] = None, segment: str = "first") -> Route:
     """Analyse an uploaded route/macro file and convert it to our format.
 
     Accepted inputs:
-    - Our own route JSON (re-tagged with the chosen name/difficulty/map/style)
-    - Plain timeline text: one action per line "t x y" or "t,x,y"
-      (t = seconds since combat start), optional 4th/5th numbers = swipe end.
+    - Our own route JSON (re-tagged with the chosen name/difficulty/map/style/segment)
+    - LDPlayer ``.record`` macro JSON (``operations`` with ``timing`` & ``points``)
+    - Delay-tap (延迟点击) text scripts: ``delay 500 跳``, ``延迟320 下滑``, ``sleep(400); tap(1090,622)``
+    - Plain absolute timeline text: ``t x y`` or ``t,x,y`` (optional 4th/5th = swipe end)
     The converted route is saved into routes/ under the user's chosen name.
     """
     text = src.read_text(encoding="utf-8", errors="ignore").strip()
@@ -701,33 +919,27 @@ def import_route_file(src: Path, name: str, difficulty: str, map_name: str,
     touch_frames: List[RouteTouchFrame] = []
     if text.startswith("{"):
         data = json.loads(text)
-        for a in data.get("actions", []):
-            actions.append(RouteAction(**{k: a[k] for k in
-                           ("t", "kind", "x", "y", "x2", "y2", "dur_ms") if k in a}))
-        touch_frames = [
-            RouteTouchFrame(
-                t=frame["t"],
-                events=[tuple(int(value) for value in event) for event in frame.get("events", [])],
-            )
-            for frame in data.get("touch_frames", [])
-        ]
+        if data.get("operations"):
+            actions = _parse_ldplayer_record_json(data)
+        else:
+            for a in data.get("actions", []):
+                actions.append(RouteAction(**{k: a[k] for k in
+                               ("t", "kind", "x", "y", "x2", "y2", "dur_ms") if k in a}))
+            touch_frames = [
+                RouteTouchFrame(
+                    t=frame["t"],
+                    events=[tuple(int(value) for value in event) for event in frame.get("events", [])],
+                )
+                for frame in data.get("touch_frames", [])
+            ]
     else:
-        for line in text.splitlines():
-            nums = re.findall(r"-?\d+\.?\d*", line)
-            if len(nums) < 3:
-                continue
-            t, x, y = float(nums[0]), int(float(nums[1])), int(float(nums[2]))
-            if len(nums) >= 5:
-                actions.append(RouteAction(t=t, kind="swipe", x=x, y=y,
-                                           x2=int(float(nums[3])), y2=int(float(nums[4]))))
-            else:
-                actions.append(RouteAction(t=t, kind="tap", x=x, y=y))
+        actions = parse_delay_route_text(text)
     if not actions and not touch_frames:
-        raise ValueError("文件里没有解析到任何动作（需要 JSON 跑法或 '秒 x y' 时间表文本）")
+        raise ValueError("文件里没有解析到任何动作（支持 JSON 跑法、雷电 .record、'延迟500 跳' 或 '秒 x y' 文本）")
     actions.sort(key=lambda a: a.t)
     touch_frames.sort(key=lambda frame: frame.t)
     route = Route(name=name, mode="3v3", style=style, map_name=map_name,
-                  difficulty=difficulty, owner="custom", is_template=False,
+                  difficulty=difficulty, segment=segment, owner="custom", is_template=False,
                   actions=actions, touch_frames=touch_frames)
     out, saved_name = route_output_path(name, "3v3", root, difficulty, map_name)
     route.name = saved_name

@@ -920,7 +920,9 @@ class SummonFreeTask(BaseTask):
                 self.nav.sleep(0.5)
         if not btn:
             return "absent", 0
-        tap_x = max(258, btn.cx) if getattr(btn, "x1", 200) < 200 else btn.cx
+        # Only shift right when '兑换商店' is merged into the same OCR box (on alt accounts without 兑换商店,
+        # 十日签到 sits cleanly at x≈168!).
+        tap_x = max(258, btn.cx) if ("兑换" in (getattr(btn, "text", "") or "") and getattr(btn, "x1", 200) < 200) else btn.cx
         self.nav.tap(tap_x, btn.cy, wait=1.35)
         # CRITICAL: use handle_interrupts=False so _handle_global_popups_inner() never steals & closes our 10-day popup!
         pop = self.nav.capture(handle_interrupts=False)
@@ -1544,18 +1546,20 @@ class MaotaiGiftTask(BaseTask):
         return bool(self.cfg.get("daily", {}).get("maotai_daily_gift", False))
 
     def _find_home_maotai_icon(self, home) -> Optional[Tuple[int, int]]:
-        """Locate the 猫太酬宾礼 lucky-cat icon on the Home left column (template first, wider OCR fallback)."""
+        """Locate the 猫太酬宾礼 lucky-cat icon on the Home left columns (2-col OR returning-account 3-col layout!)."""
         if hasattr(self.nav.vision, "match_template"):
-            m_cat = self.nav.vision.match_template(home, "home_maotai", roi=(90, 160, 200, 540), threshold=0.78)
+            m_cat = self.nav.vision.match_template(home, "home_maotai", roi=(90, 140, 275, 560), threshold=0.78)
             if m_cat:
                 return int(m_cat[0]), int(m_cat[1])
-        mb = self.nav.vision.find_text(home, ["猫太酬宾", "猫太", "猫酬", "酬宾"], roi=(20, 290, 215, 520))
+        mb = self.nav.vision.find_text(home, ["猫太酬宾", "猫太", "猫酬", "酬宾"], roi=(20, 140, 275, 580))
         if mb:
-            # Full-width row OCR may merge '好友' + '猫太酬宾礼' -> '好友猫酬宾'; shift tap onto the right icon column!
+            # Full-width row OCR may merge '好友'+'猫太酬宾礼' OR '忍者小屋'+'猫太酬宾礼';
+            # shift tap onto the right icon column when merged!
             x1 = getattr(mb, "x1", 95)
             x2 = getattr(mb, "x2", mb.cx + 28)
-            tap_x = max(140, x2 - 28) if x1 < 85 else mb.cx
-            return int(tap_x), int(max(280, mb.cy - 18))
+            merged = any(k in (getattr(mb, "text", "") or "") for k in ("好友", "忍者小屋", "小屋", "活动"))
+            tap_x = max(140, x2 - 34) if (merged or x1 < 85) else mb.cx
+            return int(tap_x), int(max(165, mb.cy - 18))
         return None
 
     def run(self) -> TaskResult:

@@ -322,6 +322,7 @@ class GameNavigator:
         if (
             "失败不消耗饭团" in zone_txt
             or (any(k in zone_txt for k in ("再来一次", "再来一局")) and any(k in zone_txt for k in ("失败", "成功", "返回", "最高排名", "本次收集")))
+            or (any(k in zone_txt for k in ("胜利", "失败")) and any(k in zone_txt for k in ("继续", "出发点", "出癸点", "表现评分", "战场进度", "获得金鱼币", "总伤害量", "MVP", "点击任意位置继续", "敌方挑战超时")))
         ):
             return "combat_result"
         if "本局获得宝箱" in zone_txt or (
@@ -599,8 +600,12 @@ class GameNavigator:
         if any(k in txt for k in ("集会所", "四象探秘")):
             return "assembly"
 
-        # Duel & 3V3 Sub-screens (require 3V3/排位/卡包/单人匹配 cues — never hijack generic weekend 难度选择!)
-        if any(k in txt for k in ("3V3决斗场", "排位模式", "卡包商店", "单人匹配")) or (
+        # Duel & 3V3 Sub-screens (require 3V3/排位/卡包/单人匹配/决策时间 cues — never hijack generic weekend 难度选择!)
+        if any(k in txt for k in ("3V3决斗场", "排位模式", "卡包商店", "单人匹配", "赛季效果介绍")) or (
+            "决策时间" in txt and any(v in txt for v in ("战场信息", "队友卡牌", "我的卡牌", "金鱼币总量"))
+        ) or (
+            "返回队伍" in txt and ("排位" in txt or "卡包" in txt or "3V3" in txt.upper())
+        ) or (
             "匹配模式" in txt and not any(w in txt for w in ("雪落忍界", "创意工坊", "竞速", "乱斗"))
         ) or ("难度选择" in txt and any(v in txt for v in ("宗师", "炼狱", "修罗", "邀请", "匹配中"))):
             return "mode_3v3"
@@ -880,6 +885,9 @@ class GameNavigator:
     PROMO_POPUP_STRONG_KEYWORDS = (
         "万事顺意",
         "圣诞礼包",
+        "三千日答谢礼",
+        "感恩同行",
+        "自选豪礼",
         "节日礼包",
         "尊享礼包",
         "限时礼包",
@@ -900,7 +908,7 @@ class GameNavigator:
     @classmethod
     def _looks_like_promo_gift_popup(cls, txt: str, bot_bar: str = "") -> bool:
         """True when a centered promo / holiday gift / ad / announcement popup is overlaid on dimmed Home.
-        Strictly excludes real Shop / Limited Event / Activity / BattlePass / Arena / Bounty screens!
+        Strictly excludes real Shop / Limited Event / Activity / BattlePass / Arena / Bounty / undimmed Home screens!
         """
         s = re.sub(r"\s+", "", txt or "")
         if not s:
@@ -917,6 +925,20 @@ class GameNavigator:
             )
         ):
             return False
+        # Returning/holiday accounts show a small '圣诞礼包' icon on the left column of the real Home screen!
+        # When real Home navigation bar is fully intact AND no modal-only body wording appears, do NOT treat Home as promo_popup!
+        home_nav_hits = sum(
+            1 for k in ("忍者", "小队", "武器", "宝物", "秘卷", "商店", "召唤", "集会所", "决斗场")
+            if k in (bot_bar or s)
+        )
+        modal_body_cues = (
+            "万事顺意", "三千日答谢礼", "感恩同行", "自选豪礼", "任选其一",
+            "限购一次", "免费领取", "今日不再提示", "本期不再提醒",
+            "价值¥", "价值￥", "距离活动结束", "新人首单", "新人福利",
+            "活动公告", "版本公告", "系统公告", "更新公告", "联动开启",
+        )
+        if home_nav_hits >= 5 and not any(k in s for k in modal_body_cues):
+            return False
         if any(k in s for k in cls.PROMO_POPUP_STRONG_KEYWORDS):
             return True
         if "距离活动结束" in s and any(
@@ -927,9 +949,13 @@ class GameNavigator:
 
     def _claim_free_in_promo_popup(self, img: np.ndarray) -> Tuple[int, np.ndarray]:
         """Claim any strictly-verified FREE reward button inside a promo/holiday popup (e.g. 万事顺意礼包).
-        NEVER clicks any button/row containing ¥/￥/元/购买/充值/勾玉/龙玉/已售/已领!
+        NEVER clicks self-select reward boxes (自选/任选其一) OR any button/row containing ¥/￥/元/购买/充值/勾玉/龙玉!
         Returns (claimed_count, latest_img).
         """
+        full_txt = re.sub(r"\s+", "", self.vision.read_text_concat(img))
+        if any(k in full_txt for k in ("自选", "任选其一", "任选", "三千日答谢礼")):
+            logger.info("[弹窗免费领] 检测到自选/任选礼包弹窗，保留给玩家自行挑选，仅关闭弹窗。")
+            return 0, img
         claimed = 0
         cur = img
         for _ in range(3):
@@ -1578,6 +1604,13 @@ class GameNavigator:
                 if not self.tap_text(["再玩一", "再玩", "继续游戏"], roi=(620, 520, 1080, 690), wait=0.9, img=img):
                     self.tap(840, 608, wait=0.9)
                 continue
+            # Combat settlement / 3V3 result screens inside return_home: advance via 确定/继续/返回 cleanly!
+            if page == "combat_result":
+                if self.tap_text(["确定", "继续", "返回", "点击任意位置继续"], roi=(200, 420, 1255, 718), wait=1.3, img=img, check_drift=False):
+                    continue
+                self.tap(640, 260, wait=1.2, check_drift=False)
+                continue
+
             if "退出游戏" in full_txt:
                 if not self.tap_text(["再玩", "取消", "继续"], roi=(200, 440, 1080, 690), wait=0.8, img=img):
                     self.tap(840, 608, wait=0.8)

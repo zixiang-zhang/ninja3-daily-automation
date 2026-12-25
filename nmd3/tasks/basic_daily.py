@@ -1141,11 +1141,16 @@ class LimitedEventTask(BaseTask):
         if not self.nav.return_home():
             return TaskResult(self.display_name, "error", "无法返回主界面")
 
-        # Tap top seasonal/limited event banner around (505, 52) (seasonal banner changes skin name each patch!)
-        self.nav.tap(505, 52, wait=1.5)
+        # Locate top seasonal/limited event banner (on returning accounts, the '回归' badge pushes it slightly right).
+        home_img = self.nav.capture(check_drift=False)
+        banner_btn = self.nav.vision.find_text(home_img, ["月", "刃间", "飘雪", "限时"], roi=(420, 10, 660, 82))
+        if banner_btn is not None:
+            self.nav.tap(banner_btn.cx, max(32, min(62, banner_btn.cy)), wait=2.2)
+        else:
+            self.nav.tap(526, 48, wait=2.2)
         img = self.nav.capture(check_drift=False)
         if self.nav.is_home(img):
-            self.nav.tap(545, 52, wait=1.5)
+            self.nav.tap(545, 52, wait=2.2)
             img = self.nav.capture(check_drift=False)
             if self.nav.is_home(img):
                 return TaskResult(self.display_name, "partial",

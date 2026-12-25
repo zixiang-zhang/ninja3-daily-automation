@@ -202,13 +202,14 @@ class Nmd3AssistantGUI(tk.Tk):
         from nmd3.core.route import import_route_file
 
         src = filedialog.askopenfilename(
-            title="选择要导入的跑法/宏文件",
-            filetypes=[("跑法文件", "*.json *.txt *.macro"), ("所有文件", "*.*")],
+            title="选择要导入的跑法/延迟点击/雷电宏文件",
+            filetypes=[("跑法/宏文件", "*.json *.txt *.macro *.record"), ("所有文件", "*.*")],
         )
         if not src:
             return
         style_map = {"无伤跑法": "no_damage", "一速跑法": "speed", "金币跑法": "coins", "自定义": "custom"}
         name = (self._route_name_var.get() or "导入跑法").strip()
+        segment = "second" if self._route_segment_var.get() == "后半段" else "first"
         try:
             route = import_route_file(
                 Path(src), name=name,
@@ -216,6 +217,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 map_name=self._route_map_var.get(),
                 style=style_map.get(self._route_style_var.get(), "custom"),
                 root=BASE_DIR,
+                segment=segment,
             )
         except Exception as exc:
             self._route_status.config(text=f"导入失败: {exc}")

@@ -5910,6 +5910,191 @@ def test_2026_12_25_update_dynamic_tabs_s0_arena_promo():
         assert not bad_lines, f"Forbidden keyevent() found in {py_path.name}: {bad_lines}"
 
 
+def test_3v3_full_flow_route_hook_boss_shop_reputation_and_alt_fixes(tmp_path: Path):
+    """回归：3V3全流程（延迟跑法接口/前后半段解析/卡片商店安全买卡/真Boss判定/1-7卡组识别/
+    全段位动态每日任务/今天HH:MM信誉日志）+ 回流小号弹窗与入口修复。"""
+    import copy
+    import json
+    from types import SimpleNamespace
+
+    import cv2
+    import numpy as np
+
+    from nmd3.core.config import DEFAULT_CONFIG
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.core.route import (
+        Route,
+        RouteAction,
+        RoutePlayer,
+        get_3v3_route_provider,
+        import_route_file,
+        parse_delay_route_text,
+        register_3v3_route_provider,
+        resolve_route,
+    )
+    from nmd3.core.vision import TextBox
+    from nmd3.tasks.base import CombatAdapter
+    from nmd3.tasks.duel_arena import Mode3v3Task
+    from nmd3.tasks.shop_summon import MaotaiGiftTask
+
+    # 1. Delay-tap (延迟点击) route text parser: relative ms/s + aliases + standalone sleep/tap + absolute t x y
+    script = """
+    # 炎之窟前半段测试
+    延迟 500 跳
+    +320ms 下滑
+    sleep(400)
+    tap(1090, 622)
+    2.50 主武器
+    """
+    acts = parse_delay_route_text(script)
+    assert len(acts) == 4, acts
+    assert abs(acts[0].t - 0.5) < 1e-4 and (acts[0].x, acts[0].y) == (1090, 622)
+    assert abs(acts[1].t - 0.82) < 1e-4 and (acts[1].x, acts[1].y) == (190, 622)
+    assert abs(acts[2].t - 1.22) < 1e-4 and (acts[2].x, acts[2].y) == (1090, 622)
+    assert abs(acts[3].t - 2.50) < 1e-4 and (acts[3].x, acts[3].y) == (380, 622)
+
+    # 2. LDPlayer .record JSON import + segment="first"/"second" resolution + custom route provider hook
+    ld_rec = tmp_path / "ld_macro.record"
+    ld_rec.write_text(json.dumps({
+        "recordInfo": {"resolutionWidth": 1600, "resolutionHeight": 900},
+        "operations": [
+            {"timing": 1000, "operationId": "PutMultiTouch", "points": [{"x": 1362, "y": 777, "state": 1}]},
+            {"timing": 1500, "operationId": "PutMultiTouch", "points": [{"x": 238, "y": 777, "state": 1}]},
+        ],
+    }), encoding="utf-8")
+    r_seg2 = import_route_file(ld_rec, name="炎窟后半", difficulty="新手", map_name="炎之窟", style="speed", root=tmp_path, segment="second")
+    assert r_seg2.segment == "second" and r_seg2.action_count == 2
+    assert abs(r_seg2.actions[0].x - 1090) <= 2 and abs(r_seg2.actions[1].t - 0.5) < 1e-3
+    assert resolve_route("3v3", "炎之窟", "speed", root=tmp_path, difficulty="新手", segment="second") is not None
+    assert resolve_route("3v3", "炎之窟", "speed", root=tmp_path, difficulty="新手", segment="first") is None
+
+    # External route provider hook + async RoutePlayer stop-watcher
+    hook_calls = []
+    custom_r = Route(name="hook_r", mode="3v3", difficulty="新手", map_name="炎之窟", segment="first",
+                     actions=[RouteAction(t=0.01, kind="tap", x=1090, y=622), RouteAction(t=5.0, kind="tap", x=190, y=622)])
+    register_3v3_route_provider(lambda d, m, s: (hook_calls.append((d, m, s)) or custom_r))
+    try:
+        assert get_3v3_route_provider() is not None
+        tapped = []
+        checks = [0]
+        def _stop():
+            checks[0] += 1
+            return "boss" if checks[0] >= 2 else ""
+        reason = RoutePlayer(
+            custom_r,
+            tap=lambda x, y: tapped.append((x, y)),
+            swipe=lambda *a: None,
+            should_stop=_stop,
+            async_stop_watcher=True,
+            stop_check_interval=0.05,
+        ).play()
+        assert reason == "boss" and (1090, 622) in tapped, (reason, tapped)
+    finally:
+        register_3v3_route_provider(None)
+
+    # 3. Tier-agnostic 3V3 每日任务 parsing (初心 0/2, 1020/2000, 领取, 已领取) & solo_mode target completion
+    boxes = [
+        TextBox("累计对BOSS造成10万伤害", 0.99, 542, 217, 792, 243),
+        TextBox("领取", 0.99, 1012, 215, 1072, 248),
+        TextBox("参加3场3V3比赛", 0.99, 541, 326, 704, 353),
+        TextBox("1/3", 0.99, 1092, 301, 1137, 330),
+        TextBox("3v3中累计击杀2个boss", 0.99, 540, 436, 769, 462),
+        TextBox("1/2", 0.99, 1092, 410, 1136, 440),
+        TextBox("收集2000个金鱼币", 0.99, 540, 545, 725, 572),
+        TextBox("1020/2000", 0.99, 1001, 519, 1136, 548),
+    ]
+    prog = Mode3v3Task.parse_daily_progress_boxes(boxes)
+    assert prog == {"伤害": (1, 1), "参加3场": (1, 3), "击杀": (1, 2), "金鱼币": (1020, 2000)}, prog
+    assert not Mode3v3Task.daily_target_met(prog, 5, solo_mode=True)
+    prog_done4 = {"伤害": (1, 1), "参加3场": (1, 1), "击杀": (1, 1), "金鱼币": (1, 1)}
+    assert Mode3v3Task.daily_target_met(prog_done4, 5, solo_mode=True)
+    prog_with_team = {**prog_done4, "组队参加": (0, 1)}
+    assert Mode3v3Task.daily_target_met(prog_with_team, 5, solo_mode=True)
+
+    # 4. Reputation log parser handles BOTH '今天HH:MM' and 'MM-DD HH:MM' + protected passive rows
+    rep = Mode3v3Task.parse_reputation(
+        "信誉分：100 信誉经验：205599 匹配赛 今天14:31 +0 +1 正常比赛结算 匹配赛 今天14:08 +0 +118 正常比赛结算 "
+        "匹配赛 02-02 22:50 -0 -0 消极比赛（信誉等级保护）",
+        today="12-25",
+    )
+    assert rep["score"] == 100 and rep["today_matches"] == 2 and rep["today_passive"] == 0, rep
+
+    # 5. Live-captured 3V3 frames verification (if present locally in logs/3v3_exp)
+    exp_dir = BASE_DIR / "logs" / "3v3_exp"
+    if (exp_dir / "live_test1" / "cards_after_3_5s.png").exists():
+        cimg = cv2.imread(str(exp_dir / "live_test1" / "cards_after_3_5s.png"))
+        assert Mode3v3Task.detect_active_card_group(cimg) == 1
+    if (exp_dir / "match_run3" / "014_028.2s_combat_boss.png").exists():
+        # Lava runner frame MUST NOT trigger 3V3 Boss detector!
+        lava_run = cv2.imread(str(exp_dir / "match_run3" / "014_028.2s_combat_boss.png"))
+        assert CombatAdapter.is_3v3_boss_battle(lava_run) is False
+        assert CombatAdapter._has_bottom_run_controls(lava_run) is True
+    if (exp_dir / "match_run3" / "037_071.0s_combat_boss.png").exists():
+        boss1 = cv2.imread(str(exp_dir / "match_run3" / "037_071.0s_combat_boss.png"))
+        assert CombatAdapter.is_3v3_boss_battle(boss1) is True
+    if (exp_dir / "match_run3" / "075_151.1s_combat_no_hud.png").exists():
+        lava_seg2 = cv2.imread(str(exp_dir / "match_run3" / "075_151.1s_combat_no_hud.png"))
+        assert CombatAdapter._has_bottom_run_controls(lava_seg2) is True
+        assert CombatAdapter.is_3v3_boss_battle(lava_seg2) is False
+
+    # 6. 3V3 Card Shop auto-buy strictly skips banned cards (能量奉献/贪婪之壶) AND coins==0 flash!
+    shop_taps = []
+    class _ShopVision:
+        def __init__(self, coins_txt):
+            self.coins_txt = coins_txt
+        def read_text_concat(self, img, roi=None):
+            return self.coins_txt
+        def ocr(self, img, roi=None):
+            return [
+                TextBox("345", 0.99, 240, 255, 290, 280), TextBox("能量奉献", 0.99, 255, 450, 335, 480),
+                TextBox("600", 0.99, 465, 255, 515, 280), TextBox("群体缴械", 0.99, 480, 450, 560, 480),
+                TextBox("550", 0.99, 690, 255, 740, 280), TextBox("勇气战鼓", 0.99, 705, 450, 785, 480),
+                TextBox("80", 0.99, 915, 255, 955, 280), TextBox("贪婪之壶", 0.99, 930, 450, 1010, 480),
+            ]
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+    snav = SimpleNamespace(
+        vision=_ShopVision("422"),
+        adb=SimpleNamespace(tap=lambda x, y, **kw: shop_taps.append((x, y))),
+    )
+    ca = CombatAdapter(snav)
+    # 422 coins: only banned cards (345, 80) are <= 422 -> MUST buy nothing!
+    assert ca._handle_3v3_card_shop(blank, "test", set()) is False and shop_taps == []
+    # 0 coins (flash): MUST buy nothing!
+    snav.vision = _ShopVision("")
+    assert ca._handle_3v3_card_shop(blank, "test", set()) is False and shop_taps == []
+    # 697 coins: buys 群体缴械 (600, slot 2 -> x=521)
+    snav.vision = _ShopVision("697")
+    bought = set()
+    assert ca._handle_3v3_card_shop(blank, "test", bought) is True and shop_taps == [(521, 370)] and 1 in bought
+
+    # 7. Returning/alt-account fixes:
+    #    - Real Home with 圣诞礼包 icon is NOT promo_popup; 三千日答谢礼 IS promo_popup & never auto-picks 自选!
+    assert GameNavigator._looks_like_promo_gift_popup(
+        "青灯·糖糖 回归 刃间飘雪 忍者小屋 猫太酬宾礼 答谢礼 圣诞礼包 家族 集会所 决斗场 忍者 小队 武器 宝物 秘卷 商店 召唤",
+        bot_bar="忍者 小队 武器 宝物 秘卷 商店 召唤 集会所 决斗场",
+    ) is False
+    assert GameNavigator._looks_like_promo_gift_popup(
+        "三千日答谢礼 感恩同行！自选豪礼免费相送 以上宝物图卷组合任选其一"
+    ) is True
+    self_sel_taps = []
+    ss_nav = GameNavigator(
+        SimpleNamespace(tap=lambda x, y, **kw: self_sel_taps.append((x, y)), screencap=lambda: blank),
+        SimpleNamespace(read_text_concat=lambda img, roi=None: "三千日答谢礼 免费领取 以上奖励任选其一"),
+        copy.deepcopy(DEFAULT_CONFIG),
+    )
+    assert ss_nav._claim_free_in_promo_popup(blank)[0] == 0 and self_sel_taps == []
+
+    #    - Maotai icon on returning account col-3 row-1 (merged '忍者小屋猫太酬宾礼') resolves to col-3 x≈225!
+    m_task = MaotaiGiftTask.__new__(MaotaiGiftTask)
+    m_task.nav = SimpleNamespace(
+        vision=SimpleNamespace(
+            find_text=lambda img, kws, roi=None: TextBox("忍者小屋猫太酬宾礼", 0.99, 103, 217, 269, 240)
+        )
+    )
+    m_xy = m_task._find_home_maotai_icon(blank)
+    assert m_xy is not None and 210 <= m_xy[0] <= 250 and 190 <= m_xy[1] <= 220, m_xy
+
+
 if __name__ == "__main__":
     import inspect as _inspect
     import tempfile as _tempfile
