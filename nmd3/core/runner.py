@@ -793,7 +793,24 @@ class DailyRunner:
                 logger.exception("[定时调度] 本轮巡检出现异常，将在下个周期自动重试: %s", e)
 
             logger.info("[定时调度] 本轮完成，等待 %d 分钟后再次巡检...", poll_min)
-            self.nav.sleep(poll_min * 60)
+            # When auto-accepting clan/bounty invites, peek every 4s using zero-OCR template match (<40ms)
+            # so incoming friend/clan invites are caught immediately even during 24h idle sleep!
+            if bool(self.cfg.get("safety", {}).get("auto_accept_clan_bounty_invite", True)):
+                sleep_end = time.time() + poll_min * 60
+                while time.time() < sleep_end:
+                    self.nav.sleep(min(4.0, max(0.2, sleep_end - time.time())))
+                    try:
+                        peek = self.adb.screencap_fast()
+                        if peek is not None and peek.size > 0 and self.vision.match_template(
+                            peek, "btn_reject", roi=(340, 470, 610, 590), threshold=0.78
+                        ):
+                            self.nav.handle_global_popups(peek)
+                    except (StopRequested, KickedOfflineError):
+                        raise
+                    except Exception:
+                        pass
+            else:
+                self.nav.sleep(poll_min * 60)
 
     @staticmethod
     def _log_summary(

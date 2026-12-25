@@ -8,6 +8,7 @@ emulator:
   game_activity: ''
 safety:
   strict_no_rmb: true
+  auto_accept_clan_bounty_invite: true
   auto_reject_invite: true
   crash_auto_restart: true
   kicked_relogin_minutes: 60
@@ -215,6 +216,7 @@ clan:
   pray_free: true
   pray_jade_count: 0
   boss_claim_and_run: true
+  boss_wait_seconds: 90
   prep_dungeon: true
   prep_max_challenges_per_module: 6
   clan_war: true

@@ -2395,10 +2395,14 @@ class Nmd3AssistantGUI(tk.Tk):
         pj.grid(row=0, column=1, sticky="w", padx=8, pady=4)
         tk.Label(pj, text="额外勾玉祈福(0~4次):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
         self._make_spin(pj, self._get_int_var("clan.pray_jade_count", int(c.get("pray_jade_count", 0))), 0, 4, 1, 4).pack(side="left")
-        self._add_circle(g_cl, c4, "clan.boss_claim_and_run", "家族首领领奖 / 自动参战", c["boss_claim_and_run"], 1, 0)
-        self._add_circle(g_cl, c4, "clan.prep_dungeon", "备战副本领奖 / 参战", c["prep_dungeon"], 1, 1)
-        self._add_circle(g_cl, c4, "clan.clan_war", "家族战领宝箱", c["clan_war"], 2, 0)
-        self._add_circle(g_cl, c4, "clan.clan_war_auto_join_team", "家族战自动打一场团队战(领特殊宝箱)", c.get("clan_war_auto_join_team", True), 2, 1)
+        self._add_circle(g_cl, c4, "clan.boss_claim_and_run", "家族首领领奖 / 邀族员+喊话开打", c["boss_claim_and_run"], 1, 0)
+        bw = tk.Frame(g_cl, bg=t["surface"])
+        bw.grid(row=1, column=1, sticky="w", padx=8, pady=4)
+        tk.Label(bw, text="首领等人超时(秒):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
+        self._make_spin(bw, self._get_int_var("clan.boss_wait_seconds", int(c.get("boss_wait_seconds", 90))), 30, 300, 15, 4).pack(side="left")
+        self._add_circle(g_cl, c4, "clan.prep_dungeon", "备战副本领奖 / 参战", c["prep_dungeon"], 2, 0)
+        self._add_circle(g_cl, c4, "clan.clan_war", "家族战领宝箱", c["clan_war"], 2, 1)
+        self._add_circle(g_cl, c4, "clan.clan_war_auto_join_team", "家族战自动打一场团队战(领特殊宝箱)", c.get("clan_war_auto_join_team", True), 3, 0)
 
         # 5. 深渊挑战
         v_ab = self._get_bool_var("clan.abyss_enabled", c.get("abyss_enabled", False))
@@ -2491,12 +2495,17 @@ class Nmd3AssistantGUI(tk.Tk):
         )
         c1.pack(fill="x", pady=(0, 10))
         g1 = self._make_grid(c1.body, 2, t["surface"])
-        self._add_circle(g1, c1, "safety.auto_reject_invite", "🛡 自动拒绝好友悬赏/组队邀请", saf["auto_reject_invite"], 0, 0)
-        self._add_circle(g1, c1, "safety.crash_auto_restart", "🔄 游戏闪退自动重启并恢复", saf["crash_auto_restart"], 0, 1)
-        self._add_circle(g1, c1, "safety.freeze_auto_restart", "🛡 画面卡屏自动重启 (无人挂机)", saf.get("freeze_auto_restart", False), 1, 0)
+        self._add_circle(
+            g1, c1, "safety.auto_accept_clan_bounty_invite",
+            "🤝 自动接受家族首领/悬赏邀请并参战",
+            saf.get("auto_accept_clan_bounty_invite", True), 0, 0,
+        )
+        self._add_circle(g1, c1, "safety.auto_reject_invite", "🛡 自动拒绝其余无关组队邀请", saf["auto_reject_invite"], 0, 1)
+        self._add_circle(g1, c1, "safety.crash_auto_restart", "🔄 游戏闪退自动重启并恢复", saf["crash_auto_restart"], 1, 0)
+        self._add_circle(g1, c1, "safety.freeze_auto_restart", "🛡 画面卡屏自动重启 (无人挂机)", saf.get("freeze_auto_restart", False), 1, 1)
         self._make_note(
             c1.body,
-            "※ 勾玉 / 龙玉采用「勾哪项花哪项、不勾绝不花」直觉模式：在对应页面勾选即直接生效；所有未勾选的勾玉/龙玉项始终双重拦截。",
+            "※ 接受家族/悬赏邀请优先级高于拒绝开关（互不冲突），需在游戏「设置」中关闭「屏蔽所有组队邀请」；勾玉/龙玉采用「勾哪项花哪项、不勾绝不花」。",
         ).pack(fill="x", padx=6, pady=(4, 0))
 
         DashedDivider(c1.body, t)

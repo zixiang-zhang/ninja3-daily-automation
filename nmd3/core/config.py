@@ -207,7 +207,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "safety": {
         "strict_no_rmb": True,  # Hard-block any real-money ¥ / recharge popup (opt-in 勾玉/龙玉 items work directly when checked!)
-        "auto_reject_invite": True,  # Auto-click 拒绝 on friend bounty invites
+        "auto_accept_clan_bounty_invite": True,  # 优先自动接受好友/族员的家族首领与悬赏邀请并进房准备参战(需在游戏设置关闭屏蔽组队邀请)
+        "auto_reject_invite": True,  # 自动拒绝其余未允许的无关组队邀请(如3V3/陌生组队，与自动接受互不冲突)
         "crash_auto_restart": True,  # Auto-relaunch game if crashed
         "kicked_relogin_minutes": 60,  # Cooldown minutes after 顶号重登
         "freeze_auto_restart": False,  # 卡屏自动重启游戏 (默认关，适合无人值守挂机时按需开启)
@@ -431,7 +432,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "enabled": True,
         "pray_free": True,  # 家族祈福 (默认仅 0/5 免费时抽 1 次, 遇 30 勾玉立即跳过)
         "pray_jade_count": 0,  # 0 = 仅免费; 1~4 = 额外勾玉祈福次数 (设>0即直接生效)
-        "boss_claim_and_run": True,  # 家族首领奖励领取 / 可挑战时进图(idle占位)
+        "boss_claim_and_run": True,  # 家族首领奖励领取 / 创建队伍邀请族员+发家族聊天开打
+        "boss_wait_seconds": 90,  # 家族首领创建队伍后邀请族员+发家族聊天等待凑齐人数超时(秒)
         "prep_dungeon": True,  # 备战副本奖励领取 / 进图(idle占位)
         "prep_max_challenges_per_module": 6,  # 备战副本单模块最多挑战次数 (防死循环)
         "clan_war": True,  # 家族战奖励领取 / 混团本参战箱子(到点开启时)

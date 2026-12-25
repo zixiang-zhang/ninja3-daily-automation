@@ -5666,6 +5666,163 @@ def test_2026_12_25_update_dynamic_tabs_s0_arena_promo():
     assert ArenaDailyTask.find_daily_rank_reward_bar(orange_img, v_cd_min) is None
     assert ArenaDailyTask.find_daily_rank_reward_bar(orange_img, v_claim) is not None
 
+    # 3e. Login screen with channel SDK ad ('小米游戏|新人福利' covering '登录'): closes ad X FIRST, NEVER taps '登录'!
+    ad_taps = []
+    ad_stage = {"closed": False}
+
+    class _FakeLoginAdVision:
+        def match_template(self, *_a, **_k):
+            return None
+        def read_text_zones(self, _img, rois):
+            return "登录 适龄提示 开场动画" if ad_stage["closed"] else "小米游戏新人福利 新人首单低至1折 登录 适龄提示 开场动画 本期不再提醒"
+        def read_text_concat(self, _img, roi=None):
+            return "登录 适龄提示 开场动画" if ad_stage["closed"] else "小米游戏新人福利 新人首单低至1折 原价6元 无需领券支付时直减 登录 本期不再提醒"
+        def find_close_x_button(self, _img, roi=None):
+            return None if ad_stage["closed"] else (895, 172)
+        def find_text(self, _img, kws, roi=None, exact=False):
+            if ad_stage["closed"] and "登录" in (kws if isinstance(kws, list) else [kws]):
+                return TextBox("登录", 0.99, 600, 515, 680, 555)
+            return None
+        def find_all_text(self, *_a, **_k):
+            return []
+        def ocr_multi_roi(self, *_a, **_k):
+            return []
+
+    class _FakeLoginAdAdb:
+        action_delay_ms = 0
+        def screencap(self):
+            return blank
+        def tap(self, x, y, **_k):
+            ad_taps.append((x, y))
+            if (x, y) == (895, 172):
+                ad_stage["closed"] = True
+
+    ad_nav = GameNavigator(_FakeLoginAdAdb(), _FakeLoginAdVision(), copy.deepcopy(DEFAULT_CONFIG))
+    ad_nav._speed_cfg["wait_mult"] = 0.01
+    ad_nav._speed_cfg["min_wait"] = 0.0
+    ad_nav._handle_global_popups_inner(blank)
+    assert ad_taps[0] == (895, 172), f"Must close login ad X first, got {ad_taps}"
+    assert (640, 535) in ad_taps[1:], f"Must click 登录 after ad closes, got {ad_taps}"
+
+    # 3f. Clan Boss room: opens right drawer -> invites online clanmates (skips 离线) -> sends Family Chat message!
+    from nmd3.tasks.clan import ClanDailyTask
+    cb_state = {"step": "room", "taps": []}
+
+    class _FakeClanBossVision:
+        def has_text(self, _i, kws, roi=None):
+            if cb_state["step"] == "room":
+                return False
+            if cb_state["step"] == "list":
+                return any(k in ("邀请族员", "聊天") for k in kws)
+            if cb_state["step"] == "chat":
+                return any(k in ("邀请族员", "聊天", "发送消息", "忍阶限制") for k in kws)
+            return False
+        def find_text(self, _i, kws, roi=None):
+            if cb_state["step"] == "room" and "点击邀请族员" in kws:
+                return TextBox("点击邀请族员", 0.99, 320, 365, 455, 396)
+            if cb_state["step"] == "list" and "聊天" in kws:
+                return TextBox("聊天", 0.99, 1010, 75, 1072, 106)
+            if cb_state["step"] == "chat" and "发送消息" in kws:
+                return TextBox("发送消息", 0.99, 980, 560, 1116, 600)
+            return None
+        def ocr(self, _i, roi=None):
+            if cb_state["step"] == "list":
+                return [
+                    TextBox("邀请", 0.99, 1170, 145, 1245, 175),
+                    TextBox("离线", 0.99, 1170, 235, 1245, 265),
+                ]
+            return []
+        def screen_diff(self, *_a, **_k):
+            return 0.0
+
+    class _FakeClanBossNav:
+        vision = _FakeClanBossVision()
+        def capture(self, **_k):
+            return blank
+        def swipe(self, *_a, **_k):
+            pass
+        def tap(self, x, y, **_k):
+            cb_state["taps"].append((x, y))
+            if cb_state["step"] == "room" and 320 <= x <= 455:
+                cb_state["step"] = "list"
+            elif cb_state["step"] == "list" and 1010 <= x <= 1072 and 75 <= y <= 106:
+                cb_state["step"] = "chat"
+
+    cb_task = ClanDailyTask(_FakeClanBossNav(), copy.deepcopy(DEFAULT_CONFIG))
+    inv_cnt, chat_ok = cb_task._invite_clan_members_and_chat(blank)
+    assert inv_cnt == 1 and chat_ok is True, (inv_cnt, chat_ok, cb_state["taps"])
+    assert (1207, 160) in cb_state["taps"] and (1048, 580) in cb_state["taps"], cb_state["taps"]
+
+    # 3g. Unified invite priority (ZERO conflict between auto_accept_clan_bounty_invite & auto_reject_invite!):
+    #     - Accepts A级每日悬赏 & 家族首领 (clicks 同意 -> 准备) even when home_shop/home_mail match behind dimmed Home!
+    #     - Rejects unrelated 3V3 invites (clicks 拒绝) when both switches are ON!
+    assert GameNavigator.classify_team_invite("来自好友 青灯·糖糖 A级每日悬赏 青炎剑") == "bounty"
+    assert GameNavigator.classify_team_invite("来自族员 家族Boss 青面鬼") == "clan_boss"
+    assert GameNavigator.classify_team_invite("来自好友 3V3排位 邀请") == "other"
+
+    def _run_invite_case(banner_txt: str, accept_on: bool, reject_on: bool):
+        taps = []
+        stage = {"s": 0}
+        cfg_i = copy.deepcopy(DEFAULT_CONFIG)
+        cfg_i["safety"]["auto_accept_clan_bounty_invite"] = accept_on
+        cfg_i["safety"]["auto_reject_invite"] = reject_on
+
+        class _FakeInvVision:
+            def match_template(self, _i, name, roi=None, threshold=0.8):
+                if name == "btn_reject" and stage["s"] == 0:
+                    return (471, 528, 0.99)
+                if name in ("home_shop", "home_summon", "home_mail"):
+                    return (572, 647, 0.99)  # simulates dimmed Home behind invite overlay!
+                return None
+            def mean_brightness(self, _i, roi=None):
+                return 120.0 if stage["s"] >= 2 else 40.0  # dimmed on invite & in-room; bright on Home (s>=2)
+            def read_text_concat(self, _i, roi=None):
+                if stage["s"] == 0:
+                    return banner_txt
+                if stage["s"] == 1:
+                    return "准备 最大接力次数" if (roi and roi[0] >= 800) else "青炎剑 点击邀请好友 队长"
+                return ""
+            def find_text(self, _i, kws, roi=None, exact=False):
+                if stage["s"] == 0 and any(k in ("同意", "接受") for k in (kws if isinstance(kws, list) else [kws])):
+                    return TextBox("同意", 0.99, 775, 505, 847, 547)
+                if stage["s"] == 1 and "准备" in (kws if isinstance(kws, list) else [kws]):
+                    return TextBox("准备", 0.99, 1076, 643, 1153, 688)
+                return None
+            def find_all_text(self, *_a, **_k):
+                return []
+            def ocr_multi_roi(self, *_a, **_k):
+                return []
+            def read_text_zones(self, *_a, **_k):
+                return ""
+
+        class _FakeInvAdb:
+            action_delay_ms = 0
+            def screencap(self):
+                return blank
+            def screencap_fast(self):
+                return blank
+            def tap(self, x, y, **_k):
+                taps.append((x, y))
+                if (x, y) == (811, 526):
+                    stage["s"] = 1
+                elif (x, y) == (1114, 665):
+                    stage["s"] = 2  # simulated return to Home after fight
+                elif (x, y) == (471, 528):
+                    stage["s"] = 2
+
+        nav_i = GameNavigator(_FakeInvAdb(), _FakeInvVision(), cfg_i)
+        nav_i._speed_cfg["wait_mult"] = 0.01
+        nav_i._speed_cfg["min_wait"] = 0.0
+        nav_i._handle_global_popups_inner(blank)
+        return taps
+
+    # Both switches ON: Bounty & Clan Boss ACCEPTED (同意 -> 准备); 3V3 REJECTED (拒绝)!
+    assert _run_invite_case("来自好友 青灯·糖糖 A级每日悬赏", True, True) == [(811, 526), (1114, 665)]
+    assert _run_invite_case("来自族员 家族Boss 青面鬼", True, True) == [(811, 526), (1114, 665)]
+    assert _run_invite_case("来自好友 3V3 邀请", True, True) == [(471, 528)]
+    # Accept OFF + Reject ON: Bounty REJECTED (拒绝)!
+    assert _run_invite_case("来自好友 青灯·糖糖 A级每日悬赏", False, True) == [(471, 528)]
+
     # 4. Holiday gift popup ('万事顺意礼包') with dimmed Home '通灵兽巡逻2次' MUST classify as promo_popup, NOT patrol!
     assert GameNavigator._looks_like_promo_gift_popup(
         "通灵兽巡逻2次 万事顺意礼包 距离活动结束：2天23小时 免费领取 ￥78购买 限购一次"

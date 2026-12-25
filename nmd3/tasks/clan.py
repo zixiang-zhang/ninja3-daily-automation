@@ -281,25 +281,103 @@ class ClanDailyTask(BaseTask):
             self._safe_back_to_clan_hall(2)
             self.nav.set_expected_pages({"clan", "clan_pray", "clan_boss", "clan_prep", "profile"})
             if outcome == "fought":
-                return "已参与家族首领(创建队伍自动战斗)"
-            if outcome == "need_teammates":
-                return "家族首领需至少2人组队，单人不可开打已安全退房（请走地区/家族蹭车）"
+                return "已参与家族首领(创建队伍邀请族员并自动战斗)"
+            if outcome.startswith("wait_timeout"):
+                return f"已创建家族首领队伍并发送族员邀请+家族聊天招募，{outcome.split(':', 1)[-1]}，已安全退房"
             return f"家族首领创建队伍后{outcome}（未核验）"
 
         self._safe_back_to_clan_hall(1)
         return "家族首领状态未核验（无领取/挑战/创建队伍入口）"
 
+    def _invite_clan_members_and_chat(self, room_img) -> tuple[int, bool]:
+        """Inside 家族Boss room: click an empty '+ 点击邀请族员' slot to open right drawer ->
+        1) On '邀请族员' tab, invite online clan members (strictly skip '离线'/'已邀请'/'战斗中');
+        2) Switch to '聊天' tab and tap yellow '发送消息' to broadcast into Family Chat;
+        3) Close right drawer by tapping left captain area so the bottom-right Start button is visible.
+        Returns (online_invited_count, chat_broadcast_sent).
+        """
+        invited_cnt = 0
+        chat_sent = False
+
+        # Open right drawer if not already open (tabs '邀请族员' & '聊天' at y=55..135, x=800..1265)
+        drawer_img = room_img
+        if not self.nav.vision.has_text(drawer_img, ["邀请族员", "聊天"], roi=(800, 50, 1265, 150)):
+            slot = self.nav.vision.find_text(drawer_img, ["点击邀请族员", "邀请族员"], roi=(200, 180, 1250, 580))
+            if slot is None:
+                return 0, False
+            self.nav.tap(slot.cx, max(200, slot.cy - 20), wait=1.2, check_drift=False)
+            drawer_img = self.nav.capture(handle_interrupts=False, check_drift=False)
+            if not self.nav.vision.has_text(drawer_img, ["邀请族员", "聊天"], roi=(800, 50, 1265, 150)):
+                return 0, False
+
+        # 1) Invite online members on '邀请族员' tab (up to 2 pages, skipping '离线')
+        inv_tab = self.nav.vision.find_text(drawer_img, ["邀请族员"], roi=(800, 50, 1020, 150))
+        if inv_tab is not None and self.nav.vision.has_text(drawer_img, ["发送消息", "忍阶限制"], roi=(820, 340, 1265, 650)):
+            self.nav.tap(inv_tab.cx, inv_tab.cy, wait=0.9, check_drift=False)
+            drawer_img = self.nav.capture(handle_interrupts=False, check_drift=False)
+
+        for page_idx in range(2):
+            right_boxes = self.nav.vision.ocr(drawer_img, roi=(1110, 130, 1275, 690))
+            clicked_page = 0
+            all_offline = bool(right_boxes) and all("离线" in (b.text or "") for b in right_boxes)
+            for b in right_boxes:
+                bt = re.sub(r"\s+", "", b.text or "")
+                if bt in ("邀请", "组队邀请") or ("邀请" in bt and not any(bad in bt for bad in ("已邀请", "离线", "不可", "中"))):
+                    self.nav.tap(b.cx, b.cy, wait=0.45, jitter=3, check_drift=False)
+                    invited_cnt += 1
+                    clicked_page += 1
+                    if invited_cnt >= 6:
+                        break
+            if invited_cnt >= 6 or all_offline or page_idx == 1:
+                break
+            prev_list = drawer_img
+            self.nav.swipe(1040, 580, 1040, 260, ms=420, wait=0.75, check_drift=False)
+            drawer_img = self.nav.capture(handle_interrupts=False, check_drift=False)
+            if self.nav.vision.screen_diff(prev_list, drawer_img, roi=(820, 130, 1270, 660)) < 1.5:
+                break
+
+        # 2) Switch to '聊天' tab and tap yellow '发送消息' to broadcast Boss invite to Family Chat!
+        chat_tab = self.nav.vision.find_text(drawer_img, ["聊天"], roi=(950, 50, 1265, 150))
+        if chat_tab is not None:
+            self.nav.tap(chat_tab.cx, chat_tab.cy, wait=0.9, check_drift=False)
+            chat_img = self.nav.capture(handle_interrupts=False, check_drift=False)
+            send_btn = self.nav.vision.find_text(chat_img, ["发送消息", "发送"], roi=(860, 480, 1255, 665))
+            if send_btn is not None:
+                self.nav.tap(send_btn.cx, send_btn.cy, wait=0.8, check_drift=False)
+                chat_sent = True
+
+        # 3) Close right drawer cleanly by tapping left captain card area so bottom-right Start button is uncovered
+        self.nav.tap(140, 380, wait=0.7, check_drift=False)
+        return invited_cnt, chat_sent
+
+    def _leave_clan_boss_room(self) -> None:
+        """Exit 家族Boss room via top-left circular back arrow (68, 45) and confirm '离开队伍'."""
+        self.nav.tap(68, 45, wait=1.2, check_drift=False)
+        pop = self.nav.capture(handle_interrupts=False, check_drift=False)
+        pop_t = re.sub(r"\s+", "", read_zones_safe(self.nav.vision, pop, ((220, 140, 1060, 620),)))
+        if any(k in pop_t for k in ("离开队伍", "解散队伍", "退出队伍", "确定", "确认")):
+            self.nav.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1040, 640), wait=1.2, img=pop, check_drift=False)
+
     def _handle_clan_boss_room(self) -> str:
-        """创建队伍后的防御式处理：只点精确开始按钮与结算确定/返回，
-        战斗 HUD 交自动战斗；未知画面连续出现则离开队伍。房内流程
-        未经实机观察，首跑需盯截图 clan_boss_room_*。"""
+        """创建家族首领队伍后的完整招募与开战流程：
+        1) 进房后点「点击邀请族员」-> 邀请在线族员 + 切「聊天」点「发送消息」喊家族车；
+        2) 按配置的等待时长(clan.boss_wait_seconds，默认90s)耐心等待族员加入与准备，期间每25s补发一次家族聊天；
+        3) 无论该首领要求2/3/5人，只要右下角亮起「开始战斗/开始挑战/开始/出发」立即开打并自动战斗至结算；
+        4) 等待超时仍未凑齐/未开战时，才点击返回安全退房。"""
         import time as _time
 
+        clan_cfg = self.cfg.get("clan", {})
+        wait_budget = max(30, int(clan_cfg.get("boss_wait_seconds", 90)))
         t0 = _time.time()
         fought = False
         unknown_streak = 0
         start_taps = 0
-        while _time.time() - t0 < 300:
+        last_broadcast_ts = 0.0
+        broadcast_count = 0
+        total_invited = 0
+        initial_empty_slots: Optional[int] = None
+
+        while _time.time() - t0 < (wait_budget + 260):
             img = self.nav.capture(handle_interrupts=False, check_drift=False)
             txt = read_zones_safe(
                 self.nav.vision, img,
@@ -324,12 +402,25 @@ class ClanDailyTask(BaseTask):
                                          img=img, check_drift=False):
                     self.nav.sleep(1.5)
                 continue
+
+            # Check active combat HUD first (fight already started!)
+            hud_check = getattr(self.combat, "_looks_like_active_combat_hud", None)
+            if hud_check is not None and hud_check(img):
+                unknown_streak = 0
+                logger.info("[家族首领] 已进入战斗，自动战斗打完...")
+                if self.combat.run_until_settled(mode="auto", max_seconds=240, label="家族首领"):
+                    fought = True
+                continue
+
+            # Check clickable Start button in bottom-right (enabled by the game once 2/3/5 required teammates are ready!)
+            bot_right_txt = re.sub(r"\s+", "", self.nav.vision.read_text_concat(img, roi=(900, 560, 1275, 715)))
             start_btn = None
-            for b in self.nav.vision.ocr(img):
-                bt = re.sub(r"\s+", "", b.text or "")
-                if bt in ("开始挑战", "开始战斗", "开始", "出战", "确认出战"):
-                    start_btn = b
-                    break
+            if not any(wait_k in bot_right_txt for wait_k in ("未就绪", "至少需要")):
+                for b in self.nav.vision.ocr(img, roi=(880, 560, 1275, 715)):
+                    bt = re.sub(r"\s+", "", b.text or "")
+                    if bt in ("开始挑战", "开始战斗", "开始", "出战", "确认出战", "出发"):
+                        start_btn = b
+                        break
             if start_btn is not None:
                 unknown_streak = 0
                 roi = (max(0, start_btn.x1 - 45), max(0, start_btn.y1 - 20),
@@ -338,36 +429,49 @@ class ClanDailyTask(BaseTask):
                         img, roi, strict_no_jade=self.nav.strict_no_jade):
                     return "开始按钮附近检出勾玉"
                 start_taps += 1
-                if start_taps > 3:
-                    self.nav.tap_text(["离开队伍", "退出队伍", "返回"],
-                                      roi=(0, 0, 1280, 718), wait=1.2,
-                                      img=img, check_drift=False)
+                if start_taps > 4:
+                    self._leave_clan_boss_room()
                     return "开始按钮多次点击未进战斗已离开"
-                logger.info("[家族首领] 点击开始按钮「%s」...", start_btn.text)
-                self.nav.tap(start_btn.cx, start_btn.cy, wait=2.5, jitter=3,
-                             check_drift=False)
+                logger.info("[家族首领] 人数已达标且就绪！点击开始按钮「%s」(%d, %d)...", start_btn.text, start_btn.cx, start_btn.cy)
+                self.nav.tap(start_btn.cx, start_btn.cy, wait=2.5, jitter=3, check_drift=False)
                 continue
-            if any(k in t for k in ("队伍至少需要", "至少需要二人", "至少需要2人")) or (
-                "点击邀请族员" in t and "未就绪" in t
-            ):
-                logger.info("[家族首领] 房间提示「队伍至少需要二人」，单人无法开打，立即安全退房（可通过地区/家族频道蹭车）。")
-                self.nav.tap(68, 45, wait=1.2, check_drift=False)
-                pop = self.nav.capture(handle_interrupts=False, check_drift=False)
-                pop_t = re.sub(r"\s+", "", read_zones_safe(self.nav.vision, pop, ((220, 140, 1060, 620),)))
-                if any(k in pop_t for k in ("离开队伍", "退出队伍", "确定", "确认")):
-                    self.nav.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1040, 640), wait=1.2, img=pop, check_drift=False)
-                return "need_teammates"
-            if any(k in t for k in ("点击邀请族员", "战斗部署", "未就绪", "离开队伍", "等待", "准备")):
+
+            # In Clan Boss waiting room: invite online clanmates & broadcast to Family Chat, then wait patiently!
+            in_room = any(k in t for k in ("点击邀请族员", "战斗部署", "未就绪", "队伍至少需要", "家族Boss", "家族BOSS", "邀请族员"))
+            if in_room:
                 unknown_streak = 0
+                now_ts = _time.time()
+                elapsed = now_ts - t0
+                empty_slots = len(self.nav.vision.find_all_text(img, ["点击邀请族员"], roi=(180, 180, 1265, 580)))
+                if initial_empty_slots is None and empty_slots > 0:
+                    initial_empty_slots = empty_slots
+                teammate_joined = initial_empty_slots is not None and empty_slots < initial_empty_slots
+
+                # Broadcast on entry + every 25s (up to 3 times) while waiting for enough teammates
+                if broadcast_count < 3 and (last_broadcast_ts == 0.0 or (now_ts - last_broadcast_ts) >= 25.0):
+                    inv_n, chat_ok = self._invite_clan_members_and_chat(img)
+                    total_invited += inv_n
+                    broadcast_count += 1
+                    last_broadcast_ts = _time.time()
+                    logger.info(
+                        "[家族首领] 第%d次招募：邀请在线族员 %d 人，家族聊天发送=%s（已等 %.0f/%ds）...",
+                        broadcast_count, inv_n, chat_ok, elapsed, wait_budget,
+                    )
+                    continue
+
+                # Give an extra 30s grace window if at least one teammate already joined and is readying up
+                effective_limit = wait_budget + (30 if teammate_joined else 0)
+                if elapsed >= effective_limit:
+                    logger.info(
+                        "[家族首领] 已邀请在线族员 %d 人并发送 %d 次家族聊天，等待 %.0f 秒仍未凑齐开战人数，安全退房。",
+                        total_invited, broadcast_count, elapsed,
+                    )
+                    self._leave_clan_boss_room()
+                    return f"wait_timeout:等待{int(elapsed)}秒未凑齐人数(已邀{total_invited}人/喊话{broadcast_count}次)"
+
                 self.nav.sleep(2.5)
                 continue
-            hud_check = getattr(self.combat, "_looks_like_active_combat_hud", None)
-            if hud_check is not None and hud_check(img):
-                unknown_streak = 0
-                logger.info("[家族首领] 已进入战斗，自动战斗打完...")
-                if self.combat.run_until_settled(mode="auto", max_seconds=180, label="家族首领"):
-                    fought = True
-                continue
+
             if any(k in t for k in ("队伍", "首领")):
                 unknown_streak = 0
                 self.nav.sleep(2.5)
@@ -376,12 +480,11 @@ class ClanDailyTask(BaseTask):
             if unknown_streak == 1:
                 self.nav.save_shot(img, "clan_boss_room_unknown", subfolder="errors")
             if unknown_streak >= 6:
-                self.nav.tap_text(["离开队伍", "退出队伍", "返回"],
-                                  roi=(0, 0, 1280, 718), wait=1.2,
-                                  img=img, check_drift=False)
+                self._leave_clan_boss_room()
                 return "房内未识别画面已离开"
             self.nav.sleep(2.0)
-        return "房内处理超时"
+        self._leave_clan_boss_room()
+        return f"wait_timeout:等待{wait_budget}秒超时"
 
     # Bottom module cards on the 备战副本 page (2026-12-17 screenshots):
     # 模块名按周轮换(2026-12-21: 消灭河豚/收集礼带/守护春日祭; 旧: 消灭蝙蝠/切西瓜/收集金币)

@@ -116,7 +116,11 @@ class GameNavigator:
         # jade refresh, maotai gift, extra clan pray, paid relay) take effect directly when checked!
         self.strict_no_jade: bool = True
         self.strict_no_rmb: bool = bool(self.safety.get("strict_no_rmb", True))
+        self.auto_accept_clan_bounty_invite: bool = bool(
+            self.safety.get("auto_accept_clan_bounty_invite", True)
+        )
         self.auto_reject_invite: bool = bool(self.safety.get("auto_reject_invite", True))
+        self._in_invite_battle: bool = False
         prof_name = str(self.safety.get("speed_profile", "normal")).strip().lower()
         self.speed_profile: str = prof_name if prof_name in self.SPEED_PROFILES else "normal"
         self._speed_cfg = self.SPEED_PROFILES[self.speed_profile]
@@ -852,9 +856,20 @@ class GameNavigator:
         finally:
             self._expected_pages = saved_exp
 
-    def _find_close_x(self, img: Optional[np.ndarray]) -> Optional[Tuple[int, int]]:
+    def _find_close_x(
+        self,
+        img: Optional[np.ndarray],
+        roi: Optional[ROI] = None,
+    ) -> Optional[Tuple[int, int]]:
         fn = getattr(self.vision, "find_close_x_button", None)
-        return fn(img) if callable(fn) else None
+        if not callable(fn):
+            return None
+        if roi is not None:
+            try:
+                return fn(img, roi=roi)
+            except TypeError:
+                return fn(img)
+        return fn(img)
 
     PROMO_POPUP_STRONG_KEYWORDS = (
         "万事顺意",
@@ -865,6 +880,10 @@ class GameNavigator:
         "节日特惠",
         "限购一次",
         "今日不再提示",
+        "本期不再提醒",
+        "新人福利",
+        "新人首单",
+        "游戏内任意商品可用",
         "活动公告",
         "版本公告",
         "系统公告",
@@ -1009,39 +1028,144 @@ class GameNavigator:
             return True, self.adb.screencap()
         return (claimed > 0), cur
 
+    @staticmethod
+    def classify_team_invite(mid_txt: str) -> str:
+        """Classify an incoming team invite overlay banner (roi=(80, 175, 1180, 465)).
+        Returns 'clan_boss', 'bounty', or 'other'. Never misclassifies 3V3/排位/切磋!
+        """
+        t = re.sub(r"\s+", "", mid_txt or "")
+        if not t:
+            return "other"
+        if any(bad in t for bad in ("3V3", "3v3", "排位", "切磋", "对战")):
+            return "other"
+        if any(k in t for k in ("家族首领", "家族Boss", "家族BOSS", "家族boss", "家族副本")):
+            return "clan_boss"
+        if any(k in t for k in ("悬赏", "每日悬赏", "召令悬赏", "级悬赏")):
+            return "bounty"
+        return "other"
+
+    def _accept_and_play_invite(self, img: np.ndarray, invite_label: str) -> np.ndarray:
+        """Accept a live team invite ('同意'), press '准备' in the room, wait for leader start,
+        run full Auto-Combat until settled, and return cleanly. Re-entrancy guarded."""
+        if self._in_invite_battle:
+            return img
+        self._in_invite_battle = True
+        try:
+            agree_box = self.vision.find_text(img, ["同意", "接受", "加入"], roi=(620, 440, 1130, 620))
+            tx, ty = (agree_box.cx, agree_box.cy) if agree_box is not None else (810, 526)
+            logger.info("[接受邀请] 收到「%s」邀请，点击「同意」(%d, %d)进房参战！", invite_label, tx, ty)
+            self.tap(tx, ty, wait=2.0, check_drift=False)
+
+            wait_deadline = time.time() + 75.0
+            ready_confirmed = False
+            fought = False
+            while time.time() < wait_deadline:
+                self.check_control()
+                cur = self.adb.screencap()
+                if cur is None or cur.size == 0:
+                    self.sleep(1.0)
+                    continue
+                if self._is_home_fast(cur):
+                    logger.info("[接受邀请] 房间已结束或已回到主界面。")
+                    return cur
+                # Combat started! Hand off to CombatAdapter for full auto-combat & settlement clearing
+                if self._looks_like_combat_hud(cur):
+                    from nmd3.tasks.base import CombatAdapter
+                    logger.info("[接受邀请] 「%s」战斗已开始，启动自动战斗至结算...", invite_label)
+                    fought = CombatAdapter(self).run_until_settled(
+                        mode="auto", max_seconds=210, label=f"受邀参战({invite_label})"
+                    )
+                    self.dismiss_reward_popups(3)
+                    return self.adb.screencap()
+
+                bot_txt = re.sub(r"\s+", "", self.vision.read_text_concat(cur, roi=(880, 560, 1275, 715)))
+                mid_txt = re.sub(r"\s+", "", self.vision.read_text_concat(cur, roi=(140, 120, 1140, 560)))
+
+                # Settlement / reward overlay appeared directly
+                if any(k in f"{mid_txt}{bot_txt}" for k in ("恭喜获得", "伤害排行", "战斗胜利", "战斗失败", "点击空白处", "分享和收藏")):
+                    self.dismiss_reward_popups(3)
+                    return self.adb.screencap()
+
+                # Join failed / room dissolved / expired -> return cleanly
+                if any(k in mid_txt for k in ("队伍已满", "人数已满", "已经开始战斗", "队伍已解散", "加入失败", "邀请已过期")):
+                    logger.info("[接受邀请] 进房提示「%s」，返回原流程。", mid_txt[:30])
+                    self.sleep(1.0)
+                    return self.adb.screencap()
+
+                # In team room: click green '准备' (NEVER click '取消准备'!)
+                if "取消准备" in bot_txt:
+                    if not ready_confirmed:
+                        ready_confirmed = True
+                        logger.info("[接受邀请] 已核验「取消准备」（就绪状态），等待队长开战...")
+                    self.sleep(1.5)
+                    continue
+                if "准备" in bot_txt:
+                    rdy_box = self.vision.find_text(cur, ["准备"], roi=(900, 560, 1275, 715))
+                    if rdy_box is not None and "取消" not in (rdy_box.text or ""):
+                        logger.info("[接受邀请] 进房成功，点击「准备」(%d, %d)...", rdy_box.cx, rdy_box.cy)
+                        self.tap(rdy_box.cx, rdy_box.cy, wait=1.2, check_drift=False)
+                        continue
+
+                # Still in room waiting or loading screen
+                if any(k in mid_txt for k in ("点击邀请好友", "点击邀请族员", "战斗部署", "队长", "最大接力次数", "载入中")):
+                    self.sleep(1.5)
+                    continue
+
+                # Left room without HUD (e.g. dissolved back to Bounty/Clan/Home)
+                pg = self.detect_page(cur)
+                if pg in ("home", "clan", "clan_boss", "assembly", "duel", "arena"):
+                    return cur
+                self.sleep(1.5)
+
+            # Timeout waiting in room without leader starting -> leave room cleanly!
+            if not fought:
+                logger.info("[接受邀请] 等待队长开战超时(75s)，安全退出房间返回原流程。")
+                self.tap(60, 52, wait=1.2, check_drift=False)
+                pop = self.adb.screencap()
+                pop_t = re.sub(r"\s+", "", self.vision.read_text_concat(pop, roi=(220, 140, 1060, 620)))
+                if any(k in pop_t for k in ("离开队伍", "退出队伍", "确定", "确认")):
+                    self.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1040, 640), wait=1.0, img=pop, check_drift=False)
+            return self.adb.screencap()
+        finally:
+            self._in_invite_battle = False
+
     def _handle_global_popups_inner(self, img: np.ndarray) -> np.ndarray:
-        for _ in range(3):
+        for _ in range(6):
             handled = False
 
-            # Fast path: clean Home screen templates match -> no blocking modal
-            m_shop = self.vision.match_template(img, "home_shop", roi=(500, 590, 640, 710), threshold=0.80)
-            m_mail = self.vision.match_template(img, "home_mail", roi=(1110, 10, 1185, 75), threshold=0.72)
-            if m_shop and m_mail:
-                return img
-
-            # 1. Friend bounty / team invite popup
-            # 季节活动 accept_invite（鹦鹉地区细项，当前开放镜界百器）：活动已启用
-            # 且勾了接受邀请、弹窗文案含该活动名时点接受；悬赏/SS 邀请永不接受，
-            # 其余邀请仍按 auto_reject_invite 自动拒绝。
-            m_reject = self.vision.match_template(img, "btn_reject", roi=(340, 470, 610, 590), threshold=0.80)
+            # 1. Incoming team invite overlay MUST run BEFORE Home fast-path!
+            #    (Live-proven 2026-12-25 on probe_invite_0.png: home_shop 0.997 & home_mail 0.978 STILL match behind
+            #    the black invite overlay, so checking Home first previously skipped ALL Home-screen invites!)
+            #    Priority (ZERO conflict between accept & reject switches):
+            #      ① auto_accept_clan_bounty_invite (家族首领 / 悬赏令) -> 同意 + 进房准备 + 自动战斗
+            #      ② seasonal_configs[ev].accept_invite (已勾选季节活动) -> 同意 + 进房准备 + 自动战斗
+            #      ③ auto_reject_invite (其余无关组队邀请如3V3) -> 拒绝
+            m_reject = self.vision.match_template(img, "btn_reject", roi=(340, 470, 610, 590), threshold=0.78)
             if m_reject:
-                mid_txt = self.vision.read_text_concat(img, roi=(150, 180, 1130, 450))
+                mid_txt = self.vision.read_text_concat(img, roi=(80, 175, 1180, 465))
+                inv_kind = self.classify_team_invite(mid_txt)
+                if self.auto_accept_clan_bounty_invite and inv_kind in ("clan_boss", "bounty"):
+                    label = "家族首领" if inv_kind == "clan_boss" else "悬赏令"
+                    img = self._accept_and_play_invite(img, label)
+                    handled = True
+                    continue
                 accept_ev = self._seasonal_accept_invite_event(mid_txt)
-                if accept_ev and not any(k in mid_txt for k in ("悬赏", "SS+", "SS悬赏")):
-                    logger.info("[接受邀请] 季节活动「%s」邀请且已勾接受邀请，点击接受。", accept_ev)
-                    if self.tap_text(["接受", "同意", "加入"], roi=(620, 440, 1130, 620), wait=1.2, img=img):
-                        img = self.adb.screencap()
-                        handled = True
-                        continue
-                    logger.warning("[接受邀请] 未找到接受按钮，不自动拒绝，留待人工处理。")
-                    return img
+                if accept_ev and inv_kind != "bounty":
+                    img = self._accept_and_play_invite(img, accept_ev)
+                    handled = True
+                    continue
                 if self.auto_reject_invite and any(
-                        k in mid_txt for k in ("来自好友", "悬赏", "邀请", "忽略该玩家")):
-                    logger.info("[防打断] 检测到好友悬赏/组队邀请，自动点击拒绝。")
+                    k in mid_txt for k in ("来自好友", "来自家族", "悬赏", "邀请", "忽略该玩家", "3V3", "首领")
+                ):
+                    logger.info("[防打断] 检测到未勾选自动接受的组队邀请(%s)，自动点击拒绝。", mid_txt[:28])
                     self.tap(m_reject[0], m_reject[1], wait=0.9)
                     img = self.adb.screencap()
                     handled = True
                     continue
+
+            # Fast path: clean UN-DIMMED Home screen templates match -> no blocking modal
+            if self._is_home_fast(img):
+                return img
 
             # 2. Universal "恭喜获得" reward popup (both centered and bottom-left '确定' + right '再抽一次')
             m_confirm = self.vision.match_template(
@@ -1150,15 +1274,19 @@ class GameNavigator:
                         handled = True
                         continue
 
-            # 10-day login gift popup ('限定十抽签到领' / '连续登录累计可获得') overlaid directly on Home:
-            # (When NOT inside Summon page — SummonFreeTask handles its own 10-day popup!)
-            if ("限定十抽" in full_txt or "连续登录累计" in full_txt) and not any(
+            # 10-day login gift popup ('限定十抽签到领' / 'UP限定专属' / '连续登录累计可获得', BOTH blue & red themes)
+            # overlaid directly on Home (NOT inside Summon page — SummonFreeTask handles its own 10-day popup!):
+            if any(
+                k in full_txt for k in ("限定十抽", "限定十轴", "签到领", "UP限定专属", "限定专属", "连续登录累计")
+            ) and not any(
                 k in full_txt for k in ("召唤一次", "召唤十次", "武器回收", "兑换商店")
             ):
-                closed_10, img = self._claim_10day_popup_if_glowing(img)
-                if closed_10:
-                    handled = True
-                    continue
+                ten_hdr = self.vision.read_text_concat(img, roi=(150, 70, 1100, 270))
+                if any(k in f"{full_txt} {ten_hdr}" for k in ("限定十抽", "限定十轴", "UP限定专属", "连续登录累计")):
+                    closed_10, img = self._claim_10day_popup_if_glowing(img)
+                    if closed_10:
+                        handled = True
+                        continue
 
             # 2) 「检测到新版本」+「取消 / 一键更新」 -> 点「取消」跳过
             if "检测到新版本" in full_txt and ("取消" in full_txt or "一键更新" in full_txt):
@@ -1214,6 +1342,35 @@ class GameNavigator:
                 img = self.adb.screencap()
                 handled = True
                 continue
+            if is_login_screen and not is_in_game_prep:
+                # CRITICAL: Unforeseen channel SDK promo/coupon ads (e.g. 小米游戏/华为/vivo/OPPO 新人福利/首单低至1折)
+                # often overlay directly on top of the '登录' button! A clean login screen NEVER has a modal '×'
+                # button, so ALWAYS dismiss any detected ad '×' FIRST before ever tapping '登录'!
+                login_mid = self.vision.read_text_concat(img, roi=(200, 100, 1080, 580))
+                has_login_ad_kw = any(
+                    k in f"{full_txt} {login_mid}"
+                    for k in (
+                        "小米游戏", "华为游戏", "vivo游戏", "OPPO游戏", "新人福利", "新人首单",
+                        "首单仅需", "低至", "优惠券", "代金券", "支付时直减", "无需领券",
+                        "本期不再提醒", "今日不再提醒", "游戏内任意商品", "原价", "¥", "￥",
+                    )
+                )
+                ad_x = self._find_close_x(img, roi=(620, 40, 1265, 360))
+                if has_login_ad_kw or ad_x is not None:
+                    if ad_x is not None:
+                        logger.info("[登录广告] 检测到登录页渠道/活动广告弹窗，优先点击右上角 X %s 关闭（绝不误点广告）...", ad_x)
+                        self.tap(ad_x[0], ad_x[1], wait=1.3, check_drift=False)
+                        img = self.adb.screencap()
+                        handled = True
+                        continue
+                    if self.tap_text(["跳过", "关闭", "取消", "暂不"], roi=(620, 40, 1265, 360), wait=1.3, img=img, check_drift=False):
+                        logger.info("[登录广告] 检测到登录页广告弹窗，已点击文字关闭按钮。")
+                        img = self.adb.screencap()
+                        handled = True
+                        continue
+                    # Do NOT fall through and blindly tap '登录' while an ad covers it!
+                    logger.warning("[登录广告] 登录页检测到广告文案但未找到 X，暂不盲点登录。")
+                    break
             if is_login_screen and not is_in_game_prep and (
                 any(k in full_txt for k in ("进入游戏", "点击开始", "点击进入", "开始游戏"))
                 or ("登录" in full_txt and any(k in full_txt for k in ("适龄提示", "开场动画", "点击切换", "用户协议")))
