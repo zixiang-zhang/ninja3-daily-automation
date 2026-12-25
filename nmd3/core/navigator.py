@@ -860,13 +860,19 @@ class GameNavigator:
         self,
         img: Optional[np.ndarray],
         roi: Optional[ROI] = None,
+        threshold: Optional[float] = None,
     ) -> Optional[Tuple[int, int]]:
         fn = getattr(self.vision, "find_close_x_button", None)
         if not callable(fn):
             return None
+        kw = {}
         if roi is not None:
+            kw["roi"] = roi
+        if threshold is not None:
+            kw["threshold"] = threshold
+        if kw:
             try:
-                return fn(img, roi=roi)
+                return fn(img, **kw)
             except TypeError:
                 return fn(img)
         return fn(img)
@@ -1604,6 +1610,13 @@ class GameNavigator:
                     same_page_streak,
                 )
                 if effective_stuck == 2:
+                    # First check for any visible modal '×' (lower threshold 0.48 catches dark-outlined white cartoon X on cream parchment e.g. 祈愿武器!)
+                    x_pos = self._find_close_x(img, threshold=0.48)
+                    if x_pos is not None:
+                        logger.info("[回主界面] 停滞画面检出弹窗右上角 X %s，优先叉掉...", x_pos)
+                        self.tap(x_pos[0], x_pos[1], wait=0.9, check_drift=False)
+                        if self.is_home():
+                            return True
                     for px, py, pw in ((60, 52, 0.8), (35, 360, 0.5), (1170, 92, 0.5), (1235, 45, 0.5)):
                         self.tap(px, py, wait=pw, check_drift=False)
                         if self.is_home():

@@ -5830,6 +5830,18 @@ def test_2026_12_25_update_dynamic_tabs_s0_arena_promo():
     assert CombatAdapter.has_boss_warning_banner(warn_img) is True
     assert CombatAdapter.has_boss_warning_banner(blank) is False
 
+    # 3i. Multi-UP-banner 10-day sign-in: gold-bar detector works on BOTH Red & Blue skins (never confused by blue cards!)
+    ten_pop = np.zeros((720, 1280, 3), dtype=np.uint8)
+    # Simulate Blue theme: Day 2..10 locked cards are bright blue (B=240, G=160, R=80 -> gold_px=0!)
+    for ry in (370, 560):
+        for cx in (245, 440, 635, 830, 1025):
+            ten_pop[ry - 82 : ry - 45, cx - 72 : cx + 72] = (240, 160, 80)
+    # Day 1 unlocked card is bright yellow-gold (BGR: B=40, G=200, R=250 -> HSV H≈23, S≈214, V=250!)
+    ten_pop[370 - 82 : 370 - 45, 245 - 72 : 245 + 72] = (40, 200, 250)
+    assert SummonFreeTask._10day_card_gold_pixels(ten_pop, 245, 370) >= 1200
+    assert SummonFreeTask._10day_card_gold_pixels(ten_pop, 440, 370) == 0
+    assert SummonFreeTask._10day_card_gold_pixels(ten_pop, 635, 560) == 0
+
     # 4. Holiday gift popup ('万事顺意礼包') with dimmed Home '通灵兽巡逻2次' MUST classify as promo_popup, NOT patrol!
     assert GameNavigator._looks_like_promo_gift_popup(
         "通灵兽巡逻2次 万事顺意礼包 距离活动结束：2天23小时 免费领取 ￥78购买 限购一次"

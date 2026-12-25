@@ -2050,7 +2050,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         g3 = self._make_grid(c3.body, 2, t["surface"])
         self._add_circle(g3, c3, "daily.summon_free_seal_refine", "咒印免费炼化 (金钥宝库)", d.get("summon_free_seal_refine", True), 0, 0, columnspan=2)
-        self._add_circle(g3, c3, "daily.summon_10day_signin", "十日签到 (召唤页左下角，极刃·血影等返场活动期间勾选)", d["summon_10day_signin"], 1, 0, columnspan=2)
+        self._add_circle(g3, c3, "daily.summon_10day_signin", "十日签到 (自动扫描全部新/返场角色UP池，跳过武器池)", d["summon_10day_signin"], 1, 0, columnspan=2)
         self._make_note(
             c3.body,
             "说明：白银武库需抽干银钥匙才会出现 4000/8000 忍币按钮；选「免费|4000」或「免费|4000|8000」时会自动清完银钥匙（≥10把走十连）再抽忍币，选「仅免费」则不动银钥匙。",

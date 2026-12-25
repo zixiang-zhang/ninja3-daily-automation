@@ -10,6 +10,9 @@ from pathlib import Path
 import re
 from typing import Dict, List, Optional, Tuple
 
+import cv2
+import numpy as np
+
 from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.shop_summon")
@@ -869,103 +872,212 @@ class SummonFreeTask(BaseTask):
             or d.get("summon_10day_signin", False)
         )
 
+    @staticmethod
+    def _10day_card_gold_pixels(frame: np.ndarray, cx: int, ry: int) -> int:
+        """Count bright warm yellow-gold pixels in a 10-day sign-in card header bar.
+        Live-verified on BOTH Red theme (极刃·血影UP: Day2=3724 vs all other 9=0)
+        AND Blue theme (夜叉·隼白UP: Day1=1905 vs all other 9=0)!
+        """
+        if frame is None or frame.size == 0:
+            return 0
+        h, w = frame.shape[:2]
+        y1, y2 = max(0, ry - 82), min(h, ry - 45)
+        x1, x2 = max(0, cx - 72), min(w, cx + 72)
+        bar = frame[y1:y2, x1:x2]
+        if bar.size == 0:
+            return 0
+        hsv = cv2.cvtColor(bar, cv2.COLOR_BGR2HSV)
+        return int(
+            np.count_nonzero(
+                (hsv[:, :, 0] >= 12)
+                & (hsv[:, :, 0] <= 34)
+                & (hsv[:, :, 1] >= 100)
+                & (hsv[:, :, 2] >= 185)
+            )
+        )
+
     def _claim_10day_signin(self) -> Tuple[str, int]:
-        """十日签到：返回 (state, claimed)，state ∈
+        """当前选中 UP 卡池的十日签到：返回 (state, claimed)，state ∈
         absent（无入口，活动未开）/ already（今日已签，已核验）/
         claimed（本次领取并核验）/ unverified（点了但未核验/弹窗关不掉）。
 
-        今日位由已签对勾推算：已签须为前缀，今日=第一个未签位；只点该位，
-        绝不扫「第一张亮卡」误点未来日卡。点前查该卡邻域补签/勾玉文案，
-        有则放弃。领取核验带点击前基线（对勾/亮度/奖励文案）。
+        兼容红卡（如极刃·血影UP）、蓝卡（如返场夜叉·隼白UP）等任意皮肤主题：
+        今日可领卡的顶部条唯一呈亮金黄色（gold_px >= 1200，已签灰卡与未解锁红/蓝卡均为 0）；
+        点前严检邻域无补签/勾玉文案，点后核验奖励弹窗或金条熄灭。
         """
-        # 入口只认「十日签到」（不用裸「签到」，防误点其它签到入口）。
+        # 入口只认「十日签到」（不用裸「签到」，防误点其它签到入口；先排掉武器池的祈愿武器/魂匣商店！）。
         btn = None
         for attempt in range(2):
-            img = self.nav.capture()
-            btn = self.nav.vision.find_text(img, ["十日签到"], roi=(215, 600, 340, 715))
+            img = self.nav.capture(handle_interrupts=False)
+            if self.nav.vision.has_text(img, ["祈愿武器", "魂匣商店", "已祈愿武器"], roi=(180, 90, 1120, 718)):
+                return "absent", 0
+            btn = self.nav.vision.find_text(img, ["十日签到"], roi=(200, 595, 345, 718))
             if not btn:
-                btn = self.nav.vision.find_text(img, ["十日签到"], roi=(130, 600, 340, 715))
+                btn = self.nav.vision.find_text(img, ["十日签到"], roi=(130, 595, 345, 718))
             if btn:
                 break
             if attempt == 0:
-                self.nav.sleep(0.6)
+                self.nav.sleep(0.5)
         if not btn:
             return "absent", 0
-        tap_x = max(264, btn.cx) if getattr(btn, "x1", 215) < 210 else btn.cx
-        self.nav.tap(tap_x, btn.cy, wait=1.25)
-        pop = self.nav.capture()
-        if not self.nav.vision.has_text(pop, ["连续登录", "限定十抽", "十日"], roi=(100, 20, 1050, 300)):
+        tap_x = max(258, btn.cx) if getattr(btn, "x1", 200) < 200 else btn.cx
+        self.nav.tap(tap_x, btn.cy, wait=1.35)
+        # CRITICAL: use handle_interrupts=False so _handle_global_popups_inner() never steals & closes our 10-day popup!
+        pop = self.nav.capture(handle_interrupts=False)
+        if not self.nav.vision.has_text(
+            pop, ["连续登录", "限定十抽", "限定十轴", "UP限定专属", "十日"], roi=(100, 20, 1100, 300)
+        ):
+            # If an unexpected modal (e.g. 祈愿武器) opened, close its X immediately so Summon sidebar isn't blocked!
+            x_fn = getattr(self.nav, "_find_close_x", None)
+            x_pos = x_fn(pop) if callable(x_fn) else None
+            if x_pos is not None:
+                self.nav.tap(x_pos[0], x_pos[1], wait=0.9, check_drift=False)
             return "unverified", 0
 
         cols = [245, 440, 635, 830, 1025]
         rows = [370, 560]
         cards = [(cx, ry) for ry in rows for cx in cols]
 
-        def _has_check(frame, cx, ry) -> bool:
-            sub = frame[ry + 35:ry + 92, cx + 28:cx + 88]
-            return int((sub[:, :, 0] > 215).sum()) >= 550 if sub.size > 0 else False
-
         def _close_popup() -> bool:
             for _ in range(3):
                 self.nav.tap(35, 360, wait=0.8)
-                chk = self.nav.capture()
-                if not self.nav.vision.has_text(chk, ["连续登录", "限定十抽", "结神符"], roi=(150, 100, 1100, 650)):
+                chk = self.nav.capture(handle_interrupts=False)
+                if not self.nav.vision.has_text(
+                    chk, ["连续登录", "限定十抽", "限定十轴", "UP限定专属", "结神符"], roi=(150, 70, 1100, 650)
+                ):
                     return True
             return False
 
-        checked = [_has_check(pop, cx, ry) for cx, ry in cards]
-        signed = 0
-        while signed < len(cards) and checked[signed]:
-            signed += 1
-        if any(checked[signed:]):
-            # 已签不是前缀（对勾识别异常/跳签）：不推算今日位，放弃盲点。
-            logger.warning("[十日签到] 已签对勾非前缀 %s，未核验放弃。", checked)
+        gold_scores = [self._10day_card_gold_pixels(pop, cx, ry) for cx, ry in cards]
+        glowing_indices = [i for i, px in enumerate(gold_scores) if px >= 1200]
+        if not glowing_indices:
+            return ("already", 0) if _close_popup() else ("unverified", 0)
+        if len(glowing_indices) > 2:
+            logger.warning("[十日签到] 检测到异常多张亮金卡 %s，保守跳过防误点。", glowing_indices)
             _close_popup()
             return "unverified", 0
-        if signed >= len(cards):
-            return ("already", 0) if _close_popup() else ("unverified", 0)
 
-        cx, ry = cards[signed]  # 今日位 = 第一个未签位
-        bar_roi = (cx - 75, ry - 82, cx + 75, ry - 48)
-        bright_before = self.nav.vision.mean_brightness(pop, bar_roi)
-        if bright_before <= 135:
-            # 今日位未亮（未来日锁定态）：说明今日已签在已签前缀内，不点未来卡。
-            return ("already", 0) if _close_popup() else ("unverified", 0)
+        target_idx = glowing_indices[0]
+        cx, ry = cards[target_idx]
+        gold_before = gold_scores[target_idx]
 
         card_txt = self.nav.vision.read_text_concat(
-            pop, roi=(max(0, cx - 95), max(0, ry - 95), min(1280, cx + 95), min(720, ry + 100)))
-        if any(k in card_txt for k in ("补签", "勾玉", "消耗", "¥", "￥")):
-            logger.warning("[十日签到] 今日位邻域含补签/付费文案(%s)，放弃点击。", card_txt[:40])
+            pop, roi=(max(0, cx - 95), max(0, ry - 95), min(1280, cx + 95), min(720, ry + 100))
+        )
+        if any(k in card_txt for k in ("补签", "勾玉", "消耗", "¥", "￥", "已领")):
+            logger.warning("[十日签到] 第%d天卡邻域含补签/付费文案(%s)，放弃点击。", target_idx + 1, card_txt[:40])
             _close_popup()
             return "unverified", 0
 
-        # 点击前基线：该卡无对勾、奖励文案未出现。
         reward_before = self.nav.vision.has_text(
-            pop, ["恭喜获得", "获得奖励", "签到成功"], roi=(320, 20, 960, 220))
-        self.nav.tap(cx, ry, wait=1.1)
+            pop, ["恭喜获得", "获得奖励", "签到成功"], roi=(320, 20, 960, 220)
+        )
+        logger.info("[十日签到] 定位到今日可领第%d天亮金卡 (%d, %d, gold=%d)，点击领取...", target_idx + 1, cx, ry, gold_before)
+        self.nav.tap(cx, ry, wait=1.15)
         after_tap = self.nav.adb.screencap()
         after_txt = self.nav.vision.read_text_concat(after_tap, roi=(240, 120, 1040, 620))
         if any(k in after_txt for k in ("补签", "是否消耗", "确认购买", "勾玉不足")) and not any(
-                k in after_txt for k in ("恭喜获得", "获得奖励", "签到成功")):
+            k in after_txt for k in ("恭喜获得", "获得奖励", "签到成功")
+        ):
             logger.warning("[十日签到] 点击后出现补签/消耗确认，取消并放弃。")
             self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160, 420, 900, 718),
                               wait=0.9, img=after_tap, check_drift=False)
             _close_popup()
             return "unverified", 0
         got_reward = (not reward_before) and self.nav.vision.has_text(
-            after_tap, ["恭喜获得", "获得奖励", "签到成功"], roi=(320, 20, 960, 220))
-        self.nav.dismiss_reward_popups(2)
-        pop = self.nav.capture()
-        has_check_now = _has_check(pop, cx, ry)
-        bright_after = self.nav.vision.mean_brightness(pop, bar_roi)
-        dimmed = bright_after <= 135 and bright_before - bright_after >= 20
-        claimed = 1 if (got_reward or has_check_now or dimmed) else 0
+            after_tap, ["恭喜获得", "获得奖励", "签到成功"], roi=(320, 20, 960, 220)
+        )
+        self.nav.dismiss_reward_popups(3)
+        pop = self.nav.capture(handle_interrupts=False)
+        gold_after = self._10day_card_gold_pixels(pop, cx, ry)
+        dimmed = gold_after < 600 and (gold_before - gold_after) >= 800
+        claimed = 1 if (got_reward or dimmed) else 0
         closed = _close_popup()
         if claimed and closed:
             return "claimed", claimed
         if claimed and not closed:
             return "unverified", claimed
         return "unverified", 0
+
+    def _claim_all_up_10day_signins(self) -> Tuple[str, int, str]:
+        """遍历左侧栏所有「概率UP」限定/返场卡池（新忍者UP + 老忍者返场UP等，绝不点缘结神宫！），
+        逐一检查并领取每个带「十日签到」入口的卡池，天然兼容 1个/2个/3个及以上返场并存。
+        Returns (overall_state, total_claimed, detail_desc).
+        """
+        left_roi = (10, 80, 275, 600)
+        init_img = self.nav.capture()
+
+        # Find top permanent banner ('缘结神宫' / '金钥宝库' / '白银武库') as hard lower boundary
+        perm_boxes = self.nav.vision.find_all_text(
+            init_img, ["缘结神宫", "缘结", "金钥宝库", "金钥", "白银武库", "白银"], roi=left_roi
+        )
+        stop_y = min((b.y1 for b in perm_boxes), default=420) - 10
+
+        # Discover ALL limited-time UP cards (marked with '概率UP' OR countdown 'X天X小时') above permanent banners
+        left_boxes = self.nav.vision.ocr(init_img, roi=(10, 85, 265, max(180, stop_y)))
+        up_boxes = [
+            b for b in left_boxes
+            if any(k in (b.text or "") for k in ("概率UP", "概率U", "UP"))
+            or re.search(r"\d+\s*天|\d+\s*小时", b.text or "")
+        ]
+        up_cards: List[Tuple[int, int]] = []
+        for b in sorted(up_boxes, key=lambda x: x.cy):
+            card_y = max(110, b.cy - 24)
+            if card_y >= stop_y:
+                continue
+            if any(abs(card_y - prev_y) < 65 for _, prev_y in up_cards):
+                continue
+            up_cards.append((105, card_y))
+
+        total_claimed = 0
+        already_cnt = 0
+        unverified_cnt = 0
+        checked_pools = 0
+
+        # 1) Check currently selected top banner FIRST (Banner #1, e.g. 历战成锋)
+        st0, c0 = self._claim_10day_signin()
+        if st0 == "claimed":
+            total_claimed += c0
+            checked_pools += 1
+        elif st0 == "already":
+            already_cnt += 1
+            checked_pools += 1
+        elif st0 == "unverified":
+            unverified_cnt += 1
+            checked_pools += 1
+
+        # 2) Scan every remaining UP banner card (Banner #2 返场如千夜疾风, Banner #3, ...), strictly skipping 缘结神宫!
+        for idx, (cx, cy) in enumerate(up_cards[1:5], start=2):
+            cur = self.nav.capture(handle_interrupts=False)
+            strip_txt = self.nav.vision.read_text_concat(cur, roi=(15, max(80, cy - 42), 265, min(600, cy + 45)))
+            if any(bad in strip_txt for bad in ("缘结神宫", "缘结", "金钥宝库", "白银武库")):
+                continue
+            logger.info("[十日签到] 切换检查第%d个UP/返场卡池 (%d, %d, %s)...", idx, cx, cy, strip_txt[:16])
+            self.nav.tap(cx, cy, wait=1.5)
+            after_sw = self.nav.capture(handle_interrupts=False)
+            # Weapon UP pools show '祈愿武器' / '魂匣商店' at bottom-left instead of '十日签到' -> skip cleanly!
+            if self.nav.vision.has_text(after_sw, ["祈愿武器", "魂匣商店"], roi=(180, 610, 460, 718)):
+                logger.info("[十日签到] 第%d个UP池为武器UP池(无十日签到入口)，跳过。", idx)
+                continue
+            st_i, c_i = self._claim_10day_signin()
+            if st_i == "claimed":
+                total_claimed += c_i
+                checked_pools += 1
+            elif st_i == "already":
+                already_cnt += 1
+                checked_pools += 1
+            elif st_i == "unverified":
+                unverified_cnt += 1
+                checked_pools += 1
+
+        if unverified_cnt > 0:
+            return "unverified", total_claimed, f"扫描{max(1, len(up_cards))}个UP池(已领{total_claimed}/已签{already_cnt}/未核验{unverified_cnt})"
+        if total_claimed > 0:
+            extra = f"，另{already_cnt}池今日已签" if already_cnt > 0 else ""
+            return "claimed", total_claimed, f"十日签到领取{total_claimed}次{extra}（已核验）"
+        if already_cnt > 0:
+            return "already", 0, f"十日签到共{already_cnt}个UP池今日均已签（已核验）"
+        return "absent", 0, "十日签到无入口（活动未开）"
 
     def _dismiss_summon_result(self) -> bool:
         """Dismiss summon animation & result screen safely (NEVER touches top-right + recharge icons or 再抽!).
@@ -1349,21 +1461,21 @@ class SummonFreeTask(BaseTask):
 
         partial_parts = []
         if d.get("summon_10day_signin", False):
-            signin_state, c = self._claim_10day_signin()
+            signin_state, c, signin_desc = self._claim_all_up_10day_signins()
             if signin_state == "claimed":
-                logger.info("[召唤一站式] ① 十日签到(返场)：已领取 %d 项（已核验）！", c)
-                details.append(f"十日签到领取{c}次（已核验）")
+                logger.info("[召唤一站式] ① 十日签到(全UP/返场)：%s", signin_desc)
+                details.append(signin_desc)
             elif signin_state == "already":
-                logger.info("[召唤一站式] ① 十日签到(返场)：今日已签（已核验），跳过。")
-                details.append("十日签到今日已签（已核验）")
+                logger.info("[召唤一站式] ① 十日签到(全UP/返场)：%s，跳过。", signin_desc)
+                details.append(signin_desc)
             elif signin_state == "absent":
-                logger.info("[召唤一站式] ① 十日签到(返场)：无入口（活动未开），跳过。")
-                details.append("十日签到无入口（活动未开）")
+                logger.info("[召唤一站式] ① 十日签到(全UP/返场)：%s，跳过。", signin_desc)
+                details.append(signin_desc)
             else:
-                logger.warning("[召唤一站式] ① 十日签到(返场)：未核验完成，下次重试。")
-                partial_parts.append(f"十日签到未核验完成（已核验领取{c}次）" if c else "十日签到未核验完成")
+                logger.warning("[召唤一站式] ① 十日签到(全UP/返场)：%s，下次重试。", signin_desc)
+                partial_parts.append(f"十日签到未核验完成({signin_desc})")
         else:
-            logger.info("[召唤一站式] ① 十日签到(返场)：未勾选，跳过。")
+            logger.info("[召唤一站式] ① 十日签到(全UP/返场)：未勾选，跳过。")
 
         failed_parts = []
         # 缘结神宫无需进入；金钥宝库仅进入执行每日免费的「咒印炼化」1次（动态OCR+滚动找页签，不再盲点固定坐标！）
