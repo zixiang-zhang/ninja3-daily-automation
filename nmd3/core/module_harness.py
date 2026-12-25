@@ -348,6 +348,7 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
         ("duel.mode_3v3.claim_rewards_only", "仅领奖(不开匹配)"),
         ("duel.mode_3v3.auto_match_enabled", "自动匹配打满任务"),
         ("duel.mode_3v3.relay_enabled", "阵亡自动接力"),
+        ("duel.mode_3v3.auto_like_teammates", "结算自动给队友点赞"),
         ("duel.mode_3v3.max_matches", "单次上限(场)"),
     ],
     "clan_daily": [

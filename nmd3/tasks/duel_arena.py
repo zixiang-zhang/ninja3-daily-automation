@@ -2333,17 +2333,21 @@ class Mode3v3Task(BaseTask):
         # Live 3V3 match: Segment 1 & Segment 2 route hooks + 卡片商店 + strict Boss-only burst + 4-screen settlement!
         final_diff = match_difficulty or active_difficulty
         allow_relay = bool(m3.get("relay_enabled", False))
+        auto_like = bool(m3.get("auto_like_teammates", False))
         return self.combat.run_3v3_until_settled(
             max_seconds=360,
             label="3V3匹配",
             save_settlement=True,
             on_segment_start=lambda seg, t0: self._play_route_segment(final_diff, match_map_name, seg, t0),
             allow_relay=allow_relay,
+            auto_like=auto_like,
         )
 
     @staticmethod
     def parse_reputation(text: str, today: str) -> dict:
-        """Parse 信誉分 & 信誉分记录 OCR (supports BOTH '今天HH:MM' and 'MM-DD HH:MM', plus standalone 100)."""
+        """Parse 信誉分 & 信誉分记录 OCR (supports BOTH '今天HH:MM' and 'MM-DD HH:MM', plus standalone 100).
+        Also sets ``has_older_date=True`` whenever a non-today date row appears so scroll pagination stops cleanly.
+        """
         flat = (text or "").replace(" ", "")
         score = None
         m = re.search(r"信誉分[:：](\d{1,3})", flat)
@@ -2354,6 +2358,7 @@ class Mode3v3Task(BaseTask):
             if m_alt:
                 score = int(m_alt.group(1))
         rows = []
+        has_older_date = False
         pattern = r"(匹配赛|排位赛)(今天|\d{2}-\d{2})(\d{2}:\d{2})([+-]?\d+)([+-]?\d+)(正常比赛结算|消极比赛(?:[（(][^）)]*[）)])?)"
         for m in re.finditer(pattern, flat):
             day_tag = m.group(2)
@@ -2366,6 +2371,8 @@ class Mode3v3Task(BaseTask):
                     "exp_delta": int(m.group(5)),
                     "reason": m.group(6),
                 })
+            else:
+                has_older_date = True
         today_passive = sum(1 for r in rows if "消极" in r["reason"])
         return {
             "score": score,
@@ -2374,30 +2381,59 @@ class Mode3v3Task(BaseTask):
             "today_passive": today_passive,
             "today_score_delta": sum(r["score_delta"] for r in rows),
             "today_exp_delta": sum(r["exp_delta"] for r in rows),
+            "has_older_date": has_older_date,
             "rows": rows,
         }
 
     def _record_reputation(self) -> dict:
-        """Open 个人数据 (1054,60) -> 信誉分 -> 信誉分记录 (797,351), parse & persist today's record."""
+        """Open 个人数据 (1054,60) -> 信誉分 -> 信誉分记录 ONCE after daily tasks finish;
+        auto-scroll through the log table until a non-today row appears so ALL of today's matches are reported!
+        """
         if not self._tap_top_icon("个人数据"):
             return {}
         img = self.nav.capture(check_drift=False)
         self.nav.tap_text(["信誉分"], roi=(600, 80, 960, 180), wait=1.3, img=img, check_drift=False)
         panel = self.nav.capture(check_drift=False)
-        # Click 信誉分记录 (797, 351) so we get both score ('信誉分：100') AND today's match log ('今天HH:MM')!
+        today_str = datetime.now().strftime("%m-%d")
+        # Click 信誉分记录 (797, 351) so we get both score ('信誉分：100') AND ALL today's match rows!
         b_rec = self.nav.vision.find_text(panel, ["信誉分记录"], roi=(620, 290, 940, 410))
         if b_rec:
             self.nav.tap(b_rec.cx, b_rec.cy, wait=1.3, check_drift=False)
-            log_img = self.nav.capture(check_drift=False)
-            rep = self.parse_reputation(
-                self.nav.vision.read_text_concat(log_img), datetime.now().strftime("%m-%d")
-            )
+            seen_keys = set()
+            all_rows: List[Dict[str, Any]] = []
+            score = None
+            for scroll_i in range(12):
+                log_img = self.nav.capture(check_drift=False)
+                page_rep = self.parse_reputation(self.nav.vision.read_text_concat(log_img), today_str)
+                if score is None and page_rep.get("score") is not None:
+                    score = page_rep["score"]
+                added = 0
+                for r in page_rep.get("rows", []):
+                    key = (r["type"], r["date"], r["time"], r["score_delta"], r["exp_delta"], r["reason"])
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        all_rows.append(r)
+                        added += 1
+                # Stop scrolling once an older date (non-today) appears OR scrolling produced no new today rows
+                if page_rep.get("has_older_date") or (scroll_i > 0 and added == 0) or (scroll_i == 0 and added == 0):
+                    break
+                # Slow inertia-free drag (~2 rows per step with 1+ row overlap) so zero today matches are skipped!
+                self.nav.adb.swipe(620, 555, 620, 370, duration_ms=700, delay_after=0.8)
+            today_passive = sum(1 for r in all_rows if "消极" in r["reason"])
+            rep = {
+                "score": score,
+                "today_matches": len(all_rows),
+                "today_normal": len(all_rows) - today_passive,
+                "today_passive": today_passive,
+                "today_score_delta": sum(r["score_delta"] for r in all_rows),
+                "today_exp_delta": sum(r["exp_delta"] for r in all_rows),
+                "rows": all_rows,
+            }
             self._close_3v3_panel("个人数据")
         else:
             # Fallback: extract large score number from main 信誉分 banner (340..530, 190..300)
-            rep = self.parse_reputation(
-                self.nav.vision.read_text_concat(panel), datetime.now().strftime("%m-%d")
-            )
+            rep = self.parse_reputation(self.nav.vision.read_text_concat(panel), today_str)
+            rep.pop("has_older_date", None)
             if rep.get("score") is None:
                 sc_txt = self.nav.vision.read_text_concat(panel, roi=(350, 200, 520, 305))
                 ms = re.search(r"(\d{2,3})", sc_txt or "")
@@ -2407,14 +2443,19 @@ class Mode3v3Task(BaseTask):
 
         if rep.get("score") is not None:
             log_fn = logger.warning if (rep.get("today_passive", 0) > 0 or rep.get("today_score_delta", 0) < 0) else logger.info
+            row_briefs = [
+                f"{r['time']}({r['type']},{r['score_delta']:+d}/{r['exp_delta']:+d},{r['reason']})"
+                for r in rep.get("rows", [])
+            ]
             log_fn(
-                "[3V3每日信誉汇报] 当前信誉分=%s | 今日总场次=%d（正常%d / 消极%d）| 信誉分变化=%+d | 信誉经验变化=%+d",
+                "[3V3每日信誉汇报] 当前信誉分=%s | 今日全部场次=%d场（正常%d / 消极%d）| 信誉分变化=%+d | 信誉经验变化=%+d%s",
                 rep["score"],
                 rep["today_matches"],
                 rep.get("today_normal", rep["today_matches"] - rep["today_passive"]),
                 rep["today_passive"],
                 rep["today_score_delta"],
                 rep.get("today_exp_delta", 0),
+                f" | 明细: {'、'.join(row_briefs)}" if row_briefs else "",
             )
             try:
                 import json as _json
@@ -2556,11 +2597,12 @@ class Mode3v3Task(BaseTask):
                 claimed += c
 
         done = self.daily_target_met(progress, task_count, solo_mode=True) if progress else False
-        rep = self._record_reputation()
+        # 仅在每日任务全部完成（或打完收工）时统一查一次今日全部场次信誉分，绝不每局结束重复查！
+        rep = self._record_reputation() if (done or played > 0) else {}
         rep_txt = ""
         if rep.get("score") is not None:
             rep_txt = (
-                f"；今日信誉汇报：信誉分{rep['score']}，今日{rep['today_matches']}场"
+                f"；今日信誉汇报：信誉分{rep['score']}，今日共{rep['today_matches']}场"
                 f"（正常{rep.get('today_normal', rep['today_matches'] - rep['today_passive'])}/消极{rep['today_passive']}），"
                 f"信誉{rep['today_score_delta']:+d}/经验{rep.get('today_exp_delta', 0):+d}"
             )

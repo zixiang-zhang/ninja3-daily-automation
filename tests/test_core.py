@@ -6079,11 +6079,49 @@ def test_3v3_full_flow_route_hook_boss_shop_reputation_and_alt_fixes(tmp_path: P
     ok2, rem2 = ca._handle_3v3_card_shop(blank, "test", bought, fallback_coins=rem1)
     assert ok2 is True and rem2 == 50 and shop_taps == [(520, 370), (745, 370)] and bought == {1, 2}, (ok2, rem2, shop_taps, bought)
 
-    # 6b. Relay switch default OFF (duel.mode_3v3.relay_enabled == False) & strict 跳过 vs relay behavior
+    # 6b. Relay & Settlement Auto-Like switches default OFF in DEFAULT_CONFIG & config.example.yaml
     import yaml as _yaml
     assert DEFAULT_CONFIG["duel"]["mode_3v3"]["relay_enabled"] is False
+    assert DEFAULT_CONFIG["duel"]["mode_3v3"]["auto_like_teammates"] is False
     ex_cfg = _yaml.safe_load((BASE_DIR / "config.example.yaml").read_text(encoding="utf-8"))
     assert ex_cfg["duel"]["mode_3v3"]["relay_enabled"] is False
+    assert ex_cfg["duel"]["mode_3v3"]["auto_like_teammates"] is False
+
+    # Live-captured settlement screen 4 👍 detection & auto_like=True vs False gating
+    settle_pre = exp_dir / "match_run3" / "159_304.3s_settle_step.png"
+    settle_s4 = exp_dir / "match_run3" / "160_307.2s_settle_step.png"
+    if settle_pre.exists() and settle_s4.exists():
+        img_s4_pre = cv2.imread(str(settle_pre))
+        img_s4 = cv2.imread(str(settle_s4))
+        assert CombatAdapter.detect_3v3_settle_like_buttons(img_s4_pre) == []
+        like_pts = CombatAdapter.detect_3v3_settle_like_buttons(img_s4)
+        assert len(like_pts) == 2 and abs(like_pts[0][0] - 152) <= 10 and abs(like_pts[1][0] - 730) <= 10, like_pts
+        for do_like in (False, True):
+            l_adb_taps = []
+            l_nav_taps = []
+            l_step = [0]
+            class _LikeNav:
+                vision = SimpleNamespace(
+                    ocr=lambda _i: (
+                        [TextBox("分享和收藏", 0.99, 20, 670, 95, 700), TextBox("确定", 0.99, 1080, 650, 1215, 700)]
+                        if l_step[0] == 0 else [TextBox("3V3决斗场", 0.99, 100, 20, 300, 60)]
+                    )
+                )
+                adb = SimpleNamespace(
+                    screencap=lambda: blank,
+                    tap=lambda x, y, **kw: l_adb_taps.append((x, y)),
+                )
+                def check_control(self): pass
+                def save_shot(self, *a, **kw): pass
+                def tap(self, x, y, **kw):
+                    l_nav_taps.append((x, y))
+                    l_step[0] += 1
+            assert CombatAdapter(_LikeNav())._clear_3v3_settlement("like_t", img_s4, save_settlement=False, auto_like=do_like) is True
+            assert len(l_nav_taps) == 1
+            if do_like:
+                assert len(l_adb_taps) == 2 and abs(l_adb_taps[0][0] - 152) <= 10 and abs(l_adb_taps[1][0] - 730) <= 10, l_adb_taps
+            else:
+                assert l_adb_taps == [], l_adb_taps
 
     # Synthetic pitch-black frame (dark-map 暗之狱 guard) MUST NOT trigger is_3v3_boss_battle!
     assert CombatAdapter.is_3v3_boss_battle(blank) is False
@@ -6149,8 +6187,13 @@ def test_3v3_full_flow_route_hook_boss_shop_reputation_and_alt_fixes(tmp_path: P
         assert CombatAdapter._has_runner_top_left_ult(f_s2) is True
         assert CombatAdapter.detect_floating_card_blessing(f_s2) == []
 
-    # 6d. Reputation summary fields (today_normal / today_passive / today_score_delta / today_exp_delta)
-    assert rep["today_normal"] == 2 and rep["today_score_delta"] == 0 and rep["today_exp_delta"] == 119, rep
+    # 6d. Reputation summary fields + multi-page scroll pagination stops cleanly at first older date!
+    assert rep["today_normal"] == 2 and rep["today_score_delta"] == 0 and rep["today_exp_delta"] == 119 and rep["has_older_date"] is True, rep
+    rep_all_today = Mode3v3Task.parse_reputation(
+        "信誉分：100 匹配赛 今天17:02 +0 +2 正常比赛结算 匹配赛 今天16:46 +0 +2 正常比赛结算",
+        today="12-25",
+    )
+    assert rep_all_today["today_matches"] == 2 and rep_all_today["has_older_date"] is False, rep_all_today
 
     # 6e. Full 2-Stage 3V3 state-machine test (Seg 1 -> Shop 1 -> Boss 1 w/ Ult cut-in debounce ->
     #     Post-Boss-1 Floating '?' Blessing Jump -> Seg 2 -> Shop 2 -> Boss 2 -> Lobby) on real frames!

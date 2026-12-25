@@ -209,6 +209,7 @@ duel:
     claim_charging: true
     auto_match_enabled: false
     relay_enabled: false
+    auto_like_teammates: false
     max_matches: 8
     enabled: false
     claim_rewards_only: false

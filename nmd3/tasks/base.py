@@ -1356,17 +1356,49 @@ class CombatAdapter:
             self.nav.adb.tap(self.FLIP_XY[0], self.FLIP_XY[1], jitter=4, delay_after=0.04)
         return ult_burst_until, probe_idx
 
-    def _clear_3v3_settlement(self, label: str, first_img: np.ndarray, save_settlement: bool = True) -> bool:
+    @staticmethod
+    def detect_3v3_settle_like_buttons(img: np.ndarray) -> List[Tuple[int, int]]:
+        """Detect teammate blue-diamond thumbs-up (👍) buttons at the bottom of player cards on 3V3 settlement screen 4.
+        Calibrated on live 160_307.2s_settle_step.png: each teammate button is a 46x46 blue diamond (area=726)
+        in y=550..615 (strictly below the '+' add-friend icons at y≈530 and above bottom bar y>=630).
+        Self's card has no 👍 button so it is automatically skipped regardless of left/center/right slot!
+        """
+        if img is None or img.size == 0 or img.shape[0] < 620 or img.shape[1] < 860:
+            return []
+        band = cv2.cvtColor(img[550:615, 50:850], cv2.COLOR_BGR2HSV)
+        blue = (
+            (band[:, :, 0] >= 88) & (band[:, :, 0] <= 122)
+            & (band[:, :, 1] >= 110) & (band[:, :, 2] >= 135)
+        ).astype(np.uint8)
+        num, _, stats, cents = cv2.connectedComponentsWithStats(blue, connectivity=8)
+        hits: List[Tuple[int, int]] = []
+        for i in range(1, num):
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            bw = int(stats[i, cv2.CC_STAT_WIDTH])
+            bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+            if area >= 350 and 24 <= bw <= 85 and 24 <= bh <= 65:
+                hits.append((int(cents[i][0]) + 50, int(cents[i][1]) + 550))
+        hits.sort(key=lambda pt: pt[0])
+        return hits
+
+    def _clear_3v3_settlement(
+        self,
+        label: str,
+        first_img: np.ndarray,
+        save_settlement: bool = True,
+        auto_like: bool = False,
+    ) -> bool:
         """Clear all 4 live-verified 3V3 settlement screens cleanly back to 3V3决斗场 / 匹配大厅:
         1) 胜利/失败 + 点击任意位置继续 (641,688)
         2) 战场进度图 + 继续 (1133,601)
         3) 表现评分/金鱼币/总伤害 + 继续 (1133,603)
-        4) MVP & 6人点赞评分榜 + 确定 (1148,680)
+        4) MVP & 6人点赞评分榜 -> (optional 👍 teammate likes when auto_like=True) -> 确定 (1148,680)
         NEVER taps bottom S29赛季奖励 area (y>=600) blindly when advancing blank screens!
         """
         if save_settlement:
             self.nav.save_shot(first_img, f"settle_{label}")
         logger.info("[%s] 检测到3V3结算画面，开始依次清理4步结算...", label)
+        liked_teammates = False
         for step in range(24):
             self.nav.check_control()
             img = first_img if step == 0 else self.nav.adb.screencap()
@@ -1377,6 +1409,17 @@ class CombatAdapter:
             if any(k in flat for k in ("3V3决斗场", "返回队伍", "匹配模式", "排位模式", "单人匹配", "难度选择")):
                 logger.info("[%s] ✓ 3V3结算已全部清理，安全回到3V3界面！", label)
                 return True
+
+            # Optional human-like teammate 👍 likes on Screen 4 BEFORE clicking「确定」!
+            # Strictly gated on auto_like=True AND final screen markers ('确定' + '分享和收藏'/'详细信息').
+            if auto_like and (not liked_teammates) and ("确定" in flat) and any(k in flat for k in ("分享和收藏", "详细信息")):
+                like_pts = self.detect_3v3_settle_like_buttons(img)
+                if like_pts:
+                    import random as _rnd
+                    logger.info("[%s] [结算点赞] 已勾选给队友点赞，检测到 %d 个小手点赞图标，逐个点赞...", label, len(like_pts))
+                    for lx, ly in like_pts:
+                        self.nav.adb.tap(lx, ly, jitter=3, delay_after=round(_rnd.uniform(0.28, 0.48), 2))
+                    liked_teammates = True
 
             # Click explicit advance buttons first (NEVER 再来一局 / 分享 / 举报 / 加好友 / 勾玉!)
             tapped = False
@@ -1408,6 +1451,7 @@ class CombatAdapter:
         save_settlement: bool = True,
         on_segment_start: Optional[Any] = None,
         allow_relay: bool = False,
+        auto_like: bool = False,
     ) -> bool:
         """Run one complete 3V3 casual match from combat HUD start through BOTH stages (Segment 1 -> Shop 1
         -> Boss 1 -> Floating Card Blessing(s) -> Segment 2 -> Shop 2 -> Boss 2) to clean 4-screen settlement.
@@ -1615,7 +1659,7 @@ class CombatAdapter:
                         "敌方挑战超时", "挑战超时", "胜利", "失败", "MVP",
                     )
                 ):
-                    return self._clear_3v3_settlement(label, img, save_settlement=save_settlement)
+                    return self._clear_3v3_settlement(label, img, save_settlement=save_settlement, auto_like=auto_like)
 
             # 3. Combat Action:
             #    - ONLY when Boss is truly in the battlefield (in_boss == True)!
@@ -1634,7 +1678,7 @@ class CombatAdapter:
 
         logger.warning("[%s] 3V3单局监视超时 (%ds)，检查是否已进入结算...", label, max_seconds)
         end_img = self.nav.adb.screencap()
-        return self._clear_3v3_settlement(label, end_img, save_settlement=save_settlement)
+        return self._clear_3v3_settlement(label, end_img, save_settlement=save_settlement, auto_like=auto_like)
 
 
 class BaseTask(ABC):
