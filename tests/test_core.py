@@ -6597,6 +6597,131 @@ def test_non_ideal_runtime_state_hardening(tmp_path: Path):
     assert "跳过" in cw_msg and "off_day" in cw_msg
 
 
+def test_cold_start_boot_game_to_home():
+    """Verify full cold-start state machine: Desktop -> launch -> black boot -> 小白工作室 ->
+    检测到新版本(Cancel) -> 升级提示(X) -> 登录中 -> SDK gap wait -> 小米游戏超级福利 ad(X, NEVER 立即参与)
+    -> 登录 -> 载入中 -> 每日签到(1245,360) -> 限定十抽签到领 -> verified Home, plus fast-path when already on Home!
+    """
+    import copy
+    import numpy as np
+    from nmd3.core.config import DEFAULT_CONFIG
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.core.vision import TextBox
+
+    dark_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bright_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bright_frame[:, :640] = 200
+    bright_frame[:, 640:] = 40  # high contrast (mean=120, std=80)
+
+    # Sequence of (fg, sdk_fg, frame, ocr_txt, close_x, page_override)
+    stages = [
+        (True, False, dark_frame, "", None),                                                     # 0: black boot
+        (True, False, bright_frame, "小白工作室", None),                                           # 1: splash logo
+        (True, True, bright_frame, "检测到新版本 取消 一键更新", None),                            # 2: optional APK update
+        (True, True, bright_frame, "升级提示 游戏服务新版本来啦 升级", (996, 91)),                 # 3: SDK service upgrade
+        (True, True, bright_frame, "学不会c的小z，登录中 切换账号", None),                         # 4: SDK auto-login
+        (True, True, bright_frame, "二服·云之国 登录 适龄提示", None),                             # 5: SDK focus gap (MUST wait!)
+        (True, True, bright_frame, "小米游戏！超级福利 立即参与 米币礼券", (980, 54)),             # 6: Xiaomi carousel ad
+        (True, False, bright_frame, "二服·云之国 登录 适龄提示 开场动画", None),                   # 7: clean Title screen
+        (True, False, bright_frame, "载入中", None),                                               # 8: post-login loading
+        (True, False, bright_frame, "本月累计签到24次 每日签到 第25天", None),                     # 9: auto Daily Sign-In
+        (True, False, bright_frame, "银定十抽签到领 连续登录累计可获得 第3天", None),              # 10: auto 10-day Sign-In
+        (True, False, bright_frame, "商店 召唤 故事 家族 集会所 决斗场", None),                    # 11: Home (1st check)
+        (True, False, bright_frame, "商店 召唤 故事 家族 集会所 决斗场", None),                    # 12: Home (1.8s re-verify)
+    ]
+
+    class _BootAdb:
+        def __init__(self):
+            self.launched = 0
+            self.idx = -1  # -1 = Desktop before launch
+            self.taps = []
+
+        def is_game_foreground(self):
+            return self.idx >= 0 and stages[min(self.idx, len(stages) - 1)][0]
+
+        def is_channel_sdk_foreground(self):
+            return self.idx >= 0 and stages[min(self.idx, len(stages) - 1)][1]
+
+        def launch_game(self):
+            self.launched += 1
+            self.idx = 0
+            return True
+
+        def screencap(self):
+            st = stages[min(max(0, self.idx), len(stages) - 1)]
+            return st[2]
+
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            self.taps.append((self.idx, x, y))
+            if self.idx in (2, 3, 6, 7, 9, 10):
+                self.idx += 1
+
+    class _BootVis:
+        def __init__(self, adb: _BootAdb):
+            self.adb = adb
+
+        def _cur(self):
+            return stages[min(max(0, self.adb.idx), len(stages) - 1)]
+
+        def read_text_concat(self, img, roi=None):
+            return self._cur()[3]
+
+        def read_text_zones(self, img, rois, min_score=0.45):
+            return self._cur()[3]
+
+        def ocr_multi_roi(self, img, rois, min_score=0.45):
+            t = self._cur()[3]
+            return [TextBox(t, 0.99, 200, 200, 600, 250)] if t else []
+
+        def find_text(self, img, kws, roi=None, exact=False, min_score=0.45):
+            t = self._cur()[3]
+            for kw in (kws if isinstance(kws, (list, tuple)) else [kws]):
+                if kw in t:
+                    if kw == "取消":
+                        return TextBox("取消", 0.99, 410, 520, 500, 565)
+                    if kw == "登录":
+                        return TextBox("登录", 0.99, 590, 490, 690, 540)
+            return None
+
+        def find_close_x_button(self, img, roi=None):
+            return self._cur()[4]
+
+        def match_template(self, img, name, roi=None, threshold=0.8):
+            return None
+
+        def mean_brightness(self, img, roi=None):
+            return 120.0
+
+    b_adb = _BootAdb()
+    b_vis = _BootVis(b_adb)
+    b_nav = GameNavigator(b_adb, b_vis, copy.deepcopy(DEFAULT_CONFIG))
+
+    def _boot_sleep(s):
+        # Pure-wait stages advance cleanly on sleep!
+        if b_adb.idx in (0, 1, 4, 5, 8, 11):
+            b_adb.idx += 1
+
+    b_nav.sleep = _boot_sleep
+    b_nav._find_close_x = lambda img, roi=None, threshold=0.55: b_vis._cur()[4]
+    ok = b_nav.boot_game_to_home(max_wait_sec=60.0, launch_if_needed=True)
+    assert ok is True
+    assert b_adb.launched == 1
+    # Verify exact safe actions: Cancel on stage 2, X on stage 3, ZERO taps on stage 5 (SDK gap!), X on stage 6, Login on stage 7, (1245,360) on stage 9 & 10!
+    assert (2, 455, 542) in b_adb.taps, b_adb.taps
+    assert (3, 996, 91) in b_adb.taps, b_adb.taps
+    assert not any(st == 5 for st, _, _ in b_adb.taps), f"Must NOT tap 登录 during SDK gap! taps={b_adb.taps}"
+    assert (6, 980, 54) in b_adb.taps, b_adb.taps
+    assert (7, 640, 515) in b_adb.taps, b_adb.taps
+    assert (9, 1245, 360) in b_adb.taps, b_adb.taps
+    assert (10, 1245, 360) in b_adb.taps, b_adb.taps
+
+    # Fast-path: already on Home -> ZERO launch_game calls, ZERO taps!
+    b_adb.taps.clear()
+    b_adb.launched = 0
+    assert b_nav.boot_game_to_home(max_wait_sec=30.0, launch_if_needed=True) is True
+    assert b_adb.launched == 0 and b_adb.taps == []
+
+
 if __name__ == "__main__":
     import inspect as _inspect
     import tempfile as _tempfile

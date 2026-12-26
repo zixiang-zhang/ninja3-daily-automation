@@ -319,7 +319,13 @@ class DailyRunner:
     def prepare(self) -> None:
         serial = self.adb.connect()
         logger.info("已连接到雷电模拟器: %s", serial)
-        if self.cfg.get("emulator", {}).get("auto_launch_game", True):
+        auto_launch = bool(self.cfg.get("emulator", {}).get("auto_launch_game", True))
+        if auto_launch and hasattr(self.nav, "boot_game_to_home"):
+            if not self.nav.boot_game_to_home(max_wait_sec=150.0, launch_if_needed=True):
+                logger.warning("[启动准备] 未确认进入主界面，执行 return_home 兜底...")
+                self.nav.return_home(max_steps=8)
+            return
+        if auto_launch:
             if not self.adb.is_game_foreground():
                 self.adb.launch_game()
                 self.nav.sleep(4.0)
@@ -550,10 +556,14 @@ class DailyRunner:
                                 and hasattr(self.nav.adb, "is_game_foreground")
                                 and not self.nav.adb.is_game_foreground()
                             ):
-                                logger.warning("[主界面门禁] 检测到游戏不在前台，尝试拉起游戏恢复...")
-                                self.nav.adb.launch_game()
-                                self.nav.sleep(4.0)
-                        recovered = bool(self.nav.return_home(max_steps=12))
+                                logger.warning("[主界面门禁] 检测到游戏不在前台，尝试拉起游戏并恢复至主界面...")
+                                if hasattr(self.nav, "boot_game_to_home"):
+                                    recovered = bool(self.nav.boot_game_to_home(max_wait_sec=120.0, launch_if_needed=True))
+                                else:
+                                    self.nav.adb.launch_game()
+                                    self.nav.sleep(4.0)
+                        if not recovered:
+                            recovered = bool(self.nav.return_home(max_steps=12))
                     except (StopRequested, KickedOfflineError):
                         raise
                     except Exception as rec_exc:
@@ -810,8 +820,11 @@ class DailyRunner:
                     self.nav.sleep(kicked_min * 60)
                     self.adb.force_stop_game()
                     self.nav.sleep(3.0)
-                    self.adb.launch_game()
-                    self.nav.sleep(10.0)
+                    if hasattr(self.nav, "boot_game_to_home"):
+                        self.nav.boot_game_to_home(max_wait_sec=150.0, launch_if_needed=True)
+                    else:
+                        self.adb.launch_game()
+                        self.nav.sleep(10.0)
                 except StopRequested:
                     logger.info("定时调度已按用户请求停止。")
                     return

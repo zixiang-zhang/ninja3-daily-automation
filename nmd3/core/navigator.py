@@ -1048,9 +1048,11 @@ class GameNavigator:
                 break
             if claimed:
                 break
-        # Close 10-day login popup cleanly by tapping outer left margin (35, 360)
-        self.tap(35, 360, wait=0.8, check_drift=False)
-        return True, self.adb.screencap()
+        # Close 10-day login popup cleanly by tapping pure right dark edge (1245, 360) — ONLY if not already on Home!
+        if not self._is_home_fast(cur):
+            self.tap(1245, 360, wait=0.8, check_drift=False)
+            cur = self.adb.screencap()
+        return True, cur
 
     def _dismiss_promo_popup(self, img: np.ndarray) -> Tuple[bool, np.ndarray]:
         """Claim any strictly-verified free item inside a promo/holiday/ad popup, then close cleanly via X / 跳过."""
@@ -1357,12 +1359,12 @@ class GameNavigator:
             # 10-day login gift popup ('限定十抽签到领' / 'UP限定专属' / '连续登录累计可获得', BOTH blue & red themes)
             # overlaid directly on Home (NOT inside Summon page — SummonFreeTask handles its own 10-day popup!):
             if any(
-                k in full_txt for k in ("限定十抽", "限定十轴", "签到领", "UP限定专属", "限定专属", "连续登录累计")
+                k in full_txt for k in ("限定十抽", "限定十轴", "银定十抽", "十抽签到", "十轴签到", "签到领", "UP限定", "限定专属", "连续登录")
             ) and not any(
                 k in full_txt for k in ("召唤一次", "召唤十次", "武器回收", "兑换商店")
             ):
                 ten_hdr = self.vision.read_text_concat(img, roi=(150, 70, 1100, 270))
-                if any(k in f"{full_txt} {ten_hdr}" for k in ("限定十抽", "限定十轴", "UP限定专属", "连续登录累计")):
+                if any(k in f"{full_txt} {ten_hdr}" for k in ("限定十抽", "限定十轴", "银定十抽", "十抽签到", "十轴签到", "UP限定", "连续登录累计")):
                     closed_10, img = self._claim_10day_popup_if_glowing(img)
                     if closed_10:
                         handled = True
@@ -1443,12 +1445,13 @@ class GameNavigator:
                 has_login_ad_kw = any(
                     k in f"{full_txt} {login_mid}"
                     for k in (
-                        "小米游戏", "华为游戏", "vivo游戏", "OPPO游戏", "新人福利", "新人首单",
+                        "小米游戏", "超级福利", "立即参与", "米币礼券", "消费返利", "平台补贴",
+                        "华为游戏", "vivo游戏", "OPPO游戏", "新人福利", "新人首单",
                         "首单仅需", "低至", "优惠券", "代金券", "支付时直减", "无需领券",
                         "本期不再提醒", "今日不再提醒", "游戏内任意商品", "原价", "¥", "￥",
                     )
                 )
-                ad_x = self._find_close_x(img, roi=(620, 40, 1265, 360))
+                ad_x = self._find_close_x(img, roi=(620, 15, 1265, 360))
                 if has_login_ad_kw or ad_x is not None:
                     if ad_x is not None:
                         logger.info("[登录广告] 检测到登录页渠道/活动广告弹窗，优先点击右上角 X %s 关闭（绝不误点广告）...", ad_x)
@@ -1456,7 +1459,7 @@ class GameNavigator:
                         img = self.adb.screencap()
                         handled = True
                         continue
-                    if self.tap_text(["跳过", "关闭", "取消", "暂不"], roi=(620, 40, 1265, 360), wait=1.3, img=img, check_drift=False):
+                    if self.tap_text(["跳过", "关闭", "取消", "暂不"], roi=(620, 15, 1265, 360), wait=1.3, img=img, check_drift=False):
                         logger.info("[登录广告] 检测到登录页广告弹窗，已点击文字关闭按钮。")
                         img = self.adb.screencap()
                         handled = True
@@ -1466,11 +1469,20 @@ class GameNavigator:
                     break
             if is_login_screen and not is_in_game_prep and (
                 any(k in full_txt for k in ("进入游戏", "点击开始", "点击进入", "开始游戏"))
-                or ("登录" in full_txt and any(k in full_txt for k in ("适龄提示", "开场动画", "点击切换", "用户协议")))
+                or ("登录" in full_txt and any(k in full_txt for k in ("适龄提示", "开场动画", "点击切换", "用户协议", "新服")))
             ):
+                # If a channel SDK window still owns focus (e.g. 2s gap right before Xiaomi carousel ad renders
+                # '立即参与' directly on top of '登录'), wait briefly rather than tapping blindly into the ad!
+                sdk_fg_fn = getattr(self.adb, "is_channel_sdk_foreground", None)
+                if callable(sdk_fg_fn) and sdk_fg_fn():
+                    logger.info("[登录恢复] 渠道SDK窗口仍在顶层（防广告刚弹出误点立即参与），先等待 1.8s 复查...")
+                    self.sleep(1.8)
+                    img = self.adb.screencap()
+                    handled = True
+                    continue
                 logger.info("[登录恢复] 检测到标题登录界面，点击「登录/进入游戏」...")
-                if not self.tap_text(["进入游戏", "开始游戏", "点击进入", "登录"], roi=(460, 480, 820, 640), wait=5.0, img=img):
-                    self.tap(641, 554, wait=5.0)
+                if not self.tap_text(["进入游戏", "开始游戏", "点击进入", "点击开始", "登录"], roi=(440, 440, 840, 640), wait=4.0, img=img):
+                    self.tap(641, 515, wait=4.0)
                 img = self.adb.screencap()
                 handled = True
                 continue
@@ -1527,6 +1539,319 @@ class GameNavigator:
         logger.warning("[页面恢复] return_home 未能恢复到主界面，返回 unknown 顺现状继续。")
         self._last_task_ended_home = False
         return "unknown"
+
+    def _emit_screenshot(self, img: np.ndarray) -> None:
+        if self._on_screenshot and img is not None:
+            try:
+                self._on_screenshot(img)
+            except Exception:
+                pass
+
+    def boot_game_to_home(self, max_wait_sec: float = 150.0, launch_if_needed: bool = True) -> bool:
+        """Ensure Ninja Must Die 3 is open on the emulator and navigate the FULL cold-start / login sequence
+        cleanly all the way to Home (live-verified 2026-12-26 on Xiaomi channel LDPlayer):
+          Desktop/Launcher -> launch_game -> Black boot & 小白工作室 splash -> Opening CG
+          -> Channel SDK popups ('检测到新版本' Cancel / '升级提示' X / '登录中' wait / SDK ad-gap wait /
+             '小米游戏 超级福利' carousel ad X) -> Title screen '登录'
+          -> Post-login '载入中' & loading CG -> Auto-popups ('每日签到' safe margin / '限定十抽签到领' free claim
+             / holiday promo popups / announcements) -> verified Home!
+        Fast-paths immediately (<0.5s) if the game is already open on Home.
+        """
+        if self.adb is None:
+            return False
+        self.clear_expected_pages()
+        sdk_fg_fn = getattr(self.adb, "is_channel_sdk_foreground", None)
+        is_fg_fn = getattr(self.adb, "is_game_foreground", None)
+
+        # 1. Fast path: already in game foreground AND cleanly on Home!
+        in_fg = bool(is_fg_fn()) if callable(is_fg_fn) else True
+        sdk_fg = bool(sdk_fg_fn()) if callable(sdk_fg_fn) else False
+        if in_fg and not sdk_fg:
+            self._last_fg_check_ts = time.time()
+            first = self.adb.screencap()
+            self._emit_screenshot(first)
+            self._last_img = first
+            self._last_capture_ts = time.time()
+            pg0 = self.detect_page(first)
+            if pg0 == "home":
+                logger.info("[启动准备] 忍者必须死3已在前台主界面，无需重新启动。")
+                return True
+            if pg0 not in ("unknown", "activity", "summon", "promo_popup", "notice", "reward_modal", "recharge_popup"):
+                logger.info("[启动准备] 忍者必须死3已在前台 (%s)，直接返回主界面...", pg0)
+                return self.return_home(max_steps=12)
+
+        launched_cold = False
+        if not in_fg:
+            if not launch_if_needed:
+                logger.warning("[启动准备] 检测到忍者必须死3未打开且 auto_launch_game=False，跳过自动启动。")
+                return False
+            logger.info("[启动游戏] 检测到忍者必须死3未打开/不在前台，正在模拟器中自动打开游戏...")
+            ok_launch = bool(self.adb.launch_game())
+            launched_cold = True
+            if not ok_launch:
+                logger.warning("[启动游戏] 首次拉起游戏未确认进入前台，继续观察并在必要时重试...")
+
+        # 2. Full cold-start / login / post-login auto-popup state machine
+        t0 = time.time()
+        relaunch_count = 0
+        saw_boot_or_login = launched_cold
+        tapped_login = False
+        cg_empty_since = 0.0
+        last_cg_skip_ts = 0.0
+        sdk_gap_waits = 0
+        last_phase_log = ""
+
+        def _log_phase(tag: str, msg: str) -> None:
+            nonlocal last_phase_log
+            if tag != last_phase_log:
+                logger.info("[启动游戏] %s", msg)
+                last_phase_log = tag
+
+        while (time.time() - t0) < max_wait_sec:
+            self.check_control()
+            now = time.time()
+
+            # Re-verify game foreground if it dropped back to Desktop/Launcher during boot
+            if callable(is_fg_fn) and not is_fg_fn():
+                if launch_if_needed and relaunch_count < 2:
+                    relaunch_count += 1
+                    logger.warning("[启动游戏] 检测到游戏退回桌面，第 %d 次重新拉起游戏...", relaunch_count)
+                    self.adb.launch_game()
+                    self.sleep(2.5)
+                    continue
+                logger.error("[启动游戏] 多次尝试后游戏仍未切到前台，中止冷启动等待。")
+                return False
+
+            self._last_fg_check_ts = now
+            img = self.adb.screencap()
+            self._emit_screenshot(img)
+            self._last_img = img
+            self._last_capture_ts = now
+            focus_is_sdk = bool(sdk_fg_fn()) if callable(sdk_fg_fn) else False
+
+            # Check Home first (strictly when channel SDK overlay is NOT on top!)
+            page = "unknown" if focus_is_sdk else self.detect_page(img)
+            if page == "home":
+                if saw_boot_or_login:
+                    # Wait 1.8s & re-check once so delayed post-login popups (每日签到/十日签到) never ambush Task 1!
+                    self.sleep(1.8)
+                    chk = self.adb.screencap()
+                    self._emit_screenshot(chk)
+                    self._last_img = chk
+                    self._last_capture_ts = time.time()
+                    if self.detect_page(chk) != "home":
+                        logger.info("[启动游戏] 主界面后又弹出登录弹窗，继续清理至干净主界面...")
+                        continue
+                logger.info("[启动游戏] ✓ 忍者必须死3已就绪并处于干净主界面 (耗时 %.1fs)！", time.time() - t0)
+                return True
+
+            # Already logged in on a normal in-game screen -> hand off to return_home!
+            if (not focus_is_sdk) and page not in (
+                "unknown", "activity", "summon", "promo_popup", "notice", "reward_modal", "recharge_popup"
+            ):
+                logger.info("[启动游戏] 已进入游戏内页面 (%s)，执行返回主界面...", page)
+                return self.return_home(max_steps=12)
+
+            # A. Pure black / dark Unity boot frame -> wait cleanly with ZERO blind taps!
+            if (not focus_is_sdk) and (float(img.mean()) < 10.0 or float(img.std()) < 8.0):
+                saw_boot_or_login = True
+                cg_empty_since = 0.0
+                _log_phase("black_boot", "游戏引擎启动中（黑屏加载），耐心等待...")
+                self.sleep(2.0)
+                continue
+
+            # Full-frame OCR during boot (boot screens are sparse & fast to OCR, and SDK popups can sit anywhere!)
+            txt = self.vision.read_text_concat(img) or ""
+
+            # B. Splash logo ('小白工作室') -> wait cleanly!
+            if "小白工作室" in txt or (
+                "炎魂" in txt
+                and not any(k in txt for k in ("登录", "进入游戏", "检测到新版本", "升级提示", "小米游戏", "广告"))
+            ):
+                saw_boot_or_login = True
+                cg_empty_since = 0.0
+                _log_phase("logo", "检测到「小白工作室」开屏 Logo，等待加载完成...")
+                self.sleep(2.0)
+                continue
+
+            # C. Opening CG (before login) or Post-login full-screen loading CG (after login): zero OCR text!
+            if not txt.strip() and not focus_is_sdk:
+                saw_boot_or_login = True
+                if cg_empty_since == 0.0:
+                    cg_empty_since = now
+                if tapped_login:
+                    _log_phase("post_login_cg", "登录后场景加载中（等待进入主界面）...")
+                    self.sleep(1.8)
+                else:
+                    _log_phase("opening_cg", "检测到开场动画/漫画 CG，等待或轻点跳过...")
+                    if (now - cg_empty_since) >= 6.0 and (now - last_cg_skip_ts) >= 6.0:
+                        last_cg_skip_ts = now
+                        self.tap(640, 360, wait=1.5, check_drift=False)
+                    else:
+                        self.sleep(1.8)
+                continue
+            cg_empty_since = 0.0
+
+            # D. Kicked offline / maintenance / network disconnect
+            if any(k in txt for k in ("其他设备登录", "异地登录", "已被迫下线", "被迫下线", "强制下线", "其他地方登录", "顶号")):
+                logger.warning("[启动游戏] 检测到顶号提示，触发顶号冷却机制！")
+                raise KickedOfflineError(txt)
+            if any(k in txt for k in ("服务器维护", "停服维护", "系统维护", "例行维护")):
+                _log_phase("maint", "检测到服务器维护公告，暂停点击并等待 15s...")
+                self.sleep(15.0)
+                continue
+            if any(k in txt for k in ("网络异常", "重新连接", "连接断开", "连接超时", "网络连接失败", "网络不稳定")):
+                logger.warning("[启动游戏] 检测到网络异常提示，点击重连/确定...")
+                if not self.tap_text(["重新连接", "重连", "重试", "确定"], roi=(260, 400, 1020, 640), wait=2.5, img=img, check_drift=False):
+                    self.tap(640, 528, wait=2.5, check_drift=False)
+                continue
+
+            # E. Loading / Hot-update progress ('载入中' / '正在下载' / '资源解压' / '检查更新') -> pure wait!
+            if any(k in txt for k in ("载入中", "加载中", "正在下载", "正在更新", "资源解压", "解压资源", "校验资源", "检查更新", "连接中")):
+                saw_boot_or_login = True
+                _log_phase("loading", "检测到游戏载入/资源更新进度条，等待加载完成...")
+                self.sleep(2.0)
+                continue
+
+            # F. Channel SDK optional APK update ('检测到新版本' + '取消 / 一键更新') -> STRICTLY tap '取消'!
+            if any(k in txt for k in ("检测到新版本", "发现新版本")) and any(k in txt for k in ("取消", "一键更新", "暂不更新", "立即更新")):
+                saw_boot_or_login = True
+                logger.info("[启动游戏] 检测到渠道「检测到新版本」弹窗，点击「取消」跳过（绝不点一键更新）...")
+                if not self.tap_text(["取消", "暂不更新", "以后再说", "跳过"], roi=(200, 420, 700, 640), wait=1.5, img=img, check_drift=False):
+                    self.tap(455, 542, wait=1.5, check_drift=False)
+                continue
+
+            # G. Channel SDK service upgrade modal ('升级提示' / '游戏服务新版本来啦') -> top-right X (NEVER '升级'!)
+            if ("升级提示" in txt and any(k in txt for k in ("新版本", "游戏服务", "升级"))) or "游戏服务新版本" in txt:
+                saw_boot_or_login = True
+                x_pos = self._find_close_x(img, roi=(620, 15, 1265, 360)) or (996, 91)
+                logger.info("[启动游戏] 检测到渠道「升级提示」弹窗，点击右上角 X %s 关闭（绝不点升级）...", x_pos)
+                self.tap(x_pos[0], x_pos[1], wait=1.6, check_drift=False)
+                continue
+
+            # H. In-game small resource hotfix confirm (NOT channel APK update!)
+            if any(k in txt for k in ("发现新资源", "需要下载", "资源更新")) and not any(
+                k in txt for k in ("一键更新", "游戏服务", "勾玉", "龙玉", "购买")
+            ):
+                saw_boot_or_login = True
+                logger.info("[启动游戏] 检测到游戏内热更资源提示，点击确定下载...")
+                self.tap_text(["确定", "确认", "更新", "下载"], roi=(320, 420, 960, 640), wait=2.5, img=img, check_drift=False)
+                continue
+
+            # I. Channel SDK auto-login toast ('登录中' / '正在登录') -> wait cleanly!
+            if "登录中" in txt or "正在登录" in txt:
+                saw_boot_or_login = True
+                sdk_gap_waits = 0
+                _log_phase("sdk_login", "渠道 SDK 正在自动登录账号，等待完成...")
+                self.sleep(2.0)
+                continue
+
+            # J. Channel SDK promo / carousel ads ('小米游戏！超级福利' / '立即参与' / '米币礼券' / '本期不再提醒' etc.)
+            has_sdk_ad = any(
+                k in txt
+                for k in (
+                    "小米游戏", "超级福利", "立即参与", "米币礼券", "消费返利", "平台补贴",
+                    "华为游戏", "vivo游戏", "OPPO游戏", "新人福利", "新人首单",
+                    "优惠券", "代金券", "本期不再提醒", "今日不再提醒",
+                )
+            )
+            sdk_ad_x = self._find_close_x(img, roi=(620, 15, 1265, 360))
+            if has_sdk_ad or (focus_is_sdk and sdk_ad_x is not None):
+                saw_boot_or_login = True
+                sdk_gap_waits = 0
+                if sdk_ad_x is not None:
+                    logger.info("[启动游戏] 检测到渠道登录广告弹窗，点击右上角 X %s 关闭（绝不误点立即参与）...", sdk_ad_x)
+                    self.tap(sdk_ad_x[0], sdk_ad_x[1], wait=1.5, check_drift=False)
+                elif self.tap_text(["跳过", "关闭", "取消", "暂不"], roi=(620, 15, 1265, 360), wait=1.5, img=img, check_drift=False):
+                    logger.info("[启动游戏] 检测到渠道登录广告弹窗，已点文字关闭。")
+                else:
+                    self.sleep(1.5)
+                continue
+
+            # K. Fresh-install privacy/user-agreement consent dialog (explicit button in modal center, NOT top-left link)
+            if any(k in txt for k in ("隐私政策", "用户协议")) and self.vision.find_text(
+                img, ["同意并继续", "同意"], roi=(300, 400, 980, 650)
+            ) is not None:
+                saw_boot_or_login = True
+                logger.info("[启动游戏] 检测到用户协议/隐私确认框，点击「同意」...")
+                self.tap_text(["同意并继续", "同意"], roi=(300, 400, 980, 650), wait=1.5, img=img, check_drift=False)
+                continue
+
+            # L. Clean Title Login Screen ('登录' / '进入游戏' / '点击进入' / '点击开始')
+            is_title_login = (
+                any(k in txt for k in ("进入游戏", "点击开始", "点击进入", "开始游戏"))
+                or ("登录" in txt and any(k in txt for k in ("适龄提示", "开场动画", "点击切换", "用户协议", "新服", "云之国")))
+            ) and not any(k in txt for k in ("备战道具", "随机祝福", "经典模式", "疾风模式", "创意工坊"))
+            if is_title_login:
+                saw_boot_or_login = True
+                # Guard the 1~2s gap where Xiaomi SDK still holds window focus right before carousel ad pops over 登录!
+                if focus_is_sdk and sdk_gap_waits < 2:
+                    sdk_gap_waits += 1
+                    _log_phase("sdk_gap", "渠道SDK窗口仍在顶层，先等 1.8s 确认无延迟广告再点登录...")
+                    self.sleep(1.8)
+                    continue
+                sdk_gap_waits = 0
+                logger.info("[启动游戏] 标题登录界面就绪，点击「登录/进入游戏」...")
+                if not self.tap_text(
+                    ["进入游戏", "开始游戏", "点击进入", "点击开始", "登录"],
+                    roi=(440, 440, 840, 640),
+                    wait=2.5,
+                    img=img,
+                    check_drift=False,
+                ):
+                    self.tap(641, 515, wait=2.5, check_drift=False)
+                tapped_login = True
+                continue
+
+            # M. Post-login Auto-Popups right on Home:
+            #    1) 每日签到 ('本月累计签到' / '每日签到', NO X button) -> tap pure right dark edge (1245, 360)
+            if "本月累计签到" in txt or "每日签到" in txt:
+                logger.info("[启动游戏] 登录后弹出「每日签到」，点击右侧安全边缘 (1245, 360) 关闭（交由每日签到模块核验）...")
+                self.tap(1245, 360, wait=1.4, check_drift=False)
+                continue
+
+            #    2) 限定十抽签到领 (10-day login modal, NO X button) -> claim glowing free card if present & close!
+            if any(
+                k in txt for k in ("限定十抽", "限定十轴", "银定十抽", "十抽签到", "十轴签到", "UP限定", "连续登录累计")
+            ) and not any(k in txt for k in ("召唤一次", "召唤十次")):
+                logger.info("[启动游戏] 登录后弹出「限定十抽签到领」，领取高亮免费卡并关闭...")
+                closed_10, _ = self._claim_10day_popup_if_glowing(img)
+                if not closed_10:
+                    self.tap(1245, 360, wait=1.3, check_drift=False)
+                continue
+
+            #    3) Promo / Holiday / Notice / Reward / Unknown popup with top-right X (y <= 230 avoids CG art!)
+            if page == "promo_popup":
+                self._dismiss_promo_popup(img)
+                continue
+            if page == "notice":
+                self.tap(1168, 52, wait=1.0, check_drift=False)
+                continue
+            if page == "reward_modal":
+                if not self.tap_text(["确定", "确认"], roi=(100, 560, 620, 718), wait=1.0, img=img, check_drift=False):
+                    self.tap(330, 650, wait=1.0, check_drift=False)
+                continue
+            if page == "recharge_popup":
+                self.tap(1186, 136, wait=1.0, check_drift=False)
+                continue
+            if sdk_ad_x is not None and sdk_ad_x[1] <= 230:
+                claimed_u, cur_u = self._claim_free_in_promo_popup(img)
+                if claimed_u > 0 and self._is_home_fast(cur_u):
+                    continue
+                x2 = self._find_close_x(cur_u, roi=(620, 15, 1265, 235)) or sdk_ad_x
+                logger.info("[启动游戏] 关闭登录后弹窗右上角 X %s...", x2)
+                self.tap(x2[0], x2[1], wait=1.2, check_drift=False)
+                continue
+            if any(k in txt for k in ("我知道了", "点击空白处", "点击屏幕继续", "点击任意", "关闭", "暂不更新", "以后再说")):
+                if not self.tap_text(["我知道了", "暂不更新", "以后再说", "关闭"], roi=(180, 120, 1180, 690), wait=1.1, img=img, check_drift=False):
+                    self.tap(640, 665, wait=1.1, check_drift=False)
+                continue
+
+            # Fallback pause while waiting for transition
+            self.sleep(1.5)
+
+        logger.warning("[启动游戏] 启动等待超时 (%.0fs) 仍未到达主界面，尝试 return_home 兜底...", max_wait_sec)
+        return self.return_home(max_steps=8)
 
     def return_home(self, max_steps: int = 14) -> bool:
         """Universally escape from ANY screen, modal, active combat, combat pause, or animated overlay back to Home."""
@@ -1789,13 +2114,20 @@ class GameNavigator:
                     self.tap(1166, 86, wait=0.85)
                 continue
             if page == "activity":
-                self.tap(1235, 45, wait=0.8)
+                if "本月累计签到" in full_txt or "每日签到" in full_txt:
+                    self.tap(1245, 360, wait=0.9, check_drift=False)
+                else:
+                    self.tap(1235, 45, wait=0.8)
                 continue
             if page == "maotai":
                 self.tap(640, 30, wait=0.8)
                 continue
             if page == "summon":
-                if "限定十抽" in full_txt or "连续登录" in full_txt:
+                ten_hdr_rh = self.vision.read_text_concat(img, roi=(150, 70, 1100, 270))
+                if any(
+                    k in f"{full_txt} {ten_hdr_rh}"
+                    for k in ("限定十抽", "限定十轴", "银定十抽", "十抽签到", "十轴签到", "UP限定", "连续登录")
+                ):
                     self._claim_10day_popup_if_glowing(img)
                 elif "咒印炼化" in full_txt or "勾玉炼化" in full_txt:
                     if _tap_top_left_back(60, 52, wait=1.45):

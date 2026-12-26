@@ -1102,37 +1102,84 @@ class AdbClient:
         )
         return res.stdout.decode("utf-8", errors="replace")
 
+    CHANNEL_SDK_FOCUS_TOKENS = (
+        "xiaomi.gamecenter", "migamesdk",
+        "huawei", "hms", "nearme", "heytap", "vivo", "bsgamesdk", "taptap", "honor", "uc.gamesdk",
+    )
+
+    def is_channel_sdk_foreground(self) -> bool:
+        """True when a channel SDK overlay (e.g. Xiaomi GameCenter update/login/ad window) currently owns focus."""
+        focus = self.get_foreground_focus().lower()
+        if not focus.strip():
+            return False
+        return any(k in focus for k in self.CHANNEL_SDK_FOCUS_TOKENS)
+
+    def is_game_process_running(self) -> bool:
+        """Fast check whether the game package process currently exists (False = true cold start)."""
+        serial = self.ensure_connected()
+        self._auto_detect_game_package()
+        if not self.game_package:
+            return False
+        out = self._exec_shell_fast(f"pidof {self.game_package}", timeout=4.0)
+        if out is None:
+            res = self._run_adb(["-s", serial, "shell", "pidof", self.game_package], check=False, timeout=5.0)
+            out = res.stdout.decode("utf-8", errors="replace")
+        return bool(re.search(r"\b\d+\b", out or ""))
+
     def is_game_foreground(self) -> bool:
         focus = self.get_foreground_focus()
         # Transient empty dumpsys or Activity-transition null focus is inconclusive — avoid false relaunch storm!
         if not focus.strip() or ("mCurrentFocus=null" in focus and "launcher" not in focus.lower()):
             return True
         # Allow channel SDK overlay windows (Xiaomi/Huawei/OPPO/vivo/Bilibili/TapTap/UC) so handle_global_popups can close them
-        if any(
-            k in focus.lower()
-            for k in (
-                "ninjamustdie3", "xiaomi.gamecenter", "migamesdk",
-                "huawei", "hms", "nearme", "heytap", "vivo", "bsgamesdk", "taptap", "honor", "uc.gamesdk",
-            )
-        ):
+        if "ninjamustdie3" in focus.lower() or any(k in focus.lower() for k in self.CHANNEL_SDK_FOCUS_TOKENS):
             return True
         if self.game_package:
             return self.game_package in focus
         return False
 
-    def launch_game(self) -> None:
+    def launch_game(self) -> bool:
         serial = self.ensure_connected()
         self._auto_detect_game_package()
-        if self.game_package and self.game_activity:
+        if not self.game_package:
+            logger.warning("未识别到忍者必须死3包名，无法自动启动。")
+            return False
+
+        launched = False
+        if self.game_activity:
             comp = f"{self.game_package}/{self.game_activity}"
             logger.info("启动/切回游戏前台: %s", comp)
-            self._run_adb(["-s", serial, "shell", "am", "start", "-n", comp], check=False)
-        elif self.game_package:
+            res = self._run_adb(["-s", serial, "shell", "am", "start", "-n", comp], check=False)
+            out = (res.stdout + res.stderr).decode("utf-8", errors="replace")
+            if res.returncode == 0 and not any(err in out for err in ("Error", "Exception", "does not exist")):
+                launched = True
+            else:
+                logger.warning("am start 失败 (%s)，回退使用 Launcher 启动...", out.strip()[:120])
+
+        if not launched:
             logger.info("通过 Launcher 启动游戏: %s", self.game_package)
             self._run_adb(
                 ["-s", serial, "shell", "monkey", "-p", self.game_package, "-c", "android.intent.category.LAUNCHER", "1"],
                 check=False,
             )
+
+        # Wait briefly to verify the emulator actually switched from Desktop/Launcher into the game!
+        for _ in range(6):
+            time.sleep(1.0)
+            if self.is_game_foreground():
+                return True
+
+        # One clean fallback retry via monkey in case the first intent was swallowed by Launcher
+        logger.warning("首次启动后尚未切到游戏前台，重试通过 Launcher 拉起 %s...", self.game_package)
+        self._run_adb(
+            ["-s", serial, "shell", "monkey", "-p", self.game_package, "-c", "android.intent.category.LAUNCHER", "1"],
+            check=False,
+        )
+        for _ in range(5):
+            time.sleep(1.0)
+            if self.is_game_foreground():
+                return True
+        return False
 
     def force_stop_game(self) -> None:
         serial = self.ensure_connected()
