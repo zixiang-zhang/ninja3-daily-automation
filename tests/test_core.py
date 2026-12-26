@@ -7198,6 +7198,240 @@ def test_snow_realm_solo_buddha_hall_and_multi_milestone_claiming():
     assert state["taps"] == [(781, 188, False), (640, 645, True), (980, 188, False), (640, 645, True)], state["taps"]
 
 
+def test_invite_interruption_bounty_room_and_non_idempotent_resume():
+    """Regressions from 2026-12-26 19:27 live incident (Mystery Shop interrupted by Bounty invite + user takeover):
+    1) Bounty team room ('点击邀请好友 + 战斗部署 + 每日悬赏') MUST classify as 'bounty', NEVER 'snow_realm'!
+    2) _accept_and_play_invite() MUST stay in a Bounty room (even though detect_page=='bounty'), click '准备',
+       verify '取消准备', survive '载入中', run combat, return Home, and set _invite_interrupted_task=True!
+    3) Non-idempotent tasks (idempotent=False, e.g. ShopAllInOneTask / SummonFreeTask) MUST auto-resume after
+       accepted invite (by_invite=True) AND user takeover drift (PageDriftError), while still NOT replaying crashes!
+    4) return_home(max_steps=8) MUST wait out user-ready '取消准备' + 15+ frames of unquittable co-op combat
+       without kicking the user or tripping [熔断保护], then exit settlement cleanly back to Home!
+    """
+    import copy
+    import numpy as np
+    from nmd3.core.config import DEFAULT_CONFIG
+    from nmd3.core.navigator import GameNavigator, PageDriftError
+    from nmd3.core.vision import TextBox
+    from nmd3.tasks.base import BaseTask, TaskResult
+
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    class _TxtVis:
+        def __init__(self, txt):
+            self._t = txt
+
+        def match_template(self, *a, **kw):
+            return None
+
+        def read_text_concat(self, img, roi=None):
+            return self._t
+
+        def ocr_multi_roi(self, img, rois):
+            return []
+
+        def read_text_zones(self, img, rois):
+            return self._t
+
+    # 1. Bounty team room vs Snow Realm multi room classification
+    bounty_room_txt = "每日悬赏 A级 点击邀请好友 战斗部署 最大接力次数 准备"
+    snow_room_txt = "多人模式 日常挑战 点击邀请好友 允许队员邀请好友 战斗部署 准备"
+    assert GameNavigator(adb=None, vision=_TxtVis(bounty_room_txt), cfg=DEFAULT_CONFIG).detect_page(blank) == "bounty"
+    assert GameNavigator(adb=None, vision=_TxtVis(snow_room_txt), cfg=DEFAULT_CONFIG).detect_page(blank) == "snow_realm"
+    assert GameNavigator._is_team_room_screen("点击邀请好友 战斗部署 最大接力次数", "准备") is True
+    assert GameNavigator._is_team_room_screen("忍村试炼 关卡列表 战斗部署", "开始挑战") is False
+
+    # 2. _accept_and_play_invite() MUST stay in Bounty room ('bounty'), tap 准备, wait 载入中, fight, return Home!
+    inv_state = {"stage": 0, "taps": []}
+    # stages: 0=bounty_room(准备), 1=bounty_room(取消准备), 2=loading(载入中), 3=combat_settle(恭喜获得), 4=home
+
+    class _InvAdb:
+        action_delay_ms = 0
+
+        def is_game_foreground(self):
+            return True
+
+        def screencap(self):
+            return blank
+
+        def screencap_fast(self):
+            return blank
+
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            inv_state["taps"].append((inv_state["stage"], x, y))
+            if inv_state["stage"] == 0 and 900 <= x <= 1250 and 580 <= y <= 710:
+                inv_state["stage"] = 1
+
+    class _InvVis:
+        def match_template(self, *a, **kw):
+            return None
+
+        def screen_diff(self, a, b):
+            return 10.0
+
+        def read_text_concat(self, img, roi=None):
+            st = inv_state["stage"]
+            if st == 0:
+                return "准备" if (roi and roi[0] >= 800) else "每日悬赏 点击邀请好友 战斗部署"
+            if st == 1:
+                return "取消准备" if (roi and roi[0] >= 800) else "每日悬赏 点击邀请好友 战斗部署"
+            if st == 2:
+                return "载入中"
+            if st == 3:
+                return "伤害排行 恭喜获得 确定"
+            return "商店 召唤 故事 家族 集会所 决斗场"
+
+        def ocr_multi_roi(self, img, rois):
+            return []
+
+        def read_text_zones(self, img, rois):
+            return self.read_text_concat(img)
+
+        def find_text(self, img, kws, roi=None, exact=False):
+            ks = kws if isinstance(kws, (list, tuple)) else [kws]
+            if "同意" in ks:
+                return TextBox("同意", 0.99, 760, 500, 860, 550)
+            if inv_state["stage"] == 0 and "准备" in ks:
+                return TextBox("准备", 0.99, 1050, 620, 1200, 690)
+            return None
+
+    inv_adb = _InvAdb()
+    inv_nav = GameNavigator(adb=inv_adb, vision=_InvVis(), cfg=DEFAULT_CONFIG)
+    def _inv_sleep(_s):
+        if inv_state["stage"] in (1, 2):
+            inv_state["stage"] += 1
+    inv_nav.sleep = _inv_sleep
+    inv_nav.dismiss_reward_popups = lambda n=3: inv_state.__setitem__("stage", 4)
+    inv_nav.return_home = lambda max_steps=8: True
+    inv_nav._accept_and_play_invite(blank, "悬赏令")
+    assert any(st == 0 and 1000 <= x <= 1220 for st, x, _ in inv_state["taps"]), f"Never tapped 准备 in Bounty room! {inv_state}"
+    assert inv_nav._invite_interrupted_task is True, "Must mark _invite_interrupted_task=True after invite battle!"
+
+    # 3. Non-idempotent task (idempotent=False):
+    #    - Resumes cleanly on accepted invite (by_invite=True) AND user takeover drift (by_invite=False)
+    #    - Still does NOT replay on unexpected RuntimeError (max_error_retries == 0)!
+    class _ShopResumeNav:
+        def __init__(self):
+            self.adb = None
+            self.safety = {}
+            self.home_calls = 0
+            self._invite_interrupted_task = False
+
+        def clear_expected_pages(self):
+            pass
+
+        def return_home(self, max_steps=14):
+            self.home_calls += 1
+            return True
+
+    class _NonIdemTask(BaseTask):
+        idempotent = False
+        task_id = "_mock_shop_resume"
+        display_name = "模拟神秘商店续做"
+
+        def __init__(self, nav, cfg, mode):
+            super().__init__(nav, cfg)
+            self.mode = mode
+            self.calls = 0
+
+        def is_enabled(self):
+            return True
+
+        def run(self):
+            self.calls += 1
+            if self.calls == 1:
+                if self.mode == "invite":
+                    raise PageDriftError({"shop"}, "home", note="受邀参战结束", by_invite=True)
+                if self.mode == "user_bounty":
+                    raise PageDriftError({"shop"}, "bounty", by_invite=False)
+                if self.mode == "crash":
+                    raise RuntimeError("模拟消费异常")
+            return TaskResult(self.display_name, "ok", "已续做买完剩余商品")
+
+    n_inv = _ShopResumeNav()
+    r_inv = _NonIdemTask(n_inv, DEFAULT_CONFIG, "invite").execute(force=True)
+    assert r_inv.status == "ok" and "受邀参战后自动续做" in r_inv.summary and n_inv.home_calls == 1, r_inv
+
+    n_usr = _ShopResumeNav()
+    r_usr = _NonIdemTask(n_usr, DEFAULT_CONFIG, "user_bounty").execute(force=True)
+    assert r_usr.status == "ok" and "1次偏离纠偏" in r_usr.summary and n_usr.home_calls == 1, r_usr
+
+    n_cr = _ShopResumeNav()
+    r_cr = _NonIdemTask(n_cr, DEFAULT_CONFIG, "crash").execute(force=True)
+    assert r_cr.status == "error", f"Non-idempotent task MUST NOT replay on unexpected crash! got {r_cr}"
+
+    # 4. return_home(max_steps=8): waits patiently through '取消准备' (3 frames) + 15 frames of unquittable
+    #    co-op combat (exceeds max_steps=8!) -> clears settlement -> exits bounty -> reaches Home!
+    # Build a synthetic combat-HUD frame so _looks_like_combat_hud returns True
+    hud_frame = np.full((720, 1280, 3), 30, dtype=np.uint8)
+    hud_frame[595:640, 165:210] = (240, 240, 240)
+    hud_frame[595:640, 1065:1110] = (240, 240, 240)
+    assert GameNavigator._looks_like_combat_hud(hud_frame) is True
+
+    rh_state = {"tick": 0, "taps": []}
+    # ticks 0..2: ready room ('取消准备'), ticks 3..17: 15 frames of co-op combat HUD, tick 18: combat_settle, tick 19: home
+
+    class _CoopWaitAdb:
+        action_delay_ms = 0
+
+        def is_game_foreground(self):
+            return True
+
+        def screencap(self):
+            t = rh_state["tick"]
+            return hud_frame if 3 <= t <= 17 else blank
+
+        def screencap_fast(self):
+            return self.screencap()
+
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            rh_state["taps"].append((rh_state["tick"], x, y))
+            if rh_state["tick"] == 18 and 380 <= x <= 900 and 580 <= y <= 718:
+                rh_state["tick"] = 19
+
+    class _CoopWaitVis:
+        def match_template(self, *a, **kw):
+            return None
+
+        def screen_diff(self, a, b):
+            return 10.0
+
+        def read_text_concat(self, img, roi=None):
+            t = rh_state["tick"]
+            if t <= 2:
+                return "每日悬赏 点击邀请好友 取消准备"
+            if t <= 17:
+                return ""
+            if t == 18:
+                return "每日悬赏 分享和收藏 伤害排行 确定"
+            return "商店 召唤 故事 家族 集会所 决斗场"
+
+        def ocr_multi_roi(self, img, rois):
+            return []
+
+        def read_text_zones(self, img, rois):
+            return self.read_text_concat(img)
+
+        def find_text(self, img, kws, roi=None, exact=False):
+            if rh_state["tick"] == 18 and "确定" in (kws if isinstance(kws, (list, tuple)) else [kws]):
+                return TextBox("确定", 0.99, 590, 650, 690, 700)
+            return None
+
+    cw_adb = _CoopWaitAdb()
+    cw_nav = GameNavigator(adb=cw_adb, vision=_CoopWaitVis(), cfg=DEFAULT_CONFIG)
+    cw_nav.handle_global_popups = lambda im: im
+    def _cw_sleep(_s):
+        if rh_state["tick"] < 18:
+            rh_state["tick"] += 1
+    cw_nav.sleep = _cw_sleep
+    assert cw_nav.return_home(max_steps=8) is True, f"return_home gave up during co-op combat! state={rh_state}"
+    # MUST NOT have tapped back (60,52) during user's ready room (ticks 0..2)!
+    assert not any(t <= 2 for t, _, _ in rh_state["taps"]), f"Kicked user out of ready room! {rh_state['taps']}"
+    # MUST have tapped Pause (1242,34) at most ONCE during the 15 frames of co-op combat!
+    pause_taps = [xy for t, x, y in rh_state["taps"] if 3 <= t <= 17 and (x, y) == (1242, 34) for xy in [(x, y)]]
+    assert len(pause_taps) <= 1, f"Spammed Pause during co-op combat! {rh_state['taps']}"
+
+
 if __name__ == "__main__":
     import inspect as _inspect
     import tempfile as _tempfile

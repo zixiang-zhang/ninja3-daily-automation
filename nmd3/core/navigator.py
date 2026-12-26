@@ -44,9 +44,10 @@ class TaskTimeoutError(Exception):
 class PageDriftError(Exception):
     """Raised when current screen unexpectedly drifted away from the active task's expected page(s)."""
 
-    def __init__(self, expected: Set[str], actual: str, note: str = ""):
+    def __init__(self, expected: Set[str], actual: str, note: str = "", by_invite: bool = False):
         self.expected = set(expected)
         self.actual = actual
+        self.by_invite = bool(by_invite)
         msg = f"检测到页面偏离 (期望={sorted(self.expected)}, 当前={actual})"
         if note:
             msg += f" {note}"
@@ -121,6 +122,7 @@ class GameNavigator:
         )
         self.auto_reject_invite: bool = bool(self.safety.get("auto_reject_invite", True))
         self._in_invite_battle: bool = False
+        self._invite_interrupted_task: bool = False
         prof_name = str(self.safety.get("speed_profile", "normal")).strip().lower()
         self.speed_profile: str = prof_name if prof_name in self.SPEED_PROFILES else "normal"
         self._speed_cfg = self.SPEED_PROFILES[self.speed_profile]
@@ -523,7 +525,12 @@ class GameNavigator:
             or ("单人模式" in txt and "多人模式" in txt and "活动剩余" in txt)
             or ("多人模式" in txt and any(k in txt for k in ("日常挑战", "冲榜挑战", "队伍列表", "造成伤害", "暂无公开房间", "战斗加成")))
             or ("日常挑战" in txt and any(k in txt for k in ("点击邀请好友", "允许队员邀请好友", "队伍至少需要", "战斗部署")))
-            or ("点击邀请好友" in txt and "战斗部署" in txt)
+            or (
+                "点击邀请好友" in txt
+                and "战斗部署" in txt
+                and not any(b in txt for b in ("悬赏", "家族首领", "最大接力次数"))
+                and any(s in txt for s in ("日常挑战", "冲榜挑战", "允许队员邀请好友", "队伍至少需要", "何罗神", "雪落"))
+            )
             or ("每日任务" in txt and "成就任务" in txt and "活动剩余" in txt)
             or ("战斗内用时" in txt)
             or ("确认选择流派" in txt)
@@ -712,12 +719,23 @@ class GameNavigator:
 
         if check_drift and self._expected_pages is not None:
             actual = self.detect_page(img)
+            if actual == "unknown" and self._looks_like_combat_hud(img):
+                actual = "combat_active"
+            was_invite = bool(getattr(self, "_invite_interrupted_task", False))
             if actual not in ("unknown", "reward_modal") and actual not in self._expected_pages:
                 self._last_img = img
                 self._last_capture_ts = time.time()
                 self._last_drift_verified_ts = 0.0
                 self._last_drift_verified_img = None
-                raise PageDriftError(self._expected_pages, actual)
+                self._invite_interrupted_task = False
+                raise PageDriftError(
+                    self._expected_pages,
+                    actual,
+                    note=("受邀参战已结束，将自动回到原模块断点续做" if was_invite else ""),
+                    by_invite=was_invite,
+                )
+            if was_invite and actual in self._expected_pages:
+                self._invite_interrupted_task = False
             # Only stamp drift-verified freshness on a positively identified
             # expected page. 'unknown'/'reward_modal' must NOT refresh it,
             # or the pre-tap guard would skip re-checking an unverified screen.
@@ -770,12 +788,23 @@ class GameNavigator:
         ):
             img = self.handle_global_popups(img)
             actual = self.detect_page(img)
+            if actual == "unknown" and self._looks_like_combat_hud(img):
+                actual = "combat_active"
+            was_invite = bool(getattr(self, "_invite_interrupted_task", False))
             self._last_img = img
             self._last_capture_ts = time.time()
             if actual not in ("unknown", "reward_modal") and actual not in self._expected_pages:
                 self._last_drift_verified_ts = 0.0
                 self._last_drift_verified_img = None
-                raise PageDriftError(self._expected_pages, actual)
+                self._invite_interrupted_task = False
+                raise PageDriftError(
+                    self._expected_pages,
+                    actual,
+                    note=("受邀参战已结束，将自动回到原模块断点续做" if was_invite else ""),
+                    by_invite=was_invite,
+                )
+            if was_invite and actual in self._expected_pages:
+                self._invite_interrupted_task = False
             # 'unknown'/'reward_modal' is not verification: leave the verified
             # baseline/timestamp untouched so the next tap re-classifies.
             if actual in self._expected_pages:
@@ -1116,9 +1145,29 @@ class GameNavigator:
             return "bounty"
         return "other"
 
+    @staticmethod
+    def _is_team_room_screen(mid_txt: str, bot_txt: str) -> bool:
+        """True when current screen is an active multiplayer team room (悬赏令/家族首领/雪落多人/活动组队房).
+        CRITICAL: Bounty/Clan Boss/Snow Realm rooms classify as 'bounty'/'clan_boss'/'snow_realm' in detect_page(),
+        so invite waiting MUST check this BEFORE treating those pages as 'left the room'!
+        """
+        m = re.sub(r"\s+", "", mid_txt or "")
+        b = re.sub(r"\s+", "", bot_txt or "")
+        if "取消准备" in b or ("准备" in b and "备战" not in b and "购买" not in b):
+            return True
+        if any(k in m for k in ("忍村试炼", "关卡列表")):
+            return False
+        return any(
+            k in m
+            for k in (
+                "点击邀请好友", "点击邀请族员", "允许队员邀请好友",
+                "最大接力次数", "等待队长", "战斗部署", "队员已准备", "队伍至少需要",
+            )
+        )
+
     def _accept_and_play_invite(self, img: np.ndarray, invite_label: str) -> np.ndarray:
         """Accept a live team invite ('同意'), press '准备' in the room, wait for leader start,
-        run full Auto-Combat until settled, and return cleanly. Re-entrancy guarded."""
+        run full Auto-Combat until settled, and return cleanly to Home so the interrupted task resumes!"""
         if self._in_invite_battle:
             return img
         self._in_invite_battle = True
@@ -1126,10 +1175,12 @@ class GameNavigator:
             agree_box = self.vision.find_text(img, ["同意", "接受", "加入"], roi=(620, 440, 1130, 620))
             tx, ty = (agree_box.cx, agree_box.cy) if agree_box is not None else (810, 526)
             logger.info("[接受邀请] 收到「%s」邀请，点击「同意」(%d, %d)进房参战！", invite_label, tx, ty)
+            accept_ts = time.time()
             self.tap(tx, ty, wait=2.0, check_drift=False)
 
-            wait_deadline = time.time() + 75.0
+            wait_deadline = time.time() + 90.0
             ready_confirmed = False
+            saw_room = False
             fought = False
             while time.time() < wait_deadline:
                 self.check_control()
@@ -1139,24 +1190,78 @@ class GameNavigator:
                     continue
                 if self._is_home_fast(cur):
                     logger.info("[接受邀请] 房间已结束或已回到主界面。")
+                    if saw_room:
+                        self._invite_interrupted_task = True
                     return cur
-                # Verify page BEFORE checking _looks_like_combat_hud (集会所 cards can false-match HUD discs!)
+
+                bot_txt = re.sub(r"\s+", "", self.vision.read_text_concat(cur, roi=(860, 560, 1275, 715)))
+                mid_txt = re.sub(r"\s+", "", self.vision.read_text_concat(cur, roi=(140, 100, 1140, 580)))
+                combo_txt = f"{mid_txt}{bot_txt}"
+
+                # 0. Zero-quota / no-reward confirmation dialog ('今日奖励次数已用完，继续参加不会获得奖励') -> cancel immediately!
+                if any(k in mid_txt for k in ("次数已用完", "不会获得奖励", "无奖励", "已达上限")):
+                    logger.info("[接受邀请] 提示今日奖励次数已用完(%s)，点击取消避免白打！", mid_txt[:30])
+                    if not self.tap_text(["取消", "关闭"], roi=(220, 420, 740, 640), wait=0.9, img=cur, check_drift=False):
+                        self.tap(470, 528, wait=0.9, check_drift=False)
+                    if saw_room:
+                        self._invite_interrupted_task = True
+                    return self.adb.screencap()
+
+                # 1. Join failed / room dissolved / expired -> return cleanly (do NOT set interrupted if never left original page)
+                if any(k in mid_txt for k in ("队伍已满", "人数已满", "已经开始战斗", "队伍已解散", "加入失败", "邀请已过期")):
+                    logger.info("[接受邀请] 进房提示「%s」，返回原流程。", mid_txt[:30])
+                    self.sleep(1.0)
+                    if saw_room:
+                        self._invite_interrupted_task = True
+                    return self.adb.screencap()
+
+                # 2. Loading transition into combat -> wait patiently without aborting!
+                if any(k in combo_txt for k in ("载入中", "加载中", "连接中", "战场效果")):
+                    saw_room = True
+                    wait_deadline = max(wait_deadline, time.time() + 45.0)
+                    self.sleep(1.5)
+                    continue
+
+                # 3. STILL INSIDE TEAM ROOM (MUST check BEFORE detect_page() because Bounty/Clan/Snow rooms
+                #    classify as 'bounty'/'clan_boss'/'snow_realm'!)
+                in_room = self._is_team_room_screen(mid_txt, bot_txt)
+                if in_room:
+                    saw_room = True
+                    if "取消准备" in bot_txt:
+                        if not ready_confirmed:
+                            ready_confirmed = True
+                            logger.info("[接受邀请] 已核验「取消准备」（就绪状态），等待队长开战...")
+                        self.sleep(1.5)
+                        continue
+                    if "准备" in bot_txt:
+                        rdy_box = self.vision.find_text(cur, ["准备"], roi=(880, 560, 1275, 715))
+                        if rdy_box is not None and "取消" not in (rdy_box.text or ""):
+                            logger.info("[接受邀请] 进房成功，点击「准备」(%d, %d)...", rdy_box.cx, rdy_box.cy)
+                            self.tap(rdy_box.cx, rdy_box.cy, wait=1.2, check_drift=False)
+                            continue
+                    self.sleep(1.5)
+                    continue
+
+                # 4. Not inside team room: check settlement / combat HUD / exited-to-lobby
+                if any(k in combo_txt for k in ("恭喜获得", "伤害排行", "战斗胜利", "战斗失败", "点击空白处", "分享和收藏", "本局获得宝箱")):
+                    self.dismiss_reward_popups(3)
+                    self.return_home(max_steps=8)
+                    self._invite_interrupted_task = True
+                    return self.adb.screencap()
+
                 pg_now = self.detect_page(cur)
-                if pg_now in (
-                    "home", "clan", "clan_boss", "assembly", "duel", "arena",
-                    "mode_3v3", "bounty", "shop", "summon", "mail", "cabin", "chat", "snow_realm",
-                ):
-                    logger.info("[接受邀请] 当前已退回非房间页面 %s，退出等待。", pg_now)
-                    return cur
-                # Combat started! Hand off to CombatAdapter for full auto-combat & settlement clearing
                 if pg_now == "unknown" and self._looks_like_combat_hud(cur):
                     from nmd3.tasks.base import CombatAdapter
+                    saw_room = True
                     logger.info("[接受邀请] 「%s」战斗已开始，启动自动战斗至结算...", invite_label)
                     fought = CombatAdapter(self).run_until_settled(
-                        mode="auto", max_seconds=210, label=f"受邀参战({invite_label})"
+                        mode="auto",
+                        max_seconds=240,
+                        bounty_mvp_burst=(invite_label == "悬赏令"),
+                        label=f"受邀参战({invite_label})",
                     )
                     # ⑤ 战斗结束领取奖励：多轮巡检延迟弹出的伤害排行/宝箱/恭喜获得并全部领完关闭
-                    for _post_i in range(3):
+                    for _post_i in range(4):
                         self.sleep(1.1)
                         post = self.adb.screencap()
                         pg_post = self.detect_page(post)
@@ -1174,66 +1279,37 @@ class GameNavigator:
                         if _post_i >= 1:
                             break
                     self.dismiss_reward_popups(3)
-                    # ⑥ 退出：若战后停留在悬赏/家族首领大厅等中转页，统一干净退回主界面
+                    # ⑥ 退出：若战后停留在悬赏/家族首领大厅等中转页，统一干净退回主界面供原模块无缝续做！
                     final_img = self.adb.screencap()
                     if not self._is_home_fast(final_img) and self.detect_page(final_img) != "home":
-                        self.return_home(max_steps=8)
+                        self.return_home(max_steps=10)
                         final_img = self.adb.screencap()
-                    logger.info("[接受邀请] 「%s」完整闭环结束（同意→进房→准备→战斗→领奖→退出）。", invite_label)
+                    self._invite_interrupted_task = True
+                    logger.info("[接受邀请] 「%s」完整闭环结束（同意→进房→准备→战斗→领奖→退出），即将恢复原模块续做。", invite_label)
                     return final_img
 
-                bot_txt = re.sub(r"\s+", "", self.vision.read_text_concat(cur, roi=(880, 560, 1275, 715)))
-                mid_txt = re.sub(r"\s+", "", self.vision.read_text_concat(cur, roi=(140, 120, 1140, 560)))
-
-                # Settlement / reward overlay appeared directly
-                if any(k in f"{mid_txt}{bot_txt}" for k in ("恭喜获得", "伤害排行", "战斗胜利", "战斗失败", "点击空白处", "分享和收藏")):
-                    self.dismiss_reward_popups(3)
-                    return self.adb.screencap()
-
-                # Zero-quota / no-reward confirmation dialog ('今日奖励次数已用完，继续参加不会获得奖励') -> cancel immediately!
-                if any(k in mid_txt for k in ("次数已用完", "不会获得奖励", "无奖励", "已达上限")):
-                    logger.info("[接受邀请] 提示今日奖励次数已用完(%s)，点击取消避免白打！", mid_txt[:30])
-                    if not self.tap_text(["取消", "关闭"], roi=(220, 420, 740, 640), wait=0.9, img=cur, check_drift=False):
-                        self.tap(470, 528, wait=0.9, check_drift=False)
-                    return self.adb.screencap()
-
-                # Join failed / room dissolved / expired -> return cleanly
-                if any(k in mid_txt for k in ("队伍已满", "人数已满", "已经开始战斗", "队伍已解散", "加入失败", "邀请已过期")):
-                    logger.info("[接受邀请] 进房提示「%s」，返回原流程。", mid_txt[:30])
-                    self.sleep(1.0)
-                    return self.adb.screencap()
-
-                # In team room: click green '准备' (NEVER click '取消准备'!)
-                if "取消准备" in bot_txt:
-                    if not ready_confirmed:
-                        ready_confirmed = True
-                        logger.info("[接受邀请] 已核验「取消准备」（就绪状态），等待队长开战...")
-                    self.sleep(1.5)
-                    continue
-                if "准备" in bot_txt:
-                    rdy_box = self.vision.find_text(cur, ["准备"], roi=(900, 560, 1275, 715))
-                    if rdy_box is not None and "取消" not in (rdy_box.text or ""):
-                        logger.info("[接受邀请] 进房成功，点击「准备」(%d, %d)...", rdy_box.cx, rdy_box.cy)
-                        self.tap(rdy_box.cx, rdy_box.cy, wait=1.2, check_drift=False)
-                        continue
-
-                # Still in room waiting or loading screen
-                if any(k in mid_txt for k in ("点击邀请好友", "点击邀请族员", "战斗部署", "队长", "最大接力次数", "载入中")):
-                    self.sleep(1.5)
-                    continue
-
-                # Left room without HUD (e.g. dissolved/expired back to ANY non-room page: Home/Shop/Bounty/Clan/Mail/Cabin/Chat)
-                pg = self.detect_page(cur)
-                if pg in (
-                    "home", "clan", "clan_boss", "assembly", "duel", "arena",
-                    "bounty", "shop", "mail", "cabin", "chat", "village_trial", "summon", "rank", "battlepass", "friends",
+                # Left room without HUD (e.g. dissolved/expired/kicked back to Hall or original page)
+                if pg_now in (
+                    "home", "clan", "clan_boss", "assembly", "duel", "arena", "mode_3v3",
+                    "bounty", "shop", "mail", "cabin", "chat", "snow_realm",
+                    "village_trial", "summon", "rank", "battlepass", "friends",
                 ):
+                    # Give 4.5s post-Agree join grace before assuming join failed on the original page!
+                    if (not saw_room) and (time.time() - accept_ts) < 4.5:
+                        self.sleep(1.0)
+                        continue
+                    logger.info("[接受邀请] 当前已退回非房间页面 %s (saw_room=%s)，退出等待。", pg_now, saw_room)
+                    if saw_room:
+                        if pg_now != "home":
+                            self.return_home(max_steps=8)
+                            cur = self.adb.screencap()
+                        self._invite_interrupted_task = True
                     return cur
                 self.sleep(1.5)
 
-            # Timeout waiting in room without leader starting -> leave room cleanly!
+            # Timeout waiting in room without leader starting -> leave room cleanly & return Home!
             if not fought:
-                logger.info("[接受邀请] 等待队长开战超时(75s)，安全退出房间返回原流程。")
+                logger.info("[接受邀请] 等待队长开战超时(90s)，安全退出房间并归位返回原流程。")
                 self.tap(60, 52, wait=1.2, check_drift=False)
                 pop = self.adb.screencap()
                 pop_t = re.sub(r"\s+", "", self.vision.read_text_concat(pop, roi=(220, 140, 1060, 620)))
@@ -1241,6 +1317,9 @@ class GameNavigator:
                     k in pop_t for k in ("不会获得奖励", "次数已用完", "购买", "消耗")
                 ):
                     self.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1040, 640), wait=1.0, img=pop, check_drift=False)
+                if saw_room:
+                    self.return_home(max_steps=8)
+                    self._invite_interrupted_task = True
             return self.adb.screencap()
         finally:
             self._in_invite_battle = False
@@ -1918,7 +1997,13 @@ class GameNavigator:
             top_left_wait_left = grace_steps
             return False
 
-        for step in range(max_steps):
+        for_step = 0
+        combat_waits = 0
+        loading_waits = 0
+        combat_pause_tried = 0
+        while for_step < max_steps:
+            step = for_step
+            for_step += 1
             img = self.capture(handle_interrupts=True, check_drift=False)
             page = self.detect_page(img)
             if page == "home":
@@ -1957,9 +2042,26 @@ class GameNavigator:
                 full_txt = f"{full_txt} {self.vision.read_text_concat(img, roi=self.DIALOG_MSG_ROI)}"
             logger.debug("[回主界面 step=%d] 当前页面=%s stuck=%d streak=%d", step + 1, page, stuck_count, same_page_streak)
 
-            # Never tap top-left while a loading transition is in progress!
+            # Never tap top-left or burn escape steps while a loading transition is in progress!
             if any(k in full_txt for k in ("载入中", "加载中", "连接中", "重连中")):
-                self.sleep(0.65)
+                if loading_waits < 30:
+                    loading_waits += 1
+                    for_step -= 1
+                    stuck_count = 0
+                    same_page_streak = 0
+                self.sleep(0.85)
+                continue
+
+            # User-ready team room ('取消准备' visible in bottom-right): user personally took over and readied up!
+            # Wait patiently for their match to start & finish instead of kicking them out of the room!
+            if "取消准备" in full_txt and combat_waits < 36:
+                combat_waits += 1
+                for_step -= 1
+                stuck_count = 0
+                same_page_streak = 0
+                if combat_waits == 1 or combat_waits % 6 == 0:
+                    logger.info("[回主界面] 检测到组队房间已就绪（「取消准备」），尊重当前对局耐心等待开战与结束（不强退房间）...")
+                self.sleep(2.5)
                 continue
 
             # Unquittable Solo-combat pause overlay (ONLY '▶ 回到游戏' centered at y=425..465, no '主界面'/'退出'):
@@ -1975,8 +2077,11 @@ class GameNavigator:
                     self.tap(640, 360, wait=1.5, check_drift=False)
                     continue
 
-            # Active combat escape: tap Pause (1242, 34) at most 2 times — multiplayer raids & Warm-Snow solo rooms
-            # have NO quit button in pause, so wait cleanly if Warm-Snow 飞剑/剑反 HUD is present!
+            # Active combat escape:
+            # - Single-player Arena/Story: tap Pause (1242, 34) ONCE -> opens combat_pause ('主界面') and exits cleanly.
+            # - Unquittable live co-op combat (Bounty / Clan Boss / 3V3 / Snow Realm / user-taken-over fight):
+            #   Do NOT burn max_steps or trigger [熔断保护] after 20s! Wait patiently (up to 90 * 2.5s = 225s)
+            #   until the fight finishes naturally, then auto-clear settlement -> return Home -> resume tasks!
             if page == "unknown" and self._looks_like_combat_hud(img):
                 sw_h = cv2.cvtColor(img[495:575, 267:347], cv2.COLOR_BGR2HSV)
                 rc_h = cv2.cvtColor(img[496:576, 932:1012], cv2.COLOR_BGR2HSV)
@@ -1984,11 +2089,21 @@ class GameNavigator:
                     int(np.count_nonzero((sw_h[:, :, 0] >= 8) & (sw_h[:, :, 0] <= 32) & (sw_h[:, :, 1] >= 120) & (sw_h[:, :, 2] >= 140))) >= 350
                     or int(np.count_nonzero((rc_h[:, :, 0] >= 75) & (rc_h[:, :, 0] <= 108) & (rc_h[:, :, 1] >= 100) & (rc_h[:, :, 2] >= 130))) >= 450
                 )
-                if (not is_warm_snow_hud) and same_page_streak < 2:
-                    logger.info("[回主界面] 检测到仍处于战斗中，点击右上角暂停按钮(1242, 34)尝试退出...")
+                if (not is_warm_snow_hud) and combat_pause_tried < 1:
+                    combat_pause_tried += 1
+                    logger.info("[回主界面] 检测到仍处于战斗中，尝试点击右上角暂停按钮(1242, 34)退出...")
                     self.tap(1242, 34, wait=1.0, check_drift=False)
                 else:
-                    logger.info("[回主界面] 战斗画面无退出暂停项(多人/雪落副本战斗中)，暂停盲点等待本局自然结束...")
+                    if combat_waits < 90:
+                        combat_waits += 1
+                        for_step -= 1
+                        stuck_count = 0
+                        same_page_streak = 0
+                    if combat_waits == 1 or combat_waits % 6 == 0:
+                        logger.info(
+                            "[回主界面] 检测到实时联机/不可中途退出战斗（如悬赏/多人副本/手动接管对局），耐心等待本局打完后自动归位继续任务 (%d/90)...",
+                            combat_waits,
+                        )
                     self.sleep(2.5)
                 continue
 

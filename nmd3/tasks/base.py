@@ -2540,12 +2540,15 @@ class BaseTask(ABC):
         t0 = time.time()
         max_drift_retries = max(0, min(5, int(self.cfg.get("safety", {}).get("max_drift_retries", 5))))
         max_error_retries = max(0, min(2, int(self.cfg.get("safety", {}).get("max_error_retries", 2))))
+        max_invite_resumes = 3
         if not self.idempotent:
-            # 消费类任务禁止整任务重放：异常与页面偏离都可能已花掉货币，
-            # 重跑 run() 会二次消费（2026-12-20 全量审查）。
+            # 消费类任务仍禁止「未知异常后整任务盲重放」(max_error_retries=0)；
+            # 但 PageDriftError 发生在点击动作「之前」(零漏点)，且商店/召唤/竞技场等全部实时核验
+            # 剩余次数与已售罄态，因此被邀请参战或用户手动接管切页打悬赏后，允许安全归位续做！
             max_error_retries = 0
-            max_drift_retries = 0
+            max_drift_retries = min(2, max_drift_retries)
         drift_count = 0
+        invite_resume_count = 0
         drift_same_page_streak = 0
         drift_last_actual = ""
         error_count = 0
@@ -2555,6 +2558,8 @@ class BaseTask(ABC):
 
         while True:
             self.nav.clear_expected_pages()
+            if hasattr(self.nav, "_invite_interrupted_task"):
+                self.nav._invite_interrupted_task = False
             try:
                 res = self.run()
                 # Strict post-module Home / Hub exit gate: if staying inside a shared hub, verify we ACTUALLY
@@ -2619,6 +2624,8 @@ class BaseTask(ABC):
                 # status == "skipped"：页面未动，保留原有 home/hub 标志供下一模块判断。
                 res.duration_sec = round(time.time() - t0, 1)
                 notes = []
+                if invite_resume_count > 0:
+                    notes.append(f"经{invite_resume_count}次受邀参战后自动续做")
                 if drift_count > 0:
                     notes.append(f"经{drift_count}次偏离纠偏")
                 if error_count > 0:
@@ -2637,6 +2644,19 @@ class BaseTask(ABC):
                 return res
             except PageDriftError as drift:
                 self.nav.clear_expected_pages()
+                # Accepted team invite (悬赏/家族首领/季节活动): ALWAYS cleanly return Home & resume interrupted module!
+                if getattr(drift, "by_invite", False):
+                    invite_resume_count += 1
+                    if invite_resume_count <= max_invite_resumes:
+                        logger.info(
+                            "[受邀参战续做 %d/%d] 受邀参战已结束(%s)，正在确认归位主界面并回到「%s」继续未完进度...",
+                            invite_resume_count,
+                            max_invite_resumes,
+                            drift.actual,
+                            self.display_name,
+                        )
+                        self.nav.return_home(max_steps=14)
+                        continue
                 drift_count += 1
                 # Deterministic misclassification (same wrong page every retry, e.g.
                 # clan hall read as "summon") will never heal by re-entering: break
@@ -2668,7 +2688,7 @@ class BaseTask(ABC):
                     )
                 if drift_count <= max_drift_retries:
                     logger.warning(
-                        "[页面纠偏 %d/%d] %s -> 正在自动退回主界面并重新进入「%s」断点续做...",
+                        "[页面纠偏 %d/%d] %s -> 正在等待当前对局/操作结束并自动退回主界面，重新进入「%s」断点续做...",
                         drift_count,
                         max_drift_retries,
                         drift,
