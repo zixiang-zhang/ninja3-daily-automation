@@ -219,6 +219,7 @@ clan:
   pray_jade_count: 0
   boss_claim_and_run: true
   boss_wait_seconds: 90
+  boss_recruit_attempts: 3
   prep_dungeon: true
   prep_max_challenges_per_module: 6
   clan_war: true

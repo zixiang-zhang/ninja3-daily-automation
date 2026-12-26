@@ -323,34 +323,34 @@ class ClanDailyTask(BaseTask):
             if not self.nav.vision.has_text(drawer_img, ["邀请族员", "聊天"], roi=(800, 50, 1265, 150)):
                 return 0, False
 
-        # 1) Invite online members on '邀请族员' tab (up to 2 pages, skipping '离线')
-        inv_tab = self.nav.vision.find_text(drawer_img, ["邀请族员"], roi=(800, 50, 1020, 150))
+        # 1) Invite ALL online members on '邀请族员' tab (scroll up to 6 pages until hitting '离线' or list bottom!)
+        inv_tab = self.nav.vision.find_text(drawer_img, ["邀请族员"], roi=(800, 40, 1020, 150))
         if inv_tab is not None and self.nav.vision.has_text(drawer_img, ["发送消息", "忍阶限制"], roi=(820, 340, 1265, 650)):
             self.nav.tap(inv_tab.cx, inv_tab.cy, wait=0.9, check_drift=False)
             drawer_img = self.nav.capture(handle_interrupts=False, check_drift=False)
 
-        for page_idx in range(2):
-            right_boxes = self.nav.vision.ocr(drawer_img, roi=(1110, 130, 1275, 690))
-            clicked_page = 0
-            all_offline = bool(right_boxes) and all("离线" in (b.text or "") for b in right_boxes)
+        for page_idx in range(6):
+            right_boxes = self.nav.vision.ocr(drawer_img, roi=(1110, 100, 1275, 690))
+            has_offline = any("离线" in (b.text or "") for b in right_boxes)
             for b in right_boxes:
                 bt = re.sub(r"\s+", "", b.text or "")
-                if bt in ("邀请", "组队邀请") or ("邀请" in bt and not any(bad in bt for bad in ("已邀请", "离线", "不可", "中"))):
+                if bt in ("邀请", "组队邀请") or (
+                    "邀请" in bt and not any(bad in bt for bad in ("已邀请", "离线", "不可", "中", "冷却"))
+                ):
                     self.nav.tap(b.cx, b.cy, wait=0.45, jitter=3, check_drift=False)
                     invited_cnt += 1
-                    clicked_page += 1
-                    if invited_cnt >= 6:
+                    if invited_cnt >= 25:
                         break
-            if invited_cnt >= 6 or all_offline or page_idx == 1:
+            if invited_cnt >= 25 or has_offline or page_idx == 5:
                 break
             prev_list = drawer_img
-            self.nav.swipe(1040, 580, 1040, 260, ms=420, wait=0.75, check_drift=False)
+            self.nav.swipe(1040, 590, 1040, 210, ms=450, wait=0.8, check_drift=False)
             drawer_img = self.nav.capture(handle_interrupts=False, check_drift=False)
-            if self.nav.vision.screen_diff(prev_list, drawer_img, roi=(820, 130, 1270, 660)) < 1.5:
+            if self.nav.vision.screen_diff(prev_list, drawer_img, roi=(820, 110, 1270, 670)) < 1.5:
                 break
 
         # 2) Switch to '聊天' tab and tap yellow '发送消息' to broadcast Boss invite to Family Chat!
-        chat_tab = self.nav.vision.find_text(drawer_img, ["聊天"], roi=(950, 50, 1265, 150))
+        chat_tab = self.nav.vision.find_text(drawer_img, ["聊天"], roi=(950, 40, 1265, 150))
         if chat_tab is not None:
             self.nav.tap(chat_tab.cx, chat_tab.cy, wait=0.9, check_drift=False)
             chat_img = self.nav.capture(handle_interrupts=False, check_drift=False)
@@ -381,6 +381,7 @@ class ClanDailyTask(BaseTask):
 
         clan_cfg = self.cfg.get("clan", {})
         wait_budget = max(30, int(clan_cfg.get("boss_wait_seconds", 90)))
+        recruit_attempts = max(1, min(10, int(clan_cfg.get("boss_recruit_attempts", 3))))
         t0 = _time.time()
         fought = False
         unknown_streak = 0
@@ -453,7 +454,7 @@ class ClanDailyTask(BaseTask):
                     continue
 
             # 3. In Clan Boss waiting room: invite online clanmates & broadcast to Family Chat;
-            #    if nobody joins after 2 recruit attempts (~40s), leave cleanly and proceed to subsequent tasks!
+            #    run up to clan.boss_recruit_attempts waves (default 3); if still short after final wave, leave cleanly!
             if in_room:
                 unknown_streak = 0
                 now_ts = _time.time()
@@ -463,30 +464,29 @@ class ClanDailyTask(BaseTask):
                     initial_empty_slots = empty_slots
                 teammate_joined = initial_empty_slots is not None and empty_slots < initial_empty_slots
 
-                # Recruit wave 1 immediately + wave 2 after 18s (wave 3 only if someone already joined!)
-                max_waves = 3 if teammate_joined else 2
-                wave_gap = 22.0 if teammate_joined else 18.0
-                if broadcast_count < max_waves and (last_broadcast_ts == 0.0 or (now_ts - last_broadcast_ts) >= wave_gap):
+                # Recruit wave 1 immediately + subsequent waves every 18s (up to user-configured boss_recruit_attempts)
+                wave_gap = 20.0 if teammate_joined else 16.0
+                if broadcast_count < recruit_attempts and (last_broadcast_ts == 0.0 or (now_ts - last_broadcast_ts) >= wave_gap):
                     inv_n, chat_ok = self._invite_clan_members_and_chat(img)
                     total_invited += inv_n
                     broadcast_count += 1
                     last_broadcast_ts = _time.time()
                     logger.info(
-                        "[家族首领] 第%d/%d次招募：邀请在线族员 %d 人，家族聊天发送=%s（已等 %.0f/%ds）...",
-                        broadcast_count, max_waves, inv_n, chat_ok, elapsed, wait_budget,
+                        "[家族首领] 第%d/%d遍尝试拉人：邀请在线族员 %d 人，家族聊天发送=%s（已等 %.0f/%ds）...",
+                        broadcast_count, recruit_attempts, inv_n, chat_ok, elapsed, wait_budget,
                     )
                     continue
 
-                # If nobody joined at all after finishing 2 recruit waves & waiting 15s more -> exit promptly!
-                no_one_limit = min(wait_budget, 42)
-                effective_limit = (wait_budget + 30) if teammate_joined else no_one_limit
-                if elapsed >= effective_limit or ((not teammate_joined) and broadcast_count >= max_waves and (now_ts - last_broadcast_ts) >= 15.0):
+                # Once all configured recruit attempts finished (+ 15s grace for last wave), exit promptly if nobody joined!
+                effective_limit = (wait_budget + 30) if teammate_joined else max(wait_budget, recruit_attempts * 20 + 15)
+                attempts_exhausted = (not teammate_joined) and broadcast_count >= recruit_attempts and (now_ts - last_broadcast_ts) >= 15.0
+                if attempts_exhausted or elapsed >= effective_limit:
                     logger.info(
-                        "[家族首领] 已尝试招募 %d 次（邀请在线族员 %d 人）仍未凑齐开战人数（已等 %.0fs），安全退房继续后续任务。",
-                        broadcast_count, total_invited, elapsed,
+                        "[家族首领] 已尝试拉人 %d/%d 遍（邀请在线族员 %d 人）仍未凑齐开战人数（已等 %.0fs），安全退房继续执行下个模块。",
+                        broadcast_count, recruit_attempts, total_invited, elapsed,
                     )
                     self._leave_clan_boss_room()
-                    return f"wait_timeout:尝试招募{broadcast_count}次未凑齐人数(已邀{total_invited}人/等{int(elapsed)}s)"
+                    return f"wait_timeout:已尝试拉人{broadcast_count}/{recruit_attempts}遍仍未凑齐人数(已邀{total_invited}人/等{int(elapsed)}s)"
 
                 self.nav.sleep(2.5)
                 continue

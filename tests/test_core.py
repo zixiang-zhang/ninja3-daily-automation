@@ -1224,6 +1224,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 app.vars["region.auto_shout_text"].set("测试喊话")
                 app.vars["parrot.duel.wudao_guess_screenshot"].set(True)
                 app.vars["parrot.duel.relay_second"].set("位置2")
+                app.vars["clan.boss_recruit_attempts"].set(4)
                 app.vars["assembly.snow_realm_event.enabled"].set(True)
                 app.vars["parity.snow_realm_daily.mode_single"].set(True)
                 app.vars["parity.snow_realm_daily.mode_multi"].set(True)
@@ -1238,6 +1239,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert reloaded["parrot"]["duel"]["wudao_guess_screenshot"] is True
                 assert reloaded["parrot"]["duel"]["relay_second"] == "位置2"
                 assert "quiz_mode" not in reloaded["parrot"]["duel"]
+                assert reloaded["clan"]["boss_recruit_attempts"] == 4
                 assert reloaded["parity"]["snow_realm_daily"]["modes"] == ["single", "multi"]
                 assert reloaded["parity"]["snow_realm_daily"]["enabled"] is True
                 assert reloaded["parity"]["snow_realm_daily"]["auto_combat"] is True
@@ -7483,16 +7485,27 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
     orig_time = _tmod.time
     try:
         _tmod.time = lambda: cb_state["now"]
+        # Default config: 3 recruit attempts -> leaves cleanly when nobody joins!
         cb_task = ClanDailyTask(_CbNav(), DEFAULT_CONFIG)
         cb_task._invite_clan_members_and_chat = lambda _im: (cb_state.__setitem__("invites", cb_state["invites"] + 1) or 0, True)
         cb_task._leave_clan_boss_room = lambda: cb_state.__setitem__("left", True)
         cb_task.combat.run_until_settled = lambda **kw: cb_state.__setitem__("combat_called", True) or False
         out_cb = cb_task._handle_clan_boss_room()
+        assert cb_state["combat_called"] is False, "Must NEVER launch combat while in empty 家族Boss waiting room!"
+        assert cb_state["invites"] == 3 and cb_state["left"] is True and out_cb.startswith("wait_timeout:"), (cb_state, out_cb)
+
+        # Custom user option: boss_recruit_attempts=5 -> runs exactly 5 recruit attempts then leaves!
+        cb_state.update({"invites": 0, "left": False, "combat_called": False, "now": 2000.0})
+        cfg_cb5 = copy.deepcopy(DEFAULT_CONFIG)
+        cfg_cb5["clan"]["boss_recruit_attempts"] = 5
+        cb_task5 = ClanDailyTask(_CbNav(), cfg_cb5)
+        cb_task5._invite_clan_members_and_chat = lambda _im: (cb_state.__setitem__("invites", cb_state["invites"] + 1) or 0, True)
+        cb_task5._leave_clan_boss_room = lambda: cb_state.__setitem__("left", True)
+        cb_task5.combat.run_until_settled = lambda **kw: cb_state.__setitem__("combat_called", True) or False
+        out_cb5 = cb_task5._handle_clan_boss_room()
+        assert cb_state["invites"] == 5 and cb_state["left"] is True and out_cb5.startswith("wait_timeout:"), (cb_state, out_cb5)
     finally:
         _tmod.time = orig_time
-
-    assert cb_state["combat_called"] is False, "Must NEVER launch combat while in empty 家族Boss waiting room!"
-    assert cb_state["invites"] == 2 and cb_state["left"] is True and out_cb.startswith("wait_timeout:"), (cb_state, out_cb)
 
 
 if __name__ == "__main__":
