@@ -1782,9 +1782,10 @@ class SnowRealmDailyTask(SafeEventTask):
         # 同时兼容 GUI 的 parrot.snow_detail.multi_limit 与 parity.snow_realm_daily.max_total_minutes
         snow_detail = ((self.cfg.get("parrot", {}) or {}).get("snow_detail", {}) or {})
         m_lim = re.search(r"(\d+)", str(snow_detail.get("multi_limit", "") or ""))
-        cfg_total_min = self._cfg_int("max_total_minutes", 15, 1, 180)
-        deadline = time.time() + cfg_total_min * 60
-        multi_limit_min = max(5, int(m_lim.group(1))) if m_lim else cfg_total_min
+        cfg_total_min = self._cfg_int("max_total_minutes", 90, 1, 180)
+        multi_limit_min = max(5, min(180, int(m_lim.group(1)))) if m_lim else cfg_total_min
+        effective_total_min = max(cfg_total_min, multi_limit_min)
+        deadline = time.time() + effective_total_min * 60
         multi_deadline = min(deadline, time.time() + multi_limit_min * 60)
         per_mode = self._cfg_int("max_matches_per_mode", 1, 1, 10)
         all_settled = True

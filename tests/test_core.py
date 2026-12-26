@@ -1197,6 +1197,8 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 # 工坊赏金重复下拉、混团本参战箱子重复开关、老板娘答题策略
                 for _gone in ("parrot.daily.timed_enabled", "parrot.daily.single_enabled",
                               "parrot.snow_detail.multi_enabled", "parrot.snow_detail.single_enabled",
+                              "parity.snow_realm_daily.enabled", "parity.snow_realm_daily.auto_combat",
+                              "parity.snow_realm_daily.max_matches_per_mode", "parity.snow_realm_daily.max_total_minutes",
                               "parrot.workshop.bounty_limit", "parrot.clan.team_chest",
                               "parrot.daily.jiren_xueying_signin", "parrot.duel.quiz_mode"):
                     assert _gone not in app.vars, _gone
@@ -1210,7 +1212,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert app.vars["parrot.clan.prep_sss_task"].get() == "拯救神木[三段跳忍者]"
                 assert app.vars["parrot.clan.prep_sss_limit_minutes"].get() == 240
                 assert app.vars["region.auto_shout_interval_sec"].get() == 120
-                assert len([k for k in app.vars if k.startswith("parity.")]) == 13
+                assert len([k for k in app.vars if k.startswith("parity.")]) == 9
                 assert app.vars["parrot.assembly_rotating.桌球忍者"].get() is False
                 assert app.vars["parrot.weekend_detail.luandou_goal"].get() == "获取3个普通积分箱子后结束任务"
                 assert app.vars["parrot.clan.card_pct_time"].get() == "20:35后"
@@ -1222,7 +1224,10 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 app.vars["region.auto_shout_text"].set("测试喊话")
                 app.vars["parrot.duel.wudao_guess_screenshot"].set(True)
                 app.vars["parrot.duel.relay_second"].set("位置2")
+                app.vars["assembly.snow_realm_event.enabled"].set(True)
                 app.vars["parity.snow_realm_daily.mode_single"].set(True)
+                app.vars["parity.snow_realm_daily.mode_multi"].set(True)
+                app.vars["parrot.snow_detail.multi_limit"].set("限时60分钟")
                 app.vars["parity.abyss_card_timing.timing_label"].set("延迟后")
                 assert app._save_ui_to_config(silent=True) is True
                 reloaded = load_config(tmp_cfg_path)
@@ -1234,6 +1239,10 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert reloaded["parrot"]["duel"]["relay_second"] == "位置2"
                 assert "quiz_mode" not in reloaded["parrot"]["duel"]
                 assert reloaded["parity"]["snow_realm_daily"]["modes"] == ["single", "multi"]
+                assert reloaded["parity"]["snow_realm_daily"]["enabled"] is True
+                assert reloaded["parity"]["snow_realm_daily"]["auto_combat"] is True
+                assert reloaded["parity"]["snow_realm_daily"]["max_matches_per_mode"] == 10
+                assert reloaded["parity"]["snow_realm_daily"]["max_total_minutes"] == 60
                 assert reloaded["parity"]["abyss_card_timing"]["timing"] == "delay"
                 app.vars["parrot.assembly_rotating.桌球忍者"].set(False)
                 assert len(app._quick_buttons) == 12, f"Expected 12 quick single-run buttons, got {len(app._quick_buttons)}"

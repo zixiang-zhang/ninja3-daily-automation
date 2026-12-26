@@ -2464,19 +2464,18 @@ class Nmd3AssistantGUI(tk.Tk):
         self._make_spin(ws_row, self._get_int_var("assembly.workshop_daily.bounty_challenge_minutes", int(ws_cfg.get("bounty_challenge_minutes", 0))), 0, 90, 5, 4).pack(side="left")
         self._make_note(c7.body, "开启后自动挑选推荐工坊图完成每日试炼；设限时 >0 时切换至工坊赏金循环挑战。").pack(fill="x", padx=6)
 
-        # 8. 雪落忍界
+        # 8. 雪落忍界（精简与鹦鹉一致：单一总开关 + 多人/单人两行配置）
         snow_asm = asm.get("snow_realm_event", {})
         v_snow = self._get_bool_var("assembly.snow_realm_event.enabled", bool(snow_asm.get("enabled", False)))
         c8 = SectionCard(
             page,
-            "雪落忍界（可拿狂雪头像）",
+            "雪落忍界（能拿狂雪头像）",
             self.icons,
             t,
             master_var=v_snow,
-            tooltip="集会所「雪落忍界」活动领奖与多人/单人每日任务配置。",
+            tooltip="总开关开启后自动执行集会所雪落忍界领奖，以及下方勾选的多人/单人模式任务。",
         )
         c8.pack(fill="x", pady=(0, 10))
-        self._make_note(c8.body, "总开关=集会所版本活动领奖；多人模式一定要带上煌昼，否则可能做不了每日任务；单人一键挂机可通关全部关卡拿狂雪头像。打BOSS比较卡，低配设备多观察防卡死闪退。").pack(fill="x", padx=8, pady=(0, 4))
 
         self._build_parrot_cards(
             page,
@@ -2815,20 +2814,44 @@ class Nmd3AssistantGUI(tk.Tk):
             snow = sub("snow_detail")
             par_cfg = cfg.get("parity", {}) if isinstance(cfg.get("parity"), dict) else {}
             snow_p = par_cfg.get("snow_realm_daily", {}) if isinstance(par_cfg.get("snow_realm_daily"), dict) else {}
-            c = card("雪落每日任务", parent=parents.get("snow"))
-            checks(c, [
-                ("parity.snow_realm_daily.enabled", "启用雪落每日任务", snow_p.get("enabled", False)),
-                ("parity.snow_realm_daily.auto_combat", "自动战斗", snow_p.get("auto_combat", False)),
-                ("parity.snow_realm_daily.mode_multi", "多人模式每日任务", "multi" in (snow_p.get("modes") or [])),
-                ("parity.snow_realm_daily.mode_single", "单人模式", "single" in (snow_p.get("modes") or [])),
-            ], cols=2)
-            combo_row(c, "多人模式限时:", "parrot.snow_detail.multi_limit", snow.get("multi_limit", "限时90分钟"),
-                      [f"限时{n}分钟" for n in (10, 20, 30, 40, 50, 60, 70, 80, 90, 120, 150, 180)], width=16)
-            combo_row(c, "单人模式方式:", "parrot.snow_detail.single_mode", snow.get("single_mode", "完成每日任务"),
-                      ["闯关拿狂雪头像（一键挂机）", "完成每日任务"], width=26)
-            spin_row(c, "每模式最多局数:", "parity.snow_realm_daily.max_matches_per_mode", snow_p.get("max_matches_per_mode", 1), 1, 10)
-            spin_row(c, "总时长上限(分钟):", "parity.snow_realm_daily.max_total_minutes", snow_p.get("max_total_minutes", 15), 1, 90)
-            note(c, "说明：多人模式建议携带煌昼；单人拿完通关奖励后可切换只完成每日任务。")
+            p_snow = parents.get("snow")
+            snow_body = p_snow.body if p_snow is not None else card("雪落忍界（能拿狂雪头像）").body
+            snow_reg = p_snow.register_toggle if p_snow is not None else (lambda w: w)
+
+            # 第1行：多人模式每日任务 + 限时下拉
+            r_multi = tk.Frame(snow_body, bg=t["surface"])
+            r_multi.pack(fill="x", padx=6, pady=(2, 4))
+            v_multi = self._get_bool_var("parity.snow_realm_daily.mode_multi", "multi" in (snow_p.get("modes") or ["multi", "single"]))
+            snow_reg(CircleToggle(r_multi, "多人模式每日任务", v_multi, self.icons, t)).pack(side="left", padx=(0, 8))
+            v_mlim = self._get_str_var("parrot.snow_detail.multi_limit", str(snow.get("multi_limit", "限时90分钟")))
+            self._make_combo(
+                r_multi, v_mlim,
+                [f"限时{n}分钟" for n in (10, 20, 30, 40, 50, 60, 70, 80, 90, 120, 150, 180)],
+                width=12,
+            ).pack(side="left")
+
+            # 第2行：单人模式 + 方式下拉
+            r_single = tk.Frame(snow_body, bg=t["surface"])
+            r_single.pack(fill="x", padx=6, pady=(0, 6))
+            v_single = self._get_bool_var("parity.snow_realm_daily.mode_single", "single" in (snow_p.get("modes") or ["multi", "single"]))
+            snow_reg(CircleToggle(r_single, "单人模式", v_single, self.icons, t)).pack(side="left", padx=(0, 8))
+            v_smode = self._get_str_var("parrot.snow_detail.single_mode", str(snow.get("single_mode", "完成每日任务")))
+            self._make_combo(
+                r_single, v_smode,
+                ["完成每日任务", "闯关拿狂雪头像（一键挂机）"],
+                width=24,
+            ).pack(side="left")
+
+            tk.Label(
+                snow_body,
+                text="打BOSS的时候比较卡，低配设备(云机/轻薄本)需要多观察挂机情况，避免卡死或闪退，特别是【周五六日深渊家族战】期间多观察",
+                bg=t["surface"], fg="#D93025", font=(FONT_FAMILY, 8), wraplength=540, justify="left", anchor="w",
+            ).pack(fill="x", padx=10, pady=(2, 2))
+            tk.Label(
+                snow_body,
+                text="※多人模式一定要带上煌昼，否则可能做不了每日任务",
+                bg=t["surface"], fg="#1A56DB", font=(FONT_FAMILY, 8), anchor="w",
+            ).pack(fill="x", padx=10, pady=(0, 4))
 
         if "rotating" in sections:
             rot = sub("assembly_rotating")
@@ -3386,7 +3409,17 @@ class Nmd3AssistantGUI(tk.Tk):
                 modes.append("single")
             if "parity.snow_realm_daily.mode_multi" in self.vars and bool(_vget(self.vars["parity.snow_realm_daily.mode_multi"], False)):
                 modes.append("multi")
-            target_cfg.setdefault("parity", {}).setdefault("snow_realm_daily", {})["modes"] = modes
+            snow_dst = target_cfg.setdefault("parity", {}).setdefault("snow_realm_daily", {})
+            snow_dst["modes"] = modes
+            # 单一总开关驱动：开启「雪落忍界（能拿狂雪头像）」且勾选多人/单人时自动启用并开启自动战斗
+            master_snow_on = bool(_vget(self.vars.get("assembly.snow_realm_event.enabled"), False)) if "assembly.snow_realm_event.enabled" in self.vars else bool(snow_dst.get("enabled", False))
+            snow_dst["enabled"] = bool(master_snow_on and modes)
+            snow_dst["auto_combat"] = True
+            snow_dst["max_matches_per_mode"] = 10
+            import re as _re
+            mlim_s = str(_vget(self.vars.get("parrot.snow_detail.multi_limit"), "限时90分钟") or "限时90分钟")
+            m_mlim = _re.search(r"(\d+)", mlim_s)
+            snow_dst["max_total_minutes"] = max(10, min(180, int(m_mlim.group(1)))) if m_mlim else 90
 
         for k, var in self.vars.items():
             if (
