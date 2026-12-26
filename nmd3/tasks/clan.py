@@ -1127,7 +1127,7 @@ class ClanDailyTask(BaseTask):
                     self.nav.swipe(900, 520, 900, 400, ms=300, wait=0.8, check_drift=False)
                 else:
                     self.nav.swipe(900, 260, 900, 380, ms=300, wait=0.8, check_drift=False)
-                img = self.nav.capture(handle_interrupts=False, check_drift=False)
+                img = self._capture_clan_war_clean()
                 cur_flags = self._read_clan_war_flags(img)
                 flags |= cur_flags
                 if "list" not in cur_flags:
@@ -1140,7 +1140,7 @@ class ClanDailyTask(BaseTask):
                 claimed += 1
             elif outcome in ("unverified", "unknown_popup"):
                 unverified += 1
-            img = self.nav.capture(handle_interrupts=False, check_drift=False)
+            img = self._capture_clan_war_clean()
             cur_flags = self._read_clan_war_flags(img)
             flags |= cur_flags
             if outcome == "unknown_popup":
@@ -1159,6 +1159,7 @@ class ClanDailyTask(BaseTask):
         战斗；列表里每场卡片另有自己的进入战场按钮，自动参战仍走团队战
         三重对齐校验。已在列表页直接返回 True；加载中/未知画面只等待。
         """
+        hall_miss = 0
         for _ in range(max_tries):
             img = self._capture_clan_war_clean()
             flags = self._read_clan_war_flags(img)
@@ -1166,8 +1167,12 @@ class ClanDailyTask(BaseTask):
                 return True
             if "hall" in flags:
                 btn = self.nav.vision.find_text(
-                    img, "进入战场", roi=(450, 560, 830, 720))
+                    img, ["进入战场", "前往战场"], roi=(400, 480, 880, 720))
                 if btn is None:
+                    hall_miss += 1
+                    if hall_miss < 2:
+                        self.nav.sleep(1.2)
+                        continue
                     logger.info("[家族战] 家族战大厅当前无「进入战场」按钮，停止盲点。")
                     return False
                 logger.info("[家族战] 在家族战大厅，点击「进入战场」进列表页 (%d,%d)...",
@@ -1177,8 +1182,7 @@ class ClanDailyTask(BaseTask):
             if "reward_popup" in flags:
                 return False  # 交给巡逻领箱处理弹窗
             self.nav.sleep(1.5)  # 加载中/未知：只等不点
-        return "list" in self._read_clan_war_flags(
-            self.nav.capture(handle_interrupts=False, check_drift=False))
+        return "list" in self._read_clan_war_flags(self._capture_clan_war_clean())
 
     def _clan_war_patrol_round(self) -> tuple:
         """一轮全列表巡逻：先上滑钳制到底逐视图查，再下滑回顶逐视图查。
