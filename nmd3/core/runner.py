@@ -282,12 +282,29 @@ class DailyRunner:
         and mark today's Clan War done so interrupted daily tasks can safely resume afterwards."""
         logger.warning("========== [家族战最高优先抢占] %s ==========", reason)
         prev_inh = bool(getattr(self.nav, "_preempt_inhibited", False))
+        prev_in_cw = bool(getattr(self.nav, "_in_clan_war", False))
         setattr(self.nav, "_preempt_inhibited", True)
+        setattr(self.nav, "_in_clan_war", True)
         try:
             self.nav.clear_expected_pages()
             if hasattr(self.nav, "clear_task_deadline"):
                 self.nav.clear_task_deadline()
-            self.nav.return_home(max_steps=14)
+            # If already inside Clan War (even behind a team invite popup), reject invite & jump straight in!
+            already_in_cw = False
+            if getattr(self.nav, "adb", None) is not None:
+                try:
+                    cur_cw = self.nav.adb.screencap()
+                    inv_fn = getattr(self.nav, "handle_invite_overlay", None)
+                    if callable(inv_fn):
+                        for _ in range(3):
+                            handled_i, cur_cw = inv_fn(cur_cw, force_reject=True, check_ocr_fallback=True)
+                            if not handled_i:
+                                break
+                    already_in_cw = self.nav.detect_page(cur_cw) == "clan_war"
+                except Exception:
+                    already_in_cw = False
+            if not already_in_cw:
+                self.nav.return_home(max_steps=14)
             self._notify(ClanDailyTask.task_id, "running", "周六/日20:00家族战最高优先参战领箱中...")
             cw_res = ClanDailyTask(self.nav, self.cfg).run_clan_war_only()
             self._mark_clan_war_done_today(cw_res.summary)
@@ -297,6 +314,7 @@ class DailyRunner:
             logger.info("========== [家族战最高优先抢占] 完成 [%s]：%s（恢复原任务队列） ==========", cw_res.status, cw_res.summary)
             return cw_res
         finally:
+            setattr(self.nav, "_in_clan_war", prev_in_cw)
             setattr(self.nav, "_preempt_inhibited", prev_inh)
 
     # Lightweight timed tasks interleaved periodically during long-running SS+ / helper / region camping

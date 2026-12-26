@@ -7945,6 +7945,71 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
     handled_unk_inv, _ = inv_sh_nav.handle_invite_overlay(blank, force_reject=False, check_ocr_fallback=True)
     assert handled_unk_inv is True and inv_sh_taps == [(475, 530)], f"Failed to reject unknown invite: {inv_sh_taps}"
 
+    # (k) Clan War active-window invite rejection + OCR '剩余时间' edge-clipped chest detection +
+    #     smart UP-first / future-only early turnaround patrol (2026-12-26 live 5fe1137d / aa7dfefb)!
+    from types import SimpleNamespace
+    #     1) Active Clan War preempt window forces instant 拒绝 even on 家族BOSS invite (never stalls or accepts!)
+    inv_sh_taps.clear()
+    inv_sh_nav.vision.read_text_concat = lambda img, roi=None: "来自族员 家族BOSS组队邀请 青面鬼 困难"
+    inv_sh_nav.auto_accept_clan_bounty_invite = True
+    inv_sh_nav._in_clan_war = False
+    inv_sh_nav._preempt_check = lambda: "周六 20:00 家族战进行中"
+    handled_preempt_inv, _ = inv_sh_nav.handle_invite_overlay(blank, force_reject=False, check_ocr_fallback=True)
+    assert handled_preempt_inv is True and inv_sh_taps == [(475, 530)], f"Must force-reject during Clan War window: {inv_sh_taps}"
+
+    #     2) OCR '剩余时间' chest co-detector catches edge-clipped chests (y=682) even when template matching misses!
+    ocr_chest_task = ClanDailyTask.__new__(ClanDailyTask)
+    ocr_chest_task._clan_war_tpl_cache = {}
+    ocr_chest_task.nav = SimpleNamespace(
+        vision=SimpleNamespace(
+            ocr=lambda img, roi=None: [
+                TextBox("剩余时间", 0.99, 291, 667, 402, 698),
+                TextBox("6分钟02秒", 0.99, 297, 693, 427, 719),
+            ]
+        )
+    )
+    ocr_found = ocr_chest_task._find_clan_war_chests(np.zeros((720, 1280, 3), dtype=np.uint8))
+    assert len(ocr_found) == 1 and ocr_found[0][0] == 215 and ocr_found[0][1] == 682 and ocr_found[0][3] == "ocr_timer_chest", ocr_found
+
+    #     3) Smart patrol: '上方有战场正在进行' prioritizes UP swipe FIRST (y1=260 -> y2=520), AND
+    #        2 consecutive future-only ('20:20开始') screens while swiping DOWN trigger early turnaround!
+    patrol_swipes = []
+    patrol_frames = [
+        ("upper_start", {"list", "not_started", "running", "upper_active"}),   # initial screen -> go UP first!
+        ("up_active", {"list", "finished", "chest_banner"}),                   # UP step 1 -> active chest zone
+        ("up_top", {"list", "finished"}),                                      # UP step 2 -> clamp at top
+        ("down_fut1", {"list", "not_started", "running", "upper_active"}),     # DOWN step 1 -> future-only #1
+        ("down_fut2", {"list", "not_started", "running", "upper_active"}),     # DOWN step 2 -> future-only #2 -> EARLY STOP!
+    ]
+    p_idx = {"i": 0}
+    img_a = np.full((720, 1280, 3), 20, dtype=np.uint8)
+    img_b = np.full((720, 1280, 3), 200, dtype=np.uint8)
+
+    class _PatrolNav:
+        strict_no_jade = True
+        adb = None
+        def __init__(self):
+            self.vision = SimpleNamespace(
+                screen_diff=lambda a, b, roi=None: 0.0 if (p_idx["i"] == 2) else 50.0,
+                ocr=lambda img, roi=None: [],
+            )
+        def capture(self, **kw):
+            return img_a if (p_idx["i"] % 2 == 0) else img_b
+        def swipe(self, x1, y1, x2, y2, **kw):
+            patrol_swipes.append((y1, y2))
+            p_idx["i"] = min(len(patrol_frames) - 1, p_idx["i"] + 1)
+
+    p_task = ClanDailyTask.__new__(ClanDailyTask)
+    p_task.nav = _PatrolNav()
+    p_task._enter_clan_war_list = lambda: True
+    p_task._clan_war_scan_view = lambda img: (0, set(patrol_frames[p_idx["i"]][1]), 0)
+    c_p, f_p, u_p, saw_p = p_task._clan_war_patrol_round(try_join_team=False)
+    assert saw_p is True and len(patrol_swipes) >= 3, patrol_swipes
+    # First swipe MUST go UP (260 -> 520), NOT down (520 -> 260)!
+    assert patrol_swipes[0] == (260, 520), f"Must swipe UP first on upper_active! got {patrol_swipes}"
+    # Total swipes must stop early after 2 future-only screens (<< 16)!
+    assert len(patrol_swipes) <= 5, f"Must early-stop on future-only unstarted cards! swipes={patrol_swipes}"
+
 
 if __name__ == "__main__":
     import inspect as _inspect

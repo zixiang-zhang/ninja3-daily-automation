@@ -1419,10 +1419,23 @@ class GameNavigator:
         if any(k in mid_txt for k in ("隐私政策", "用户协议", "实名认证")):
             return False, img
 
-        if force_reject or bool(getattr(self, "_in_clan_war", False)):
+        in_cw_guard = bool(getattr(self, "_in_clan_war", False))
+        if not in_cw_guard:
+            p_chk = getattr(self, "_preempt_check", None)
+            if callable(p_chk):
+                try:
+                    in_cw_guard = bool(p_chk())
+                except Exception:
+                    pass
+        if force_reject or in_cw_guard:
             logger.info("[防打断] 启动/家族战期间检测到组队邀请(%s)，立即点击「拒绝」(%d,%d)确保不卡死！",
                         mid_txt[:28], rej_xy[0], rej_xy[1])
-            self.tap(rej_xy[0], rej_xy[1], wait=0.9, check_drift=False)
+            prev_inh = bool(getattr(self, "_preempt_inhibited", False))
+            self._preempt_inhibited = True
+            try:
+                self.tap(rej_xy[0], rej_xy[1], wait=0.9, check_drift=False)
+            finally:
+                self._preempt_inhibited = prev_inh
             return True, (self.adb.screencap() if self.adb is not None else img)
 
         inv_kind = self.classify_team_invite(mid_txt)
