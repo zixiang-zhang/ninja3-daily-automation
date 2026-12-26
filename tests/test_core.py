@@ -7639,6 +7639,104 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
     assert CombatAdapter.LINK_SKILL_XY in boss_taps, f"Did not fire 连携技 on exposed Boss! {boss_taps}"
     assert CombatAdapter.CHARACTER_SKILL_XY not in boss_taps, f"Must NEVER tag-switch via (60,212)! {boss_taps}"
 
+    # (f) Own-S Bounty recruitment priority order (2026-12-26 user rule):
+    #     1) MUST invite 好友 & 邀请族员 FIRST, wait priority grace window, and ONLY THEN broadcast 聊天->发送消息!
+    #     2) If 好友/族员 fill the room (0 empty slots) during the grace window, MUST SKIP 聊天->发送消息 completely!
+    from nmd3.tasks.assembly import BountyDailyTask
+
+    def _run_own_s_recruit_case(room_fills_during_grace: bool):
+        events = []
+        state = {"drawer_open": False, "tab": "", "grace_polls": 0}
+
+        class _RecVis:
+            def has_text(self, img, kws, roi=None):
+                return state["drawer_open"] and any(k in ("好友", "邀请好友", "邀请族员", "聊天", "发送消息") for k in kws)
+
+            def find_text(self, img, kws, roi=None):
+                ks = kws if isinstance(kws, (list, tuple)) else [kws]
+                if (not state["drawer_open"]) and any(k in ks for k in ("点击邀请好友", "邀请好友")):
+                    return TextBox("点击邀请好友", 0.99, 320, 360, 460, 400)
+                if state["drawer_open"]:
+                    if any(k in ks for k in ("邀请好友", "好友")):
+                        return TextBox("好友", 0.99, 820, 50, 900, 90)
+                    if any(k in ks for k in ("邀请族员", "族员")):
+                        return TextBox("邀请族员", 0.99, 930, 50, 1030, 90)
+                    if "聊天" in ks:
+                        return TextBox("聊天", 0.99, 1080, 50, 1160, 90)
+                    if "发送消息" in ks and state["tab"] == "chat":
+                        return TextBox("发送消息", 0.99, 980, 580, 1120, 620)
+                return None
+
+            def find_all_text(self, img, kws, roi=None):
+                if room_fills_during_grace:
+                    return []  # 0 empty slots -> friends/clanmates filled the room!
+                return [TextBox("点击邀请好友", 0.99, 320, 360, 460, 400)]
+
+            def ocr(self, img, roi=None):
+                if state["tab"] == "friends":
+                    return [TextBox("邀请", 0.99, 1170, 200, 1245, 240), TextBox("离线", 0.99, 1170, 310, 1245, 350)]
+                if state["tab"] == "clan":
+                    return [TextBox("邀请", 0.99, 1170, 200, 1245, 240), TextBox("离线", 0.99, 1170, 310, 1245, 350)]
+                return []
+
+            def read_text_zones(self, img, rois):
+                return "队长 队员未准备" if room_fills_during_grace else "队长 点击邀请好友 队伍至少需要三人"
+
+            def read_text_concat(self, img, roi=None):
+                return self.read_text_zones(img, ())
+
+            def screen_diff(self, a, b, roi=None):
+                return 0.0
+
+        class _RecNav:
+            vision = _RecVis()
+
+            def check_control(self):
+                pass
+
+            def capture(self, **kw):
+                return blank
+
+            def sleep(self, s):
+                state["grace_polls"] += 1
+
+            def tap(self, x, y, **kw):
+                if (x, y) == (700, 90):
+                    state["drawer_open"] = False
+                    state["tab"] = ""
+                elif 820 <= x <= 900 and 50 <= y <= 90:
+                    state["tab"] = "friends"
+                elif 930 <= x <= 1030 and 50 <= y <= 90:
+                    state["tab"] = "clan"
+                elif 1170 <= x <= 1245 and 200 <= y <= 240:
+                    events.append(f"invite_{state['tab']}")
+
+            def tap_text(self, kws, roi=None, wait=0.0, img=None, **kw):
+                b = self.vision.find_text(img, kws, roi=roi)
+                if b is None:
+                    return False
+                ks = kws if isinstance(kws, (list, tuple)) else [kws]
+                if any(k in ks for k in ("点击邀请好友", "邀请好友")) and not state["drawer_open"]:
+                    state["drawer_open"] = True
+                elif "聊天" in ks:
+                    state["tab"] = "chat"
+                elif "发送消息" in ks:
+                    events.append("send_chat")
+                return True
+
+        bt_rec = BountyDailyTask(_RecNav(), copy.deepcopy(DEFAULT_CONFIG))
+        bt_rec._recruit_in_room(blank, invite_friends=True, invite_clan=True, send_chat=True, priority_wait_sec=0.05)
+        return events
+
+    ev_not_full = _run_own_s_recruit_case(room_fills_during_grace=False)
+    assert ev_not_full == ["invite_friends", "invite_clan", "send_chat"], (
+        f"Own-S must invite friends -> clan -> THEN send_chat! got {ev_not_full}"
+    )
+    ev_filled = _run_own_s_recruit_case(room_fills_during_grace=True)
+    assert ev_filled == ["invite_friends", "invite_clan"], (
+        f"When friends/clan fill the room during grace window, must NOT spam Region chat! got {ev_filled}"
+    )
+
 
 if __name__ == "__main__":
     import inspect as _inspect

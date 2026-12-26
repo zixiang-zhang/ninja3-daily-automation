@@ -241,57 +241,162 @@ class BountyDailyTask(BaseTask):
     def _open_invite_drawer(self, room_img) -> bool:
         """Tap an empty slot '点击邀请好友' (mid-screen cards, y~395) to open the
         right-hand invite drawer (好友 / 邀请族员 / 聊天 tabs)."""
-        if self.nav.tap_text(["点击邀请好友", "邀请好友"], roi=(200, 300, 960, 500), wait=1.0, img=room_img, check_drift=False):
+        if self.nav.vision.has_text(room_img, ["邀请好友", "邀请族员", "发送消息"], roi=(760, 35, 1275, 680)):
+            return True
+        if self.nav.tap_text(["点击邀请好友", "邀请好友"], roi=(200, 280, 1180, 520), wait=1.0, img=room_img, check_drift=False):
             return True
         self.nav.tap(387, 395, wait=1.0, check_drift=False)
         img = self.nav.capture(check_drift=False)
-        return self.nav.vision.has_text(img, ["邀请族员", "发送消息"], roi=(800, 40, 1270, 700))
+        return self.nav.vision.has_text(img, ["邀请好友", "好友", "邀请族员", "发送消息"], roi=(760, 35, 1275, 700))
 
     def _close_invite_drawer(self) -> None:
         # Tap empty dark area left of the drawer (never a teammate card / leader).
         self.nav.tap(700, 90, wait=0.7, check_drift=False)
 
-    def _recruit_in_room(self, room_img, invite_clan: bool = True) -> None:
-        """Recruit teammates from inside a self-created room, using the verified
-        drawer flow (2026-12-17): 聊天 tab -> 发送消息 posts the bounty card to
-        组队频道; 邀请族员 tab -> tap 邀请 buttons. There is NO 世界招募 button
-        in this room layout."""
-        if not self._open_invite_drawer(room_img):
-            logger.warning("[招募] 未能打开邀请抽屉，跳过招募。")
-            return
-        # 1) Chat shout to 组队频道 (main way strangers join)
-        img = self.nav.capture(check_drift=False)
-        if self.nav.tap_text("聊天", roi=(800, 40, 1270, 150), wait=0.8, img=img, check_drift=False):
-            img = self.nav.capture(check_drift=False)
-            if self.nav.tap_text("发送消息", roi=(800, 520, 1270, 700), wait=1.0, img=img, check_drift=False):
-                logger.info("[招募] 已发送组队频道招募消息。")
-            else:
-                logger.warning("[招募] 聊天页签未找到「发送消息」按钮。")
-        # 2) Invite clan members
-        if invite_clan:
-            img = self.nav.capture(check_drift=False)
-            # Drawer may have closed after sending; reopen if needed.
-            if not self.nav.vision.has_text(img, ["邀请族员"], roi=(800, 40, 1270, 150)):
-                if not self._open_invite_drawer(img):
-                    return
-                img = self.nav.capture(check_drift=False)
-            if self.nav.tap_text("邀请族员", roi=(800, 40, 1270, 150), wait=0.8, img=img, check_drift=False):
-                img = self.nav.capture(check_drift=False)
-                invited = 0
-                for ib in self.nav.vision.find_all_text(img, ["邀请"], roi=(1000, 140, 1270, 670)):
-                    if "已邀请" in ib.text or "战斗" in ib.text:
-                        continue
-                    self.nav.tap(ib.cx, ib.cy, wait=0.35, check_drift=False)
+    def _invite_drawer_tab_members(
+        self,
+        tab_keywords: List[str],
+        tab_label: str,
+        max_pages: int = 5,
+        max_invites: int = 16,
+    ) -> int:
+        """Inside an open bounty invite drawer: switch to `tab_keywords` (好友 or 邀请族员),
+        gently scroll with zero-fling overlapping drags (dy=250px, ms=1100, humanize=False),
+        and invite online members until hitting '离线' or bottom of list."""
+        img = self.nav.capture(handle_interrupts=False, check_drift=False)
+        tab_box = self.nav.vision.find_text(img, tab_keywords, roi=(760, 35, 1275, 150))
+        if tab_box is None:
+            return 0
+        self.nav.tap(tab_box.cx, tab_box.cy, wait=0.85, check_drift=False)
+        drawer_img = self.nav.capture(handle_interrupts=False, check_drift=False)
+
+        invited = 0
+        for page_idx in range(max_pages):
+            if not self.nav.vision.has_text(drawer_img, ["好友", "邀请好友", "邀请族员", "聊天"], roi=(760, 35, 1275, 150)):
+                break
+            right_boxes = sorted(
+                self.nav.vision.ocr(drawer_img, roi=(1110, 102, 1275, 705)),
+                key=lambda bx: bx.cy,
+            )
+            has_offline = any("离线" in (b.text or "") for b in right_boxes)
+            for b in right_boxes:
+                if b.cy < 115 or b.cy > 695:
+                    continue
+                bt = re.sub(r"\s+", "", b.text or "")
+                if any(ch.isdigit() for ch in bt):
+                    continue
+                if bt in ("邀请", "组队邀请") or (
+                    "邀请" in bt and not any(bad in bt for bad in ("已邀请", "己邀请", "离线", "不可", "战斗", "中", "冷却", "秒"))
+                ):
+                    self.nav.tap(b.cx, b.cy, wait=0.48, jitter=3, check_drift=False)
                     invited += 1
-                    if invited >= 4:
+                    if invited >= max_invites:
                         break
-                if invited:
-                    logger.info("[招募] 已邀请 %d 名族员。", invited)
-        self._close_invite_drawer()
+            if invited >= max_invites or has_offline or page_idx == (max_pages - 1):
+                break
+            prev_list = drawer_img
+            self.nav.swipe(1040, 560, 1040, 310, ms=1100, wait=0.65, humanize=False, check_drift=False)
+            drawer_img = self.nav.capture(handle_interrupts=False, check_drift=False)
+            if self.nav.vision.screen_diff(prev_list, drawer_img, roi=(820, 115, 1270, 695)) < 1.2:
+                break
+        if invited:
+            logger.info("[招募] 已优先邀请在线%s %d 人。", tab_label, invited)
+        return invited
+
+    def _recruit_in_room(
+        self,
+        room_img,
+        invite_clan: bool = True,
+        invite_friends: bool = True,
+        send_chat: bool = True,
+        priority_wait_sec: float = 0.0,
+    ) -> None:
+        """Recruit teammates from inside a self-created bounty room in strict priority order:
+        1) FIRST invite online 好友 & 邀请族员 (slow zero-fling overlap drags so nobody is missed);
+        2) Close drawer and wait `priority_wait_sec` (e.g. 12s for own S bounty) so invited friends/clanmates
+           can accept and take seats BEFORE opening to strangers — if the room fills or is ready to depart,
+           SKIP Region/Team channel broadcast completely!
+        3) ONLY if empty slots still remain (or `invite_*` were False on re-shout), open 聊天 -> 发送消息
+           to broadcast remaining seats to Region/Team channel.
+        """
+        invited_total = 0
+
+        # Step 1: Invite Friends & Clanmates FIRST (before Region/Team channel floods the room!)
+        if invite_friends or invite_clan:
+            if not self._open_invite_drawer(room_img):
+                logger.warning("[招募] 未能打开邀请抽屉，跳过招募。")
+                return
+            if invite_friends:
+                invited_total += self._invite_drawer_tab_members(
+                    ["邀请好友", "好友"], "好友", max_pages=4, max_invites=15
+                )
+            if invite_clan:
+                invited_total += self._invite_drawer_tab_members(
+                    ["邀请族员", "族员"], "族员", max_pages=6, max_invites=20
+                )
+            self._close_invite_drawer()
+
+            # Step 2: Give invited friends & clanmates an exclusive priority window to join before posting to Region!
+            if send_chat and priority_wait_sec > 0.0 and invited_total > 0:
+                logger.info(
+                    "[招募] 已优先邀请好友/族员共 %d 人，预留 %.0f 秒优先进房时间（未满员再发地区/组队频道）...",
+                    invited_total,
+                    priority_wait_sec,
+                )
+                grace_end = time.time() + priority_wait_sec
+                room_full_or_started = False
+                while time.time() < grace_end:
+                    self.nav.check_control()
+                    chk = self.nav.capture(handle_interrupts=False, check_drift=False)
+                    chk_txt = read_zones_safe(self.nav.vision, chk, ((40, 10, 760, 145), (20, 300, 1270, 718)))
+                    # Room already left / combat started / disbanded -> do NOT open chat drawer!
+                    if not any(
+                        k in chk_txt
+                        for k in ("点击邀请好友", "邀请好友", "至少需要", "开始挑战", "开始战斗", "队长", "出发", "队员未准备", "已准备", "离开队伍")
+                    ):
+                        room_full_or_started = True
+                        break
+                    empty_cnt = len(self.nav.vision.find_all_text(chk, ["点击邀请好友"], roi=(200, 280, 1270, 520)))
+                    if empty_cnt == 0:
+                        logger.info("[招募] 好友/族员已填满房间，无需再发地区/组队频道！")
+                        room_full_or_started = True
+                        break
+                    if (
+                        "队员未准备" not in chk_txt
+                        and "至少需要" not in chk_txt
+                        and self.nav.vision.find_text(chk, ["出发", "开始挑战", "开始战斗"], roi=(880, 590, 1270, 718)) is not None
+                    ):
+                        logger.info("[招募] 好友/族员已达开战人数且就绪，无需再发地区/组队频道！")
+                        room_full_or_started = True
+                        break
+                    self.nav.sleep(1.5)
+                if room_full_or_started:
+                    return
+                room_img = self.nav.capture(handle_interrupts=False, check_drift=False)
+
+        # Step 3: Broadcast remaining open seats to Region/Team channel via 聊天 -> 发送消息
+        if send_chat:
+            if not self._open_invite_drawer(room_img):
+                logger.warning("[招募] 房间可能已满员或无法打开招募抽屉，跳过发频道。")
+                return
+            img = self.nav.capture(handle_interrupts=False, check_drift=False)
+            if self.nav.tap_text("聊天", roi=(760, 35, 1275, 150), wait=0.8, img=img, check_drift=False):
+                img = self.nav.capture(handle_interrupts=False, check_drift=False)
+                if self.nav.tap_text("发送消息", roi=(800, 480, 1270, 700), wait=1.0, img=img, check_drift=False):
+                    logger.info("[招募] 已将剩余空位发送至地区/组队频道招募。")
+                else:
+                    logger.warning("[招募] 聊天页签未找到「发送消息」按钮。")
+            self._close_invite_drawer()
 
     def _invite_clan_and_friends_in_room(self, room_img: np.ndarray) -> None:
-        """Inside a self-created bounty team room, recruit via chat shout + clan invites."""
-        self._recruit_in_room(room_img, invite_clan=True)
+        """Inside a self-created bounty team room: invite friends & clanmates FIRST, then shout to channel."""
+        self._recruit_in_room(
+            room_img,
+            invite_friends=True,
+            invite_clan=True,
+            send_chat=True,
+            priority_wait_sec=8.0,
+        )
 
     @staticmethod
     def _decode_ocr_count_token(tok: str) -> Optional[int]:
@@ -1813,9 +1918,15 @@ class BountyDailyTask(BaseTask):
                 logger.warning("[自持S] 点击悬赏令卡片后未进入组队房间，页面文本片段: %s", frag)
                 last_note = "未能进入自持S组队房间(未核验)"
                 break
-            logger.info("[自持S] 已创建房间（队长），开始招募队友（至少3人开战）...")
+            logger.info("[自持S] 已创建房间（队长），先优先邀请好友/族员，再补发地区/组队频道（至少3人开战）...")
             self._reset_room_ready_state()
-            self._recruit_in_room(room, invite_clan=True)
+            self._recruit_in_room(
+                room,
+                invite_friends=True,
+                invite_clan=True,
+                send_chat=True,
+                priority_wait_sec=12.0,
+            )
             fought = self._wait_leader_room_and_fight(combat_mode, wait_team_sec, relay_slot)
             if fought:
                 cleared += 1
@@ -1851,9 +1962,12 @@ class BountyDailyTask(BaseTask):
             hud_check = getattr(self.combat, "_looks_like_active_combat_hud", None)
             has_hud = bool(hud_check is not None and hud_check(img))
             if not in_leader_room and (
-                has_hud or page in ("combat_relay", "combat_settle", "combat_result", "combat_pause") or page == "unknown"
+                has_hud
+                or page in ("combat_relay", "combat_settle", "combat_result", "combat_pause")
+                or BossRoomHelper.is_loading_screen(img, txt)
+                or page == "unknown"
             ):
-                if page == "unknown" and not has_hud:
+                if page == "unknown" and not has_hud and not BossRoomHelper.is_loading_screen(img, txt):
                     self.nav.sleep(0.45)
                     img2 = self._fast_cap()
                     txt2 = read_zones_safe(self.nav.vision, img2, ((40, 10, 760, 145), (20, 300, 1270, 718)))
@@ -1893,16 +2007,12 @@ class BountyDailyTask(BaseTask):
                     # wait for everyone to ready up and 出发 to appear.
                     logger.info("[自持S] 房间已满员，等待全员准备...")
                 else:
-                    logger.info("[自持S] 仍在招募（空位≈%d），再次发送组队频道招募...", empty)
-                    self._recruit_in_room(img, invite_clan=False)
+                    logger.info("[自持S] 仍在招募（空位≈%d），再次发送地区/组队频道招募...", empty)
+                    self._recruit_in_room(img, invite_friends=False, invite_clan=False, send_chat=True, priority_wait_sec=0.0)
                 last_shout = time.time()
             self.nav.sleep(1.2)
         logger.warning("[自持S] 招募超时 (%ds)，退出房间。", wait_team_sec)
-        img = self.nav.capture(check_drift=False)
-        self.nav.tap(60, 52, wait=1.0, check_drift=False)
-        confirm = self.nav.capture(check_drift=False)
-        if self.nav.vision.has_text(confirm, ["离开队伍", "确定退出", "解散", "确定"], roi=(320, 220, 960, 620)):
-            self.nav.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1020, 640), wait=1.0, img=confirm, check_drift=False)
+        BossRoomHelper.leave_room(self.nav)
         return False
 
     def run(self) -> TaskResult:
