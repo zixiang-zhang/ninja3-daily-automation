@@ -8005,8 +8005,8 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
     p_task._clan_war_scan_view = lambda img: (0, set(patrol_frames[p_idx["i"]][1]), 0)
     c_p, f_p, u_p, saw_p = p_task._clan_war_patrol_round(try_join_team=False)
     assert saw_p is True and len(patrol_swipes) >= 3, patrol_swipes
-    # First swipe MUST go UP (260 -> 520), NOT down (520 -> 260)!
-    assert patrol_swipes[0] == (260, 520), f"Must swipe UP first on upper_active! got {patrol_swipes}"
+    # First swipe MUST go UP (y1 < y2: 180 -> 560), NOT down (560 -> 180)!
+    assert patrol_swipes[0][0] < patrol_swipes[0][1], f"Must swipe UP first on upper_active! got {patrol_swipes}"
     # Total swipes must stop early after 2 future-only screens (<< 16)!
     assert len(patrol_swipes) <= 5, f"Must early-stop on future-only unstarted cards! swipes={patrol_swipes}"
 
@@ -8072,6 +8072,49 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
     #     3) Clan War bright cards with '战场效果：弱火' MUST NOT false-trigger _looks_like_team_loading_screen()!
     bright_cw = np.full((720, 1280, 3), 140, dtype=np.uint8)
     assert GameNavigator._looks_like_team_loading_screen(bright_cw, "先锋战3 困难 炎之窟 战场效果：弱火 胜者获得1积分") is False
+
+    # (m) 2026-12-26 Clan War v3 speed + instant focus-jump claim + end-of-war full-sweep exit + no re-entry:
+    #     1) Focus jump during watch immediately wakes up & claims the focused chest on-screen (0 swipes!)
+    focus_scans = []
+    focus_task = ClanDailyTask.__new__(ClanDailyTask)
+    focus_task._clan_war_tpl_cache = {}
+    focus_task.nav = SimpleNamespace(
+        vision=SimpleNamespace(screen_diff=lambda a, b, roi=None: 25.0),
+        adb=SimpleNamespace(screencap_fast=lambda: img_b, screencap=lambda: img_b),
+        capture=lambda **kw: img_b,
+        sleep=lambda s: None,
+    )
+    focus_task._clan_war_scan_view = lambda img: (
+        focus_scans.append("scanned") or ((1, {"list", "finished", "chest_banner"}, 0) if len(focus_scans) == 1 else (0, {"list", "finished"}, 0))
+    )
+    fc_j, ff_j, fu_j, _ = focus_task._clan_war_watch_for_focus_jump(5.0, baseline_img=img_a)
+    assert fc_j == 1 and len(focus_scans) >= 1, (fc_j, focus_scans)
+
+    #     2) End-of-war final full top-to-bottom sweep claims remaining late chest, re-verifies 0 left, stamps done & exits!
+    sweep_calls = []
+    cw_end_task = ClanDailyTask.__new__(ClanDailyTask)
+    cw_end_task.cfg = copy.deepcopy(DEFAULT_CONFIG)
+    cw_end_task.cfg["safety"]["_disable_checkpoint_write"] = True
+    cw_end_task._clan_war_tpl_cache = {"dummy": np.zeros((10, 10), dtype=np.uint8)}
+    cw_end_task.nav = SimpleNamespace(
+        vision=SimpleNamespace(ocr=lambda img, roi=None: [TextBox("本场积分 领取倒计时 奖励已领取 查看战报", 0.99, 100, 100, 400, 140)]),
+        capture=lambda **kw: img_a,
+        return_home=lambda **kw: True,
+        sleep=lambda s: None,
+    )
+    def _fake_patrol(try_join_team=False, force_full_top_to_bottom=False):
+        sweep_calls.append(bool(force_full_top_to_bottom))
+        if len(sweep_calls) == 1:
+            return 1, {"list", "finished", "summary", "summary_claimed"}, 0, True   # round 1 sees summary + 1 chest
+        if len(sweep_calls) == 2:
+            return 1, {"list", "finished", "summary", "summary_claimed"}, 0, True   # final sweep 1 catches 1 late chest!
+        return 0, {"list", "finished", "summary", "summary_claimed"}, 0, True       # final sweep 2 confirms 0 chests left -> EXIT!
+    cw_end_task._clan_war_patrol_round = _fake_patrol
+    end_msg = cw_end_task._do_clan_war_body(patrol_minutes=30, interval_sec=10, auto_join=True, sched_state="active")
+    assert sweep_calls == [False, True, True], f"Expected 1 normal round + 2 full top-to-bottom final sweeps! got {sweep_calls}"
+    assert "完整复查" in end_msg and "领箱2个" in end_msg, end_msg
+    #     3) After finishing today's Clan War, _is_clan_war_done_today() returns True so ClanDailyTask.run() NEVER re-enters!
+    assert cw_end_task._is_clan_war_done_today() is True
 
 
 if __name__ == "__main__":

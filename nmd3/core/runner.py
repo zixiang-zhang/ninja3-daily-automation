@@ -255,7 +255,10 @@ class DailyRunner:
             cn_today = datetime.now(timezone(timedelta(hours=8))).date()
             rec = CheckpointStore(self.log_dir / "checkpoint.json").get_record("_clan_war_done", day=cn_today)
             if rec is not None:
-                return cn_today.isoformat()
+                done_s = cn_today.isoformat()
+                if getattr(self, "nav", None) is not None:
+                    setattr(self.nav, "_clan_war_done_date", done_s)
+                return done_s
         except Exception:
             pass
         return ""
@@ -263,6 +266,8 @@ class DailyRunner:
     def _mark_clan_war_done_today(self, summary: str = "") -> None:
         cn_today = datetime.now(timezone(timedelta(hours=8))).date()
         self._clan_war_done_cn_date = cn_today.isoformat()
+        if getattr(self, "nav", None) is not None:
+            setattr(self.nav, "_clan_war_done_date", self._clan_war_done_cn_date)
         if bool((self.cfg.get("safety", {}) or {}).get("_disable_checkpoint_write", False)):
             return
         try:

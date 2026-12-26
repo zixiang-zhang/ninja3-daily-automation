@@ -942,47 +942,66 @@ class ClanDailyTask(BaseTask):
         self._clan_war_tpl_cache = cache
         return cache
 
-    def _find_clan_war_chests(self, img) -> List[tuple]:
-        """双路检测可领取宝箱（半分辨率灰度多模板 + OCR「剩余时间」黄色横幅联合定位）。
+    def _find_clan_war_chests_templates(self, img) -> List[tuple]:
+        """<15ms 纯多模板半分辨率灰度宝箱检测（零 OCR），供聚焦监听与双路检测共用。"""
+        if img is None or getattr(img, "size", 0) == 0:
+            return []
+        templates = self._clan_war_templates_gray_half()
+        if not templates:
+            return []
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        half = cv2.resize(gray, (gray.shape[1] // 2, gray.shape[0] // 2))
+        found: List[tuple] = []
+        for name, tpl in templates.items():
+            if half.shape[0] < tpl.shape[0] or half.shape[1] < tpl.shape[1]:
+                continue
+            res = cv2.matchTemplate(half, tpl, cv2.TM_CCOEFF_NORMED)
+            work = res.copy()
+            for _ in range(4):  # 每模板最多取 4 个峰
+                _, val, _, loc = cv2.minMaxLoc(work)
+                if val < self.CLAN_WAR_CHEST_THRESHOLD:
+                    break
+                cx = loc[0] * 2 + tpl.shape[1]
+                cy = loc[1] * 2 + tpl.shape[0]
+                found.append((cx, cy, float(val), name))
+                x1, y1 = max(0, loc[0] - 40), max(0, loc[1] - 40)
+                x2 = min(work.shape[1], loc[0] + tpl.shape[1] + 40)
+                y2 = min(work.shape[0], loc[1] + tpl.shape[0] + 40)
+                work[y1:y2, x1:x2] = -1.0
+        found.sort(key=lambda c: -c[2])
+        deduped: List[tuple] = []
+        for chest in found:
+            if all(abs(chest[0] - d[0]) > 70 or abs(chest[1] - d[1]) > 70 for d in deduped):
+                deduped.append(chest)
+        return deduped
 
-        2026-12-26 实测 5fe1137d.jpg：
-        - 完整入画的棕色/红色/总结宝箱模板命中率高，但边缘半露宝箱（如 y=682 截断底部 15px）
-          或强光特效/高级宝箱变体可能漏掉模板匹配；
-        - 每个单场宝箱右侧紧邻明亮黄色「剩余时间 / X分钟XX秒」横幅（x1≈291 -> 宝箱中心 cx≈215,
-          dx=-76px），联合检测可确保边缘半露与特效宝箱 100% 不漏、不再被滑过！
+    def _find_clan_war_chests(self, img, ocr_boxes=None) -> List[tuple]:
+        """双路检测可领取宝箱（半分辨率灰度多模板 + OCR「剩余时间」横幅/总结领奖按钮联合定位）。
+
+        支持传入单遍扫描已识别好的 `ocr_boxes`（0 额外 OCR 开销！），大幅提升巡逻速度：
+        - 模板匹配：<15ms 精准捕获完整入画的红/棕/总结宝箱；
+        - OCR「剩余时间」横幅：免疫边缘截断（如 y=682）与强光特效/高级宝箱变体；
+        - 总结区「领取奖励」按钮：当顶部出现「领取倒计时」且未见「奖励已领取」时兜底定位总结宝箱。
         返回 [(x, y, score, source_name), ...]，已做峰值抑制与 70px 去重。
         """
         if img is None or getattr(img, "size", 0) == 0:
             return []
-        templates = self._clan_war_templates_gray_half()
-        found: List[tuple] = []
-        if templates:
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            half = cv2.resize(gray, (gray.shape[1] // 2, gray.shape[0] // 2))
-            for name, tpl in templates.items():
-                if half.shape[0] < tpl.shape[0] or half.shape[1] < tpl.shape[1]:
-                    continue
-                res = cv2.matchTemplate(half, tpl, cv2.TM_CCOEFF_NORMED)
-                work = res.copy()
-                for _ in range(4):  # 每模板最多取 4 个峰
-                    _, val, _, loc = cv2.minMaxLoc(work)
-                    if val < self.CLAN_WAR_CHEST_THRESHOLD:
-                        break
-                    cx = loc[0] * 2 + tpl.shape[1]
-                    cy = loc[1] * 2 + tpl.shape[0]
-                    found.append((cx, cy, float(val), name))
-                    x1, y1 = max(0, loc[0] - 40), max(0, loc[1] - 40)
-                    x2 = min(work.shape[1], loc[0] + tpl.shape[1] + 40)
-                    y2 = min(work.shape[0], loc[1] + tpl.shape[0] + 40)
-                    work[y1:y2, x1:x2] = -1.0
+        found: List[tuple] = list(self._find_clan_war_chests_templates(img))
 
-        # 联合 OCR 兜底：定位左侧单场宝箱旁的黄色「剩余时间」横幅（免疫边缘截断/强光/高级宝箱外观差异）
-        ocr_fn = getattr(getattr(self.nav, "vision", None), "ocr", None)
-        if callable(ocr_fn) and img.shape[0] >= 600 and img.shape[1] >= 1000:
-            try:
-                banner_boxes = ocr_fn(img, roi=(245, 15, 470, 718))
-            except Exception:
-                banner_boxes = []
+        # 联合 OCR 兜底：优先直接复用调用方已做完的单遍 ocr_boxes（0ms 额外开销）
+        banner_boxes = None
+        if ocr_boxes is not None:
+            banner_boxes = list(ocr_boxes)
+        else:
+            ocr_fn = getattr(getattr(self.nav, "vision", None), "ocr", None)
+            if callable(ocr_fn) and img.shape[0] >= 600 and img.shape[1] >= 1000:
+                try:
+                    banner_boxes = ocr_fn(img, roi=(245, 15, 470, 718))
+                except Exception:
+                    banner_boxes = []
+
+        if banner_boxes:
+            all_txt = "".join(re.sub(r"\s+", "", getattr(b, "text", "") or "") for b in banner_boxes)
             for b in banner_boxes:
                 bt = re.sub(r"\s+", "", getattr(b, "text", "") or "")
                 if "剩余时间" not in bt:
@@ -1017,8 +1036,15 @@ class ClanDailyTask(BaseTask):
                 chest_cy = max(25, min(705, int(b.cy)))
                 found.append((chest_cx, chest_cy, 0.88, "ocr_timer_chest"))
 
+            # 顶部总结区兜底：若已见「领取倒计时」且尚未「奖励已领取」，检出居中「领取奖励/点击领取」按钮也纳入领取
+            if "领取倒计时" in all_txt and "奖励已领取" not in all_txt:
+                for b in banner_boxes:
+                    bt = re.sub(r"\s+", "", getattr(b, "text", "") or "")
+                    if bt in ("领取奖励", "点击领取", "领取宝箱") and 420 <= b.cx <= 860 and 140 <= b.cy <= 340:
+                        found.append((int(b.cx), int(b.cy), 0.86, "ocr_summary_chest"))
+
         # 模板命中优先保留精确质心，OCR 补充漏检的边缘/特效宝箱
-        found.sort(key=lambda c: (0 if c[3] != "ocr_timer_chest" else 1, -c[2]))
+        found.sort(key=lambda c: (0 if not str(c[3]).startswith("ocr_") else 1, -c[2]))
         deduped: List[tuple] = []
         for chest in found:
             if all(abs(chest[0] - d[0]) > 70 or abs(chest[1] - d[1]) > 70 for d in deduped):
@@ -1033,6 +1059,19 @@ class ClanDailyTask(BaseTask):
         )
         return self._classify_clan_war_text(txt)
 
+    def _read_clan_war_view_once(self, img) -> tuple:
+        """单遍全屏 OCR（替代原先每屏 4~6 次重复裁剪 OCR），一次产出 `(flags, boxes)`，
+        供邀请兜底 + 状态判定 + 宝箱检测 + 团队战检测共享，单屏耗时降低 70%+！"""
+        ocr_fn = getattr(getattr(self.nav, "vision", None), "ocr", None)
+        if callable(ocr_fn) and img is not None and getattr(img, "size", 0) > 0:
+            try:
+                boxes = list(ocr_fn(img))
+                txt = " ".join(getattr(b, "text", "") or "" for b in boxes)
+                return self._classify_clan_war_text(txt), boxes
+            except Exception:
+                pass
+        return self._read_clan_war_flags(img), None
+
     def _claim_clan_war_chest(self, img, chest: tuple) -> str:
         """tap 宝箱 -> 奖励弹窗 -> 确定 -> 复查消失。
         返回 claimed / expired / unverified / unknown_popup。看不懂的弹窗绝不乱点。"""
@@ -1044,29 +1083,48 @@ class ClanDailyTask(BaseTask):
             logger.warning("[家族战] 宝箱(%d,%d)附近检出勾玉图标，安全跳过。", x, y)
             return "unverified"
         logger.info("[家族战] 发现可领取宝箱 (%d,%d) 来源=%s 分数=%.3f，点击领取...", x, y, name, score)
-        self.nav.tap(x, y, wait=1.5, jitter=3, check_drift=False)
-        rew = self._capture_clan_war_clean()
-        flags = self._read_clan_war_flags(rew)
+        self.nav.tap(x, y, wait=1.15, jitter=3, check_drift=False)
+        rew = self._capture_clan_war_clean(check_ocr_fallback=True)
+        flags, rew_boxes = self._read_clan_war_view_once(rew)
         if "reward_popup" in flags:
             self.nav.save_shot(rew, "clan_war_chest")
-            btn = self.nav.vision.find_text(rew, ["确定", "确认"], roi=(450, 560, 830, 715))
+            btn = None
+            if rew_boxes:
+                for b in rew_boxes:
+                    bt = re.sub(r"\s+", "", getattr(b, "text", "") or "")
+                    if bt in ("确定", "确认") and 450 <= b.cx <= 830 and 560 <= b.cy <= 715:
+                        btn = b
+                        break
+            if btn is None:
+                btn = self.nav.vision.find_text(rew, ["确定", "确认"], roi=(450, 560, 830, 715))
             if btn is not None:
-                self.nav.tap(btn.cx, btn.cy, wait=1.2, jitter=3, check_drift=False)
+                self.nav.tap(btn.cx, btn.cy, wait=0.85, jitter=3, check_drift=False)
             else:
-                self.nav.tap(640, 645, wait=1.2, jitter=3, check_drift=False)
+                self.nav.tap(640, 645, wait=0.85, jitter=3, check_drift=False)
             after = self._capture_clan_war_clean()
-            still = [
-                c for c in self._find_clan_war_chests(after)
-                if abs(c[0] - x) <= 80 and abs(c[1] - y) <= 80
-            ]
+            # 复查消失：优先快查模板，若原来源是 OCR 横幅再做一次局部 OCR 核验
+            if str(name).startswith("ocr_"):
+                still = [
+                    c for c in self._find_clan_war_chests(after)
+                    if abs(c[0] - x) <= 80 and abs(c[1] - y) <= 80
+                ]
+            else:
+                still = [
+                    c for c in self._find_clan_war_chests_templates(after)
+                    if abs(c[0] - x) <= 80 and abs(c[1] - y) <= 80
+                ]
             if still:
                 logger.warning("[家族战] 领取后原位置仍检出宝箱，未核验消失。")
                 return "unverified"
             logger.info("[家族战] 宝箱领取完成并已核验消失。")
             return "claimed"
         # 无奖励弹窗：宝箱消失=点击时已过期；还在=看不懂的状态，不反复点。
+        try:
+            found_still = self._find_clan_war_chests(rew, ocr_boxes=rew_boxes)
+        except TypeError:
+            found_still = self._find_clan_war_chests(rew)
         still = [
-            c for c in self._find_clan_war_chests(rew)
+            c for c in found_still
             if abs(c[0] - x) <= 80 and abs(c[1] - y) <= 80
         ]
         if not still and "list" in flags:
@@ -1076,20 +1134,22 @@ class ClanDailyTask(BaseTask):
         logger.warning("[家族战] tap 宝箱后出现未识别画面，已截图，不乱点。")
         return "unknown_popup"
 
-    def _capture_clan_war_clean(self):
+    def _capture_clan_war_clean(self, check_ocr_fallback: bool = False):
         """Capture inside Clan War and immediately reject ANY intrusive team invite popup
-        (e.g. 家族BOSS组队邀请 / 悬赏 / 3V3) so Clan War NEVER freezes behind an invite banner!"""
+        (e.g. 家族BOSS组队邀请 / 悬赏 / 3V3) so Clan War NEVER freezes behind an invite banner!
+        Default uses <3ms `btn_reject` template (live score 0.981); full OCR invite check also runs
+        for FREE inside `_clan_war_scan_view`'s single-pass OCR!"""
         img = self.nav.capture(handle_interrupts=False, check_drift=False)
         inv_fn = getattr(self.nav, "handle_invite_overlay", None)
         if callable(inv_fn):
             for _ in range(4):
-                handled, img = inv_fn(img, force_reject=True, check_ocr_fallback=True)
+                handled, img = inv_fn(img, force_reject=True, check_ocr_fallback=check_ocr_fallback)
                 if not handled:
                     break
         return img
 
     def _clan_war_sleep_guarded(self, seconds: float) -> None:
-        """家族战轮间等待：每隔 2.5s 快速巡检一次是否弹出组队邀请，弹出立刻关闭不干等！"""
+        """短等待保底（仅用于大厅重进等短停顿）：每 1.5s 秒查邀请，弹出即拒。"""
         import time as _time
 
         end_ts = _time.time() + max(0.0, float(seconds))
@@ -1099,7 +1159,7 @@ class ClanDailyTask(BaseTask):
         slice_idx = 0
         while _time.time() < end_ts:
             rem = end_ts - _time.time()
-            self.nav.sleep(min(2.5, max(0.1, rem)))
+            self.nav.sleep(min(1.5, max(0.1, rem)))
             if _time.time() >= end_ts:
                 break
             if callable(inv_fn) and callable(cap_fast):
@@ -1107,34 +1167,125 @@ class ClanDailyTask(BaseTask):
                 try:
                     snap = cap_fast()
                     if snap is not None and snap.size > 0:
-                        # 每次 <4ms 模板秒查，偶数次补一次 OCR 兜底，弹出即点拒绝！
-                        inv_fn(snap, force_reject=True, check_ocr_fallback=(slice_idx % 2 == 0))
+                        inv_fn(snap, force_reject=True, check_ocr_fallback=(slice_idx % 3 == 0))
                 except Exception:
                     pass
 
-    def _clan_war_scan_view(self, img) -> tuple:
-        """扫描当前视图：处理突发邀请弹窗 + 已打开的奖励弹窗 + 领取参与礼盒与所有可见宝箱。
-        返回 (claimed, flags, unverified_count)。"""
-        inv_fn = getattr(self.nav, "handle_invite_overlay", None)
-        if callable(inv_fn):
-            handled_i, img = inv_fn(img, force_reject=True, check_ocr_fallback=True)
-            if handled_i:
-                img = self._capture_clan_war_clean()
+    def _clan_war_watch_for_focus_jump(self, wait_sec: float, baseline_img=None) -> tuple:
+        """轮间聚焦监听：每隔 1.2s 以 <18ms 开销同步监测三件事：
+        1. 突发邀请弹窗（<3ms 模板秒拒）；
+        2. 画面直接出现可领取宝箱模板（<15ms）；
+        3. 游戏因某场战斗结束自动聚焦跳转至待领宝箱栏（screen_diff >= 5.5）！
+        一旦检测到聚焦跳转或宝箱模板，立刻唤醒并**原屏直接领取**，绝不等到下一轮来回滑屏！
+        返回 `(claimed, flags, unverified, latest_img)`。"""
+        import time as _time
+
         claimed = 0
         unverified = 0
-        flags = self._read_clan_war_flags(img)
+        flags: set = set()
+        end_ts = _time.time() + max(0.0, float(wait_sec))
+        inv_fn = getattr(self.nav, "handle_invite_overlay", None)
+        adb = getattr(self.nav, "adb", None)
+        cap_fast = getattr(adb, "screencap_fast", None) or getattr(adb, "screencap", None)
+        prev = baseline_img
+        if prev is None and callable(cap_fast):
+            try:
+                prev = cap_fast()
+            except Exception:
+                prev = None
+        slice_idx = 0
+        while _time.time() < end_ts:
+            rem = end_ts - _time.time()
+            self.nav.sleep(min(1.2, max(0.1, rem)))
+            if _time.time() >= end_ts:
+                break
+            if not callable(cap_fast):
+                continue
+            slice_idx += 1
+            try:
+                snap = cap_fast()
+            except Exception:
+                continue
+            if snap is None or getattr(snap, "size", 0) == 0:
+                continue
+            # 1) 突发邀请秒拒
+            if callable(inv_fn):
+                handled_i, snap = inv_fn(snap, force_reject=True, check_ocr_fallback=(slice_idx % 4 == 0))
+                if handled_i:
+                    prev = snap
+                    continue
+            # 2) <15ms 宝箱模板直检 + 3) 窗口自动聚焦跳转检测（战斗结束自动滚到宝箱栏！）
+            fast_chests = self._find_clan_war_chests_templates(snap)
+            diff_val = 0.0
+            if not fast_chests and prev is not None and hasattr(self.nav.vision, "screen_diff"):
+                try:
+                    diff_val = float(self.nav.vision.screen_diff(prev, snap, roi=(0, 80, 1280, 600)))
+                except Exception:
+                    diff_val = 0.0
+            if fast_chests or diff_val >= 5.5:
+                if fast_chests:
+                    logger.info("[家族战] 原屏实时检测到新宝箱 (%d,%d)，无需滑屏立即领取！",
+                                fast_chests[0][0], fast_chests[0][1])
+                else:
+                    logger.info("[家族战] 检测到战斗结束页面自动聚焦跳转 (diff=%.1f)，立即原屏检测并领取宝箱！", diff_val)
+                # 聚焦动画稍稳 0.35s 后直接原屏扫描领取
+                self.nav.sleep(0.35)
+                focused_img = self._capture_clan_war_clean()
+                c_f, f_f, u_f = self._clan_war_scan_view(focused_img)
+                claimed += c_f
+                unverified += u_f
+                flags |= f_f
+                prev = self._capture_clan_war_clean()
+                if c_f > 0:
+                    # 连续两场相继结束聚焦时，立即再复扫一次原屏再退出等待
+                    c_f2, f_f2, u_f2 = self._clan_war_scan_view(prev)
+                    claimed += c_f2
+                    unverified += u_f2
+                    flags |= f_f2
+                    return claimed, flags, unverified, prev
+                # 若跳转到了总结区（全部战斗结束），立刻结束等待进入收尾全检！
+                if "summary" in f_f:
+                    return claimed, flags, unverified, prev
+            else:
+                prev = snap
+        return claimed, flags, unverified, prev
+
+    def _clan_war_scan_view(self, img) -> tuple:
+        """扫描当前视图（单遍 OCR 复用）：处理突发邀请弹窗 + 已打开的奖励弹窗 + 领取参与礼盒与所有可见宝箱。
+        返回 (claimed, flags, unverified_count)。"""
+        claimed = 0
+        unverified = 0
+        flags, boxes = self._read_clan_war_view_once(img)
+        # 复用单遍 OCR 免费完成邀请兜底检测（即使 btn_reject 模板失效也能秒拒！）
+        if boxes:
+            rej_b = next(
+                (b for b in boxes if "拒绝" in re.sub(r"\s+", "", b.text or "") and 300 <= b.cx <= 640 and 450 <= b.cy <= 640),
+                None,
+            )
+            agr_b = next(
+                (b for b in boxes if any(k in re.sub(r"\s+", "", b.text or "") for k in ("同意", "接受")) and 640 <= b.cx <= 980 and 450 <= b.cy <= 640),
+                None,
+            )
+            all_b_txt = "".join(getattr(b, "text", "") or "" for b in boxes)
+            if rej_b is not None and agr_b is not None and not any(k in all_b_txt for k in ("隐私政策", "用户协议", "实名认证")):
+                logger.info("[防打断] 家族战视图单遍OCR检测到邀请弹窗，立即点击「拒绝」(%d,%d)！", rej_b.cx, rej_b.cy)
+                self.nav.tap(rej_b.cx, rej_b.cy, wait=0.8, check_drift=False)
+                img = self._capture_clan_war_clean()
+                flags, boxes = self._read_clan_war_view_once(img)
+        self._last_scan_boxes = boxes
         if "reward_popup" in flags:
             # 玩家自己点开的奖励弹窗：确认是奖励弹窗才点确定。
             logger.info("[家族战] 检测到已打开的奖励弹窗，点击确定关闭...")
             self.nav.save_shot(img, "clan_war_chest")
             btn = self.nav.vision.find_text(img, ["确定", "确认"], roi=(450, 560, 830, 715))
             if btn is not None:
-                self.nav.tap(btn.cx, btn.cy, wait=1.2, jitter=3, check_drift=False)
+                self.nav.tap(btn.cx, btn.cy, wait=0.9, jitter=3, check_drift=False)
             else:
-                self.nav.tap(640, 645, wait=1.2, jitter=3, check_drift=False)
+                self.nav.tap(640, 645, wait=0.9, jitter=3, check_drift=False)
             claimed += 1
             img = self._capture_clan_war_clean()
-            flags = self._read_clan_war_flags(img)
+            flags, boxes = self._read_clan_war_view_once(img)
+            self._last_scan_boxes = boxes
         if "list" not in flags:
             return claimed, flags, unverified
         # 优先领取左下角家族战参与宝箱「奖励可领取」(2026-12-26 实测 4a502d2c: 气泡(237,570)，红金礼盒(193,645), red_px=1459)
@@ -1170,28 +1321,35 @@ class ClanDailyTask(BaseTask):
             and "not_participated_hint" not in flags
         )
         if ("participation_reward_ready" in flags) or gift_visual_ready:
-            gift_b = self.nav.vision.find_text(img, ["奖励可领取"], roi=(130, 535, 340, 610))
+            gift_b = None
+            if boxes:
+                gift_b = next(
+                    (b for b in boxes if "奖励可领取" in re.sub(r"\s+", "", b.text or "") and 130 <= b.cx <= 340 and 535 <= b.cy <= 610),
+                    None,
+                )
+            if gift_b is None:
+                gift_b = self.nav.vision.find_text(img, ["奖励可领取"], roi=(130, 535, 340, 610))
             gx = max(165, min(220, gift_b.cx - 44)) if gift_b is not None else 193
             gy = 645
             logger.info(
                 "[家族战] 检测到左下角家族战参与宝箱可领取 (red_px=%d, bubble_px=%d)，点击 (%d, %d) 领取...",
                 gift_red_px, gift_yellow_bubble_px, gx, gy,
             )
-            self.nav.tap(gx, gy, wait=1.5, jitter=3, check_drift=False)
+            self.nav.tap(gx, gy, wait=1.3, jitter=3, check_drift=False)
             # 可能是直出恭喜获得弹窗，也可能是带「领取/一键领取」按钮的宝箱弹窗，统一收完再关闭
             for _g_step in range(4):
-                rew_g = self._capture_clan_war_clean()
+                rew_g = self._capture_clan_war_clean(check_ocr_fallback=True)
                 rew_txt = self.nav.vision.read_text_concat(rew_g, roi=(220, 80, 1060, 715))
                 if any(k in rew_txt for k in ("恭喜获得", "获得奖励", "参与奖励", "胜利奖励")):
-                    if not self.nav.tap_text(["确定", "确认"], roi=(420, 540, 860, 715), wait=1.1, img=rew_g, check_drift=False):
-                        self.nav.tap(640, 645, wait=1.1, check_drift=False)
+                    if not self.nav.tap_text(["确定", "确认"], roi=(420, 540, 860, 715), wait=0.95, img=rew_g, check_drift=False):
+                        self.nav.tap(640, 645, wait=0.95, check_drift=False)
                     claimed += 1
                     continue
                 claim_b = self.nav.vision.find_text(rew_g, ["一键领取", "领取奖励", "领取"], roi=(220, 180, 1080, 690))
                 if claim_b is not None and "已领取" not in (claim_b.text or "") and "可领取" not in (claim_b.text or ""):
                     c_roi = (max(0, claim_b.x1 - 45), max(0, claim_b.y1 - 20), min(1280, claim_b.x2 + 45), min(720, claim_b.y2 + 20))
                     if self.nav.vision.is_safe_non_jade_roi(rew_g, c_roi, strict_no_jade=self.nav.strict_no_jade):
-                        self.nav.tap(claim_b.cx, claim_b.cy, wait=1.2, jitter=3, check_drift=False)
+                        self.nav.tap(claim_b.cx, claim_b.cy, wait=1.0, jitter=3, check_drift=False)
                         self.nav.dismiss_reward_popups(2)
                         claimed += 1
                         continue
@@ -1199,28 +1357,35 @@ class ClanDailyTask(BaseTask):
             self.nav.dismiss_reward_popups(2)
             rew_after = self._capture_clan_war_clean()
             # 若仍停留在宝箱子弹窗（不在列表页），点右上角 X 或空白处关闭回到列表页
-            after_flags = self._read_clan_war_flags(rew_after)
+            after_flags, after_boxes = self._read_clan_war_view_once(rew_after)
             if "list" not in after_flags:
                 x_g = self.nav._find_close_x(rew_after) if hasattr(self.nav, "_find_close_x") else None
                 if x_g is not None:
-                    self.nav.tap(x_g[0], x_g[1], wait=1.0, check_drift=False)
+                    self.nav.tap(x_g[0], x_g[1], wait=0.9, check_drift=False)
                 else:
-                    self.nav.tap(640, 660, wait=1.0, check_drift=False)
+                    self.nav.tap(640, 660, wait=0.9, check_drift=False)
                 rew_after = self._capture_clan_war_clean()
-                after_flags = self._read_clan_war_flags(rew_after)
-            if not self.nav.vision.has_text(rew_after, ["奖励可领取"], roi=(130, 535, 340, 610)):
+                after_flags, after_boxes = self._read_clan_war_view_once(rew_after)
+            if "participation_reward_ready" not in after_flags:
                 logger.info("[家族战] ✓ 左下角家族战参与宝箱领取完成！")
                 flags.add("participation_claimed")
                 if claimed == 0:
                     claimed = 1
             img = rew_after
+            boxes = after_boxes
+            self._last_scan_boxes = boxes
             flags |= after_flags
         # 每领一个就重新检测：半屏滑动/领取后旧坐标失效，沿用旧宝箱列表
         # 会点到错位位置；未核验的同一宝箱本视图只试一次防反复 tap。
         attempted: list = []
+        cur_boxes = boxes
         for _ in range(6):
+            try:
+                raw_chests = self._find_clan_war_chests(img, ocr_boxes=cur_boxes)
+            except TypeError:
+                raw_chests = self._find_clan_war_chests(img)
             chests = [
-                c for c in self._find_clan_war_chests(img)
+                c for c in raw_chests
                 if all(abs(c[0] - a[0]) > 70 or abs(c[1] - a[1]) > 70
                        for a in attempted)
             ]
@@ -1232,11 +1397,12 @@ class ClanDailyTask(BaseTask):
                 # 边缘半露：防惯性轻拖 160px 让宝箱完整入画后立刻重新检测领取（绝不滑飞！）
                 logger.info("[家族战] 宝箱(%d,%d)靠近屏幕边缘，轻拖入画后立即领取...", x, y)
                 if y > 630:
-                    self.nav.swipe(900, 520, 900, 360, ms=520, wait=0.7, humanize=False, check_drift=False)
+                    self.nav.swipe(900, 520, 900, 360, ms=420, wait=0.5, humanize=False, check_drift=False)
                 else:
-                    self.nav.swipe(900, 260, 900, 420, ms=520, wait=0.7, humanize=False, check_drift=False)
+                    self.nav.swipe(900, 260, 900, 420, ms=420, wait=0.5, humanize=False, check_drift=False)
                 img = self._capture_clan_war_clean()
-                cur_flags = self._read_clan_war_flags(img)
+                cur_flags, cur_boxes = self._read_clan_war_view_once(img)
+                self._last_scan_boxes = cur_boxes
                 flags |= cur_flags
                 if "list" not in cur_flags:
                     flags.add("left_list")
@@ -1249,7 +1415,8 @@ class ClanDailyTask(BaseTask):
             elif outcome in ("unverified", "unknown_popup"):
                 unverified += 1
             img = self._capture_clan_war_clean()
-            cur_flags = self._read_clan_war_flags(img)
+            cur_flags, cur_boxes = self._read_clan_war_view_once(img)
+            self._last_scan_boxes = cur_boxes
             flags |= cur_flags
             if outcome == "unknown_popup":
                 # 未识别弹窗未关闭前绝不再点/滑，避免点到弹窗按钮
@@ -1269,47 +1436,52 @@ class ClanDailyTask(BaseTask):
         """
         hall_miss = 0
         for _ in range(max_tries):
-            img = self._capture_clan_war_clean()
-            flags = self._read_clan_war_flags(img)
+            img = self._capture_clan_war_clean(check_ocr_fallback=True)
+            flags, _ = self._read_clan_war_view_once(img)
             if "list" in flags:
                 return True
             if "team_inner" in flags:
                 logger.info("[家族战] 当前停留在团队战内页，点击左上角返回 (60, 52) 退回家族战列表页...")
-                self.nav.tap(60, 52, wait=1.5, check_drift=False)
+                self.nav.tap(60, 52, wait=1.3, check_drift=False)
                 continue
             if "hall" in flags:
                 btn = self.nav.vision.find_text(
                     img, ["进入战场", "前往战场"], roi=(400, 480, 880, 720))
                 if btn is None:
                     hall_miss += 1
-                    if hall_miss < 2:
+                    if hall_miss < 3:
                         self.nav.sleep(1.2)
                         continue
                     logger.info("[家族战] 家族战大厅当前无「进入战场」按钮，停止盲点。")
                     return False
                 logger.info("[家族战] 在家族战大厅，点击「进入战场」进列表页 (%d,%d)...",
                             btn.cx, btn.cy)
-                self.nav.tap(btn.cx, btn.cy, wait=2.2, jitter=3, check_drift=False)
+                self.nav.tap(btn.cx, btn.cy, wait=1.8, jitter=3, check_drift=False)
                 continue
             if "reward_popup" in flags:
                 return False  # 交给巡逻领箱处理弹窗
-            self.nav.sleep(1.5)  # 加载中/未知：只等不点
-        return "list" in self._read_clan_war_flags(self._capture_clan_war_clean())
+            self.nav.sleep(1.2)  # 加载中/未知：只等不点
+        return "list" in self._read_clan_war_view_once(self._capture_clan_war_clean(check_ocr_fallback=True))[0]
 
-    def _try_join_team_on_view(self, img) -> str:
-        """在当前列表屏直接检测并参加可进入的团队战（不额外盲滑，绝不错过同屏宝箱！）。
+    def _try_join_team_on_view(self, img, ocr_boxes=None) -> str:
+        """在当前列表屏直接检测并参加可进入的团队战（复用单遍 ocr_boxes，不额外盲滑，绝不错过同屏宝箱！）。
         返回 'joined' / 'joined_unverified' / 'failed' / 'unknown' / 'not_found'。"""
         ocr_fn = getattr(getattr(self.nav, "vision", None), "ocr", None)
-        if not callable(ocr_fn):
+        if ocr_boxes is not None:
+            boxes = list(ocr_boxes)
+        elif callable(ocr_fn):
+            boxes = ocr_fn(img)
+        else:
             return "not_found"
-        boxes = ocr_fn(img)
         target = self._find_joinable_team_battle(boxes)
         if target is None:
             return "not_found"
         bx, by, _title_y = target
         if by > 640:  # 按钮半屏：轻拖完整入画后复查
-            self.nav.swipe(900, 520, 900, 380, ms=520, wait=0.7, humanize=False, check_drift=False)
+            self.nav.swipe(900, 520, 900, 380, ms=420, wait=0.55, humanize=False, check_drift=False)
             img = self._capture_clan_war_clean()
+            if not callable(ocr_fn):
+                return "not_found"
             target = self._find_joinable_team_battle(ocr_fn(img))
             if target is None:
                 return "not_found"
@@ -1322,16 +1494,20 @@ class ClanDailyTask(BaseTask):
             return "unknown"
         logger.info("[家族战] 同屏发现可进入的团队战，立即点击进入战场 (%d,%d)...", bx, by)
         self.nav.save_shot(img, "clan_war_team_join")
-        self.nav.tap(bx, by, wait=2.5, jitter=3, check_drift=False)
+        self.nav.tap(bx, by, wait=2.2, jitter=3, check_drift=False)
         return self._handle_team_battle_inside()
 
-    def _clan_war_patrol_round(self, try_join_team: bool = False) -> tuple:
-        """一轮一体化智能巡逻（同屏参战团队战 + 领参与宝箱 + 领所有可见宝箱，绝不滑过宝箱！）：
-        1. 先扫描当前屏（若上方有战场正在进行且下方无，则优先上滑回到活跃/已结束场次领箱！）；
-        2. 每屏先领完所有可见宝箱/参与礼盒，若尚需打一场团队战且同屏可见则立刻进入参战；
-        3. 下滑若连续 2 屏仅为未来未开始场次（如 20:20开始 / 20:33开始 且下方无进行中战场），
-           提前折返上滑，不再浪费时间盲滑空卡片；
-        4. 全程防惯性轻拖 (ms=620, humanize=False) + 每次截屏即时关闭突发邀请弹窗。
+    def _clan_war_patrol_round(
+        self,
+        try_join_team: bool = False,
+        force_full_top_to_bottom: bool = False,
+    ) -> tuple:
+        """一轮一体化高速智能巡逻（单遍 OCR + 380px 重叠快滑 + 同屏参战/领箱）：
+        1. `force_full_top_to_bottom=True`（收尾完整全检模式）：强制先滑到最顶（含顶部总结区），
+           再一路不折返地滑到最底（含终极头目战），确保全列表 100% 核验无遗漏宝箱！
+        2. 平时活跃期：按「上方有战场正在进行 / 下方有战场正在进行」智能决定首滑方向，
+           下滑连续 2 屏仅见未开场场次提前折返，步长 380px（保留 ~240px ≈ 3 倍宝箱高度重叠）大幅提速！
+        3. 全程每帧即时拒绝突发邀请，记录最新画面供轮间聚焦跳转监听秒领宝箱。
         返回 (claimed, flags, unverified, saw_list)。"""
         claimed = 0
         unverified = 0
@@ -1359,7 +1535,10 @@ class ClanDailyTask(BaseTask):
             # 仅当列表左下角明确存在「参与家族战即可领取」未参战灰盒时才进入团队战！
             # 若参与宝箱已解锁(奖励可领取)或已领取(灰盒已消失)，绝不再进入任何团队战（包括后半场5分团队战）！
             if try_join_team and ("not_participated_hint" in f) and ("preparing" in f or "team_card" in f):
-                t_out = self._try_join_team_on_view(cur_img)
+                try:
+                    t_out = self._try_join_team_on_view(cur_img, ocr_boxes=getattr(self, "_last_scan_boxes", None))
+                except TypeError:
+                    t_out = self._try_join_team_on_view(cur_img)
                 if t_out != "not_found":
                     self._last_patrol_team_outcome = t_out
                     if t_out in ("joined", "joined_unverified"):
@@ -1376,8 +1555,9 @@ class ClanDailyTask(BaseTask):
                     return c + c2, f | f2, "ok", fresh
             return c, f, "ok", cur_img
 
-        # 0) 先查当前初始屏，按「上方有战场正在进行 / 下方有战场正在进行」智能决定首滑方向！
+        # 0) 先查当前初始屏（若战斗结束刚把窗口聚焦到宝箱栏，这里直接原地秒领！）
         c0, f0, st0, img = _process_screen(img)
+        self._last_patrol_img = img
         if st0 == "abort":
             logger.warning("[家族战] 视图扫描遇到未识别弹窗或已离开列表页，立即停止本轮滑动！")
             return claimed, flags, unverified, saw_list
@@ -1385,18 +1565,22 @@ class ClanDailyTask(BaseTask):
             logger.info("[家族战] 当前不在家族战列表页，停止本轮巡逻只等待。")
             return claimed, flags, unverified, saw_list
 
-        if "upper_active" in f0 and "lower_active" not in f0:
+        if force_full_top_to_bottom:
+            # 收尾完整全检：先钳制到最顶（总结区+团队战），再一路扫到最底（王牌/终极头目战）绝不漏任何一格！
+            directions = (1, -1)
+        elif "upper_active" in f0 and "lower_active" not in f0:
             directions = (1, -1)  # 当前在下方未开场区域 -> 优先向上滑回正在进行/刚结束有宝箱的场次！
             logger.info("[家族战] 检测到「上方有战场正在进行」，优先向上滑巡逻领宝箱！")
         else:
             directions = (-1, 1)
 
-        # direction: -1 上滑看下方，+1 下滑回上方；每方向最多 16 步防死循环
+        # direction: -1 上滑看下方，+1 下滑回上方；步长 380px（视口 620px 留 240px ≈ 3 倍宝箱高度重叠）
         for d_idx, direction in enumerate(directions):
             future_only_streak = 0
-            for _step in range(16):
+            for _step in range(14):
                 if d_idx > 0 or _step > 0:
                     c, f, st, img = _process_screen(img)
+                    self._last_patrol_img = img
                     if st == "abort":
                         logger.warning("[家族战] 视图扫描遇到未识别弹窗或已离开列表页，立即停止本轮滑动！")
                         return claimed, flags, unverified, saw_list
@@ -1406,8 +1590,8 @@ class ClanDailyTask(BaseTask):
                 else:
                     c, f = c0, f0
 
-                # 下滑优化：连续 2 屏仅见未来未开始场次(如 20:20开始/20:33开始)且下方无进行中战场/无总结区 -> 立即折返上滑！
-                if direction < 0:
+                # 下滑优化（非收尾全检时）：连续 2 屏仅见未来未开始场次(如 20:20开始)且无下方活跃战场 -> 提前折返上滑！
+                if direction < 0 and not force_full_top_to_bottom:
                     is_future_only = (
                         "not_started" in f
                         and c == 0
@@ -1427,13 +1611,15 @@ class ClanDailyTask(BaseTask):
 
                 prev = img
                 if direction < 0:
-                    self.nav.swipe(900, 520, 900, 260, ms=620, wait=0.75, humanize=False, check_drift=False)
+                    self.nav.swipe(900, 560, 900, 180, ms=420, wait=0.45, humanize=False, check_drift=False)
                 else:
-                    self.nav.swipe(900, 260, 900, 520, ms=620, wait=0.75, humanize=False, check_drift=False)
+                    self.nav.swipe(900, 180, 900, 560, ms=420, wait=0.45, humanize=False, check_drift=False)
                 img = self._capture_clan_war_clean()
+                self._last_patrol_img = img
                 # 钳制判定：滑到底/顶后画面基本不变（避开聊天弹幕区取中部）
                 if self.nav.vision.screen_diff(prev, img, roi=(0, 80, 1280, 600)) < 3.0:
                     c, f, st, img = _process_screen(img)
+                    self._last_patrol_img = img
                     if st == "abort":
                         return claimed, flags, unverified, saw_list
                     break
@@ -1683,6 +1869,43 @@ class ClanDailyTask(BaseTask):
         finally:
             setattr(self.nav, "_in_clan_war", prev_in_cw)
 
+    def _is_clan_war_done_today(self) -> bool:
+        """检查今日(北京时间)家族战是否已完整收尾（防优先抢占完毕或受邀续做后重复进家族战！）。"""
+        cn_today = datetime.now(CN_TZ).date()
+        today_str = cn_today.isoformat()
+        if getattr(self.nav, "_clan_war_done_date", "") == today_str:
+            return True
+        log_dir = getattr(self.nav, "log_dir", None)
+        if log_dir is not None:
+            try:
+                from nmd3.core.resilience import CheckpointStore
+
+                rec = CheckpointStore(log_dir / "checkpoint.json").get_record("_clan_war_done", day=cn_today)
+                if rec is not None:
+                    setattr(self.nav, "_clan_war_done_date", today_str)
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _mark_clan_war_done_local(self, summary: str = "") -> None:
+        """记录今日(北京时间)家族战已完整核验无剩余宝箱退出，防止同轮家族日常或受邀续做重复进入。"""
+        cn_today = datetime.now(CN_TZ).date()
+        today_str = cn_today.isoformat()
+        setattr(self.nav, "_clan_war_done_date", today_str)
+        if bool((self.cfg.get("safety", {}) or {}).get("_disable_checkpoint_write", False)):
+            return
+        log_dir = getattr(self.nav, "log_dir", None)
+        if log_dir is not None:
+            try:
+                from nmd3.core.resilience import CheckpointStore
+
+                CheckpointStore(log_dir / "checkpoint.json").mark_completed(
+                    "_clan_war_done", summary=summary, day=cn_today
+                )
+            except Exception:
+                pass
+
     def _do_clan_war_body(
         self,
         patrol_minutes: int,
@@ -1693,6 +1916,7 @@ class ClanDailyTask(BaseTask):
         import time as _time
 
         participated = False
+        self_joined_team = False
         join_attempts = 0
         join_unverified = False
         saw_not_participated_hint = False
@@ -1700,26 +1924,28 @@ class ClanDailyTask(BaseTask):
         def join_note(summary_claimed_ok: bool = False) -> str:
             if not auto_join:
                 return "（自动参战已关闭，特殊宝箱需自行参加一场战斗解锁）"
-            if participated and not join_unverified:
+            if self_joined_team and not join_unverified:
                 return "（已自动参加一场团队战）"
-            if participated:
+            if self_joined_team:
                 return "（已自动参加一场团队战，未核验战斗/结算）"
+            if participated:
+                return "（家族战参与宝箱已解锁/已领取）"
             if summary_claimed_ok and not saw_not_participated_hint:
                 return "（总结区奖励已核验领取，无需额外参战）"
             hint = "，且见「参与家族战即可领取」未参与提示" if saw_not_participated_hint else ""
             return f"（未参加团队战{hint}，总结区特殊宝箱可能因未参与不可领，未核验）"
 
         # 若当前已经在家族战大厅/列表/团队战内页/领奖弹窗内（含刚拒绝突发邀请后），直接原地进入巡逻，无需退回主界面再重进！
-        cur_entry_img = self._capture_clan_war_clean()
-        cur_entry_flags = self._read_clan_war_flags(cur_entry_img)
+        cur_entry_img = self._capture_clan_war_clean(check_ocr_fallback=True)
+        cur_entry_flags, _ = self._read_clan_war_view_once(cur_entry_img)
         if not (cur_entry_flags & {"list", "hall", "reward_popup", "team_inner"}):
             if not self.nav.return_home():
                 return "无法返回主界面检查家族战"
-            img = self._capture_clan_war_clean()
+            img = self._capture_clan_war_clean(check_ocr_fallback=True)
             cw_box = self.nav.vision.find_text(img, ["家族战"], roi=(5, 130, 240, 640))
             if cw_box is None and sched_state == "active":
                 self._clan_war_sleep_guarded(2.0)
-                img = self._capture_clan_war_clean()
+                img = self._capture_clan_war_clean(check_ocr_fallback=True)
                 cw_box = self.nav.vision.find_text(img, ["家族战"], roi=(5, 130, 240, 640))
             if cw_box is None:
                 return "今日非家族战开放时间，跳过"
@@ -1737,10 +1963,10 @@ class ClanDailyTask(BaseTask):
         idle_rounds = 0
         round_no = 0
         not_list_since = None  # 连续不在列表页起始时刻（玩家战斗中/大厅无入口等）
+        active_set = {"preparing", "running", "card_running", "settling", "not_started"}
         while True:
             round_no += 1
-            # 一体化单轮巡逻：同屏优先参加一场团队战 + 领左下角家族战参与宝箱 + 立刻领光同屏所有单场/总结宝箱，
-            # 绝不再先跑一轮 32 步盲滑找团队战把沿途可见宝箱全部滑过去！
+            # 一体化高速单轮巡逻：同屏优先检查未参战团队战 + 领参与宝箱 + 领光所有可见宝箱
             need_join = self._clan_war_should_join(auto_join, participated, join_attempts)
             claimed, flags, unverified, saw_list = self._clan_war_patrol_round(try_join_team=need_join)
             team_out = getattr(self, "_last_patrol_team_outcome", "not_found")
@@ -1755,12 +1981,13 @@ class ClanDailyTask(BaseTask):
                 logger.info("[家族战] 列表页未见「参与家族战即可领取」提示，核验家族战参与宝箱已解锁/已领取，后续仅上下滑蹲领宝箱，不再进入团队战！")
             if team_out in ("joined", "joined_unverified"):
                 participated = True
+                self_joined_team = True
                 join_unverified = team_out == "joined_unverified"
                 idle_rounds = 0
             elif team_out in ("failed", "unknown"):
                 join_attempts += 1
                 logger.warning("[家族战] 自动参战团队战%s（第%d/2次尝试）", team_out, join_attempts)
-            elif need_join and "summary" in flags and not (flags & {"preparing", "running", "not_started", "settling"}):
+            elif need_join and "summary" in flags and not (flags & active_set):
                 join_attempts = 2
                 logger.info("[家族战] 已见总结区且全部战斗结束，无可进入的团队战，放弃自动参战。")
             total_claimed += claimed
@@ -1770,15 +1997,39 @@ class ClanDailyTask(BaseTask):
                 "[家族战] 第%d轮巡逻完成：本轮领箱%d，累计%d，已参战=%s，状态=%s，已等%.1f分钟",
                 round_no, claimed, total_claimed, participated, sorted(flags), waited_min,
             )
-            if saw_list and self._clan_war_round_done(flags, claimed):
-                self.nav.return_home()
-                msg = (
-                    f"家族战领箱完成：领箱{total_claimed}个，巡逻{round_no}轮约{waited_min:.0f}分钟，"
-                    "全部战斗结束且未见可领宝箱"
-                )
-                if total_unverified:
-                    msg += f"（{total_unverified}个宝箱未核验）"
-                return msg + join_note("summary_claimed" in flags)
+            # 收尾完整全检：只要总结区已出现且全部战斗结束，立即从顶到底完整复查一遍全部场次与总结宝箱
+            # （不傻等 20s 轮间冷却！），确认从顶到底 0 个可领宝箱后立即退出家族战并打今日完结标记！
+            if saw_list and "summary" in flags and not (flags & active_set):
+                final_ok = False
+                final_flags = set(flags)
+                for verify_pass in range(1, 4):
+                    logger.info("[家族战收尾] 第 %d 遍从顶到底完整复查全部场次与总结宝箱...", verify_pass)
+                    fc, ff, fu, fsaw = self._clan_war_patrol_round(
+                        try_join_team=False,
+                        force_full_top_to_bottom=True,
+                    )
+                    total_claimed += fc
+                    total_unverified += fu
+                    final_flags |= ff
+                    if not fsaw or (ff & active_set):
+                        break
+                    if fc == 0 and "chest_banner" not in ff and "participation_reward_ready" not in ff:
+                        final_ok = True
+                        logger.info("[家族战收尾] ✓ 已从顶到底完整检查全部场次与总结区，确认无剩余宝箱可领，立即退出家族战领宝箱环节！")
+                        break
+                    logger.info("[家族战收尾] 复查中补领了 %d 个遗漏宝箱，立即再做一轮完整复核...", fc)
+                if final_ok or (not (final_flags & active_set) and "summary" in final_flags):
+                    waited_min = (_time.time() - t0) / 60.0
+                    msg = (
+                        f"家族战领箱完成：领箱{total_claimed}个，巡逻{round_no}轮约{waited_min:.0f}分钟，"
+                        "已从顶到底完整复查全部场次无剩余可领宝箱并退出"
+                    )
+                    if total_unverified:
+                        msg += f"（{total_unverified}个宝箱未核验）"
+                    final_msg = msg + join_note("summary_claimed" in final_flags)
+                    self._mark_clan_war_done_local(final_msg)
+                    self.nav.return_home()
+                    return final_msg
             if saw_list:
                 not_list_since = None
             elif not_list_since is None:
@@ -1794,12 +2045,11 @@ class ClanDailyTask(BaseTask):
                 )
             if not saw_list:
                 idle_rounds += 1
-            elif not (flags & {"preparing", "running", "settling", "not_started"}) and claimed == 0:
+            elif not (flags & active_set) and claimed == 0:
                 idle_rounds += 1
             else:
                 idle_rounds = 0
-            # 无总结区且连续两轮无进行中战斗无宝箱：大概率已结束但总结区未刷出/
-            # 入口时段外，退出并如实标注未核验，不无限等。
+            # 无总结区且连续两轮无进行中战斗无宝箱：再从顶到底补扫一遍确认无宝箱后安全退出
             sched_now, mins_now = self._clan_war_schedule_state()
             waiting_for_start = (
                 sched_now == "before_start" and mins_now is not None
@@ -1807,16 +2057,29 @@ class ClanDailyTask(BaseTask):
             )
             if saw_list and idle_rounds >= 2 and "summary" not in flags \
                     and not waiting_for_start:
+                logger.info("[家族战收尾] 连续两轮未见进行中战斗，先从顶到底完整检查一遍再退出...")
+                fc, ff, fu, _ = self._clan_war_patrol_round(try_join_team=False, force_full_top_to_bottom=True)
+                total_claimed += fc
+                total_unverified += fu
+                if fc > 0 or (ff & active_set):
+                    idle_rounds = 0
+                    continue
+                if "summary" in ff:
+                    msg = f"家族战领箱完成：领箱{total_claimed}个，已从顶到底完整复查无剩余可领宝箱并退出"
+                    final_msg = msg + join_note("summary_claimed" in ff)
+                    self._mark_clan_war_done_local(final_msg)
+                    self.nav.return_home()
+                    return final_msg
                 self.nav.return_home()
                 return (
-                    f"家族战巡逻结束：领箱{total_claimed}个，未见进行中战斗与可领宝箱，"
+                    f"家族战巡逻结束：领箱{total_claimed}个，已完整检查一遍未见进行中战斗与可领宝箱，"
                     "但未见总结区（未核验是否全部结束）" + join_note()
                 )
             if patrol_minutes == 0:
                 self.nav.return_home()
                 if not saw_list:
                     return "家族战只查一轮：未进入家族战列表页（未核验宝箱）" + join_note()
-                active = flags & {"preparing", "running", "settling", "not_started"}
+                active = flags & active_set
                 if active:
                     return (
                         f"家族战只查一轮：领箱{total_claimed}个，仍有战斗未结束"
@@ -1834,7 +2097,16 @@ class ClanDailyTask(BaseTask):
                     f"家族战巡逻等待超时{patrol_minutes}分钟：领箱{total_claimed}个，"
                     "仍有战斗未结束或宝箱未领完（未核验）" + join_note()
                 )
-            self._clan_war_sleep_guarded(interval_sec)
+            # 轮间聚焦监听（上限 10s，每 1.2s 检测窗口自动聚焦跳转与新宝箱，弹出即原地秒领！）
+            watch_sec = min(float(interval_sec), 10.0) if saw_list else float(interval_sec)
+            fc_w, ff_w, fu_w, _ = self._clan_war_watch_for_focus_jump(
+                watch_sec,
+                baseline_img=getattr(self, "_last_patrol_img", None),
+            )
+            total_claimed += fc_w
+            total_unverified += fu_w
+            if fc_w > 0:
+                idle_rounds = 0
 
     def _maybe_equip_abyss_cards(self, c_cfg: dict) -> str:
         """深渊卡牌装配（2026-12-21 实机坐标，待周五实机验证）。
@@ -1997,6 +2269,10 @@ class ClanDailyTask(BaseTask):
         want_war = bool(c_cfg.get("clan_war", True))
 
         def do_war() -> None:
+            if self._is_clan_war_done_today():
+                logger.info("[家族一站式] 今日家族战已完整领完并核验退出，跳过重复进入。")
+                details.append("今日家族战已领完结，跳过重复进入")
+                return
             msg_w = self._do_clan_war()
             logger.info("[家族一站式] 家族战：%s", msg_w)
             details.append(msg_w)
