@@ -740,14 +740,15 @@ class CombatAdapter:
 
     @classmethod
     def _looks_like_active_combat_hud(cls, img: np.ndarray) -> bool:
-        """Fast <1ms visual check that live run/battle HUD (normal OR dragon ride) is on screen."""
-        if cls.is_dragon_ride(img) or cls.has_boss_hp_bar(img) or cls.is_ultimate_ready(img):
-            return True
+        """Fast <1ms visual check that live run/battle HUD (normal OR dragon ride OR Boss HP bar) is on screen.
+        CRITICAL (caught live 2026-12-26 on 家族Boss waiting room): NEVER treat an isolated skill slot
+        (especially 角色小技能 (60,200) which overlaps the captain's avatar frame in every team waiting room!)
+        as active combat without Flip/Jump controls, Dragon Ride, or a Boss HP bar!
+        """
         if cls._has_bottom_run_controls(img):
             return True
-        for _, (sx, sy) in cls.SKILL_SLOTS:
-            if cls.is_skill_slot_ready(img, sx, sy):
-                return True
+        if cls.is_dragon_ride(img) or cls.has_boss_hp_bar(img):
+            return True
         return False
 
     def _perform_dragon_ride_tick(self, tick: int, label: str) -> None:
@@ -1437,14 +1438,18 @@ class CombatAdapter:
                         self.nav.vision, img, (self.SETTLE_TOP_ROI, self.SETTLE_BOT_ROI, self.SETTLE_MID_ROI)
                     )
                     cur_page = self.nav.detect_page(img)
-                if cur_page in self.LOBBY_PAGES:
+                if cur_page in self.LOBBY_PAGES or any(
+                    rk in txt for rk in ("点击邀请族员", "点击邀请好友", "队伍至少需要", "未就绪")
+                ):
                     if not any(k in txt for k in self.SETTLE_OVERLAY_BLOCKERS):
-                        if saw_combat_or_settle:
+                        if saw_combat_or_settle and cur_page in self.LOBBY_PAGES and not any(
+                            rk in txt for rk in ("点击邀请族员", "点击邀请好友", "队伍至少需要", "未就绪")
+                        ):
                             logger.info("[%s] 已自动回到页面 %s，战斗结束。", label, cur_page)
                             return True
                         lobby_no_hud_ticks += 1
                         if (lobby_no_hud_ticks >= 4 and (now - start) >= 3.5) or lobby_no_hud_ticks >= 8:
-                            logger.warning("[%s] 始终停留在页面 %s 且未检测到战斗 HUD/结算，判定未开局。", label, cur_page)
+                            logger.warning("[%s] 始终停留在页面 %s / 组队房且未检测到战斗 HUD/结算，判定未开局。", label, cur_page)
                             return False
                         self.nav.sleep(0.5)
                         continue

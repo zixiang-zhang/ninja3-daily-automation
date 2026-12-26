@@ -7440,6 +7440,60 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
     pause_taps = [xy for t, x, y in rh_state["taps"] if 3 <= t <= 17 and (x, y) == (1242, 34) for xy in [(x, y)]]
     assert len(pause_taps) <= 1, f"Spammed Pause during co-op combat! {rh_state['taps']}"
 
+    # 5. Regression (2026-12-26 19:55 live 家族Boss room):
+    #    - Bright golden avatar border at (60,200) in team waiting room MUST NOT trigger _looks_like_active_combat_hud()!
+    #    - ClanDailyTask._handle_clan_boss_room() MUST invite 2 waves when nobody joins and exit promptly via _leave_clan_boss_room()!
+    from nmd3.tasks.base import CombatAdapter
+    from nmd3.tasks.clan import ClanDailyTask
+
+    room_with_avatar = np.full((720, 1280, 3), 40, dtype=np.uint8)
+    # Paint bright golden square/ring at (60,200) simulating captain portrait border (沐沐 in 家族Boss room)
+    room_with_avatar[160:240, 20:100] = (40, 200, 245)
+    assert CombatAdapter._looks_like_active_combat_hud(room_with_avatar) is False, (
+        "Captain avatar at (60,200) must NEVER false-trigger active combat HUD!"
+    )
+
+    cb_state = {"invites": 0, "left": False, "combat_called": False, "now": 1000.0}
+
+    class _CbVis:
+        def read_text_concat(self, img, roi=None):
+            return "家族Boss 青面鬼 点击邀请族员 战斗部署 未就绪 队伍至少需要二人"
+
+        def read_text_zones(self, img, rois):
+            return self.read_text_concat(img)
+
+        def find_all_text(self, img, kws, roi=None):
+            return [TextBox("点击邀请族员", 0.99, 360 + i * 220, 300, 480 + i * 220, 340) for i in range(4)]
+
+        def ocr(self, img, roi=None):
+            return []
+
+    class _CbNav:
+        def __init__(self):
+            self.vision = _CbVis()
+            self.strict_no_jade = True
+
+        def capture(self, handle_interrupts=False, check_drift=False):
+            return room_with_avatar
+
+        def sleep(self, s):
+            cb_state["now"] += float(s)
+
+    import time as _tmod
+    orig_time = _tmod.time
+    try:
+        _tmod.time = lambda: cb_state["now"]
+        cb_task = ClanDailyTask(_CbNav(), DEFAULT_CONFIG)
+        cb_task._invite_clan_members_and_chat = lambda _im: (cb_state.__setitem__("invites", cb_state["invites"] + 1) or 0, True)
+        cb_task._leave_clan_boss_room = lambda: cb_state.__setitem__("left", True)
+        cb_task.combat.run_until_settled = lambda **kw: cb_state.__setitem__("combat_called", True) or False
+        out_cb = cb_task._handle_clan_boss_room()
+    finally:
+        _tmod.time = orig_time
+
+    assert cb_state["combat_called"] is False, "Must NEVER launch combat while in empty 家族Boss waiting room!"
+    assert cb_state["invites"] == 2 and cb_state["left"] is True and out_cb.startswith("wait_timeout:"), (cb_state, out_cb)
+
 
 if __name__ == "__main__":
     import inspect as _inspect

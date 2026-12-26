@@ -422,17 +422,13 @@ class ClanDailyTask(BaseTask):
                     self.nav.sleep(1.5)
                 continue
 
-            # Check active combat HUD first (fight already started!)
-            hud_check = getattr(self.combat, "_looks_like_active_combat_hud", None)
-            if hud_check is not None and hud_check(img):
-                unknown_streak = 0
-                logger.info("[家族首领] 已进入战斗，自动战斗打完...")
-                if self.combat.run_until_settled(mode="auto", max_seconds=240, label="家族首领"):
-                    fought = True
-                continue
+            # 1. Check whether still in 家族Boss waiting room FIRST (NEVER let HUD heuristics hijack the team room!)
+            in_room = any(
+                k in t
+                for k in ("点击邀请族员", "战斗部署", "未就绪", "队伍至少需要", "家族Boss", "家族BOSS", "邀请族员")
+            )
 
-            # Check clickable Start button in bottom-right (enabled by the game once 2/3/5 required teammates are ready!)
-            # Check FULL screen text for '未就绪'/'至少需要'/'队员未准备' so centered warning prevents false Start taps!
+            # 2. Check clickable Start button in bottom-right (enabled once 2/3/5 required teammates are ready!)
             start_btn = None
             if not any(wait_k in t for wait_k in ("未就绪", "至少需要", "队员未准备", "人数不足")):
                 for b in self.nav.vision.ocr(img, roi=(880, 560, 1275, 715)):
@@ -456,8 +452,8 @@ class ClanDailyTask(BaseTask):
                     self.nav.tap(start_btn.cx, start_btn.cy, wait=2.5, jitter=3, check_drift=False)
                     continue
 
-            # In Clan Boss waiting room: invite online clanmates & broadcast to Family Chat, then wait patiently!
-            in_room = any(k in t for k in ("点击邀请族员", "战斗部署", "未就绪", "队伍至少需要", "家族Boss", "家族BOSS", "邀请族员"))
+            # 3. In Clan Boss waiting room: invite online clanmates & broadcast to Family Chat;
+            #    if nobody joins after 2 recruit attempts (~40s), leave cleanly and proceed to subsequent tasks!
             if in_room:
                 unknown_streak = 0
                 now_ts = _time.time()
@@ -467,29 +463,41 @@ class ClanDailyTask(BaseTask):
                     initial_empty_slots = empty_slots
                 teammate_joined = initial_empty_slots is not None and empty_slots < initial_empty_slots
 
-                # Broadcast on entry + every 25s (up to 3 times) while waiting for enough teammates
-                if broadcast_count < 3 and (last_broadcast_ts == 0.0 or (now_ts - last_broadcast_ts) >= 25.0):
+                # Recruit wave 1 immediately + wave 2 after 18s (wave 3 only if someone already joined!)
+                max_waves = 3 if teammate_joined else 2
+                wave_gap = 22.0 if teammate_joined else 18.0
+                if broadcast_count < max_waves and (last_broadcast_ts == 0.0 or (now_ts - last_broadcast_ts) >= wave_gap):
                     inv_n, chat_ok = self._invite_clan_members_and_chat(img)
                     total_invited += inv_n
                     broadcast_count += 1
                     last_broadcast_ts = _time.time()
                     logger.info(
-                        "[家族首领] 第%d次招募：邀请在线族员 %d 人，家族聊天发送=%s（已等 %.0f/%ds）...",
-                        broadcast_count, inv_n, chat_ok, elapsed, wait_budget,
+                        "[家族首领] 第%d/%d次招募：邀请在线族员 %d 人，家族聊天发送=%s（已等 %.0f/%ds）...",
+                        broadcast_count, max_waves, inv_n, chat_ok, elapsed, wait_budget,
                     )
                     continue
 
-                # Give an extra 30s grace window if at least one teammate already joined and is readying up
-                effective_limit = wait_budget + (30 if teammate_joined else 0)
-                if elapsed >= effective_limit:
+                # If nobody joined at all after finishing 2 recruit waves & waiting 15s more -> exit promptly!
+                no_one_limit = min(wait_budget, 42)
+                effective_limit = (wait_budget + 30) if teammate_joined else no_one_limit
+                if elapsed >= effective_limit or ((not teammate_joined) and broadcast_count >= max_waves and (now_ts - last_broadcast_ts) >= 15.0):
                     logger.info(
-                        "[家族首领] 已邀请在线族员 %d 人并发送 %d 次家族聊天，等待 %.0f 秒仍未凑齐开战人数，安全退房。",
-                        total_invited, broadcast_count, elapsed,
+                        "[家族首领] 已尝试招募 %d 次（邀请在线族员 %d 人）仍未凑齐开战人数（已等 %.0fs），安全退房继续后续任务。",
+                        broadcast_count, total_invited, elapsed,
                     )
                     self._leave_clan_boss_room()
-                    return f"wait_timeout:等待{int(elapsed)}秒未凑齐人数(已邀{total_invited}人/喊话{broadcast_count}次)"
+                    return f"wait_timeout:尝试招募{broadcast_count}次未凑齐人数(已邀{total_invited}人/等{int(elapsed)}s)"
 
                 self.nav.sleep(2.5)
+                continue
+
+            # 4. Only check active combat HUD when NOT inside the team waiting room!
+            hud_check = getattr(self.combat, "_looks_like_active_combat_hud", None)
+            if hud_check is not None and hud_check(img):
+                unknown_streak = 0
+                logger.info("[家族首领] 已进入战斗，自动战斗打完...")
+                if self.combat.run_until_settled(mode="auto", max_seconds=240, label="家族首领"):
+                    fought = True
                 continue
 
             if any(k in t for k in ("队伍", "首领")):
