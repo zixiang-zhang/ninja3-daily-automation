@@ -488,29 +488,77 @@ class BountyDailyTask(BaseTask):
         return int(m.group(1)) if m else None
 
     def _claim_free_daily_count(self) -> Tuple[bool, str]:
-        """Inside 每日悬赏 scroll, claim the 1 daily FREE reward count via '[+ 获取] -> 首次购买免费' (0 勾玉)."""
+        """Inside 每日悬赏 scroll, claim the 1 daily FREE reward count via '[+ 获取] -> 首次购买免费' (0 勾玉).
+
+        2026-12-26 实测 e53d13d3.png（1280x720 坐标）：
+        - 黄色气泡「每日首次免费」中心 (418, 112)，红点在右上角 (480, 98)；
+        - 「+ 获取」按钮整块位于 x=320..428, y=152..188（'+'圆心≈338，'获取'文字中心≈391，整体中心≈(380, 170)）；
+        - 气泡中心到按钮中心相对偏移恒为 dx=-32, dy=+57。
+        """
         img = self.nav.capture()
-        top_txt = self.nav.vision.read_text_concat(img, roi=(250, 90, 520, 205))
-        has_free_badge = ("免费" in top_txt) or self.nav.vision.has_red_dot(img, (440, 88, 515, 155))
+        # 等待「每日悬赏」卷轴展开动画完全落定（避免从悬赏商店退回刚展开时首点落空）
+        for _settle in range(2):
+            settle_txt = self.nav.vision.read_text_concat(img, roi=(70, 80, 620, 220))
+            if any(k in settle_txt for k in ("今日奖励", "获取", "免费", "每日悬赏")):
+                break
+            self.nav.sleep(1.0)
+            img = self.nav.capture()
+
+        top_txt = self.nav.vision.read_text_concat(img, roi=(250, 80, 540, 210))
+        has_free_badge = ("免费" in top_txt) or self.nav.vision.has_red_dot(img, (440, 80, 520, 155))
         if not has_free_badge:
             return True, "免费奖励次数今日已领"
 
         rem_before = self._read_daily_remaining(img)
-        logger.info("[悬赏令] 检测到「每日首次免费」提示，点击「+ 获取」领取免费次数...")
-        get_box = self.nav.vision.find_text(img, ["获取", "+获取"], roi=(300, 140, 490, 210))
-        self.nav.tap(get_box.cx if get_box else 380, get_box.cy if get_box else 175, wait=1.2)
-        pop = self.nav.capture()
-        pop_txt = self.nav.vision.read_text_concat(pop, roi=(420, 140, 860, 545))
-        # Retry once if the first tap didn't open the '购买奖励次数' modal (e.g. scroll still settling)
-        if not any(k in pop_txt for k in ("购买奖励次数", "首次购买免费", "免费", "勾玉")):
-            self.nav.tap(415 if get_box is None else get_box.cx, 174 if get_box is None else get_box.cy, wait=1.3)
-            pop = self.nav.capture()
-            pop_txt = self.nav.vision.read_text_concat(pop, roi=(420, 140, 860, 545))
-        btn_roi = (500, 435, 780, 525)
 
+        def _locate_get_xy(frame) -> Tuple[int, int]:
+            get_box = self.nav.vision.find_text(frame, ["获取", "+获取"], roi=(290, 135, 500, 215))
+            if get_box is not None:
+                # '获取' 文字偏按钮右侧，左移 8px 命中「+ 获取」整块药丸正中
+                return max(330, min(410, int(get_box.cx) - 8)), int(get_box.cy)
+            free_box = self.nav.vision.find_text(frame, ["每日首次免费", "首次免费", "免费"], roi=(260, 75, 540, 160))
+            if free_box is not None:
+                return max(330, min(410, int(free_box.cx) - 32)), max(155, min(195, int(free_box.cy) + 57))
+            return 380, 170
+
+        def _is_buy_modal_open(txt: str) -> bool:
+            # 严格匹配弹窗本体文案（roi y1=155 已避开顶部 y=99..125 背景「每日首次免费」气泡，绝不误判已弹窗！）
+            return any(k in txt for k in ("购买奖励次数", "首次购买免费", "今日剩余", "消耗勾玉"))
+
+        tx, ty = _locate_get_xy(img)
+        logger.info("[悬赏令] 检测到「每日首次免费」提示，点击「+ 获取」(%d, %d) 领取免费次数...", tx, ty)
+        pop = img
+        pop_txt = ""
+        modal_opened = False
+        attempt_pts = (
+            (tx, ty),
+            (max(335, tx - 26), ty),  # 重试 1：点左侧「+」圆钮偏中
+            (380, 170),               # 重试 2：实测标准中心
+        )
+        for att_i, (ax, ay) in enumerate(attempt_pts):
+            if att_i > 0:
+                fresh = self.nav.capture()
+                # 若上一击其实已经把次数领到了（无弹窗直领或延迟），直接退出重试
+                cur_rem = self._read_daily_remaining(fresh)
+                if rem_before is not None and cur_rem is not None and cur_rem > rem_before:
+                    return True, f"免费次数+1(剩余{rem_before}->{cur_rem})"
+                if att_i == 1:
+                    rtx, rty = _locate_get_xy(fresh)
+                    ax, ay = max(335, rtx - 24), rty
+                logger.info("[悬赏令] 「购买奖励次数」弹窗未打开，第 %d 次重试点击「+ 获取」(%d, %d)...", att_i + 1, ax, ay)
+            self.nav.tap(ax, ay, wait=1.25, jitter=2)
+            pop = self.nav.capture()
+            pop_txt = self.nav.vision.read_text_concat(pop, roi=(430, 155, 860, 545))
+            if _is_buy_modal_open(pop_txt):
+                modal_opened = True
+                break
+
+        btn_roi = (500, 435, 780, 525)
         claimed = False
         verified_already_paid = False
-        if (
+        if not modal_opened:
+            logger.warning("[悬赏令] 多次点击「+ 获取」均未打开购买奖励次数弹窗(当前OCR=%s)，安全跳过。", pop_txt[:30])
+        elif (
             any(k in pop_txt for k in ("首次购买免费", "免费"))
             and not self.nav.vision.has_paid_currency(pop, btn_roi, is_price_strip=False)
         ):
@@ -518,7 +566,7 @@ class BountyDailyTask(BaseTask):
             self.nav.tap(free_btn.cx if free_btn else 637, free_btn.cy if free_btn else 478, wait=1.3)
             self.nav.dismiss_reward_popups(2)
             pop_after = self.nav.capture()
-            after_txt = self.nav.vision.read_text_concat(pop_after, roi=(420, 140, 860, 545))
+            after_txt = self.nav.vision.read_text_concat(pop_after, roi=(430, 155, 860, 545))
             # Success is proven by the remaining count going UP (checked
             # below), not by popup wording disappearing.
             if any(k in after_txt for k in ("领取成功", "已领取")):

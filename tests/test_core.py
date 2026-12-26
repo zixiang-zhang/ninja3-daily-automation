@@ -8116,6 +8116,62 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
     #     3) After finishing today's Clan War, _is_clan_war_done_today() returns True so ClanDailyTask.run() NEVER re-enters!
     assert cw_end_task._is_clan_war_done_today() is True
 
+    # (n) Bounty daily free count (+ 获取, 2026-12-26 live e53d13d3):
+    #     1) Anchors from '每日首次免费' (418,112) -> (386,169) when '获取' OCR misses;
+    #     2) Retries opening modal when 1st tap lands on empty room list ('当前没有队伍，请尝试刷新'),
+    #        claims free button cleanly, and verifies count 0 -> 1!
+    from nmd3.tasks.assembly import BountyDailyTask
+    bf_state = {"taps": [], "modal_open": False, "claimed": False, "rem": 0}
+
+    class _BFVis:
+        def read_text_concat(self, img, roi=None):
+            if roi == (430, 155, 860, 545):
+                if bf_state["claimed"]:
+                    return "领取成功"
+                return "购买奖励次数 首次购买免费 免费" if bf_state["modal_open"] else "当前没有队伍，请尝试刷新"
+            return "今日奖励剩余次数 0 每日首次免费"
+        def has_red_dot(self, *a, **kw):
+            return False
+        def find_text(self, img, kws, roi=None, exact=False):
+            ks = kws if isinstance(kws, (list, tuple)) else [kws]
+            if "获取" in ks:
+                return None  # Force anchor fallback from 每日首次免费!
+            if "每日首次免费" in ks:
+                return TextBox("每日首次免费", 0.99, 357, 99, 479, 125)
+            if "免费" in ks and roi == (500, 435, 780, 525):
+                return TextBox("免费", 0.99, 580, 455, 690, 505)
+            return None
+        def has_paid_currency(self, *a, **kw):
+            return False
+        def has_text(self, *a, **kw):
+            return False
+
+    class _BFNav:
+        def __init__(self):
+            self.vision = _BFVis()
+        def capture(self, **kw):
+            return blank
+        def sleep(self, s):
+            pass
+        def dismiss_reward_popups(self, n=2):
+            pass
+        def tap(self, x, y, **kw):
+            bf_state["taps"].append((x, y))
+            if len(bf_state["taps"]) == 1:
+                pass  # Simulate 1st tap not opening modal (exact 20:36:40 failure!)
+            elif len(bf_state["taps"]) == 2:
+                bf_state["modal_open"] = True  # 2nd retry opens 购买奖励次数 modal!
+            elif len(bf_state["taps"]) == 3 and 500 <= x <= 780 and 435 <= y <= 525:
+                bf_state["claimed"] = True
+                bf_state["rem"] = 1
+
+    bf_task = BountyDailyTask.__new__(BountyDailyTask)
+    bf_task.nav = _BFNav()
+    bf_task._read_daily_remaining = lambda img: bf_state["rem"]
+    ok_bf, msg_bf = bf_task._claim_free_daily_count()
+    assert ok_bf is True and "0->1" in msg_bf, (ok_bf, msg_bf, bf_state)
+    assert bf_state["taps"][0] == (386, 169), f"Expected 每日首次免费 anchor (386,169), got {bf_state['taps']}"
+
 
 if __name__ == "__main__":
     import inspect as _inspect
