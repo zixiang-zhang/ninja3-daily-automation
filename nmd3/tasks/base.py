@@ -2436,7 +2436,7 @@ class BaseTask(ABC):
         强制回主界面，保持单入口衔接；恢复失败不阻断，顺现状继续（模块入口
         逻辑 + 页面偏离守卫是下一道防线）。
         """
-        from nmd3.core.navigator import KickedOfflineError, StopRequested, TaskTimeoutError
+        from nmd3.core.navigator import ClanWarPreemptError, KickedOfflineError, StopRequested, TaskTimeoutError
 
         handoff = str(getattr(self.nav, "_hub_handoff_key", "") or "")
         if self.hub_key and handoff == self.hub_key:
@@ -2447,7 +2447,7 @@ class BaseTask(ABC):
             return
         try:
             page = self.nav.ensure_known_page()
-        except (StopRequested, KickedOfflineError, TaskTimeoutError):
+        except (StopRequested, KickedOfflineError, TaskTimeoutError, ClanWarPreemptError):
             raise
         except Exception as exc:
             logger.warning("[页面恢复] 开始前页面识别异常(%s)，顺现状继续执行「%s」。", exc, self.display_name)
@@ -2464,7 +2464,7 @@ class BaseTask(ABC):
         home_ok = False
         try:
             home_ok = bool(self.nav.return_home(max_steps=12))
-        except (StopRequested, KickedOfflineError, TaskTimeoutError):
+        except (StopRequested, KickedOfflineError, TaskTimeoutError, ClanWarPreemptError):
             raise
         except Exception as exc:
             logger.warning("[页面恢复] return_home 异常(%s)，顺现状继续。", exc)
@@ -2480,7 +2480,7 @@ class BaseTask(ABC):
         -> ok 写 checkpoint。force=True（单模块调试）绕过 checkpoint 跳过。"""
         if not force and not self.is_enabled():
             return TaskResult(name=self.display_name, status="skipped", summary="配置已关闭")
-        from nmd3.core.navigator import KickedOfflineError, StopRequested, TaskTimeoutError
+        from nmd3.core.navigator import ClanWarPreemptError, KickedOfflineError, StopRequested, TaskTimeoutError
 
         safety = self._safety_cfg()
         store = None
@@ -2525,7 +2525,7 @@ class BaseTask(ABC):
             home_ok = False
             try:
                 home_ok = bool(self.nav.return_home(max_steps=10))
-            except (StopRequested, KickedOfflineError):
+            except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                 raise
             except Exception:
                 pass
@@ -2558,7 +2558,7 @@ class BaseTask(ABC):
 
     def _execute_with_recovery(self, force: bool = False) -> TaskResult:
         # is_enabled 已由 execute() 外壳检查过，这里不重复调用。
-        from nmd3.core.navigator import KickedOfflineError, PageDriftError, StopRequested, TaskTimeoutError
+        from nmd3.core.navigator import ClanWarPreemptError, KickedOfflineError, PageDriftError, StopRequested, TaskTimeoutError
 
         t0 = time.time()
         max_drift_retries = max(0, min(5, int(self.cfg.get("safety", {}).get("max_drift_retries", 5))))
@@ -2697,7 +2697,7 @@ class BaseTask(ABC):
                     home_ok = False
                     try:
                         home_ok = bool(self.nav.return_home(max_steps=14))
-                    except (StopRequested, KickedOfflineError, TaskTimeoutError):
+                    except (StopRequested, KickedOfflineError, TaskTimeoutError, ClanWarPreemptError):
                         raise
                     except Exception:
                         pass
@@ -2729,7 +2729,7 @@ class BaseTask(ABC):
                 home_ok = False
                 try:
                     home_ok = bool(self.nav.return_home(max_steps=14))
-                except (StopRequested, KickedOfflineError, TaskTimeoutError):
+                except (StopRequested, KickedOfflineError, TaskTimeoutError, ClanWarPreemptError):
                     raise
                 except Exception:
                     pass
@@ -2741,8 +2741,8 @@ class BaseTask(ABC):
                     summary=f"连续页面偏离未能恢复(已安全跳出): {drift}",
                     duration_sec=round(time.time() - t0, 1),
                 )
-            except (StopRequested, KickedOfflineError, TaskTimeoutError):
-                # 看门狗超时不走异常重试（重试只会再次超时/重复消费），上抛外壳归位记 partial。
+            except (StopRequested, KickedOfflineError, TaskTimeoutError, ClanWarPreemptError):
+                # 看门狗超时/用户停止/顶号/周六日20点家族战抢占不走异常重试，原样上抛。
                 self.nav.clear_expected_pages()
                 raise
             except Exception as e:
@@ -2764,7 +2764,7 @@ class BaseTask(ABC):
                             self.nav.adb.launch_game()
                             self.nav.sleep(4.0)
                     home_ok = bool(self.nav.return_home(max_steps=14))
-                except (StopRequested, KickedOfflineError, TaskTimeoutError):
+                except (StopRequested, KickedOfflineError, TaskTimeoutError, ClanWarPreemptError):
                     raise
                 except Exception:
                     pass

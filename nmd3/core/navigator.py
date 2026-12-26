@@ -27,6 +27,10 @@ class KickedOfflineError(Exception):
     """Raised when another device logged into the account (顶号)."""
 
 
+class ClanWarPreemptError(Exception):
+    """Raised at Sat/Sun 20:00 (China Time) to preempt all running tasks and jump straight into Clan War."""
+
+
 class TaskTimeoutError(Exception):
     """Raised by the global watchdog when a task exceeds safety.task_timeout_sec.
 
@@ -154,6 +158,9 @@ class GameNavigator:
         self._task_deadline: Optional[float] = None
         self._task_deadline_label: str = ""
         self._task_timeout_sec: float = 0.0
+        # 最高优先级定时抢占钩子（周六/周日北京时间20:00家族战）：非空返回触发原因时立即抛 ClanWarPreemptError。
+        self._preempt_check: Optional[Callable[[], Optional[str]]] = None
+        self._preempt_inhibited: bool = False
 
     # ---------- Cooperative control & expected-page drift guard ----------
 
@@ -202,6 +209,10 @@ class GameNavigator:
                 self._task_deadline += paused_dur
             # Shift freeze detector anchor so resuming after >=3min pause never false-kills the game!
             self._last_change_ts += paused_dur
+        if (not getattr(self, "_preempt_inhibited", False)) and getattr(self, "_preempt_check", None) is not None:
+            preempt_reason = self._preempt_check()
+            if preempt_reason:
+                raise ClanWarPreemptError(preempt_reason)
         if self._task_deadline is not None and time.time() >= self._task_deadline:
             raise TaskTimeoutError(self._task_deadline_label, self._task_timeout_sec)
 
@@ -2615,7 +2626,7 @@ class GameNavigator:
                     if expected_pages is not None:
                         self.set_expected_pages(expected_pages)
                     return True
-            except (StopRequested, KickedOfflineError):
+            except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                 raise
             except Exception as exc:  # 图导航异常不拖垮旧逻辑
                 logger.warning("[页面图] 导航异常，回退旧逻辑: %s", exc)

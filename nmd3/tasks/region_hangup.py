@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import cv2
 import numpy as np
 
-from nmd3.core.navigator import KickedOfflineError, StopRequested
+from nmd3.core.navigator import ClanWarPreemptError, KickedOfflineError, StopRequested
 from nmd3.tasks.base import BaseTask, BossRoomHelper, CombatAdapter, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.region")
@@ -836,12 +836,17 @@ class RegionHangupTask(BaseTask):
         return True
 
     def _locate_region_tab_xy(self, img: np.ndarray) -> Tuple[int, int]:
-        """Locate the 4th Chat top tab (province/region name, e.g. 福建省/广东省/地区) dynamically via top-bar OCR."""
-        boxes = self.nav.vision.ocr(img, roi=(500, 6, 745, 72))
+        """Locate the 4th Chat top tab (province/region name, e.g. 福建省/广东省/地区) dynamically via top-bar OCR.
+        Strictly clamped inside the chat drawer (x=550..715) and rejects pure numeric Home top-bar coins/jade
+        (e.g. '323万+', '7319') so we NEVER tap outside the drawer and accidentally close Chat!
+        """
+        boxes = self.nav.vision.ocr(img, roi=(550, 10, 715, 68))
         for b in boxes:
             bt = re.sub(r"\s+", "", b.text or "")
-            if bt and not any(k in bt for k in ("私聊", "家族", "竞技场", "好友", "世界", "综合")):
-                return (b.cx, b.cy)
+            if not bt or re.search(r"\d|万|\+", bt):
+                continue
+            if not any(k in bt for k in ("私聊", "家族", "竞技场", "好友", "世界", "综合")):
+                return (max(575, min(695, b.cx)), max(24, min(54, b.cy)))
         return self.TAB_REGION
 
     def _open_region_chat(self) -> Tuple[bool, str]:
@@ -1371,7 +1376,7 @@ class RegionHangupTask(BaseTask):
 
                 # Natural polling cadence (~2.5s ~ 3.8s between scans)
                 self.nav.human_pause(2.5, 3.8)
-        except (StopRequested, KickedOfflineError):
+        except (StopRequested, KickedOfflineError, ClanWarPreemptError):
             aborted_by_control = True
             raise
         finally:

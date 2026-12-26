@@ -7737,6 +7737,114 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
         f"When friends/clan fill the room during grace window, must NOT spam Region chat! got {ev_filled}"
     )
 
+    # (g) Saturday/Sunday 20:00 (Beijing Time) Clan War highest-priority global preemption + log fixes:
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    from nmd3.core import runner as _rmod
+    from nmd3.core.navigator import ClanWarPreemptError
+    from nmd3.tasks.region_hangup import RegionHangupTask
+
+    cn_tz = _tz(_td(hours=8))
+    cfg_cw = copy.deepcopy(DEFAULT_CONFIG)
+    # 2026-12-26 is Saturday; 2026-12-27 is Sunday; 2026-12-25 is Friday
+    sat_1959 = _dt(2026, 12, 26, 19, 59, 0, tzinfo=cn_tz)
+    sat_2000 = _dt(2026, 12, 26, 20, 0, 1, tzinfo=cn_tz)
+    sun_2015 = _dt(2026, 12, 27, 20, 15, 0, tzinfo=cn_tz)
+    fri_2005 = _dt(2026, 12, 25, 20, 5, 0, tzinfo=cn_tz)
+    assert _rmod.DailyRunner.is_clan_war_preempt_due(cfg_cw, "", sat_1959) is None
+    assert _rmod.DailyRunner.is_clan_war_preempt_due(cfg_cw, "", fri_2005) is None
+    assert _rmod.DailyRunner.is_clan_war_preempt_due(cfg_cw, "", sat_2000) is not None
+    assert _rmod.DailyRunner.is_clan_war_preempt_due(cfg_cw, "2026-12-26", sat_2000) is None
+    assert _rmod.DailyRunner.is_clan_war_preempt_due(cfg_cw, "2026-12-26", sun_2015) is not None
+    cfg_cw_off = copy.deepcopy(cfg_cw)
+    cfg_cw_off["clan"]["clan_war"] = False
+    assert _rmod.DailyRunner.is_clan_war_preempt_due(cfg_cw_off, "", sat_2000) is None
+
+    # End-to-end preemption test inside DailyRunner.run_once():
+    # A running task hits check_control() at 20:00 -> immediately yields via ClanWarPreemptError ->
+    # Clan War runs FIRST -> interrupted task resumes automatically -> completes cleanly!
+    order_log = []
+    preempt_armed = {"fire": True}
+
+    class _MockInterruptedTask(BaseTask):
+        task_id = "mock_preempted"
+        display_name = "被家族战抢占的模块"
+        checkpoint_exempt = True
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def run(self) -> TaskResult:
+            order_log.append("task_enter")
+            self.nav.check_control()
+            order_log.append("task_finish")
+            return TaskResult(self.display_name, "ok", "抢占后成功续完")
+
+    orig_tcs = list(_rmod.TASK_CLASSES)
+    try:
+        _rmod.TASK_CLASSES[:] = [_MockInterruptedTask]
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as td_cw:
+            c_cfg_t = copy.deepcopy(DEFAULT_CONFIG)
+            c_cfg_t["logging"]["log_dir"] = td_cw
+            c_cfg_t["safety"]["_disable_checkpoint_write"] = True
+            dr_cw = _rmod.DailyRunner(c_cfg_t, Path(td_cw))
+            dr_cw.prepare = lambda: None
+            dr_cw.adb.close_shell = lambda: None
+            dr_cw.nav.return_home = lambda max_steps=6: True
+            dr_cw.nav.capture = lambda **kw: blank
+            dr_cw.nav.is_home = lambda _im: True
+            dr_cw.nav.ensure_known_page = lambda _im=None: "home"
+            dr_cw.nav._preempt_check = lambda: ("周六20:00家族战" if preempt_armed["fire"] else None)
+
+            def _fake_cw_exec(reason: str):
+                preempt_armed["fire"] = False
+                order_log.append("clan_war_preempt")
+                return TaskResult("家族战(周六/日20:00优先参战领箱)", "ok", "已打团队战并领完宝箱")
+
+            dr_cw._execute_preempted_clan_war = _fake_cw_exec
+            res_cw = dr_cw.run_once(mode_label="周六20点家族战抢占测试")
+            assert order_log == ["clan_war_preempt", "task_enter", "task_finish"], f"Bad preempt order: {order_log}"
+            assert any("家族战" in r.name and r.status == "ok" for r in res_cw), res_cw
+            assert any(r.name == "被家族战抢占的模块" and r.status == "ok" for r in res_cw), res_cw
+
+            # Mid-task preemption: task enters first, then clock hits 20:00 mid-execution -> interrupts -> runs Clan War -> resumes task!
+            order_log.clear()
+            mid_state = {"calls": 0}
+            class _MidInterruptedTask(BaseTask):
+                task_id = "mock_mid_preempted"
+                display_name = "执行中被家族战打断的模块"
+                checkpoint_exempt = True
+                def is_enabled(self) -> bool:
+                    return True
+                def run(self) -> TaskResult:
+                    order_log.append("mid_enter")
+                    mid_state["calls"] += 1
+                    if mid_state["calls"] == 1:
+                        preempt_armed["fire"] = True
+                    self.nav.check_control()
+                    order_log.append("mid_finish")
+                    return TaskResult(self.display_name, "ok", "被打断后成功续完")
+
+            _rmod.TASK_CLASSES[:] = [_MidInterruptedTask]
+            res_mid = dr_cw.run_once(mode_label="执行中20点家族战打断测试")
+            assert order_log == ["mid_enter", "clan_war_preempt", "mid_enter", "mid_finish"], f"Bad mid-task preempt: {order_log}"
+            assert any("家族战" in r.name and r.status == "ok" for r in res_mid), res_mid
+    finally:
+        _rmod.TASK_CLASSES[:] = orig_tcs
+
+    # (h) Region tab locator MUST ignore Home top-bar coins ('323万+', '7319') outside drawer and stay within [575..695]!
+    class _RegTabVis:
+        def ocr(self, img, roi=None):
+            return [
+                TextBox("323万+", 0.99, 705, 20, 745, 50),
+                TextBox("福建省", 0.99, 595, 22, 685, 54),
+            ]
+
+    from types import SimpleNamespace as _SNS
+    rt_nav = _SNS(vision=_RegTabVis())
+    rx, ry = RegionHangupTask(rt_nav, copy.deepcopy(DEFAULT_CONFIG))._locate_region_tab_xy(blank)
+    assert 575 <= rx <= 695, f"Region tab X leaked outside chat drawer: {(rx, ry)}"
+
 
 if __name__ == "__main__":
     import inspect as _inspect

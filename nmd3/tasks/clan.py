@@ -1353,7 +1353,11 @@ class ClanDailyTask(BaseTask):
         if not self.nav.return_home():
             return "无法返回主界面检查家族战"
         img = self.nav.capture()
-        cw_box = self.nav.vision.find_text(img, ["家族战"], roi=(75, 160, 235, 620))
+        cw_box = self.nav.vision.find_text(img, ["家族战"], roi=(5, 130, 240, 640))
+        if cw_box is None and sched_state == "active":
+            self.nav.sleep(2.0)
+            img = self.nav.capture()
+            cw_box = self.nav.vision.find_text(img, ["家族战"], roi=(5, 130, 240, 640))
         if cw_box is None:
             return "今日非家族战开放时间，跳过"
 
@@ -1593,6 +1597,33 @@ class ClanDailyTask(BaseTask):
         # 实际扔卡点击保留 TODO，不盲点。
         return (f"深渊挑战完成 {fought} 场（已结算）；{card_note}" if fought
                 else f"深渊未核验完成战斗（防卡房退出/无队伍/未结算）；{card_note}")
+
+    def run_clan_war_only(self) -> TaskResult:
+        """Priority Sat/Sun 20:00 (China Time) entry point: jump straight into Clan War (team battle + chests)
+        without re-running Clan Pray / Boss / Prep, cleanly returning Home afterwards."""
+        import time as _time
+
+        t0 = _time.time()
+        prev_inh = bool(getattr(self.nav, "_preempt_inhibited", False))
+        setattr(self.nav, "_preempt_inhibited", True)
+        try:
+            msg_w = self._do_clan_war()
+            logger.info("[家族战优先] 执行完成：%s", msg_w)
+            self.nav.return_home(max_steps=8)
+            has_unverified = any(
+                k in msg_w
+                for k in ("未核验", "未能", "无法", "超时", "未识别", "未进入", "未完成")
+            )
+            status = "skipped" if ("跳过" in msg_w and "领箱" not in msg_w) else ("partial" if has_unverified else "ok")
+            return TaskResult(
+                name="家族战(周六/日20:00优先参战领箱)",
+                status=status,
+                summary=msg_w,
+                details=[msg_w],
+                duration_sec=round(_time.time() - t0, 1),
+            )
+        finally:
+            setattr(self.nav, "_preempt_inhibited", prev_inh)
 
     def run(self) -> TaskResult:
         c_cfg = self.cfg.get("clan", {})

@@ -12,7 +12,7 @@ import numpy as np
 
 from nmd3.core.adb_client import AdbClient
 from nmd3.core.history import HistoryStore
-from nmd3.core.navigator import GameNavigator, KickedOfflineError, StopRequested
+from nmd3.core.navigator import ClanWarPreemptError, GameNavigator, KickedOfflineError, StopRequested
 from nmd3.core.vision import VisionEngine
 from nmd3.tasks.assembly import BountyDailyTask, CallBountyCampTask, SnowRealmEventTask, WorkshopDailyTask
 from nmd3.tasks.base import BaseTask, TaskResult
@@ -216,6 +216,88 @@ class DailyRunner:
         # Tasks paused midway due to rice-ball shortage (e.g. arena_daily / rank_prestige_claim);
         # automatically resumed whenever rice balls recover during tail camping maintenance OR 24h daemon polling!
         self._pending_rice_ball_ids: List[str] = []
+        # Sat/Sun 20:00 (China Time) highest-priority Clan War preemption tracker (persisted in checkpoint.json)
+        self._clan_war_done_cn_date: str = self._load_clan_war_done_date()
+        self.nav._preempt_check = self._check_clan_war_preempt
+
+    @staticmethod
+    def is_clan_war_preempt_due(
+        cfg: dict,
+        done_cn_date: str = "",
+        now_utc: Optional[datetime] = None,
+    ) -> Optional[str]:
+        """Return a non-empty preemption reason when Sat/Sun 20:00~21:45 (Beijing Time) Clan War is open,
+        enabled in config (clan.enabled & clan.clan_war), and has NOT yet completed today!"""
+        c_cfg = (cfg.get("clan", {}) or {}) if isinstance(cfg, dict) else {}
+        if not (bool(c_cfg.get("enabled", True)) and bool(c_cfg.get("clan_war", True))):
+            return None
+        cn_tz = timezone(timedelta(hours=8))
+        dt = datetime.now(timezone.utc) if now_utc is None else (
+            now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc
+        )
+        cn = dt.astimezone(cn_tz)
+        if cn.weekday() not in (5, 6):  # Saturday=5, Sunday=6
+            return None
+        start = cn.replace(hour=20, minute=0, second=0, microsecond=0)
+        end = cn.replace(hour=21, minute=45, second=0, microsecond=0)
+        if not (start <= cn < end):
+            return None
+        today_str = cn.strftime("%Y-%m-%d")
+        if done_cn_date == today_str:
+            return None
+        day_name = "周六" if cn.weekday() == 5 else "周日"
+        return f"{day_name} 20:00(北京时间)家族战已开启，停下当前任务优先前往家族战"
+
+    def _load_clan_war_done_date(self) -> str:
+        try:
+            from nmd3.core.resilience import CheckpointStore
+
+            cn_today = datetime.now(timezone(timedelta(hours=8))).date()
+            rec = CheckpointStore(self.log_dir / "checkpoint.json").get_record("_clan_war_done", day=cn_today)
+            if rec is not None:
+                return cn_today.isoformat()
+        except Exception:
+            pass
+        return ""
+
+    def _mark_clan_war_done_today(self, summary: str = "") -> None:
+        cn_today = datetime.now(timezone(timedelta(hours=8))).date()
+        self._clan_war_done_cn_date = cn_today.isoformat()
+        if bool((self.cfg.get("safety", {}) or {}).get("_disable_checkpoint_write", False)):
+            return
+        try:
+            from nmd3.core.resilience import CheckpointStore
+
+            CheckpointStore(self.log_dir / "checkpoint.json").mark_completed(
+                "_clan_war_done", summary=summary, day=cn_today
+            )
+        except Exception:
+            pass
+
+    def _check_clan_war_preempt(self) -> Optional[str]:
+        return self.is_clan_war_preempt_due(self.cfg, self._clan_war_done_cn_date)
+
+    def _execute_preempted_clan_war(self, reason: str) -> TaskResult:
+        """Stop whatever is running, cleanly settle/return Home, run Clan War (team battle + chests),
+        and mark today's Clan War done so interrupted daily tasks can safely resume afterwards."""
+        logger.warning("========== [家族战最高优先抢占] %s ==========", reason)
+        prev_inh = bool(getattr(self.nav, "_preempt_inhibited", False))
+        setattr(self.nav, "_preempt_inhibited", True)
+        try:
+            self.nav.clear_expected_pages()
+            if hasattr(self.nav, "clear_task_deadline"):
+                self.nav.clear_task_deadline()
+            self.nav.return_home(max_steps=14)
+            self._notify(ClanDailyTask.task_id, "running", "周六/日20:00家族战最高优先参战领箱中...")
+            cw_res = ClanDailyTask(self.nav, self.cfg).run_clan_war_only()
+            self._mark_clan_war_done_today(cw_res.summary)
+            self._notify(ClanDailyTask.task_id, cw_res.status, cw_res.summary)
+            setattr(self.nav, "_last_task_ended_home", True)
+            setattr(self.nav, "_hub_handoff_key", "")
+            logger.info("========== [家族战最高优先抢占] 完成 [%s]：%s（恢复原任务队列） ==========", cw_res.status, cw_res.summary)
+            return cw_res
+        finally:
+            setattr(self.nav, "_preempt_inhibited", prev_inh)
 
     # Lightweight timed tasks interleaved periodically during long-running SS+ / helper / region camping
     TIMED_MAINTENANCE_IDS: tuple = (
@@ -236,7 +318,7 @@ class DailyRunner:
         Stop/kicked signals still propagate."""
         try:
             return bool(task.is_enabled())
-        except (StopRequested, KickedOfflineError):
+        except (StopRequested, KickedOfflineError, ClanWarPreemptError):
             raise
         except Exception as exc:
             logger.warning("[容错] 模块 %s is_enabled 异常，按未启用跳过: %s",
@@ -264,7 +346,7 @@ class DailyRunner:
                 res = task.execute(force=False)
                 ran += 1
                 self._notify(cls.task_id, res.status, res.summary)
-            except (StopRequested, KickedOfflineError):
+            except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                 raise
             except Exception as exc:
                 logger.warning("[定时穿插] 模块 %s 异常已跳过，不影响继续蹲守: %s", tid, exc)
@@ -298,7 +380,7 @@ class DailyRunner:
                         self._notify(p_cls.task_id, p_res.status, f"[饭团恢复续跑] {p_res.summary}")
                         if p_res.needs_rice_ball_retry:
                             still_pending.append(p_tid)
-                    except (StopRequested, KickedOfflineError):
+                    except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                         raise
                     except Exception as exc:
                         logger.warning("[饭团续跑] 续跑模块 %s 异常已跳过: %s", p_tid, exc)
@@ -317,21 +399,26 @@ class DailyRunner:
                 pass
 
     def prepare(self) -> None:
-        serial = self.adb.connect()
-        logger.info("已连接到雷电模拟器: %s", serial)
-        auto_launch = bool(self.cfg.get("emulator", {}).get("auto_launch_game", True))
-        if auto_launch and hasattr(self.nav, "boot_game_to_home"):
-            if not self.nav.boot_game_to_home(max_wait_sec=150.0, launch_if_needed=True):
-                logger.warning("[启动准备] 未确认进入主界面，执行 return_home 兜底...")
-                self.nav.return_home(max_steps=8)
-            return
-        if auto_launch:
-            if not self.adb.is_game_foreground():
-                self.adb.launch_game()
-                self.nav.sleep(4.0)
-            else:
-                self.nav._last_fg_check_ts = time.time()
-        self.nav.return_home(max_steps=8)
+        prev_inh = bool(getattr(self.nav, "_preempt_inhibited", False))
+        setattr(self.nav, "_preempt_inhibited", True)
+        try:
+            serial = self.adb.connect()
+            logger.info("已连接到雷电模拟器: %s", serial)
+            auto_launch = bool(self.cfg.get("emulator", {}).get("auto_launch_game", True))
+            if auto_launch and hasattr(self.nav, "boot_game_to_home"):
+                if not self.nav.boot_game_to_home(max_wait_sec=150.0, launch_if_needed=True):
+                    logger.warning("[启动准备] 未确认进入主界面，执行 return_home 兜底...")
+                    self.nav.return_home(max_steps=8)
+                return
+            if auto_launch:
+                if not self.adb.is_game_foreground():
+                    self.adb.launch_game()
+                    self.nav.sleep(4.0)
+                else:
+                    self.nav._last_fg_check_ts = time.time()
+            self.nav.return_home(max_steps=8)
+        finally:
+            setattr(self.nav, "_preempt_inhibited", prev_inh)
 
     def _safe_read_resources(self) -> Dict[str, str]:
         try:
@@ -418,7 +505,7 @@ class DailyRunner:
                     t_ret = time.time()
                     ret_claimed, rem_after = RankPrestigeTask(self.nav, self.cfg).claim_only_return_pass()
                     ret_dur = round(time.time() - t_ret, 1)
-                except (StopRequested, KickedOfflineError):
+                except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                     raise
                 except Exception as exc:
                     logger.warning("[忍阶回领] 回忍阶补领异常已跳过: %s", exc)
@@ -448,74 +535,92 @@ class DailyRunner:
 
             tail_task_ids = {"red_dot_sweep", "region_hangup", "call_bounty_camp"}
 
-            for idx, (cls, task) in enumerate(zip(ordered_classes, task_instances)):
-                self.nav.check_control()
-                # Before entering Chat / Region / Infinite SS+ Camp, circle back to 忍阶 to claim any daily quests
-                # completed by Bounty / Village Trial / Workshop / Weekend / Battle Pass!
-                if not rank_return_claimed and cls.task_id in tail_task_ids:
-                    _maybe_run_rank_return_claim("悬赏/试炼/战令等日常模块已执行完毕")
-                # Before entering long tail camping (地区挂机 / 尾置专蹲SS+), check if rice balls already recovered
-                # (e.g. from mail/friends/battlepass/natural regen) to resume paused Arena / Rank tasks right away!
-                if deferred_rice_ball and cls.task_id in ("region_hangup", "call_bounty_camp"):
-                    self.nav.return_home(max_steps=6)
-                    pre_img = self.nav.capture(handle_interrupts=False, check_drift=False)
-                    pre_rb = self.vision.read_rice_balls(pre_img) if self.nav.is_home(pre_img) else None
-                    if pre_rb is not None and pre_rb >= 1:
-                        logger.info(
-                            "[饭团调度] 进入尾置蹲守前检测到饭团已恢复 (当前=%d)，先续跑 %d 个未完任务！",
-                            pre_rb,
-                            len(deferred_rice_ball),
-                        )
-                        still_pre: List[tuple[int, Type[BaseTask]]] = []
-                        for r_idx, r_cls in deferred_rice_ball:
-                            self.nav.check_control()
-                            rt = r_cls(self.nav, self.cfg)
-                            self._notify(r_cls.task_id, "running", "饭团恢复，自动续跑中...")
-                            try:
-                                rr = rt.execute(force=False)
-                            except (StopRequested, KickedOfflineError):
-                                raise
-                            except Exception as exc:
-                                logger.warning("[饭团调度] 蹲守前续跑 %s 异常: %s", r_cls.task_id, exc)
-                                still_pre.append((r_idx, r_cls))
-                                self.nav.return_home(max_steps=8)
-                                continue
-                            prev_r = results[r_idx]
-                            rr.duration_sec = round(prev_r.duration_sec + rr.duration_sec, 1)
-                            rr.summary = f"[饭团恢复续跑] {rr.summary}"
-                            results[r_idx] = rr
-                            self._notify(r_cls.task_id, rr.status, rr.summary)
-                            if rr.needs_rice_ball_retry:
-                                still_pre.append((r_idx, r_cls))
-                            elif r_cls.task_id in self._pending_rice_ball_ids:
-                                self._pending_rice_ball_ids.remove(r_cls.task_id)
-                        deferred_rice_ball = still_pre
-
-                # Seamless single-entry hub handoff: if the next enabled task shares the exact same hub_key
-                # (e.g. 集会所 / 决斗场 / 聊天) and doesn't need a Home-screen squad switch, keep the hub open!
-                task.stay_in_hub = False
-                if task.hub_key and not force_single:
-                    for nxt in task_instances[idx + 1 :]:
-                        if self._safe_is_enabled(nxt):
-                            if nxt.hub_key == task.hub_key and nxt.required_squad_slot() <= 0:
-                                task.stay_in_hub = True
-                            break
-
-                self._notify(cls.task_id, "running", "执行中...")
-                # If user explicitly asked for a single task via CLI, force-run it through execute() so drift recovery applies!
+            idx = 0
+            while idx < len(ordered_classes):
+                cls = ordered_classes[idx]
+                task = task_instances[idx]
                 try:
-                    res = task.execute(force=force_single)
-                except (StopRequested, KickedOfflineError):
-                    raise
-                except Exception as exc:
-                    logger.exception("[全局容错] 模块 %s 出现未捕获异常，强制跳出并继续执行下一模块: %s", cls.task_id, exc)
-                    home_ok = False
+                    self.nav.check_control()
+                    # Before entering Chat / Region / Infinite SS+ Camp, circle back to 忍阶 to claim any daily quests
+                    # completed by Bounty / Village Trial / Workshop / Weekend / Battle Pass!
+                    if not rank_return_claimed and cls.task_id in tail_task_ids:
+                        _maybe_run_rank_return_claim("悬赏/试炼/战令等日常模块已执行完毕")
+                    # Before entering long tail camping (地区挂机 / 尾置专蹲SS+), check if rice balls already recovered
+                    # (e.g. from mail/friends/battlepass/natural regen) to resume paused Arena / Rank tasks right away!
+                    if deferred_rice_ball and cls.task_id in ("region_hangup", "call_bounty_camp"):
+                        self.nav.return_home(max_steps=6)
+                        pre_img = self.nav.capture(handle_interrupts=False, check_drift=False)
+                        pre_rb = self.vision.read_rice_balls(pre_img) if self.nav.is_home(pre_img) else None
+                        if pre_rb is not None and pre_rb >= 1:
+                            logger.info(
+                                "[饭团调度] 进入尾置蹲守前检测到饭团已恢复 (当前=%d)，先续跑 %d 个未完任务！",
+                                pre_rb,
+                                len(deferred_rice_ball),
+                            )
+                            still_pre: List[tuple[int, Type[BaseTask]]] = []
+                            for r_idx, r_cls in deferred_rice_ball:
+                                self.nav.check_control()
+                                rt = r_cls(self.nav, self.cfg)
+                                self._notify(r_cls.task_id, "running", "饭团恢复，自动续跑中...")
+                                try:
+                                    rr = rt.execute(force=False)
+                                except (StopRequested, KickedOfflineError, ClanWarPreemptError):
+                                    raise
+                                except Exception as exc:
+                                    logger.warning("[饭团调度] 蹲守前续跑 %s 异常: %s", r_cls.task_id, exc)
+                                    still_pre.append((r_idx, r_cls))
+                                    self.nav.return_home(max_steps=8)
+                                    continue
+                                prev_r = results[r_idx]
+                                rr.duration_sec = round(prev_r.duration_sec + rr.duration_sec, 1)
+                                rr.summary = f"[饭团恢复续跑] {rr.summary}"
+                                results[r_idx] = rr
+                                self._notify(r_cls.task_id, rr.status, rr.summary)
+                                if rr.needs_rice_ball_retry:
+                                    still_pre.append((r_idx, r_cls))
+                                elif r_cls.task_id in self._pending_rice_ball_ids:
+                                    self._pending_rice_ball_ids.remove(r_cls.task_id)
+                            deferred_rice_ball = still_pre
+
+                    # Seamless single-entry hub handoff: if the next enabled task shares the exact same hub_key
+                    # (e.g. 集会所 / 决斗场 / 聊天) and doesn't need a Home-screen squad switch, keep the hub open!
+                    task.stay_in_hub = False
+                    if task.hub_key and not force_single:
+                        for nxt in task_instances[idx + 1 :]:
+                            if self._safe_is_enabled(nxt):
+                                if nxt.hub_key == task.hub_key and nxt.required_squad_slot() <= 0:
+                                    task.stay_in_hub = True
+                                break
+
+                    self._notify(cls.task_id, "running", "执行中...")
+                    # Avoid self-preempting when clan_daily itself is running (its own war_first runs Clan War first!)
+                    is_clan_self = (cls.task_id == ClanDailyTask.task_id)
+                    prev_inh_self = bool(getattr(self.nav, "_preempt_inhibited", False))
+                    if is_clan_self:
+                        setattr(self.nav, "_preempt_inhibited", True)
                     try:
-                        home_ok = bool(self.nav.return_home(max_steps=10))
-                    except Exception:
-                        pass
-                    setattr(self.nav, "_last_task_ended_home", home_ok)
-                    res = TaskResult(task.display_name, "error", f"未捕获异常已安全跳出: {exc}")
+                        res = task.execute(force=force_single)
+                    except (StopRequested, KickedOfflineError, ClanWarPreemptError):
+                        raise
+                    except Exception as exc:
+                        logger.exception("[全局容错] 模块 %s 出现未捕获异常，强制跳出并继续执行下一模块: %s", cls.task_id, exc)
+                        home_ok = False
+                        try:
+                            home_ok = bool(self.nav.return_home(max_steps=10))
+                        except Exception:
+                            pass
+                        setattr(self.nav, "_last_task_ended_home", home_ok)
+                        res = TaskResult(task.display_name, "error", f"未捕获异常已安全跳出: {exc}")
+                    finally:
+                        if is_clan_self:
+                            setattr(self.nav, "_preempt_inhibited", prev_inh_self)
+                    if is_clan_self and ClanDailyTask._clan_war_schedule_state()[0] == "active" and "家族战" in (res.summary or "") and "跳过" not in (res.summary or ""):
+                        self._mark_clan_war_done_today(res.summary)
+                except ClanWarPreemptError as cw_exc:
+                    cw_res = self._execute_preempted_clan_war(str(cw_exc))
+                    results.append(cw_res)
+                    continue
+                idx += 1
                 res_idx = len(results)
                 results.append(res)
                 self._notify(cls.task_id, res.status, res.summary)
@@ -537,7 +642,7 @@ class DailyRunner:
                 # Pre-next-module Home integrity & cascade circuit breaker:
                 # If the just-finished module failed to exit back to Home (and wasn't staying cleanly in a hub),
                 # NEVER blindly launch subsequent modules into cascaded '无法返回主界面' errors!
-                remaining_enabled = [t.display_name for t in task_instances[idx + 1 :] if self._safe_is_enabled(t)]
+                remaining_enabled = [t.display_name for t in task_instances[idx:] if self._safe_is_enabled(t)]
                 stuck_off_home = (not (task.stay_in_hub and res.status != "error")) and (
                     (not getattr(self.nav, "_last_task_ended_home", True))
                     or any(k in res.summary for k in ("收尾未能返回主界面", "未能退出战令回主界面", "无法返回主界面"))
@@ -564,7 +669,7 @@ class DailyRunner:
                                     self.nav.sleep(4.0)
                         if not recovered:
                             recovered = bool(self.nav.return_home(max_steps=12))
-                    except (StopRequested, KickedOfflineError):
+                    except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                         raise
                     except Exception as rec_exc:
                         logger.warning("[主界面门禁] 强制恢复异常: %s", rec_exc)
@@ -622,7 +727,7 @@ class DailyRunner:
                         self._notify(cls.task_id, "running", "饭团恢复，自动续跑中...")
                         try:
                             retry_res = retry_task.execute(force=False)
-                        except (StopRequested, KickedOfflineError):
+                        except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                             raise
                         except Exception as exc:
                             logger.exception("[饭团调度] 续跑模块 %s 异常: %s", cls.task_id, exc)
@@ -646,6 +751,9 @@ class DailyRunner:
                     deferred_rice_ball = still_deferred
                 if getattr(self.nav, "_pending_rank_quests", None):
                     _maybe_run_rank_return_claim("饭团恢复续跑完毕")
+        except ClanWarPreemptError as cw_exc:
+            cw_res = self._execute_preempted_clan_war(str(cw_exc))
+            results.append(cw_res)
         except (StopRequested, KickedOfflineError):
             stopped = True
             raise
@@ -808,12 +916,35 @@ class DailyRunner:
                                 peek, "btn_reject", roi=(340, 470, 610, 590), threshold=0.78
                             ):
                                 self.nav.handle_global_popups(peek)
-                        except (StopRequested, KickedOfflineError):
+                        except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                             raise
                         except Exception:
                             pass
                 else:
                     self.nav.sleep(poll_min * 60)
+            except ClanWarPreemptError as cw_exc:
+                cw_started = datetime.now()
+                try:
+                    self.prepare()
+                    cw_res = self._execute_preempted_clan_war(str(cw_exc))
+                    rec = self.history.append_run(
+                        mode="24h周六/日20点家族战优先抢占",
+                        started_at=cw_started,
+                        finished_at=datetime.now(),
+                        results=[cw_res],
+                        resources_before={},
+                        resources_after=self._safe_read_resources(),
+                    )
+                    if self._on_history_saved:
+                        try:
+                            self._on_history_saved(rec)
+                        except Exception:
+                            pass
+                except (StopRequested, KickedOfflineError):
+                    raise
+                except Exception as cw_e:
+                    logger.exception("[家族战抢占] 24h调度执行家族战异常: %s", cw_e)
+                continue
             except KickedOfflineError:
                 logger.warning("[顶号重登] 检测到顶号，将休眠 %d 分钟后自动重登...", kicked_min)
                 try:

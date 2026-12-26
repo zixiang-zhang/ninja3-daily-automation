@@ -501,9 +501,15 @@ class BountyDailyTask(BaseTask):
         self.nav.tap(get_box.cx if get_box else 380, get_box.cy if get_box else 175, wait=1.2)
         pop = self.nav.capture()
         pop_txt = self.nav.vision.read_text_concat(pop, roi=(420, 140, 860, 545))
+        # Retry once if the first tap didn't open the '购买奖励次数' modal (e.g. scroll still settling)
+        if not any(k in pop_txt for k in ("购买奖励次数", "首次购买免费", "免费", "勾玉")):
+            self.nav.tap(415 if get_box is None else get_box.cx, 174 if get_box is None else get_box.cy, wait=1.3)
+            pop = self.nav.capture()
+            pop_txt = self.nav.vision.read_text_concat(pop, roi=(420, 140, 860, 545))
         btn_roi = (500, 435, 780, 525)
 
         claimed = False
+        verified_already_paid = False
         if (
             any(k in pop_txt for k in ("首次购买免费", "免费"))
             and not self.nav.vision.has_paid_currency(pop, btn_roi, is_price_strip=False)
@@ -518,6 +524,8 @@ class BountyDailyTask(BaseTask):
             if any(k in after_txt for k in ("领取成功", "已领取")):
                 claimed = True
         else:
+            if "购买奖励次数" in pop_txt or self.nav.vision.has_paid_currency(pop, btn_roi, is_price_strip=False):
+                verified_already_paid = True
             logger.info("[悬赏令] 购买奖励次数弹窗非免费或含勾玉(%s)，安全跳过。", pop_txt[:30])
 
         # Close 购买奖励次数 modal via its X only if it is still open;
@@ -533,6 +541,8 @@ class BountyDailyTask(BaseTask):
         rem_after = self._read_daily_remaining(img_after)
         if claimed or (rem_before is not None and rem_after is not None and rem_after > rem_before):
             return True, f"免费次数+1(剩余{rem_before}->{rem_after})"
+        if verified_already_paid:
+            return True, "免费奖励次数今日已领(弹窗已核验需勾玉)"
         # 有免费提示却没核验到次数增加：不能报已检查成功，降级未核验重试。
         return False, f"免费次数未核验领取(剩余{rem_before}->{rem_after})"
 

@@ -891,12 +891,28 @@ class ArenaDailyTask(BaseTask):
             claim_btn = self.nav.vision.find_text(img, ["一键领取"], roi=(1050, 520, 1270, 640))
             if claim_btn:
                 self.nav.tap(claim_btn.cx, claim_btn.cy, wait=1.2)
-                self.nav.dismiss_reward_popups(2)
+                dismissed_c = int(self.nav.dismiss_reward_popups(2) or 0)
                 after_c = self.nav.capture()
-                if self.nav.vision.find_text(after_c, ["一键领取"], roi=(1050, 520, 1270, 640)) is not None:
-                    chest_msg = "；累计箱一键领取后按钮仍在(未核验)"
-                else:
+                still_btn = self.nav.vision.find_text(after_c, ["一键领取"], roi=(1050, 520, 1270, 640))
+                if still_btn is None:
                     chest_msg = "；已领累计箱(已核验)"
+                elif dismissed_c > 0:
+                    chest_msg = "；已领累计箱(已核验弹窗)"
+                else:
+                    # '一键领取' stays rendered as a gray/dimmed button even when 0 chests are claimable!
+                    b_roi = (
+                        max(1050, still_btn.x1 - 15),
+                        max(520, still_btn.y1 - 12),
+                        min(1275, still_btn.x2 + 15),
+                        min(650, still_btn.y2 + 12),
+                    )
+                    patch = after_c[b_roi[1]:b_roi[3], b_roi[0]:b_roi[2]]
+                    mean_s = float(cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)[:, :, 1].mean()) if patch.size > 0 else 0.0
+                    has_dot = hasattr(self.nav.vision, "has_red_dot") and self.nav.vision.has_red_dot(after_c, b_roi)
+                    if mean_s < 75.0 and not has_dot:
+                        chest_msg = "；累计箱已无待领(按钮已灰置)"
+                    else:
+                        chest_msg = "；累计箱一键领取后按钮仍在(未核验)"
             else:
                 chest_msg = "；累计箱无可领"
 
