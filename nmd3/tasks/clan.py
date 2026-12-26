@@ -820,6 +820,8 @@ class ClanDailyTask(BaseTask):
         # 总结区参与奖励宝箱不可领；仅作辅助信号，不作唯一判定。
         if "参与家族战即可领取" in t:
             flags.add("not_participated_hint")
+        if any(k in t for k in ("成绩总和", "剩余可参战时间", "只提交更好的成绩")):
+            flags.add("team_inner")
         return flags
 
     @staticmethod
@@ -1271,6 +1273,10 @@ class ClanDailyTask(BaseTask):
             flags = self._read_clan_war_flags(img)
             if "list" in flags:
                 return True
+            if "team_inner" in flags:
+                logger.info("[家族战] 当前停留在团队战内页，点击左上角返回 (60, 52) 退回家族战列表页...")
+                self.nav.tap(60, 52, wait=1.5, check_drift=False)
+                continue
             if "hall" in flags:
                 btn = self.nav.vision.find_text(
                     img, ["进入战场", "前往战场"], roi=(400, 480, 880, 720))
@@ -1350,8 +1356,9 @@ class ClanDailyTask(BaseTask):
                 return c, f, "abort", cur_img
             if "list" not in f and "reward_popup" not in f:
                 return c, f, "not_list", cur_img
-            # 若尚未打团队战且本屏有可进入的团队战，当场参战（无需单独再跑 32 步盲滑！）
-            if try_join_team and ("preparing" in f or "team_card" in f):
+            # 仅当列表左下角明确存在「参与家族战即可领取」未参战灰盒时才进入团队战！
+            # 若参与宝箱已解锁(奖励可领取)或已领取(灰盒已消失)，绝不再进入任何团队战（包括后半场5分团队战）！
+            if try_join_team and ("not_participated_hint" in f) and ("preparing" in f or "team_card" in f):
                 t_out = self._try_join_team_on_view(cur_img)
                 if t_out != "not_found":
                     self._last_patrol_team_outcome = t_out
@@ -1448,6 +1455,7 @@ class ClanDailyTask(BaseTask):
         saw_settlement = False
         unknown_streak = 0
         saved_unknown = False
+        lobby_wait_since = None
         while _time.time() - t0 < 600:
             img = self._capture_clan_war_clean()
             txt = read_zones_safe(
@@ -1492,6 +1500,7 @@ class ClanDailyTask(BaseTask):
                 entered_inside = True
                 saw_settlement = True
                 unknown_streak = 0
+                lobby_wait_since = None
                 self.nav.save_shot(img, "clan_war_team_settlement")
                 if any(k in t for k in ("点击任意位置继续", "点击任意", "点击空白处", "点击屏幕继续", "挑战结束", "本局贡献")):
                     self.nav.tap(641, 662, wait=1.5, check_drift=False)
@@ -1506,25 +1515,32 @@ class ClanDailyTask(BaseTask):
                 entered_inside = True
                 entered_combat = True
                 unknown_streak = 0
+                lobby_wait_since = None
                 logger.info("[家族战] 检测到「再次挑战」(本场团队战已打完)，点击左上角返回 (60, 52) 退回列表领宝箱...")
                 self.nav.tap(60, 52, wait=1.5, check_drift=False)
                 continue
             if any(k in t for k in ("人数已满", "队伍已满", "战场已满", "已达上限", "已结束", "无法参战", "未满足", "无参战资格")):
                 logger.warning("[家族战] 无法进入团队战(%s)，关闭提示返回列表。", t[:35])
-                self.nav.tap_text(["确定", "确认", "关闭", "返回"], roi=(240, 400, 1040, 680), wait=1.2, img=img, check_drift=False)
+                if not self.nav.tap_text(["确定", "确认", "关闭", "返回"], roi=(240, 400, 1040, 680), wait=1.2, img=img, check_drift=False):
+                    self.nav.tap(60, 52, wait=1.4, check_drift=False)
                 return "failed"
-            # 明确的开始类按钮（2026-12-26 实测按钮在 x=720..980, y=625..710；限定底部操作区 + 精确匹配，绝不点再次挑战！）
+            # 明确的开始类按钮（2026-12-26 实测 18ff2525 按钮为「加入战斗」(882,674)；限定底部操作区 + 精确匹配，绝不点再次挑战！）
             start_btn = None
-            for b in self.nav.vision.ocr(img, roi=(660, 560, 1265, 718)):
+            for b in self.nav.vision.ocr(img, roi=(600, 560, 1265, 718)):
                 bt = re.sub(r"\s+", "", b.text or "")
                 if "再次" in bt or "再来" in bt:
                     continue
-                if bt in ("准备", "开始", "开始战斗", "开始挑战", "出战", "出发", "进入战斗", "立即参战", "参加战斗", "确认出战", "参战"):
+                if bt in (
+                    "加入战斗", "准备", "开始", "开始战斗", "开始挑战", "开始参战",
+                    "出战", "出发", "进入战斗", "立即参战", "参加战斗", "确认出战",
+                    "前往战斗", "立即战斗", "参战",
+                ):
                     start_btn = b
                     break
             if start_btn is not None:
                 entered_inside = True
                 unknown_streak = 0
+                lobby_wait_since = None
                 roi = (max(0, start_btn.x1 - 45), max(0, start_btn.y1 - 20),
                        min(1280, start_btn.x2 + 45), min(720, start_btn.y2 + 20))
                 if not self.nav.vision.is_safe_non_jade_roi(
@@ -1540,6 +1556,7 @@ class ClanDailyTask(BaseTask):
             if hud_check is not None and hud_check(img):
                 entered_inside = True
                 unknown_streak = 0
+                lobby_wait_since = None
                 logger.info("[家族战] 已进入团队战战斗，自动战斗打完（不接力）...")
                 if self.combat.run_until_settled(
                     mode="auto",
@@ -1551,16 +1568,24 @@ class ClanDailyTask(BaseTask):
                 ):
                     entered_combat = True
                 continue
-            # 场内等待类画面（等待参战/提交成绩/成绩总和榜）：如果已打过则直接点返回退回列表
+            # 场内等待类画面（等待参战/提交成绩/成绩总和榜）：
+            # ① 已打过 -> 立即左上角返回 (60,52)
+            # ② 未打过且停留超过 25s 仍无「加入战斗」按钮（参战已截止/提交成绩阶段）-> 主动左上角返回 (60,52) 绝不卡死！
             if any(k in t for k in ("成绩总和", "剩余可参战时间", "团队战", "团体战", "参战", "提交成绩",
                                      "等待", "全员参战")):
                 entered_inside = True
                 unknown_streak = 0
-                if entered_combat or saw_settlement:
-                    logger.info("[家族战] 团队战已结算并回到积分页，点击左上角返回 (60, 52) 退回列表...")
+                if entered_combat or saw_settlement or "提交成绩" in t:
+                    logger.info("[家族战] 团队战已结算/提交成绩阶段，点击左上角返回 (60, 52) 退回列表...")
                     self.nav.tap(60, 52, wait=1.5, check_drift=False)
-                else:
-                    self.nav.sleep(2.5)
+                    continue
+                if lobby_wait_since is None:
+                    lobby_wait_since = _time.time()
+                if (_time.time() - lobby_wait_since) >= 25.0:
+                    logger.warning("[家族战] 团队战内页等待超 25s 未检出「加入战斗」按钮，主动点左上角返回 (60, 52) 退出防卡死！")
+                    self.nav.tap(60, 52, wait=1.5, check_drift=False)
+                    return "failed"
+                self.nav.sleep(2.0)
                 continue
             unknown_streak += 1
             if not saved_unknown:
@@ -1684,10 +1709,10 @@ class ClanDailyTask(BaseTask):
             hint = "，且见「参与家族战即可领取」未参与提示" if saw_not_participated_hint else ""
             return f"（未参加团队战{hint}，总结区特殊宝箱可能因未参与不可领，未核验）"
 
-        # 若当前已经在家族战大厅/列表/领奖弹窗内（含刚拒绝突发邀请后），直接原地进入巡逻，无需退回主界面再重进！
+        # 若当前已经在家族战大厅/列表/团队战内页/领奖弹窗内（含刚拒绝突发邀请后），直接原地进入巡逻，无需退回主界面再重进！
         cur_entry_img = self._capture_clan_war_clean()
         cur_entry_flags = self._read_clan_war_flags(cur_entry_img)
-        if not (cur_entry_flags & {"list", "hall", "reward_popup"}):
+        if not (cur_entry_flags & {"list", "hall", "reward_popup", "team_inner"}):
             if not self.nav.return_home():
                 return "无法返回主界面检查家族战"
             img = self._capture_clan_war_clean()
@@ -1723,6 +1748,11 @@ class ClanDailyTask(BaseTask):
                 saw_not_participated_hint = True
             if "participation_reward_ready" in flags or "participation_claimed" in flags:
                 participated = True
+            elif saw_list and not participated and "not_participated_hint" not in flags:
+                # 列表页固定底部栏未见「参与家族战即可领取」灰盒 -> 说明玩家本场已打过且参与宝箱已领完，
+                # 绝不再进后半场 5 分团队战，专注上下滑蹲领宝箱即可！
+                participated = True
+                logger.info("[家族战] 列表页未见「参与家族战即可领取」提示，核验家族战参与宝箱已解锁/已领取，后续仅上下滑蹲领宝箱，不再进入团队战！")
             if team_out in ("joined", "joined_unverified"):
                 participated = True
                 join_unverified = team_out == "joined_unverified"

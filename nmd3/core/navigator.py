@@ -292,12 +292,25 @@ class GameNavigator:
         ever mistake loading cards for an unknown/stuck screen!
         """
         t = re.sub(r"\s+", "", txt or "")
-        if any(k in t for k in ("载入中", "加载中", "连接中", "重连中", "战场效果")):
+        if any(k in t for k in ("载入中", "加载中", "连接中", "重连中")):
             return True
         if img is None or img.size == 0 or img.shape[0] < 600 or img.shape[1] < 1000:
             return False
         top_dark = float(img[:80, :].mean()) < 15.0
         right_dark = float(img[:, 1100:].mean()) < 15.0
+        # NOTE: Clan War list cards permanently display '战场效果：弱火/禁锢' on bright backgrounds!
+        # Only treat '战场效果' as a loading transition when accompanied by dark margins or a '%' progress bar.
+        if "战场效果" in t and (
+            (top_dark and right_dark)
+            or (
+                re.search(r"\d{1,3}%", t)
+                and not any(
+                    k in t
+                    for k in ("先锋战", "副将战", "主将战", "团队战", "王牌对战", "终极头目战", "胜者获得", "进入战场", "查看战报", "剩余时间")
+                )
+            )
+        ):
+            return True
         if top_dark and right_dark and re.search(r"\d{1,3}%", t):
             return True
         # Pure black scene-transition fade frame ONLY when explicitly allowed (e.g. right after Start tap)
@@ -2163,9 +2176,13 @@ class GameNavigator:
                 same_page_streak = 0
             prev_img = img
             prev_page = page
-            # Multi-layer hub like snow_realm legitimately steps through 4-7 sub-screens (Diff/Sect -> 佛堂 ->
-            # Build -> Pause -> Snow Home) all tagged 'snow_realm'; don't trip stagnation while screen keeps changing!
-            effective_stuck = stuck_count if (page == "snow_realm" and same_page_streak < 8) else max(stuck_count, same_page_streak)
+            # Multi-layer hubs like snow_realm / clan_war legitimately step through 2-7 nested sub-screens
+            # all tagged the same page; don't trip stagnation while the screen keeps changing!
+            effective_stuck = (
+                stuck_count
+                if ((page == "snow_realm" and same_page_streak < 8) or (page == "clan_war" and same_page_streak < 5))
+                else max(stuck_count, same_page_streak)
+            )
 
             full_txt = self._read_zones(img, (self.TOP_ZONE_ROI, self.BOT_ZONE_ROI, self.MODAL_TITLE_ROI, self.DIALOG_BTN_ROI))
             if any(cue in full_txt for cue in ("确定", "确认", "取消", "退出", "再玩", "离开", "解散", "兑换码", "龙玉")):
@@ -2173,7 +2190,7 @@ class GameNavigator:
             logger.debug("[回主界面 step=%d] 当前页面=%s stuck=%d streak=%d", step + 1, page, stuck_count, same_page_streak)
 
             # Never tap top-left or burn escape steps while a loading transition (or co-op '0% 0%' loading card) is in progress!
-            if self._looks_like_team_loading_screen(img, full_txt):
+            if page != "clan_war" and self._looks_like_team_loading_screen(img, full_txt):
                 if loading_waits < 30:
                     loading_waits += 1
                     for_step -= 1

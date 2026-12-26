@@ -8010,6 +8010,69 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
     # Total swipes must stop early after 2 future-only screens (<< 16)!
     assert len(patrol_swipes) <= 5, f"Must early-stop on future-only unstarted cards! swipes={patrol_swipes}"
 
+    # (l) 2026-12-26 live 18ff2525 fixes:
+    #     1) Team battle ONLY triggers when '参与家族战即可领取' (not_participated_hint) is present!
+    #        When user already claimed 家族战参与宝箱 (no not_participated_hint), MUST NEVER click 进入战场!
+    join_called = []
+    no_join_task = ClanDailyTask.__new__(ClanDailyTask)
+    no_join_task.nav = SimpleNamespace(
+        vision=SimpleNamespace(screen_diff=lambda a, b, roi=None: 0.0, ocr=lambda img, roi=None: []),
+        capture=lambda **kw: img_a,
+        swipe=lambda *a, **kw: None,
+    )
+    no_join_task._enter_clan_war_list = lambda: True
+    no_join_task._clan_war_scan_view = lambda img: (0, {"list", "preparing", "team_card"}, 0)  # NO not_participated_hint!
+    no_join_task._try_join_team_on_view = lambda img: (join_called.append("joined") or "joined")
+    no_join_task._clan_war_patrol_round(try_join_team=True)
+    assert join_called == [], f"Must NOT enter team battle when participation chest is already claimed! {join_called}"
+
+    #     2) Inside Team Battle lobby (18ff2525): '加入战斗' button is tapped immediately & starts combat!
+    tb2_state = {"step": 0, "taps": []}
+    tb2_frames = [
+        "胜方将获得5积分 团队战 消灭河豚 成绩总和 2440 剩余可参战时间 55秒 加入战斗",
+        "挑战结束 本局贡献 120个 点击任意位置继续",
+        "胜方将获得5积分 团队战 成绩总和 再次挑战 只提交更好的成绩",
+        "本场积分 团队战 查看战报 先锋战1",
+    ]
+
+    class _TB2Vis:
+        def read_text_zones(self, img, rois):
+            return tb2_frames[min(tb2_state["step"], len(tb2_frames) - 1)]
+        def read_text_concat(self, img, roi=None):
+            return tb2_frames[min(tb2_state["step"], len(tb2_frames) - 1)]
+        def ocr(self, img, roi=None):
+            if tb2_state["step"] == 0:
+                return [TextBox("加入战斗", 0.99, 823, 658, 941, 691)]
+            return []
+        def is_safe_non_jade_roi(self, *a, **kw):
+            return True
+
+    class _TB2Nav:
+        strict_no_jade = True
+        def __init__(self):
+            self.vision = _TB2Vis()
+        def capture(self, **kw):
+            return blank
+        def tap(self, x, y, **kw):
+            tb2_state["taps"].append((x, y))
+            tb2_state["step"] += 1
+        def tap_text(self, *a, **kw):
+            return False
+        def save_shot(self, *a, **kw):
+            pass
+        def sleep(self, s):
+            pass
+
+    tb2_task = ClanDailyTask.__new__(ClanDailyTask)
+    tb2_task.nav = _TB2Nav()
+    tb2_task.combat = SimpleNamespace(_looks_like_active_combat_hud=lambda img: False)
+    tb2_out = tb2_task._handle_team_battle_inside()
+    assert tb2_out == "joined" and (882, 674) in tb2_state["taps"] and (60, 52) in tb2_state["taps"], (tb2_out, tb2_state)
+
+    #     3) Clan War bright cards with '战场效果：弱火' MUST NOT false-trigger _looks_like_team_loading_screen()!
+    bright_cw = np.full((720, 1280, 3), 140, dtype=np.uint8)
+    assert GameNavigator._looks_like_team_loading_screen(bright_cw, "先锋战3 困难 炎之窟 战场效果：弱火 胜者获得1积分") is False
+
 
 if __name__ == "__main__":
     import inspect as _inspect
