@@ -268,6 +268,31 @@ class GameNavigator:
         rd = int(np.count_nonzero(rh[:, :, 2] <= 90))
         return lw >= 550 and rw >= 550 and ld >= 2200 and rd >= 2200
 
+    @staticmethod
+    def _looks_like_team_loading_screen(
+        img: Optional[np.ndarray],
+        txt: str = "",
+        allow_black_fade: bool = False,
+    ) -> bool:
+        """Detect co-op Boss/Bounty/Clan Boss loading transition screens (e.g. black background with
+        player cards showing '0% 0%'..'100% 100%' and bottom-left smiling ninja face, live-captured
+        in 20261226_200852_clan_boss_room_unknown.png) so neither room loops nor return_home()
+        ever mistake loading cards for an unknown/stuck screen!
+        """
+        t = re.sub(r"\s+", "", txt or "")
+        if any(k in t for k in ("载入中", "加载中", "连接中", "重连中", "战场效果")):
+            return True
+        if img is None or img.size == 0 or img.shape[0] < 600 or img.shape[1] < 1000:
+            return False
+        top_dark = float(img[:80, :].mean()) < 15.0
+        right_dark = float(img[:, 1100:].mean()) < 15.0
+        if top_dark and right_dark and re.search(r"\d{1,3}%", t):
+            return True
+        # Pure black scene-transition fade frame ONLY when explicitly allowed (e.g. right after Start tap)
+        if allow_black_fade and float(img.mean()) < 10.0 and not t:
+            return True
+        return False
+
     def _is_home_fast(self, img: Optional[np.ndarray]) -> bool:
         """Pure-template <4ms Home screen check (ZERO OCR!). Used right before any top-left back tap
         (x<=120, y<=100) so a slow-unloading page (e.g. Cabin) that JUST finished returning to Home during
@@ -336,9 +361,17 @@ class GameNavigator:
             or (any(k in zone_txt for k in ("胜利", "失败")) and any(k in zone_txt for k in ("继续", "出发点", "出癸点", "表现评分", "战场进度", "获得金鱼币", "总伤害量", "MVP", "点击任意位置继续", "敌方挑战超时")))
         ):
             return "combat_result"
-        if "本局获得宝箱" in zone_txt or (
-            "分享和收藏" in zone_txt
-            and any(k in zone_txt for k in ("最高分", "经典模式", "疾风模式", "确定", "伤害排行", "每日悬赏", "召令悬赏"))
+        if (
+            "本局获得宝箱" in zone_txt
+            or (
+                "分享和收藏" in zone_txt
+                and any(k in zone_txt for k in ("最高分", "经典模式", "疾风模式", "确定", "伤害排行", "每日悬赏", "召令悬赏"))
+            )
+            or (
+                any(k in zone_txt for k in ("挑战成功", "挑战失败", "战斗胜利", "战斗失败", "挑战结束"))
+                and any(k in bot_bar for k in ("确定", "确认", "点击此处返回", "点击继续"))
+                and not self.looks_like_purchase_dialog(zone_txt)
+            )
         ):
             return "combat_settle"
         if any(k in zone_txt for k in ("再抽一", "再抽十", "再抽", "再炼化", "再炼")) or (
@@ -436,9 +469,17 @@ class GameNavigator:
             or (("挑战失败" in txt or "挑战成功" in txt) and "返回" in txt)
         ):
             return "combat_result"
-        if "本局获得宝箱" in txt or (
-            "分享和收藏" in txt
-            and any(k in txt for k in ("最高分", "经典模式", "疾风模式", "确定", "伤害排行", "每日悬赏", "召令悬赏"))
+        if (
+            "本局获得宝箱" in txt
+            or (
+                "分享和收藏" in txt
+                and any(k in txt for k in ("最高分", "经典模式", "疾风模式", "确定", "伤害排行", "每日悬赏", "召令悬赏"))
+            )
+            or (
+                any(k in txt for k in ("挑战成功", "挑战失败", "战斗胜利", "战斗失败", "挑战结束"))
+                and any(k in bot_bar for k in ("确定", "确认", "点击此处返回", "点击继续"))
+                and not self.looks_like_purchase_dialog(txt)
+            )
         ):
             return "combat_settle"
         if any(k in txt for k in ("再抽一", "再抽十", "再抽", "再炼化", "再炼")) or (
@@ -1215,8 +1256,8 @@ class GameNavigator:
                         self._invite_interrupted_task = True
                     return self.adb.screencap()
 
-                # 2. Loading transition into combat -> wait patiently without aborting!
-                if any(k in combo_txt for k in ("载入中", "加载中", "连接中", "战场效果")):
+                # 2. Loading transition into combat (including black '0% 0%' player cards!) -> wait patiently!
+                if self._looks_like_team_loading_screen(cur, combo_txt):
                     saw_room = True
                     wait_deadline = max(wait_deadline, time.time() + 45.0)
                     self.sleep(1.5)
@@ -1243,7 +1284,7 @@ class GameNavigator:
                     continue
 
                 # 4. Not inside team room: check settlement / combat HUD / exited-to-lobby
-                if any(k in combo_txt for k in ("恭喜获得", "伤害排行", "战斗胜利", "战斗失败", "点击空白处", "分享和收藏", "本局获得宝箱")):
+                if any(k in combo_txt for k in ("恭喜获得", "伤害排行", "战斗胜利", "战斗失败", "挑战成功", "挑战失败", "点击空白处", "分享和收藏", "本局获得宝箱")):
                     self.dismiss_reward_popups(3)
                     self.return_home(max_steps=8)
                     self._invite_interrupted_task = True
@@ -2042,8 +2083,8 @@ class GameNavigator:
                 full_txt = f"{full_txt} {self.vision.read_text_concat(img, roi=self.DIALOG_MSG_ROI)}"
             logger.debug("[回主界面 step=%d] 当前页面=%s stuck=%d streak=%d", step + 1, page, stuck_count, same_page_streak)
 
-            # Never tap top-left or burn escape steps while a loading transition is in progress!
-            if any(k in full_txt for k in ("载入中", "加载中", "连接中", "重连中")):
+            # Never tap top-left or burn escape steps while a loading transition (or co-op '0% 0%' loading card) is in progress!
+            if self._looks_like_team_loading_screen(img, full_txt):
                 if loading_waits < 30:
                     loading_waits += 1
                     for_step -= 1
@@ -2244,9 +2285,9 @@ class GameNavigator:
                 elif "最高分" in full_txt or "距离" in full_txt:
                     self.tap(1038, 655, wait=1.4)
                 else:
-                    # Bounty / team settlement screen ('A级每日悬赏 + 分享和收藏 + 确定' at bottom center 640, 675)
-                    if not self.tap_text(["确定", "确认", "返回"], roi=(380, 580, 900, 718), wait=1.3, img=img):
-                        self.tap(640, 675, wait=1.3)
+                    # Bounty / Clan Boss / team settlement screen (centered yellow '确定' at ~640, 665..675)
+                    if not self.tap_text(["确定", "确认", "点击此处返回", "点击继续", "返回"], roi=(320, 560, 960, 718), wait=1.3, img=img):
+                        self.tap(640, 668, wait=1.3)
                 continue
             if page == "combat_result":
                 # Tap blue '返回' on left — NEVER tap yellow '再来一次' / '再来一局' on right!

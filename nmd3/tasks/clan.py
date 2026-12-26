@@ -15,7 +15,7 @@ from typing import List
 import cv2
 import numpy as np
 
-from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
+from nmd3.tasks.base import BaseTask, BossRoomHelper, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.clan")
 CN_TZ = timezone(timedelta(hours=8))
@@ -323,31 +323,49 @@ class ClanDailyTask(BaseTask):
             if not self.nav.vision.has_text(drawer_img, ["邀请族员", "聊天"], roi=(800, 50, 1265, 150)):
                 return 0, False
 
-        # 1) Invite ALL online members on '邀请族员' tab (scroll up to 6 pages until hitting '离线' or list bottom!)
+        # 1) Invite ALL online members on '邀请族员' tab using slow, zero-fling overlapping drags
+        #    (live layout cb_exp_1_invite_tab.png: 6 full rows visible y=102..708, ~101px/row;
+        #     dragging dy=250px over 1100ms with humanize=False kills ScrollRect momentum so ~3.5 rows
+        #     overlap between pages and ZERO online clanmates are ever skipped!).
         inv_tab = self.nav.vision.find_text(drawer_img, ["邀请族员"], roi=(800, 40, 1020, 150))
         if inv_tab is not None and self.nav.vision.has_text(drawer_img, ["发送消息", "忍阶限制"], roi=(820, 340, 1265, 650)):
             self.nav.tap(inv_tab.cx, inv_tab.cy, wait=0.9, check_drift=False)
             drawer_img = self.nav.capture(handle_interrupts=False, check_drift=False)
 
-        for page_idx in range(6):
-            right_boxes = self.nav.vision.ocr(drawer_img, roi=(1110, 100, 1275, 690))
+        pages_scanned = 0
+        for page_idx in range(18):
+            if not self.nav.vision.has_text(drawer_img, ["邀请族员", "聊天"], roi=(800, 40, 1265, 150)):
+                break
+            pages_scanned += 1
+            right_boxes = sorted(
+                self.nav.vision.ocr(drawer_img, roi=(1110, 102, 1275, 705)),
+                key=lambda bx: bx.cy,
+            )
             has_offline = any("离线" in (b.text or "") for b in right_boxes)
             for b in right_boxes:
+                # Skip partially clipped sliver buttons at top/bottom edge — the gentle overlap drag brings them fully on screen!
+                if b.cy < 115 or b.cy > 695:
+                    continue
                 bt = re.sub(r"\s+", "", b.text or "")
+                if any(ch.isdigit() for ch in bt):
+                    continue
                 if bt in ("邀请", "组队邀请") or (
-                    "邀请" in bt and not any(bad in bt for bad in ("已邀请", "离线", "不可", "中", "冷却"))
+                    "邀请" in bt and not any(bad in bt for bad in ("已邀请", "己邀请", "离线", "不可", "中", "冷却", "秒"))
                 ):
-                    self.nav.tap(b.cx, b.cy, wait=0.45, jitter=3, check_drift=False)
+                    self.nav.tap(b.cx, b.cy, wait=0.50, jitter=3, check_drift=False)
                     invited_cnt += 1
-                    if invited_cnt >= 25:
+                    if invited_cnt >= 50:
                         break
-            if invited_cnt >= 25 or has_offline or page_idx == 5:
+            if invited_cnt >= 50 or has_offline or page_idx == 17:
                 break
             prev_list = drawer_img
-            self.nav.swipe(1040, 590, 1040, 210, ms=450, wait=0.8, check_drift=False)
+            # Gentle steady drag: 250px (~2.45 rows) over 1100ms -> near-zero inertia, 3.5-row overlap!
+            self.nav.swipe(1040, 560, 1040, 310, ms=1100, wait=0.65, humanize=False, check_drift=False)
             drawer_img = self.nav.capture(handle_interrupts=False, check_drift=False)
-            if self.nav.vision.screen_diff(prev_list, drawer_img, roi=(820, 110, 1270, 670)) < 1.5:
+            if self.nav.vision.screen_diff(prev_list, drawer_img, roi=(820, 115, 1270, 695)) < 1.2:
                 break
+        if pages_scanned > 1:
+            logger.info("[家族首领] 缓速翻页扫描 %d 屏（重叠防漏滑），累计点击邀请 %d 人。", pages_scanned, invited_cnt)
 
         # 2) Switch to '聊天' tab and tap yellow '发送消息' to broadcast Boss invite to Family Chat!
         chat_tab = self.nav.vision.find_text(drawer_img, ["聊天"], roi=(950, 40, 1265, 150))
@@ -364,12 +382,8 @@ class ClanDailyTask(BaseTask):
         return invited_cnt, chat_sent
 
     def _leave_clan_boss_room(self) -> None:
-        """Exit 家族Boss room via top-left circular back arrow (68, 45) and confirm '离开队伍'."""
-        self.nav.tap(68, 45, wait=1.2, check_drift=False)
-        pop = self.nav.capture(handle_interrupts=False, check_drift=False)
-        pop_t = re.sub(r"\s+", "", read_zones_safe(self.nav.vision, pop, ((220, 140, 1060, 620),)))
-        if any(k in pop_t for k in ("离开队伍", "解散队伍", "退出队伍", "确定", "确认")):
-            self.nav.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1040, 640), wait=1.2, img=pop, check_drift=False)
+        """Exit 家族Boss room via unified BossRoomHelper.leave_room()."""
+        BossRoomHelper.leave_room(self.nav)
 
     def _handle_clan_boss_room(self) -> str:
         """创建家族首领队伍后的完整招募与开战流程：
@@ -386,6 +400,8 @@ class ClanDailyTask(BaseTask):
         fought = False
         unknown_streak = 0
         start_taps = 0
+        started_ts = 0.0
+        loading_logged = False
         last_broadcast_ts = 0.0
         broadcast_count = 0
         total_invited = 0
@@ -411,23 +427,18 @@ class ClanDailyTask(BaseTask):
                 self.nav.tap_text(["取消", "关闭", "返回"], roi=(160, 420, 1120, 718),
                                   wait=1.2, img=img, check_drift=False)
                 return "遇购买/消耗弹窗已拒绝"
-            if any(k in t for k in ("恭喜获得", "分享和收藏", "伤害排行",
-                                     "战斗胜利", "战斗失败", "挑战成功",
-                                     "挑战失败", "点击空白处", "点击屏幕继续")):
+            if BossRoomHelper.is_settlement_screen("", t):
                 fought = True
                 unknown_streak = 0
                 self.nav.save_shot(img, "clan_boss_room_settlement")
                 if not self.nav.tap_text(["确定", "关闭", "返回", "继续"],
                                          roi=(160, 420, 1240, 718), wait=1.4,
                                          img=img, check_drift=False):
-                    self.nav.sleep(1.5)
+                    self.nav.tap(640, 668, wait=1.4, check_drift=False)
                 continue
 
-            # 1. Check whether still in 家族Boss waiting room FIRST (NEVER let HUD heuristics hijack the team room!)
-            in_room = any(
-                k in t
-                for k in ("点击邀请族员", "战斗部署", "未就绪", "队伍至少需要", "家族Boss", "家族BOSS", "邀请族员")
-            )
+            # 1. Check whether still in 家族Boss waiting room FIRST (unified BossRoomHelper — NEVER let HUD hijack room!)
+            in_room = BossRoomHelper.is_team_room(t, t)
 
             # 2. Check clickable Start button in bottom-right (enabled once 2/3/5 required teammates are ready!)
             start_btn = None
@@ -450,6 +461,8 @@ class ClanDailyTask(BaseTask):
                     return "开始按钮多次点击未进战斗已离开"
                 if start_taps <= 4:
                     logger.info("[家族首领] 人数已达标且就绪！点击开始按钮「%s」(%d, %d)...", start_btn.text, start_btn.cx, start_btn.cy)
+                    started_ts = _time.time()
+                    loading_logged = False
                     self.nav.tap(start_btn.cx, start_btn.cy, wait=2.5, jitter=3, check_drift=False)
                     continue
 
@@ -491,10 +504,21 @@ class ClanDailyTask(BaseTask):
                 self.nav.sleep(2.5)
                 continue
 
-            # 4. Only check active combat HUD when NOT inside the team waiting room!
+            # 4. Co-op Boss loading screen ('0% 0%' player cards on black screen / 载入中 / post-start black fade) -> NEVER bail out!
+            recent_start = started_ts > 0.0 and (_time.time() - started_ts) < 35.0
+            if BossRoomHelper.is_loading_screen(img, t, allow_black_fade=recent_start):
+                unknown_streak = 0
+                if not loading_logged:
+                    loading_logged = True
+                    logger.info("[家族首领] 检测到联机加载画面，耐心等待进图自动战斗...")
+                self.nav.sleep(1.5)
+                continue
+
+            # 5. Only check active combat HUD when NOT inside the team waiting room!
             hud_check = getattr(self.combat, "_looks_like_active_combat_hud", None)
             if hud_check is not None and hud_check(img):
                 unknown_streak = 0
+                loading_logged = False
                 logger.info("[家族首领] 已进入战斗，自动战斗打完...")
                 if self.combat.run_until_settled(mode="auto", max_seconds=240, label="家族首领"):
                     fought = True
@@ -507,7 +531,9 @@ class ClanDailyTask(BaseTask):
             unknown_streak += 1
             if unknown_streak == 1:
                 self.nav.save_shot(img, "clan_boss_room_unknown", subfolder="errors")
-            if unknown_streak >= 6:
+            # Allow extra grace right after clicking Start (loading fade / Boss intro cutscene)
+            max_unknown = 16 if (started_ts > 0.0 and (_time.time() - started_ts) < 40.0) else 6
+            if unknown_streak >= max_unknown:
                 self._leave_clan_boss_room()
                 return "房内未识别画面已离开"
             self.nav.sleep(2.0)

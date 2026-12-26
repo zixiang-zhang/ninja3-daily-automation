@@ -11,7 +11,7 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
-from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
+from nmd3.tasks.base import BaseTask, BossRoomHelper, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.assembly")
 
@@ -704,16 +704,17 @@ class BountyDailyTask(BaseTask):
                 return False
 
             if not in_room and in_combat_candidate:
-                # Confirm on a second frame with POSITIVE combat HUD / combat_* page (never bare unknown!)
+                # Confirm on a second frame with POSITIVE combat HUD / combat_* page / team loading cards!
                 self.nav.sleep(0.35)
                 img2 = self._fast_cap()
                 p2 = self.nav.detect_page(img2)
+                t2 = read_zones_safe(self.nav.vision, img2, ((40, 10, 560, 145), (20, 535, 1265, 718)))
                 if (
                     not (self._is_in_bounty_team_room(img2) or self._find_green_ready_button(img2) is not None)
                     and (
                         p2 in ("combat_relay", "combat_settle", "combat_result", "combat_pause")
                         or self.combat._looks_like_active_combat_hud(img2)
-                        or self.nav.vision.has_text(img2, ["载入中", "加载中"], roi=(320, 240, 960, 560))
+                        or BossRoomHelper.is_loading_screen(img2, t2)
                     )
                 ):
                     logger.info("[%s] 检测到悬赏战斗开始！", label)

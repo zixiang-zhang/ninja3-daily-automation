@@ -7507,6 +7507,92 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
     finally:
         _tmod.time = orig_time
 
+    # 6. Regression (2026-12-26 live 青面鬼 0% loading screen + 挑战成功+确定 settlement + gentle anti-fling scroll + BossRoomHelper):
+    from nmd3.tasks.base import BossRoomHelper
+
+    # (a) detect_page() classifies Clan Boss '挑战成功 + 确定' (no 分享和收藏 / no 返回) as combat_settle!
+    class _SettleVis:
+        def match_template(self, *a, **kw):
+            return None
+
+        def ocr_multi_roi(self, img, rois):
+            return [
+                TextBox("青面鬼 (普通) 挑战成功 29秒", 0.99, 100, 30, 800, 100),
+                TextBox("确定", 0.99, 560, 635, 720, 695),
+            ]
+
+        def read_text_zones(self, img, rois):
+            return "青面鬼 (普通) 挑战成功 29秒 确定"
+
+        def read_text_concat(self, img, roi=None):
+            return "青面鬼 (普通) 挑战成功 29秒 确定"
+
+    nav_settle = GameNavigator(adb=None, vision=_SettleVis(), cfg=DEFAULT_CONFIG)
+    assert nav_settle.detect_page(blank) == "combat_settle", "挑战成功 + 确定 MUST classify as combat_settle!"
+
+    # (b) Co-op black '0% 0%' loading screen MUST be detected as loading (NEVER bailed out as unknown_streak!)
+    load_black = np.zeros((720, 1280, 3), dtype=np.uint8)
+    load_black[180:560, 440:840] = 120
+    assert BossRoomHelper.is_loading_screen(load_black, "猎魁 沐沐 沐辞云曦 0% 0%") is True
+    bright_ui = np.full((720, 1280, 3), 180, dtype=np.uint8)
+    assert BossRoomHelper.is_loading_screen(bright_ui, "攻击力加成 50%") is False
+
+    # (c) Unified BossRoomHelper excludes 家族Boss/异鬼BOSS rooms from combat detection
+    assert BossRoomHelper.is_team_room("家族Boss 青面鬼 点击邀请族员 战斗部署 未就绪") is True
+    assert BossRoomHelper.is_settlement_screen("unknown", "青面鬼 挑战成功 29秒 确定") is True
+    assert BossRoomHelper.check_abort_reason("今日奖励次数已用完") == "cap_reached"
+    assert BossRoomHelper.check_abort_reason("队伍已解散") == "full_or_closed"
+
+    # (d) Gentle anti-fling Clan invite scroll: slow ms>=1000, short dy<=280, humanize=False, scans across pages until 离线!
+    sc_state = {"page": 0, "swipes": [], "taps": []}
+
+    class _ScrollVis:
+        def has_text(self, img, kws, roi=None):
+            return any(k in ("邀请族员", "聊天") for k in kws)
+
+        def find_text(self, img, kws, roi=None):
+            if "聊天" in kws:
+                return TextBox("聊天", 0.99, 1000, 50, 1080, 80)
+            if "发送消息" in kws:
+                return TextBox("发送消息", 0.99, 980, 580, 1120, 620)
+            return None
+
+        def ocr(self, img, roi=None):
+            if sc_state["page"] == 0:
+                return [
+                    TextBox("战斗中", 0.99, 1170, 140, 1245, 175),
+                    TextBox("邀请", 0.99, 1170, 440, 1245, 475),
+                    TextBox("邀请", 0.99, 1170, 540, 1245, 575),
+                ]
+            return [
+                TextBox("已邀请", 0.99, 1170, 240, 1245, 275),
+                TextBox("邀请", 0.99, 1170, 340, 1245, 375),
+                TextBox("离线", 0.99, 1170, 440, 1245, 475),
+            ]
+
+        def screen_diff(self, a, b, roi=None):
+            return 12.0
+
+    class _ScrollNav:
+        vision = _ScrollVis()
+
+        def capture(self, **kw):
+            return blank
+
+        def tap(self, x, y, **kw):
+            sc_state["taps"].append((x, y))
+
+        def swipe(self, x1, y1, x2, y2, ms=380, wait=0.8, humanize=True, check_drift=True):
+            sc_state["swipes"].append((y1 - y2, ms, humanize))
+            sc_state["page"] += 1
+
+    sc_task = ClanDailyTask(_ScrollNav(), copy.deepcopy(DEFAULT_CONFIG))
+    inv_n, chat_ok = sc_task._invite_clan_members_and_chat(blank)
+    assert inv_n == 3 and chat_ok is True, (inv_n, chat_ok, sc_state)
+    assert len(sc_state["swipes"]) == 1, sc_state["swipes"]
+    dy_s, ms_s, hum_s = sc_state["swipes"][0]
+    assert dy_s <= 280 and ms_s >= 1000 and hum_s is False, f"Swipe too fast / fling risk: {sc_state['swipes']}"
+
 
 if __name__ == "__main__":
     import inspect as _inspect

@@ -1325,9 +1325,9 @@ class CombatAdapter:
                     unrecognized_streak = 0
                     continue
 
-                if any(k in s_txt for k in ("伤害排行", "胜利", "失败", "每日悬赏", "召令悬赏", "悬赏成功", "悬赏失败", "分享和收藏")):
+                if any(k in s_txt for k in ("伤害排行", "胜利", "失败", "挑战成功", "挑战失败", "每日悬赏", "召令悬赏", "悬赏成功", "悬赏失败", "分享和收藏")):
                     unrecognized_streak = 0
-                    self.nav.tap(640, 675, wait=1.2, check_drift=False)
+                    self.nav.tap(640, 668, wait=1.2, check_drift=False)
                     continue
                 # Tolerate brief black/fade transition frames while returning from combat to lobby!
                 unrecognized_streak += 1
@@ -2766,3 +2766,199 @@ class BaseTask(ABC):
                     summary=f"发生意外异常已安全跳出({error_count}次重试均失败): {e}",
                     duration_sec=round(time.time() - t0, 1),
                 )
+
+
+class BossRoomHelper:
+    """Unified 6-stage co-op Boss room lifecycle helper shared across Clan Boss, Region Hangup,
+    Bounty rooms, Invite acceptance, and future reskinned Boss events:
+      ① 进房校验 (人数已满/解散/次数已满)
+      ② 房内准备/拉人 (识别等待房绝不误触战斗HUD；点「准备」并核验「取消准备」绝不误取消)
+      ③ 加载过渡 (0% 0% 黑底角色卡 / 载入中 / 黑屏切场 -> 耐心等待绝不误退房)
+      ④ 实时战斗 (仅确认真正进入战斗HUD后启动 CombatAdapter)
+      ⑤ 战后结算 (挑战成功/失败 + 确定 / 伤害排行 / 分享和收藏 / 恭喜获得 统一清完)
+      ⑥ 干净退出 (安全退房 / 回大厅或主界面)
+    """
+
+    ROOM_CUES = (
+        "点击邀请族员",
+        "点击邀请好友",
+        "允许队员邀请好友",
+        "最大接力次数",
+        "等待队长",
+        "战斗部署",
+        "队员已准备",
+        "队伍至少需要",
+        "未就绪",
+        "家族Boss",
+        "家族BOSS",
+        "邀请族员",
+    )
+    SETTLE_CUES = (
+        "恭喜获得",
+        "伤害排行",
+        "战斗胜利",
+        "战斗失败",
+        "挑战成功",
+        "挑战失败",
+        "挑战结束",
+        "点击空白处",
+        "点击屏幕继续",
+        "点击此处返回",
+        "分享和收藏",
+        "本局获得宝箱",
+    )
+    CAP_REACHED_CUES = (
+        "协助次数已达上限",
+        "助战次数已满",
+        "奖励次数已用完",
+        "今日次数已达上限",
+        "今日奖励次数已用完",
+        "今日奖励次数已满",
+        "今日奖励次数已达上限",
+        "今日奖励次数不足",
+        "今日奖励次数为0",
+        "次数已用完",
+        "不会获得奖励",
+        "无奖励",
+        "挑战次数不足",
+        "能量不足",
+        "音符不足",
+        "体力不足",
+    )
+    CLOSED_OR_KICKED_CUES = (
+        "队伍已满",
+        "人数已满",
+        "房间已满",
+        "房间不存在",
+        "队伍已解散",
+        "已解散",
+        "踢出",
+        "请离",
+        "房主已离开",
+        "已开始",
+        "已经开始战斗",
+        "已过期",
+        "超时失效",
+        "加入失败",
+        "邀请已过期",
+        "忍阶不足",
+    )
+    READY_BTN_ROI = (920, 560, 1265, 705)
+
+    @classmethod
+    def is_team_room(cls, mid_txt: str, bot_txt: str = "") -> bool:
+        """True when current screen is a co-op Boss/Bounty/Activity waiting room."""
+        m = re.sub(r"\s+", "", mid_txt or "")
+        b = re.sub(r"\s+", "", bot_txt or m)
+        if any(k in m for k in ("忍村试炼", "关卡列表")):
+            return False
+        if "取消准备" in b or ("准备" in b and "备战" not in b and "购买" not in b):
+            return True
+        return any(k in m for k in cls.ROOM_CUES)
+
+    @classmethod
+    def is_loading_screen(cls, img: Optional[np.ndarray], txt: str = "", allow_black_fade: bool = False) -> bool:
+        """True during co-op Boss loading cards ('0% 0%' on dark background), '载入中', or black transition fade."""
+        return GameNavigator._looks_like_team_loading_screen(img, txt, allow_black_fade=allow_black_fade)
+
+    @classmethod
+    def is_settlement_screen(cls, page: str, txt: str = "") -> bool:
+        """True on ANY post-combat settlement/result/reward screen (including 家族Boss 挑战成功+确定)."""
+        if page in ("combat_settle", "combat_result", "reward_modal"):
+            return True
+        t = re.sub(r"\s+", "", txt or "")
+        return any(k in t for k in cls.SETTLE_CUES)
+
+    @classmethod
+    def check_abort_reason(cls, txt: str) -> Optional[str]:
+        """Classify room entry/wait abort messages -> 'cap_reached', 'full_or_closed', or None."""
+        t = re.sub(r"\s+", "", txt or "")
+        if any(k in t for k in cls.CAP_REACHED_CUES):
+            return "cap_reached"
+        if any(k in t for k in cls.CLOSED_OR_KICKED_CUES):
+            return "full_or_closed"
+        return None
+
+    @staticmethod
+    def find_green_ready_button(img: Optional[np.ndarray]) -> Optional[Tuple[int, int]]:
+        """Fast HSV detector for the bright green 准备 button in bottom-right (x=920..1265, y=560..705)."""
+        if img is None or img.size == 0 or img.shape[0] < 705 or img.shape[1] < 1265:
+            return None
+        x1, y1, x2, y2 = 920, 560, 1265, 705
+        roi = img[y1:y2, x1:x2]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        mask = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] >= 110) & (hsv[:, :, 2] >= 120)
+        if int(mask.sum()) < 1600:
+            return None
+        ys, xs = np.where(mask)
+        return x1 + int(xs.mean()), y1 + int(ys.mean())
+
+    @classmethod
+    def ensure_ready(
+        cls,
+        nav: GameNavigator,
+        img: np.ndarray,
+        label: str,
+        last_tap_ts: float = 0.0,
+    ) -> Tuple[bool, bool, float]:
+        """Press bottom-right '准备' safely ONCE and verify it flips to '取消准备'/'已准备' (NEVER cancels!).
+        Returns (ready_confirmed, did_tap, new_last_tap_ts).
+        """
+        btn_txt = nav.vision.read_text_concat(img, roi=cls.READY_BTN_ROI)
+        if "取消" in btn_txt or "已准备" in btn_txt:
+            logger.info("[%s] 已核验右下角按钮为「%s」(已准备就绪)！", label, btn_txt[:10])
+            return True, False, last_tap_ts
+        now = time.time()
+        if (now - last_tap_ts) < 2.5:
+            return False, False, last_tap_ts
+        ready_box = nav.vision.find_text(img, ["准备", "出战", "开始挑战"], roi=cls.READY_BTN_ROI)
+        if ready_box and "取消" not in (ready_box.text or "") and "已准备" not in (ready_box.text or ""):
+            nav.tap(ready_box.cx, ready_box.cy, wait=0.8, jitter=6, humanize=False, check_drift=False)
+            chk = nav.capture(handle_interrupts=False, check_drift=False)
+            chk_bt = nav.vision.read_text_concat(chk, roi=cls.READY_BTN_ROI)
+            confirmed = ("取消" in chk_bt) or ("已准备" in chk_bt)
+            logger.info("[%s] 已点击「%s」(核验已准备=%s)！", label, ready_box.text, confirmed)
+            return confirmed, True, time.time()
+        green_pt = cls.find_green_ready_button(img)
+        if green_pt is not None:
+            nav.tap(green_pt[0], green_pt[1], wait=0.8, jitter=6, humanize=False, check_drift=False)
+            chk = nav.capture(handle_interrupts=False, check_drift=False)
+            chk_bt = nav.vision.read_text_concat(chk, roi=cls.READY_BTN_ROI)
+            confirmed = ("取消" in chk_bt) or ("已准备" in chk_bt)
+            logger.info("[%s] 已点击绿色准备按钮 %s (核验已准备=%s)！", label, green_pt, confirmed)
+            return confirmed, True, time.time()
+        return False, False, last_tap_ts
+
+    @staticmethod
+    def leave_room(nav: GameNavigator) -> None:
+        """Exit any co-op Boss/Bounty waiting room via top-left back arrow and safely confirm leave."""
+        nav.tap(64, 48, wait=1.2, check_drift=False)
+        pop = nav.capture(handle_interrupts=False, check_drift=False)
+        pop_t = re.sub(r"\s+", "", read_zones_safe(nav.vision, pop, ((220, 140, 1060, 620),)))
+        if any(bad in pop_t for bad in ("购买", "消耗", "勾玉", "龙玉", "充值", "不会获得奖励", "次数已用完")):
+            return
+        if any(k in pop_t for k in ("离开队伍", "解散队伍", "退出队伍", "确定退出", "确认离开", "确定", "确认")):
+            nav.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1040, 640), wait=1.2, img=pop, check_drift=False)
+
+    @classmethod
+    def clear_post_battle_and_exit(
+        cls,
+        nav: GameNavigator,
+        label: str,
+        save_settlement: bool = True,
+        return_home: bool = True,
+    ) -> None:
+        """Sweep all post-battle settlement/reward popups (including 挑战成功+确定) and cleanly return Home."""
+        for i in range(3):
+            cur = nav.adb.screencap() if nav.adb is not None else nav.capture(handle_interrupts=False, check_drift=False)
+            pg = nav.detect_page(cur)
+            if pg == "home":
+                break
+            txt = nav.vision.read_text_concat(cur, roi=(140, 20, 1140, 700))
+            if cls.is_settlement_screen(pg, txt):
+                CombatAdapter(nav)._clear_settlement_screens(label, cur, save_settlement=(save_settlement and i == 0))
+                nav.dismiss_reward_popups(3)
+                continue
+            break
+        if return_home:
+            nav.return_home(max_steps=10)

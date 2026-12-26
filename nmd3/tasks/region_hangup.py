@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 
 from nmd3.core.navigator import KickedOfflineError, StopRequested
-from nmd3.tasks.base import BaseTask, CombatAdapter, TaskResult, read_zones_safe
+from nmd3.tasks.base import BaseTask, BossRoomHelper, CombatAdapter, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.region")
 
@@ -1036,22 +1036,14 @@ class RegionHangupTask(BaseTask):
 
     @staticmethod
     def _find_green_ready_button(img: np.ndarray) -> Optional[Tuple[int, int]]:
-        """Fast HSV detector for the bright green 准备 button in bottom-right (x=920..1265, y=560..705)."""
-        x1, y1, x2, y2 = 920, 560, 1265, 705
-        roi = img[y1:y2, x1:x2]
-        if roi.size == 0:
-            return None
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        mask = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] >= 110) & (hsv[:, :, 2] >= 120)
-        if int(mask.sum()) < 1600:
-            return None
-        ys, xs = np.where(mask)
-        return x1 + int(xs.mean()), y1 + int(ys.mean())
+        """Fast HSV detector for the bright green 准备 button in bottom-right (delegated to BossRoomHelper)."""
+        return BossRoomHelper.find_green_ready_button(img)
 
     def _ready_and_fight_room(self, label: str, rcfg: Dict) -> Tuple[str, str]:
-        """Handle joining a BOSS/Bounty/Activity team room: rapid Ready (never cancel!), wait for start, auto-combat.
+        """Handle joining a BOSS/Bounty/Activity team room via the unified 6-stage BossRoomHelper lifecycle:
+        进房校验 -> 准备 -> 等待/加载(含0%角色卡) -> 自动战斗 -> 结算清理(含挑战成功+确定) -> 退房回主界面.
 
-        Returns `(outcome, note)` where outcome ∈ {'completed', 'full_or_closed', 'cap_reached', 'timeout'}.
+        Returns `(outcome, note)` where outcome ∈ {'completed', 'full_or_closed', 'cap_reached', 'timeout', 'unsettled'}.
         """
         self.nav.clear_expected_pages()
         wait_timeout = max(25, int(rcfg.get("room_wait_timeout_sec", 90)))
@@ -1067,41 +1059,24 @@ class RegionHangupTask(BaseTask):
                 save_settle = True
         combat = CombatAdapter(self.nav)
 
-        # Quick check right after clicking the recruitment card (toast or room screen)
+        # ① Quick entry check right after clicking the recruitment card (toast / cap / closed / still in chat)
         self.nav.sleep(1.0)
         img = self.nav.adb.screencap_fast()
         full_txt = self.nav.vision.read_text_concat(img, roi=(220, 160, 1060, 520))
 
-        if any(
-            k in full_txt
-            for k in (
-                "协助次数已达上限",
-                "助战次数已满",
-                "奖励次数已用完",
-                "今日次数已达上限",
-                "今日奖励次数已用完",
-                "今日奖励次数已满",
-                "今日奖励次数已达上限",
-                "今日奖励次数不足",
-                "今日奖励次数为0",
-                "次数已用完",
-                "挑战次数不足",
-                "能量不足",
-                "音符不足",
-                "体力不足",
-            )
-        ):
+        abort_reason = BossRoomHelper.check_abort_reason(full_txt)
+        if abort_reason == "cap_reached":
             return "cap_reached", f"{label} 今日/本期次数已满"
-        if any(k in full_txt for k in ("队伍已满", "房间已满", "房间不存在", "队伍已解散", "已开始", "已过期", "超时失效", "忍阶不足")):
+        if abort_reason == "full_or_closed":
             return "full_or_closed", "房间已满或已失效"
         if self.nav.detect_page(img) == "chat":
-            # Still sitting on chat -> card was already dead or unclickable
             return "full_or_closed", "卡片未进入房间"
 
-        # Wait inside room -> click Ready -> wait for combat start
+        # ② Wait inside room -> click Ready -> ③ loading -> ④ combat -> ⑤ settlement -> ⑥ exit
         logger.info("[组队房间] 已进入「%s」组队房间，迅速准备并等待开战...", label)
         room_start = time.time()
         pressed_ready = False
+        last_ready_tap_ts = 0.0
 
         while time.time() - room_start < wait_timeout:
             self.nav.check_control()
@@ -1111,13 +1086,23 @@ class RegionHangupTask(BaseTask):
 
             if page == "home" or page == "chat":
                 return "full_or_closed", "队伍已解散或返回主界面"
-            if page in ("combat_settle", "combat_result"):
+
+            # ⑤ Already reached post-battle settlement ('挑战成功+确定' / '伤害排行' / '分享和收藏')
+            if BossRoomHelper.is_settlement_screen(page, txt):
                 if save_settle or "悬赏" not in label:
                     self.nav.save_shot(cur, f"chat_{label[:6]}_settle")
-                self.nav.return_home()
+                BossRoomHelper.clear_post_battle_and_exit(
+                    self.nav, label, save_settlement=False, return_home=True
+                )
                 return "completed", f"完成 {label}"
 
-            # Check if battle has actually started (UI overlays gone + combat indicators / boss HP / pause icon)
+            # ③ Co-op loading screen ('0% 0%' black cards / '载入中') -> wait patiently without aborting!
+            if BossRoomHelper.is_loading_screen(cur, txt):
+                room_start = max(room_start, time.time() - max(0, wait_timeout - 30))
+                self.nav.sleep(1.2)
+                continue
+
+            # ④ Check if battle has actually started (NEVER triggers while inside team waiting room!)
             if self._looks_like_in_combat(cur, txt):
                 logger.info("[组队房间] 「%s」已进入战斗，启动自动战斗适配器(%s)...", label, combat_mode)
                 settled = combat.run_until_settled(
@@ -1128,54 +1113,41 @@ class RegionHangupTask(BaseTask):
                     label=label,
                     save_settlement=save_settle,
                 )
-                self.nav.return_home()
+                BossRoomHelper.clear_post_battle_and_exit(
+                    self.nav, label, save_settlement=False, return_home=True
+                )
                 if settled:
                     return "completed", f"完成 {label} 战斗与结算"
                 return "unsettled", f"{label} 战斗未正常结算"
 
-            # Press green 准备 button cleanly (NEVER click 取消准备 / 已准备 / 取消!),
-            # and confirm button flipped to '取消准备'/'已准备' before locking pressed_ready=True!
+            # ② Press green 准备 button cleanly via unified BossRoomHelper (NEVER cancels ready!)
             if not pressed_ready:
-                btn_roi = (920, 560, 1265, 705)
-                btn_txt = self.nav.vision.read_text_concat(cur, roi=btn_roi)
-                if "取消" in btn_txt or "已准备" in btn_txt:
+                confirmed, did_tap, last_ready_tap_ts = BossRoomHelper.ensure_ready(
+                    self.nav, cur, "组队房间", last_tap_ts=last_ready_tap_ts
+                )
+                if confirmed:
                     pressed_ready = True
-                    logger.info("[组队房间] 已核验右下角按钮为「%s」(已准备就绪)！", btn_txt[:10])
-                elif (time.time() - locals().get("last_ready_tap_ts", 0.0)) >= 2.5:
-                    ready_box = self.nav.vision.find_text(cur, ["准备", "出战", "开始挑战"], roi=btn_roi)
-                    if ready_box and "取消" not in ready_box.text and "已准备" not in ready_box.text:
-                        self.nav.tap(ready_box.cx, ready_box.cy, wait=0.8, jitter=6, humanize=False)
-                        last_ready_tap_ts = time.time()
-                        chk_r = self.nav.capture(check_drift=False)
-                        chk_bt = self.nav.vision.read_text_concat(chk_r, roi=btn_roi)
-                        if "取消" in chk_bt or "已准备" in chk_bt:
-                            pressed_ready = True
-                        logger.info("[组队房间] 已点击「%s」(核验已准备=%s)！", ready_box.text, pressed_ready)
-                        continue
-                    green_pt = self._find_green_ready_button(cur)
-                    if green_pt is not None:
-                        self.nav.tap(green_pt[0], green_pt[1], wait=0.8, jitter=6, humanize=False)
-                        last_ready_tap_ts = time.time()
-                        chk_r = self.nav.capture(check_drift=False)
-                        chk_bt = self.nav.vision.read_text_concat(chk_r, roi=btn_roi)
-                        if "取消" in chk_bt or "已准备" in chk_bt:
-                            pressed_ready = True
-                        logger.info("[组队房间] 已点击绿色准备按钮 %s (核验已准备=%s)！", green_pt, pressed_ready)
-                        continue
+                if did_tap:
+                    continue
             self.nav.sleep(0.8)
 
         logger.warning("[组队房间] 房间等待超过 %ds 未开战，自动退出防卡死。", wait_timeout)
+        BossRoomHelper.leave_room(self.nav)
         self.nav.return_home()
         return "timeout", "房主长时间未开战已自动退房"
 
     def _looks_like_in_combat(self, img: np.ndarray, full_txt: str) -> bool:
-        """Detect transition from lobby/room into active combat stage."""
-        if any(k in full_txt for k in ("准备", "取消准备", "退出队伍", "离开队伍", "开始战斗", "发送", "私聊", "50个字符")):
+        """Detect transition from lobby/room into active combat stage (strictly excludes waiting room & loading!)."""
+        if any(k in full_txt for k in ("退出队伍", "离开队伍", "开始战斗", "发送", "私聊", "50个字符")):
             return False
-        # Combat has pause icon top-left and/or dark HUD without lobby/home buttons
+        if BossRoomHelper.is_team_room(full_txt, full_txt):
+            return False
+        if BossRoomHelper.is_loading_screen(img, full_txt):
+            return False
+        # Require actual active combat HUD (Flip/Jump controls, Dragon Ride, or Boss HP bar) — NEVER bare 'BOSS' title!
         if getattr(self.combat, "_looks_like_active_combat_hud", lambda _i: False)(img):
             return True
-        if self.nav.vision.has_text(img, ["BOSS", "接力", "忍术", "得分", "距离", "伤害"], roi=(0, 0, 1280, 160)):
+        if self.nav.vision.has_text(img, ["接力", "忍术", "得分", "距离"], roi=(0, 0, 1280, 160)):
             return True
         page = self.nav.detect_page(img)
         if page in ("combat_relay", "combat_pause"):
