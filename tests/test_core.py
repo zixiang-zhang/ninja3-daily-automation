@@ -7909,6 +7909,42 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
     assert tb_out == "joined", (tb_out, tb_stage)
     assert (641, 662) in tb_stage["taps"] and (60, 52) in tb_stage["taps"], tb_stage["taps"]
 
+    # (j) Universal team-invite shield (2026-12-26 live 家族BOSS组队邀请 over Clan War during boot & patrol):
+    #     1) OCR fallback catches '拒绝' + '同意' even when btn_reject template returns None!
+    #     2) force_reject=True / _in_clan_war=True IMMEDIATELY rejects even 家族BOSS invites instead of hanging!
+    inv_sh_taps = []
+
+    class _InvShVis:
+        def match_template(self, *a, **kw):
+            return None  # Simulate template miss!
+
+        def find_text(self, img, kws, roi=None, exact=False):
+            ks = kws if isinstance(kws, (list, tuple)) else [kws]
+            if "拒绝" in ks:
+                return TextBox("拒绝", 0.99, 430, 510, 520, 550)
+            if "同意" in ks:
+                return TextBox("同意", 0.99, 750, 510, 840, 550)
+            return None
+
+        def read_text_concat(self, img, roi=None):
+            return "来自族员 云岫、青铜时代 家族BOSS组队邀请 青面鬼 精英 5分钟内忽略该玩家请求"
+
+    class _InvShAdb:
+        action_delay_ms = 50
+        def screencap(self):
+            return blank
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            inv_sh_taps.append((x, y))
+
+    inv_sh_nav = GameNavigator(adb=_InvShAdb(), vision=_InvShVis(), cfg=copy.deepcopy(DEFAULT_CONFIG))
+    handled_cw_inv, _ = inv_sh_nav.handle_invite_overlay(blank, force_reject=True, check_ocr_fallback=True)
+    assert handled_cw_inv is True and inv_sh_taps == [(475, 530)], f"Failed to reject invite via OCR fallback: {inv_sh_taps}"
+    # Unknown invite type during normal run with auto_reject_invite=True MUST also reject cleanly!
+    inv_sh_taps.clear()
+    inv_sh_nav.vision.read_text_concat = lambda img, roi=None: "来自好友 未知新玩法组队邀请 5分钟内忽略该玩家请求"
+    handled_unk_inv, _ = inv_sh_nav.handle_invite_overlay(blank, force_reject=False, check_ocr_fallback=True)
+    assert handled_unk_inv is True and inv_sh_taps == [(475, 530)], f"Failed to reject unknown invite: {inv_sh_taps}"
+
 
 if __name__ == "__main__":
     import inspect as _inspect

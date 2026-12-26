@@ -1016,9 +1016,26 @@ class ClanDailyTask(BaseTask):
         logger.warning("[家族战] tap 宝箱后出现未识别画面，已截图，不乱点。")
         return "unknown_popup"
 
+    def _capture_clan_war_clean(self):
+        """Capture inside Clan War and immediately reject ANY intrusive team invite popup
+        (e.g. 家族BOSS组队邀请 / 悬赏 / 3V3) so Clan War NEVER freezes behind an invite banner!"""
+        img = self.nav.capture(handle_interrupts=False, check_drift=False)
+        inv_fn = getattr(self.nav, "handle_invite_overlay", None)
+        if callable(inv_fn):
+            for _ in range(3):
+                handled, img = inv_fn(img, force_reject=True, check_ocr_fallback=True)
+                if not handled:
+                    break
+        return img
+
     def _clan_war_scan_view(self, img) -> tuple:
-        """扫描当前视图：处理已打开的奖励弹窗 + 领取所有可见宝箱。
+        """扫描当前视图：处理突发邀请弹窗 + 已打开的奖励弹窗 + 领取所有可见宝箱。
         返回 (claimed, flags, unverified_count)。"""
+        inv_fn = getattr(self.nav, "handle_invite_overlay", None)
+        if callable(inv_fn):
+            handled_i, img = inv_fn(img, force_reject=True, check_ocr_fallback=True)
+            if handled_i:
+                img = self._capture_clan_war_clean()
         claimed = 0
         unverified = 0
         flags = self._read_clan_war_flags(img)
@@ -1143,7 +1160,7 @@ class ClanDailyTask(BaseTask):
         三重对齐校验。已在列表页直接返回 True；加载中/未知画面只等待。
         """
         for _ in range(max_tries):
-            img = self.nav.capture(handle_interrupts=False, check_drift=False)
+            img = self._capture_clan_war_clean()
             flags = self._read_clan_war_flags(img)
             if "list" in flags:
                 return True
@@ -1174,7 +1191,7 @@ class ClanDailyTask(BaseTask):
         saw_list = False
         # 可能停在大厅（刚进家族战/参战后回大厅）：先进列表再巡逻
         self._enter_clan_war_list()
-        img = self.nav.capture(handle_interrupts=False, check_drift=False)
+        img = self._capture_clan_war_clean()
         # direction: -1 上滑看下方，+1 下滑回上方；每方向最多 16 步防死循环
         for direction in (-1, 1):
             for _step in range(16):
@@ -1226,7 +1243,7 @@ class ClanDailyTask(BaseTask):
         unknown_streak = 0
         saved_unknown = False
         while _time.time() - t0 < 600:
-            img = self.nav.capture(handle_interrupts=False, check_drift=False)
+            img = self._capture_clan_war_clean()
             txt = read_zones_safe(
                 self.nav.vision, img,
                 ((0, 0, 1280, 240), (0, 240, 1280, 480), (0, 480, 1280, 720)),
@@ -1359,7 +1376,7 @@ class ClanDailyTask(BaseTask):
         """
         flags: set = set()
         self._enter_clan_war_list()
-        img = self.nav.capture(handle_interrupts=False, check_drift=False)
+        img = self._capture_clan_war_clean()
         for direction in (-1, 1):
             for _step in range(16):
                 boxes = self.nav.vision.ocr(img)
@@ -1423,6 +1440,28 @@ class ClanDailyTask(BaseTask):
                     sched_state, mins_until, auto_join)
         if sched_state == "off_day" or (sched_state == "before_start" and mins_until is not None and mins_until > 15):
             return f"当前非家族战开放窗口({sched_state}，距开战{mins_until}分钟)，跳过"
+        self.nav.clear_expected_pages()
+        prev_in_cw = bool(getattr(self.nav, "_in_clan_war", False))
+        setattr(self.nav, "_in_clan_war", True)
+        try:
+            return self._do_clan_war_body(
+                patrol_minutes=patrol_minutes,
+                interval_sec=interval_sec,
+                auto_join=auto_join,
+                sched_state=sched_state,
+            )
+        finally:
+            setattr(self.nav, "_in_clan_war", prev_in_cw)
+
+    def _do_clan_war_body(
+        self,
+        patrol_minutes: int,
+        interval_sec: int,
+        auto_join: bool,
+        sched_state: str,
+    ) -> str:
+        import time as _time
+
         participated = False
         join_attempts = 0
         join_unverified = False
@@ -1440,7 +1479,6 @@ class ClanDailyTask(BaseTask):
             hint = "，且见「参与家族战即可领取」未参与提示" if saw_not_participated_hint else ""
             return f"（未参加团队战{hint}，总结区特殊宝箱可能因未参与不可领，未核验）"
 
-        self.nav.clear_expected_pages()
         if not self.nav.return_home():
             return "无法返回主界面检查家族战"
         img = self.nav.capture()

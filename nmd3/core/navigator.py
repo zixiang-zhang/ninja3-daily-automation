@@ -161,6 +161,7 @@ class GameNavigator:
         # 最高优先级定时抢占钩子（周六/周日北京时间20:00家族战）：非空返回触发原因时立即抛 ClanWarPreemptError。
         self._preempt_check: Optional[Callable[[], Optional[str]]] = None
         self._preempt_inhibited: bool = False
+        self._in_clan_war: bool = False
 
     # ---------- Cooperative control & expected-page drift guard ----------
 
@@ -566,9 +567,16 @@ class GameNavigator:
             "家族战大厅" in txt
             or ("奖励预览" in txt and "详细规则" in txt)
             or ("领取倒计时" in txt and "本场积分" in txt)
-            or ("查看战报" in txt and "胜者获得" in txt and "积分" in txt)
+            or ("胜者获得" in txt and "积分" in txt)
             or ("成绩总和" in txt and ("已参战" in txt or "剩余可参战时间" in txt or "团队战" in txt))
             or ("全员参战" in txt and "进入战场" in txt)
+            or any(
+                k in txt
+                for k in (
+                    "上方有战场正在进行", "下方有战场正在进行", "参与家族战即可领取",
+                    "先锋战", "副将战", "主将战", "王牌对战", "终极头目战",
+                )
+            )
         ):
             return "clan_war"
 
@@ -1378,42 +1386,79 @@ class GameNavigator:
         finally:
             self._in_invite_battle = False
 
+    def handle_invite_overlay(
+        self,
+        img: np.ndarray,
+        force_reject: bool = False,
+        check_ocr_fallback: bool = True,
+    ) -> Tuple[bool, np.ndarray]:
+        """Universal team-invite overlay handler (template + OCR dual detection!).
+        Catches ALL known & unknown invite popups (家族BOSS组队邀请 / 悬赏 / 3V3 / 师徒 / 活动邀请 / 切磋),
+        even when `btn_reject` template misses OR during cold-start boot OR during Clan War!
+        - When `force_reject=True` OR inside Clan War (`self._in_clan_war`): ALWAYS clicks '拒绝' immediately.
+        - Otherwise follows strict priority: auto_accept_clan_bounty_invite -> seasonal accept_invite -> auto_reject_invite.
+        Returns `(handled, latest_img)`.
+        """
+        if img is None or img.size == 0:
+            return False, img
+        rej_xy = self.vision.match_template(img, "btn_reject", roi=(340, 470, 610, 590), threshold=0.72)
+        ocr_confirmed_invite = False
+        find_text_fn = getattr(self.vision, "find_text", None)
+        if rej_xy is None and check_ocr_fallback and callable(find_text_fn):
+            rej_b = find_text_fn(img, ["拒绝"], roi=(300, 450, 640, 640))
+            if rej_b is not None:
+                agr_b = find_text_fn(img, ["同意", "接受"], roi=(640, 450, 980, 640))
+                if agr_b is not None:
+                    rej_xy = (rej_b.cx, rej_b.cy)
+                    ocr_confirmed_invite = True
+        if rej_xy is None:
+            return False, img
+
+        mid_txt = self.vision.read_text_concat(img, roi=(80, 140, 1220, 480))
+        # Guard: never hijack privacy/user-agreement dialogs (they have '隐私政策'/'用户协议', not team invites)
+        if any(k in mid_txt for k in ("隐私政策", "用户协议", "实名认证")):
+            return False, img
+
+        if force_reject or bool(getattr(self, "_in_clan_war", False)):
+            logger.info("[防打断] 启动/家族战期间检测到组队邀请(%s)，立即点击「拒绝」(%d,%d)确保不卡死！",
+                        mid_txt[:28], rej_xy[0], rej_xy[1])
+            self.tap(rej_xy[0], rej_xy[1], wait=0.9, check_drift=False)
+            return True, (self.adb.screencap() if self.adb is not None else img)
+
+        inv_kind = self.classify_team_invite(mid_txt)
+        if self.auto_accept_clan_bounty_invite and inv_kind in ("clan_boss", "bounty"):
+            label = "家族首领" if inv_kind == "clan_boss" else "悬赏令"
+            return True, self._accept_and_play_invite(img, label)
+        accept_ev = self._seasonal_accept_invite_event(mid_txt)
+        if accept_ev and inv_kind != "bounty":
+            return True, self._accept_and_play_invite(img, accept_ev)
+
+        is_invite_text = ocr_confirmed_invite or any(
+            k in mid_txt
+            for k in ("来自好友", "来自家族", "来自族员", "组队邀请", "悬赏", "邀请", "忽略该玩家", "3V3", "首领", "BOSS", "Boss")
+        )
+        if self.auto_reject_invite and is_invite_text:
+            logger.info("[防打断] 检测到未勾选自动接受/未知组队邀请(%s)，自动点击「拒绝」(%d,%d)。",
+                        mid_txt[:28], rej_xy[0], rej_xy[1])
+            self.tap(rej_xy[0], rej_xy[1], wait=0.9, check_drift=False)
+            return True, (self.adb.screencap() if self.adb is not None else img)
+        return False, img
+
     def _handle_global_popups_inner(self, img: np.ndarray) -> np.ndarray:
         for _ in range(6):
             handled = False
 
             # 1. Incoming team invite overlay MUST run BEFORE Home fast-path!
-            #    (Live-proven 2026-12-25 on probe_invite_0.png: home_shop 0.997 & home_mail 0.978 STILL match behind
-            #    the black invite overlay, so checking Home first previously skipped ALL Home-screen invites!)
-            #    Priority (ZERO conflict between accept & reject switches):
-            #      ① auto_accept_clan_bounty_invite (家族首领 / 悬赏令) -> 同意 + 进房准备 + 自动战斗
-            #      ② seasonal_configs[ev].accept_invite (已勾选季节活动) -> 同意 + 进房准备 + 自动战斗
-            #      ③ auto_reject_invite (其余无关组队邀请如3V3) -> 拒绝
-            m_reject = self.vision.match_template(img, "btn_reject", roi=(340, 470, 610, 590), threshold=0.78)
-            if m_reject:
-                mid_txt = self.vision.read_text_concat(img, roi=(80, 175, 1180, 465))
-                inv_kind = self.classify_team_invite(mid_txt)
-                if self.auto_accept_clan_bounty_invite and inv_kind in ("clan_boss", "bounty"):
-                    label = "家族首领" if inv_kind == "clan_boss" else "悬赏令"
-                    img = self._accept_and_play_invite(img, label)
-                    handled = True
-                    continue
-                accept_ev = self._seasonal_accept_invite_event(mid_txt)
-                if accept_ev and inv_kind != "bounty":
-                    img = self._accept_and_play_invite(img, accept_ev)
-                    handled = True
-                    continue
-                if self.auto_reject_invite and any(
-                    k in mid_txt for k in ("来自好友", "来自家族", "悬赏", "邀请", "忽略该玩家", "3V3", "首领")
-                ):
-                    logger.info("[防打断] 检测到未勾选自动接受的组队邀请(%s)，自动点击拒绝。", mid_txt[:28])
-                    self.tap(m_reject[0], m_reject[1], wait=0.9)
-                    img = self.adb.screencap()
-                    handled = True
-                    continue
+            #    Uses dual template + OCR detection so NO known or unknown invite can ever freeze any module!
+            #    Fast-path: only pay OCR fallback cost when NOT cleanly on un-dimmed Home!
+            is_clean_home = self._is_home_fast(img)
+            inv_handled, img = self.handle_invite_overlay(img, check_ocr_fallback=(not is_clean_home))
+            if inv_handled:
+                handled = True
+                continue
 
             # Fast path: clean UN-DIMMED Home screen templates match -> no blocking modal
-            if self._is_home_fast(img):
+            if is_clean_home:
                 return img
 
             # 2. Universal "恭喜获得" reward popup (both centered and bottom-left '确定' + right '再抽一次')
@@ -1737,6 +1782,10 @@ class GameNavigator:
             self._last_fg_check_ts = time.time()
             first = self.adb.screencap()
             self._emit_screenshot(first)
+            # Clear any blocking team invite popup ALREADY on screen before classifying!
+            inv_boot0, first = self.handle_invite_overlay(first, force_reject=True, check_ocr_fallback=True)
+            if inv_boot0:
+                self._emit_screenshot(first)
             self._last_img = first
             self._last_capture_ts = time.time()
             pg0 = self.detect_page(first)
@@ -1797,6 +1846,13 @@ class GameNavigator:
             focus_is_sdk = bool(sdk_fg_fn()) if callable(sdk_fg_fn) else False
 
             # Check Home first (strictly when channel SDK overlay is NOT on top!)
+            if not focus_is_sdk:
+                inv_b, img = self.handle_invite_overlay(img, force_reject=True, check_ocr_fallback=True)
+                if inv_b:
+                    self._emit_screenshot(img)
+                    self._last_img = img
+                    self._last_capture_ts = time.time()
+                    continue
             page = "unknown" if focus_is_sdk else self.detect_page(img)
             if page == "home":
                 if saw_boot_or_login:
@@ -2016,6 +2072,13 @@ class GameNavigator:
                 if not self.tap_text(["我知道了", "暂不更新", "以后再说", "关闭"], roi=(180, 120, 1180, 690), wait=1.1, img=img, check_drift=False):
                     self.tap(640, 665, wait=1.1, check_drift=False)
                 continue
+
+            # If game was ALREADY open in foreground (not cold launch / login) and stays on an unrecognized
+            # in-game screen for >8s (neither boot/logo/CG/loading/login), hand off promptly to return_home()
+            # instead of waiting out the full 150s cold-boot budget!
+            if (not saw_boot_or_login) and (not focus_is_sdk) and (time.time() - t0) >= 8.0:
+                logger.info("[启动准备] 游戏已在前台但停留在未登记页面，直接交由 return_home() 退出回主界面...")
+                return self.return_home(max_steps=12)
 
             # Fallback pause while waiting for transition
             self.sleep(1.5)
