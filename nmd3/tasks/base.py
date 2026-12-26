@@ -968,29 +968,48 @@ class CombatAdapter:
                 self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.02)
             return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
+        if boss_exposed and not is_arena:
+            ms["last_boss_seen_ts"] = now
+        boss_active = boss_exposed or (
+            (not is_arena)
+            and ms.get("last_boss_seen_ts", 0.0) > 0.0
+            and (now - float(ms.get("last_boss_seen_ts", 0.0))) <= 4.5
+        )
+
         if (
             not is_arena
             and hold_opening_runway
-            and not (boss_exposed or early_ult_window or hud_elapsed >= 18.0 or now < ult_burst_until)
+            and not (boss_active or early_ult_window or hud_elapsed >= 18.0 or now < ult_burst_until)
         ):
             return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
-        # 1. Pre-scan ready skill slots & front-corridor danger (used by Arena skill conservation!)
+        # 1. Pre-scan ready skill slots & front-corridor danger (skip 角色小技能 (60,212) so dual/tag-switch ninjas
+        #    like 双焰小椒/猎魅 NEVER get swapped out from their full-Ult main ninja!)
         ready_slots: List[Tuple[str, Tuple[int, int]]] = [
             (name, xy)
             for name, xy in self.SKILL_SLOTS
-            if self.is_skill_slot_ready(img, xy[0], xy[1]) and (now - last_slot_tap.get(name, 0.0)) >= 1.5
+            if name != "角色小技能"
+            and (
+                self.is_skill_slot_ready(img, xy[0], xy[1])
+                or (not is_arena and self.is_skill_slot_ready(img, xy[0] - 8, xy[1] - 6))
+            )
+            and (now - last_slot_tap.get(name, 0.0)) >= 1.5
         ]
         low_hp = self.is_player_hp_low(img) if is_arena else False
         danger_ahead = self.has_danger_ahead(img) if is_arena else False
 
         # 2. Ultimate readiness & smart conservation/firing trigger (supports top-left (63,67), mid-low (74,376) & mid (76,330)!)
         locked_ult_xy = ms.get("ult_xy") if (now < ult_burst_until and ms.get("ult_xy")) else None
-        active_ult_xy = locked_ult_xy or ult_xy or (
-            self.ULTIMATE_TOP_XY if (not is_arena and self._has_top_left_ult_orb(img)) else (
-                self.ULTIMATE_MID_LOW_XY if (bounty_mvp_burst and not is_arena) else self.ULTIMATE_XY
+        probe_fallback_xy = (
+            self.ULTIMATE_TOP_XY
+            if (not is_arena and self._has_top_left_ult_orb(img))
+            else (
+                self.ULTIMATE_MID_LOW_XY
+                if (not is_arena and (bounty_mvp_burst or tick % 2 == 0))
+                else self.ULTIMATE_XY
             )
         )
+        active_ult_xy = locked_ult_xy or ult_xy or probe_fallback_xy
         if ult_xy is not None and not locked_ult_xy:
             ms["ult_xy"] = ult_xy
 
@@ -998,7 +1017,7 @@ class CombatAdapter:
             if ult_ready_since == 0.0:
                 ult_ready_since = now
             should_fire_ult = True
-            ult_reason = "Boss已露血条，" if boss_exposed else ("WARNING提前开大(11极速爆发)，" if early_ult_window else "")
+            ult_reason = "Boss已露血条，" if boss_active else ("WARNING提前开大(11极速爆发)，" if early_ult_window else "")
             if is_arena and now >= ult_burst_until:
                 held_sec = now - ult_ready_since
                 since_weapon = now - last_any_weapon_ts
@@ -1024,7 +1043,7 @@ class CombatAdapter:
                         active_ult_xy[0],
                         active_ult_xy[1],
                     )
-                    ult_burst_until = now + (13.0 if bounty_mvp_burst else 8.5)
+                    ult_burst_until = now + (13.0 if bounty_mvp_burst else 12.5)
                     ms["ult_opened_ts"] = now
                     ms["sub_stage"] = 0
                     ms["last_sub_tap_ts"] = 0.0
@@ -1034,10 +1053,8 @@ class CombatAdapter:
                 if not bounty_mvp_burst:
                     sub_hits = self.detect_ult_sub_orbs(img)
                     if sub_hits:
-                        sx_u, sy_u = sub_hits[0] if bounty_mvp_burst else sub_hits[tick % len(sub_hits)]
+                        sx_u, sy_u = sub_hits[-1] if (not is_arena and len(sub_hits) >= 2) else sub_hits[tick % len(sub_hits)]
                         self.nav.adb.tap(sx_u, sy_u, jitter=5, delay_after=0.04)
-                    else:
-                        self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.04)
                 last_slot_tap["__ult_probe__"] = now
         else:
             ult_ready_since = 0.0
@@ -1056,13 +1073,13 @@ class CombatAdapter:
                             ms["last_sub_tap_ts"] = now
                             logger.info(
                                 "[%s] [悬赏11爆发] 第%d/2次点击「1式」(%d,%d) (Boss露血=%s)！",
-                                label, sub_stage, sx_u, sy_u, boss_exposed,
+                                label, sub_stage, sx_u, sy_u, boss_active,
                             )
                             self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.04)
                     else:
                         # No sub-orbs visible: either between choices, OR 11 locked in & 3式 ready!
                         if sub_stage >= 2:
-                            if boss_exposed:
+                            if boss_active:
                                 if not ms.get("burst_3rd_logged", False):
                                     ms["burst_3rd_logged"] = True
                                     logger.info(
@@ -1079,7 +1096,7 @@ class CombatAdapter:
                                 elif (now - hold_since) >= 4.5:
                                     logger.info("[%s] [悬赏11爆发] 3式等待4.5s兜底释放(%d,%d)！", label, active_ult_xy[0], active_ult_xy[1])
                                     self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.04)
-                        elif boss_exposed and sub_stage < 2 and (now - ult_opened_ts) >= 2.2:
+                        elif boss_active and sub_stage < 2 and (now - ult_opened_ts) >= 2.2:
                             # Non-Shuangjiao single/continuous Ult or missed 2nd fork orb fallback once Boss HP bar is visible
                             self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.04)
                 else:
@@ -1089,20 +1106,21 @@ class CombatAdapter:
                         self.nav.adb.tap(sx_u, sy_u, jitter=5, delay_after=0.05)
                     else:
                         self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.05)
-            elif not is_arena and (boss_exposed or early_ult_window or (hold_opening_runway and hud_elapsed >= 18.0)):
-                # Foolproof Bounty Boss DPS safeguard: probe-tap real Ult orb every 0.9s once Boss/WARNING triggers,
-                # and ONLY enter the 13s burst lock if Ult actually activated (monochrome ink or fork sub-orbs visible)!
+            elif not is_arena and (boss_active or early_ult_window or (hold_opening_runway and hud_elapsed >= 18.0)):
+                # Foolproof Boss DPS safeguard (works for BOTH 悬赏11爆发 AND 家族首领/地区首领 22高伤爆发!):
+                # probe-tap real Ult orb every 0.9s once Boss/WARNING triggers, and enter burst lock as soon as
+                # Ult actually activates (monochrome ink or fork sub-orbs visible)!
                 sub_probe = self.detect_ult_sub_orbs(img)
                 ult_activated_now = bool(sub_probe) or self.is_ult_monochrome_active(img)
-                if ult_activated_now and bounty_mvp_burst:
-                    ult_burst_until = now + 13.0
+                if ult_activated_now:
+                    ult_burst_until = now + (13.0 if bounty_mvp_burst else 12.5)
                     ms["ult_opened_ts"] = now
                     ms["sub_stage"] = 0
                     ms["last_sub_tap_ts"] = 0.0
                     ms["hold_3rd_since"] = 0.0
                     ms["burst_3rd_logged"] = False
                     if sub_probe:
-                        sx_u, sy_u = sub_probe[0]
+                        sx_u, sy_u = sub_probe[0] if bounty_mvp_burst else (sub_probe[-1] if len(sub_probe) >= 2 else sub_probe[0])
                         ms["sub_stage"] = 1
                         ms["last_sub_tap_ts"] = now
                         self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.04)
@@ -1111,7 +1129,7 @@ class CombatAdapter:
                         logger.info(
                             "[%s] %s尝试释放忍术大招(%d,%d)抢伤害/MVP！",
                             label,
-                            "WARNING提前开大，" if early_ult_window and not boss_exposed else "Boss战已触发，",
+                            "WARNING提前开大，" if early_ult_window and not boss_active else "Boss战已触发，",
                             active_ult_xy[0],
                             active_ult_xy[1],
                         )
@@ -1121,8 +1139,8 @@ class CombatAdapter:
         # 3. Weapon / Beast / Charge Skill firing:
         #    - Arena: STRICTLY conserve skills to survive farther! NEVER dump weapons during active Ult;
         #      fire AT MOST 1 skill at a time with spaced pacing.
-        #    - Bounty MVP: save weapons until Boss HP bar is exposed (NEVER waste weapons on empty air before Boss!),
-        #      then dump ALL ready weapons & 连携技 together with 3式 for peak MVP burst!
+        #    - Bounty MVP / Boss fights: once Boss HP bar is exposed (`boss_active`), unleash ALL ready
+        #      主武器 / 副武器 / 流派秘卷 / 通灵宝珠 / 连携技 for maximum Boss DPS!
         in_ult_window = now < ult_burst_until
         if is_arena:
             if not in_ult_window and ready_slots:
@@ -1145,10 +1163,10 @@ class CombatAdapter:
                     ts = time.time()
                     last_slot_tap[name] = ts
                     last_any_weapon_ts = ts
-        elif boss_exposed or not bounty_mvp_burst:
+        elif boss_active or not bounty_mvp_burst:
             for name, (sx, sy) in ready_slots:
-                if name == "连携技":
-                    # 连携优先配合大招/刚放的武器叠加爆发，或前方密集弹幕时用于保命
+                if name == "连携技" and not boss_active:
+                    # 非Boss战阶段连携优先配合大招/刚放的武器或密集弹幕；Boss血条出现时直接全技能爆发！
                     in_burst = (now < ult_burst_until) or ((now - last_any_weapon_ts) <= 3.5)
                     if not (in_burst or self.has_danger_ahead(img)):
                         continue
@@ -1580,7 +1598,7 @@ class CombatAdapter:
                 if is_strong_settle or is_hud_gated_settle:
                     return self._clear_settlement_screens(label, img, save_settlement=save_settlement)
 
-                if "载入中" in txt:
+                if BossRoomHelper.is_loading_screen(img, txt):
                     self.nav.sleep(0.45)
                     continue
 

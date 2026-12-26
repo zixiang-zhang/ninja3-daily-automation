@@ -7593,6 +7593,52 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
     dy_s, ms_s, hum_s = sc_state["swipes"][0]
     assert dy_s <= 280 and ms_s >= 1000 and hum_s is False, f"Swipe too fast / fling risk: {sc_state['swipes']}"
 
+    # (e) Boss combat with 忍宗 (full Ult at start) + Boss HP bar exposed:
+    #     - On opening runway (boss_exposed=False, hud_elapsed=2.0), MUST hold Ult/weapons (zero premature cast!).
+    #     - The instant boss_exposed=True, MUST fire full Ult + 主武器 + 副武器 + 连携技 (NEVER tap 角色小技能 (60,212)!)
+    #       and enter a >=12s segmented Ult burst window!
+    boss_taps = []
+
+    class _BossAdb:
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            boss_taps.append((x, y))
+
+    class _BossNav:
+        adb = _BossAdb()
+
+    boss_ca = CombatAdapter(_BossNav())
+    boss_ca.detect_ultimate_ready_xy = lambda img, is_bounty=False, allow_top=True: CombatAdapter.ULTIMATE_MID_LOW_XY
+    boss_ca.is_skill_slot_ready = lambda img, cx, cy: (cx, cy) in (
+        CombatAdapter.PRIMARY_WEAPON_XY,
+        CombatAdapter.SECONDARY_WEAPON_XY,
+        CombatAdapter.CHARACTER_SKILL_XY,
+        CombatAdapter.LINK_SKILL_XY,
+    )
+    boss_ca.detect_ult_sub_orbs = lambda img: []
+    boss_ca.has_danger_ahead = lambda img: False
+
+    ms_boss = {}
+    # 1) Pre-boss runway: hold everything!
+    boss_ca._perform_auto_combat_tick(
+        blank, tick=0, label="家族首领", boss_exposed=False, hud_elapsed=2.0,
+        ult_burst_until=0.0, last_slot_tap={}, is_arena=False,
+        bounty_mvp_burst=False, mvp_state=ms_boss, hold_opening_runway=True,
+    )
+    assert boss_taps == [], f"Must hold Ult/weapons on pre-boss runway! got {boss_taps}"
+
+    # 2) Boss HP bar appears: immediately unleash full Ult + 主武器 + 副武器 + 连携技 (NO 角色小技能)!
+    ub_until, _, _ = boss_ca._perform_auto_combat_tick(
+        blank, tick=1, label="家族首领", boss_exposed=True, hud_elapsed=6.0,
+        ult_burst_until=0.0, last_slot_tap={}, is_arena=False,
+        bounty_mvp_burst=False, mvp_state=ms_boss, hold_opening_runway=True,
+    )
+    assert ub_until > _tmod.time() + 10.0, f"Expected >=12s segmented Ult window, got {ub_until - _tmod.time():.1f}s"
+    assert CombatAdapter.ULTIMATE_MID_LOW_XY in boss_taps, f"Did not fire full Ult! {boss_taps}"
+    assert CombatAdapter.PRIMARY_WEAPON_XY in boss_taps, f"Did not fire 主武器! {boss_taps}"
+    assert CombatAdapter.SECONDARY_WEAPON_XY in boss_taps, f"Did not fire 副武器! {boss_taps}"
+    assert CombatAdapter.LINK_SKILL_XY in boss_taps, f"Did not fire 连携技 on exposed Boss! {boss_taps}"
+    assert CombatAdapter.CHARACTER_SKILL_XY not in boss_taps, f"Must NEVER tag-switch via (60,212)! {boss_taps}"
+
 
 if __name__ == "__main__":
     import inspect as _inspect
