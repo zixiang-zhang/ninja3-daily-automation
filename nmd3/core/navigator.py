@@ -319,7 +319,7 @@ class GameNavigator:
             and not self.looks_like_purchase_dialog(zone_txt)
         ):
             return "combat_confirm_exit"
-        if any(k in zone_txt for k in ("回到游戏", "继续游戏")) and any(
+        if any(k in zone_txt for k in ("回到游戏", "继续游戏")) and "暂时离开" not in zone_txt and any(
             k in zone_txt for k in ("关卡选择", "主界面", "重新开始", "退出", "放弃", "结束")
         ):
             return "combat_pause"
@@ -417,7 +417,7 @@ class GameNavigator:
             and not self.looks_like_purchase_dialog(txt)
         ):
             return "combat_confirm_exit"
-        if any(k in txt for k in ("回到游戏", "继续游戏")) and any(
+        if any(k in txt for k in ("回到游戏", "继续游戏")) and "暂时离开" not in txt and any(
             k in txt for k in ("关卡选择", "主界面", "重新开始", "退出", "放弃", "结束")
         ):
             return "combat_pause"
@@ -511,6 +511,21 @@ class GameNavigator:
         ):
             return "clan_war"
 
+        # Seasonal Roguelike / Warm-Snow Multi & Solo screens (BEFORE bounty/village_trial/ninja_gear because
+        # Multi Lobby has '创建队伍', Multi Room has '战斗部署', Loading has 'BOSS攻击力提升', and Solo has '核心/力量'!):
+        if (
+            ("雪落忍界" in txt and any(k in txt for k in ("单人模式", "多人模式", "活动剩余")))
+            or ("单人模式" in txt and "多人模式" in txt and "活动剩余" in txt)
+            or ("多人模式" in txt and any(k in txt for k in ("日常挑战", "冲榜挑战", "队伍列表", "造成伤害", "暂无公开房间", "战斗加成")))
+            or ("日常挑战" in txt and any(k in txt for k in ("点击邀请好友", "允许队员邀请好友", "队伍至少需要", "战斗部署")))
+            or ("点击邀请好友" in txt and "战斗部署" in txt)
+            or ("每日任务" in txt and "成就任务" in txt and "活动剩余" in txt)
+            or ("战斗内用时" in txt)
+            or ("已获得秘籍" in txt and "核心" in txt and "力量" in txt)
+            or ("暂时离开" in txt and "放弃本局" in txt)
+        ):
+            return "snow_realm"
+
         # Check Bounty screens BEFORE Shop/Workshop/Duel because 我的召令悬赏 empty-state tip says
         # '召令悬赏获取途径：竞技场抽奖，神秘商店，悬赏令商店，创意工坊商店'!
         # Also exclude 3V3 match lobby ('单人匹配'/'3V3'/'排位') from the '创建队伍' cue.
@@ -574,6 +589,7 @@ class GameNavigator:
             return "arena"
         if (
             "购买" not in txt
+            and "战场效果" not in txt
             and not any(s in txt for s in ("恭喜获得", "再炼", "再抽", "咒印炼化", "勾玉炼化"))
             and any(
                 k in txt
@@ -1114,8 +1130,16 @@ class GameNavigator:
                 if self._is_home_fast(cur):
                     logger.info("[接受邀请] 房间已结束或已回到主界面。")
                     return cur
+                # Verify page BEFORE checking _looks_like_combat_hud (集会所 cards can false-match HUD discs!)
+                pg_now = self.detect_page(cur)
+                if pg_now in (
+                    "home", "clan", "clan_boss", "assembly", "duel", "arena",
+                    "mode_3v3", "bounty", "shop", "summon", "mail", "cabin", "chat", "snow_realm",
+                ):
+                    logger.info("[接受邀请] 当前已退回非房间页面 %s，退出等待。", pg_now)
+                    return cur
                 # Combat started! Hand off to CombatAdapter for full auto-combat & settlement clearing
-                if self._looks_like_combat_hud(cur):
+                if pg_now == "unknown" and self._looks_like_combat_hud(cur):
                     from nmd3.tasks.base import CombatAdapter
                     logger.info("[接受邀请] 「%s」战斗已开始，启动自动战斗至结算...", invite_label)
                     fought = CombatAdapter(self).run_until_settled(
@@ -1911,7 +1935,9 @@ class GameNavigator:
                 same_page_streak = 0
             prev_img = img
             prev_page = page
-            effective_stuck = max(stuck_count, same_page_streak)
+            # Multi-layer hub like snow_realm legitimately steps through 3-5 sub-screens (Refine -> Courtyard ->
+            # Build -> Pause -> Snow Home) all tagged 'snow_realm'; don't trip stagnation while screen keeps changing!
+            effective_stuck = stuck_count if (page == "snow_realm" and same_page_streak < 6) else max(stuck_count, same_page_streak)
 
             full_txt = self._read_zones(img, (self.TOP_ZONE_ROI, self.BOT_ZONE_ROI, self.MODAL_TITLE_ROI, self.DIALOG_BTN_ROI))
             if any(cue in full_txt for cue in ("确定", "确认", "取消", "退出", "再玩", "离开", "解散", "兑换码", "龙玉")):
@@ -2056,7 +2082,9 @@ class GameNavigator:
                     self.tap_text(["取消", "关闭"], roi=(260, 440, 720, 640), wait=0.9, img=img)
                 continue
             if page == "combat_pause":
-                if not self.tap_text(["主界面", "关卡选择", "退出", "放弃", "结束"], roi=(40, 40, 1180, 620), wait=1.3, img=img):
+                if "暂时离开" in full_txt:
+                    self.tap_text(["暂时离开"], roi=(420, 330, 860, 500), wait=1.6, img=img, check_drift=False)
+                elif not self.tap_text(["主界面", "关卡选择", "退出", "放弃", "结束"], roi=(40, 40, 1180, 620), wait=1.3, img=img):
                     self.tap(270, 110, wait=1.3)  # 主界面
                 continue
             if page == "combat_relay":
@@ -2191,6 +2219,28 @@ class GameNavigator:
             if page == "limited_event":
                 if _tap_top_left_back(62, 60, wait=1.45):
                     return True
+                continue
+            if page == "snow_realm":
+                # Clean progress-preserving escape from Solo Refine / Courtyard / Build / Pause / Task Modal / Multi Lobby/Room
+                sr_txt = f"{full_txt} {self.vision.read_text_concat(img, roi=(200, 160, 1080, 660))}"
+                if "暂时离开" in sr_txt:
+                    self.tap_text(["暂时离开"], roi=(440, 340, 840, 490), wait=1.8, img=img, check_drift=False)
+                elif "放弃精炼" in sr_txt or "选择精炼圣物的属性" in sr_txt:
+                    self.tap_text(["放弃精炼"], roi=(460, 540, 820, 680), wait=1.0, img=img, check_drift=False)
+                elif "已获得秘籍" in sr_txt and "核心" in sr_txt:
+                    self.tap(52, 54, wait=1.1, check_drift=False)  # Open 菜单 -> 暂时离开
+                elif "战斗内用时" in sr_txt:
+                    self.tap(1222, 56, wait=1.1, check_drift=False)  # Open Build -> top-left ≡ -> 暂时离开
+                elif "每日任务" in sr_txt and "成就任务" in sr_txt:
+                    x_sr = self._find_close_x(img) or (1191, 110)
+                    self.tap(x_sr[0], x_sr[1], wait=1.0, check_drift=False)
+                else:
+                    if _tap_top_left_back(52, 54, wait=1.45):
+                        return True
+                    pop_sr = self.capture(handle_interrupts=False, check_drift=False)
+                    if self.vision.has_text(pop_sr, ["离开队伍", "退出队伍", "确定退出", "确定"], roi=(320, 240, 960, 620)):
+                        if not self.looks_like_purchase_dialog(self.vision.read_text_concat(pop_sr, roi=(280, 200, 1000, 620))):
+                            self.tap_text(["确定", "离开", "退出"], roi=(480, 420, 960, 620), wait=1.1, img=pop_sr, check_drift=False)
                 continue
             if page == "bounty" and "购买奖励次数" in full_txt:
                 self.tap(810, 170, wait=0.8)

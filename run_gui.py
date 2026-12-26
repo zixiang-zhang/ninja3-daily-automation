@@ -2815,7 +2815,7 @@ class Nmd3AssistantGUI(tk.Tk):
             snow = sub("snow_detail")
             par_cfg = cfg.get("parity", {}) if isinstance(cfg.get("parity"), dict) else {}
             snow_p = par_cfg.get("snow_realm_daily", {}) if isinstance(par_cfg.get("snow_realm_daily"), dict) else {}
-            c = card("雪落每日任务", parent=parents.get("snow"), status_badge="待实机验证")
+            c = card("雪落每日任务", parent=parents.get("snow"))
             checks(c, [
                 ("parity.snow_realm_daily.enabled", "启用雪落每日任务", snow_p.get("enabled", False)),
                 ("parity.snow_realm_daily.auto_combat", "自动战斗", snow_p.get("auto_combat", False)),
@@ -2823,9 +2823,9 @@ class Nmd3AssistantGUI(tk.Tk):
                 ("parity.snow_realm_daily.mode_single", "单人模式", "single" in (snow_p.get("modes") or [])),
             ], cols=2)
             combo_row(c, "多人模式限时:", "parrot.snow_detail.multi_limit", snow.get("multi_limit", "限时90分钟"),
-                      [f"限时{n}分钟" for n in (10, 20, 30, 40, 50, 60, 70, 80, 90, 120, 150, 180)], width=16, badge="未实现")
+                      [f"限时{n}分钟" for n in (10, 20, 30, 40, 50, 60, 70, 80, 90, 120, 150, 180)], width=16)
             combo_row(c, "单人模式方式:", "parrot.snow_detail.single_mode", snow.get("single_mode", "完成每日任务"),
-                      ["闯关拿狂雪头像（一键挂机）", "完成每日任务"], width=26, badge="未实现")
+                      ["闯关拿狂雪头像（一键挂机）", "完成每日任务"], width=26)
             spin_row(c, "每模式最多局数:", "parity.snow_realm_daily.max_matches_per_mode", snow_p.get("max_matches_per_mode", 1), 1, 10)
             spin_row(c, "总时长上限(分钟):", "parity.snow_realm_daily.max_total_minutes", snow_p.get("max_total_minutes", 15), 1, 90)
             note(c, "说明：多人模式建议携带煌昼；单人拿完通关奖励后可切换只完成每日任务。")

@@ -2238,10 +2238,14 @@ class SnowRealmEventTask(BaseTask):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
         # Dynamically OCR-locate 「雪落忍界」 across Assembly carousel (NEVER match bare 「结束」 or blind-tap 375,400!)
+        # CRITICAL (caught live!): Exclude 「集会所」 so _is_snow_screen NEVER false-matches the Assembly carousel card itself!
         def _is_snow_screen(frame) -> bool:
-            t = read_zones_safe(self.nav.vision, frame, ((40, 10, 1245, 220), (40, 560, 1245, 718)))
-            return "雪落" in t or (
-                any(k in t for k in ("单人模式", "多人模式")) and any(k in t for k in ("活动剩余", "任务", "商店", "排行榜"))
+            t = read_zones_safe(self.nav.vision, frame, ((40, 10, 1245, 220), (140, 220, 1180, 560), (40, 560, 1245, 718)))
+            if "集会所" in t or "四象探秘" in t:
+                return False
+            return (
+                any(k in t for k in ("单人模式", "多人模式"))
+                or ("雪落" in t and any(k in t for k in ("任务", "商店", "排行榜", "活动剩余")))
             )
 
         sr_img = find_and_tap_assembly_card(
@@ -2250,11 +2254,26 @@ class SnowRealmEventTask(BaseTask):
             verify_fn=_is_snow_screen,
             card_label="雪落忍界",
         )
+        # Future seasonal reskin fallback: if event renamed, locate any non-permanent Assembly card with '后结束'!
+        if sr_img is None:
+            cur_asm = self.nav.capture(check_drift=False)
+            if self.nav.detect_page(cur_asm) == "assembly":
+                perm_cards = ("悬赏令", "四象探秘", "创意工坊", "忍村试炼", "多人竞速", "距离悬赏令失效")
+                for eb in self.nav.vision.find_all_text(cur_asm, ["后结束"], roi=(180, 520, 1220, 705)):
+                    card_txt = self.nav.vision.read_text_concat(
+                        cur_asm, roi=(max(60, eb.cx - 170), 100, min(1265, eb.cx + 170), 690)
+                    )
+                    if not any(p in card_txt for p in perm_cards):
+                        self.nav.tap(eb.cx, 360, wait=2.0, check_drift=False)
+                        cand = self.nav.capture(check_drift=False)
+                        if _is_snow_screen(cand):
+                            sr_img = cand
+                            break
         if sr_img is None:
             cur_asm = self.nav.capture(check_drift=False)
             if self.nav.detect_page(cur_asm) == "assembly":
                 self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
-                return TaskResult(self.display_name, "ok", "当前集会所无雪落忍界活动，跳过")
+                return TaskResult(self.display_name, "ok", "当前集会所无雪落忍界/限时活动，跳过")
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "error", "未能进入雪落忍界界面")
 
@@ -2271,36 +2290,40 @@ class SnowRealmEventTask(BaseTask):
         claimed = 0
         claim_unverified = 0
         last_modal_txt = ""
-        for _ in range(5):
-            cur = self.nav.capture()
-            last_modal_txt = self.nav.vision.read_text_concat(cur, roi=(200, 140, 1180, 660))
-            boxes = self.nav.vision.find_all_text(cur, ["一键领取", "领取"], roi=(200, 140, 1180, 660))
-            tapped = False
-            for box in boxes:
-                if any(done_k in box.text for done_k in ("已领取", "己领取", "已领", "不可领取", "未领取",
-                                                         "已完成", "前往", "购买", "充值", "勾玉", "龙玉", "解锁")):
-                    continue
-                if not self.nav.vision.has_paid_currency(
-                    cur, (max(0, box.x1 - 40), max(0, box.y1 - 20), min(1280, box.x2 + 40), min(720, box.y2 + 20))
-                ):
-                    self.nav.tap(box.cx, box.cy, wait=1.0)
-                    self.nav.dismiss_reward_popups(2)
-                    after = self.nav.capture()
-                    still = [b for b in self.nav.vision.find_all_text(after, ["一键领取", "领取"], roi=(200, 140, 1180, 660))
-                             if abs(b.cx - box.cx) <= 60 and abs(b.cy - box.cy) <= 40
-                             and not any(k in b.text for k in ("已领取", "己领取", "已领", "已完成", "不可领取", "未领取"))]
-                    local_roi = (max(0, box.x1 - 55), max(0, box.y1 - 28), min(1280, box.x2 + 55), min(720, box.y2 + 28))
-                    local_txt = self.nav.vision.read_text_concat(after, roi=local_roi)
-                    if still and not any(k in local_txt for k in ("已领取", "己领取", "领取成功")):
-                        logger.warning("[雪落忍界] 点击领取后按钮仍在原位，未核验到账，停止重复点击")
-                        claim_unverified += 1
+        for scroll_pass in range(2):
+            for _ in range(5):
+                cur = self.nav.capture(check_drift=False)
+                last_modal_txt = self.nav.vision.read_text_concat(cur, roi=(200, 140, 1180, 660))
+                boxes = self.nav.vision.find_all_text(cur, ["一键领取", "领取"], roi=(200, 140, 1180, 660))
+                tapped = False
+                for box in boxes:
+                    if any(done_k in box.text for done_k in ("已领取", "己领取", "已领", "不可领取", "未领取",
+                                                             "已完成", "前往", "购买", "充值", "勾玉", "龙玉", "解锁")):
+                        continue
+                    if not self.nav.vision.has_paid_currency(
+                        cur, (max(0, box.x1 - 40), max(0, box.y1 - 20), min(1280, box.x2 + 40), min(720, box.y2 + 20))
+                    ):
+                        self.nav.tap(box.cx, box.cy, wait=1.0, check_drift=False)
+                        self.nav.dismiss_reward_popups(2)
+                        after = self.nav.capture(check_drift=False)
+                        still = [b for b in self.nav.vision.find_all_text(after, ["一键领取", "领取"], roi=(200, 140, 1180, 660))
+                                 if abs(b.cx - box.cx) <= 60 and abs(b.cy - box.cy) <= 40
+                                 and not any(k in b.text for k in ("已领取", "己领取", "已领", "已完成", "不可领取", "未领取"))]
+                        local_roi = (max(0, box.x1 - 55), max(0, box.y1 - 28), min(1280, box.x2 + 55), min(720, box.y2 + 28))
+                        local_txt = self.nav.vision.read_text_concat(after, roi=local_roi)
+                        if still and not any(k in local_txt for k in ("已领取", "己领取", "领取成功")):
+                            logger.warning("[雪落忍界] 点击领取后按钮仍在原位，未核验到账，停止重复点击")
+                            claim_unverified += 1
+                            tapped = True
+                            break
+                        claimed += 1
                         tapped = True
                         break
-                    claimed += 1
-                    tapped = True
+                if not tapped or claim_unverified:
                     break
-            if not tapped or claim_unverified:
+            if claim_unverified or scroll_pass == 1:
                 break
+            self.nav.swipe(640, 560, 640, 260, ms=500, wait=0.8, check_drift=False)
 
         # Close 任务 modal cleanly via top-right X (1190, 108) before returning to Assembly or Home
         self.nav.tap(1190, 108, wait=0.8)

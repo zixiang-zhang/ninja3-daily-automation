@@ -6506,8 +6506,8 @@ def test_non_ideal_runtime_state_hardening(tmp_path: Path):
         def detect_page(self, img):
             return settle_steps[min(settle_state["i"], len(settle_steps) - 1)][0]
 
-        def is_pure_reward_modal(self, txt):
-            return "恭喜获得" in txt
+        def is_pure_reward_modal(self, top_txt, modal_txt=""):
+            return "恭喜获得" in (top_txt or "")
 
         def tap(self, x, y, wait=0.0, check_drift=True):
             settle_state["taps"].append((x, y))
@@ -6720,6 +6720,286 @@ def test_cold_start_boot_game_to_home():
     b_adb.launched = 0
     assert b_nav.boot_game_to_home(max_wait_sec=30.0, launch_if_needed=True) is True
     assert b_adb.launched == 0 and b_adb.taps == []
+
+
+def test_snow_realm_all_buttons_combat_and_reskin_guards():
+    """Verify every Snow Realm button/toggle, reskin entry fallback, 100w+ seasonal combat rotation,
+    0-jade relay blocking, spectate board fast-exit, and Solo progress-preserving navigation."""
+    import copy
+    import cv2
+    import numpy as np
+    from nmd3.core.config import DEFAULT_CONFIG
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.core.vision import TextBox
+    from nmd3.tasks.base import CombatAdapter
+    from nmd3.tasks.parrot_parity import SnowRealmDailyTask
+
+    blank = np.full((720, 1280, 3), 60, dtype=np.uint8)
+
+    # 1. Navigator detect_page: ALL Snow Realm sub-pages classify as 'snow_realm' (NEVER bounty/village_trial/ninja_gear/combat_pause!)
+    class _StaticVis:
+        def __init__(self, text: str):
+            self.text = text
+
+        def match_template(self, img, name, roi=None, threshold=0.8):
+            return None
+
+        def read_text_concat(self, img, roi=None):
+            return self.text
+
+        def read_text_zones(self, img, rois, min_score=0.45):
+            return self.text
+
+    for sample_txt in (
+        "雪落忍界 商店 任务 排行榜 单人模式 多人模式 活动剩余：4天08小时",
+        "多人模式 日常挑战 今日对何罗神造成伤害 276万 队伍列表 创建队伍 战斗加成",
+        "日常挑战 点击邀请好友 允许队员邀请好友 战斗部署 队伍至少需要三人",
+        "战斗内用时：13分43秒 1220",
+        "已获得秘籍 核心 力量 敏捷 功效",
+        "菜单 游戏设置 放弃本局 暂时离开 继续游戏",
+    ):
+        pg = GameNavigator(adb=None, vision=_StaticVis(sample_txt), cfg=DEFAULT_CONFIG).detect_page(blank)
+        assert pg == "snow_realm", f"Expected snow_realm for {sample_txt!r}, got {pg!r}"
+
+    # 2. Reskin entry fallback: renamed seasonal event card with '后结束' is found; permanent 悬赏令 card is excluded!
+    class _ReskinVis:
+        def find_text(self, img, kws, roi=None):
+            return None
+
+        def find_all_text(self, img, kws, roi=None):
+            return [
+                TextBox("6天06小时后结束", 0.95, 1020, 640, 1180, 675),
+                TextBox("3天12小时后结束", 0.95, 310, 640, 470, 675),
+            ]
+
+        def read_text_concat(self, img, roi=None):
+            if roi and roi[0] >= 800:
+                return "悬赏令 距离悬赏令失效 6天06小时后结束"
+            return "炎夏忍界 3天12小时后结束"
+
+    class _DummyNav:
+        def __init__(self, vis):
+            self.vision = vis
+            self.adb = None
+
+    sr_task = SnowRealmDailyTask(_DummyNav(_ReskinVis()), copy.deepcopy(DEFAULT_CONFIG))
+    entry_box = sr_task._find_entry_box(blank)
+    assert entry_box is not None and 250 <= entry_box.cx <= 500, f"Expected reskin card at x~390, got {entry_box}"
+
+    # 3. Modes & Daily task progress & Multi damage progress parsing
+    cfg_both = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_both["parity"]["snow_realm_daily"] = {"enabled": True, "modes": ["single", "multi"]}
+    assert [m[0] for m in SnowRealmDailyTask(_DummyNav(None), cfg_both)._modes()] == ["多人", "单人"]
+    cfg_empty = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_empty["parity"]["snow_realm_daily"] = {"enabled": True, "modes": []}
+    assert SnowRealmDailyTask(_DummyNav(None), cfg_empty)._modes() == []
+    cfg_single = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_single["parity"]["snow_realm_daily"] = {"enabled": True, "modes": ["single"]}
+    assert [m[0] for m in SnowRealmDailyTask(_DummyNav(None), cfg_single)._modes()] == ["单人"]
+
+    prog1 = SnowRealmDailyTask._parse_daily_task_progress(
+        "每日任务 1/3 在单人模式中累计获得3个圣物 0/3 在单人模式累计击杀3个怪物 成就任务 9/10 完成10次"
+    )
+    assert prog1 == [("圣物", 1, 3), ("怪物", 0, 3)], prog1
+    prog2 = SnowRealmDailyTask._parse_daily_task_progress(
+        "每日任务 0/3 在单人模式累计击杀3个怪物 已领取 在单人模式中累计获得3个圣物 成就任务 3/5"
+    )
+    assert prog2 == [("怪物", 0, 3)], prog2
+    assert SnowRealmDailyTask.parse_multi_damage_progress("今日对何罗神 造成伤害 276万", "100万 150万 200万 300万 400万") == (276.0, 400.0)
+
+    # 4. Solo mode policy: 完成每日任务 skips when daily complete; 闯关拿狂雪头像 does NOT skip!
+    cfg_done_daily = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_done_daily["parity"]["snow_realm_daily"] = {"enabled": True, "auto_combat": True, "modes": ["single"]}
+    cfg_done_daily["parrot"]["snow_detail"]["single_mode"] = "完成每日任务"
+    rooms_d, ok_d, msg_d = SnowRealmDailyTask(_DummyNav(None), cfg_done_daily)._run_solo_roguelike_daily(
+        1, 9999999999.0, [("圣物", 3, 3), ("怪物", 3, 3)]
+    )
+    assert rooms_d == 0 and ok_d is True and "跳过" in msg_d, (rooms_d, ok_d, msg_d)
+
+    cfg_push = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_push["parity"]["snow_realm_daily"] = {"enabled": True, "auto_combat": False, "modes": ["single"]}
+    cfg_push["parrot"]["snow_detail"]["single_mode"] = "闯关拿狂雪头像（一键挂机）"
+    rooms_p, ok_p, msg_p = SnowRealmDailyTask(_DummyNav(None), cfg_push)._run_solo_roguelike_daily(
+        1, 9999999999.0, [("圣物", 3, 3), ("怪物", 3, 3)]
+    )
+    assert rooms_p == 0 and ok_p is True and "自动战斗未开启" in msg_p, (rooms_p, ok_p, msg_p)
+
+    # 5. Buff picker: rejects 走火入魔 (受到的伤害+100%), prioritizes sustain/Ult energy/DPS, skips fade-in blank cards!
+    class _BuffVis:
+        def __init__(self, cards):
+            self.cards = cards
+
+        def read_text_concat(self, img, roi=None):
+            for idx, (x1, _, x2, _, _, _) in enumerate(CombatAdapter.BUFF_CARD_ROIS):
+                if roi and abs(roi[0] - x1) <= 10:
+                    return self.cards[idx]
+            return ""
+
+    xy_b, desc_b = CombatAdapter.pick_roguelike_buff(
+        blank,
+        _BuffVis([
+            "百战不殆 每次飞剑命中boss时，获得2秒10%攻击加成",
+            "走火入魔 所有攻击+15%，受到的伤害+100%",
+            "贯穿之刃 每命中五枚飞剑，对boss造成1.5万固定伤害",
+        ]),
+    )
+    assert xy_b == (286, 570) and "走火入魔" not in desc_b, (xy_b, desc_b)
+
+    xy_fade, desc_fade = CombatAdapter.pick_roguelike_buff(blank, _BuffVis(["", "16", ""]))
+    assert desc_fade.startswith("未渲染"), (xy_fade, desc_fade)
+
+    # 6. Seasonal combat rotation:
+    #    - Bright orange 飞剑(307,535) fires 2x burst; NEVER fires 剑反(972,536) while 飞剑 still full!
+    #    - Darkened 飞剑 + bright cyan 剑反 fires 剑反(972,536) immediately!
+    #    - ZERO FLIP_XY (190,622) taps & ZERO (60,200) tag-out taps!
+    #    - allow_top=False NEVER returns (63,67)!
+    class _MockCombatAdb:
+        def __init__(self):
+            self.taps = []
+
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            self.taps.append((x, y))
+
+        def tap_burst(self, pts, jitter=0, gap_sec=0.0):
+            self.taps.extend(pts)
+
+        def swipe(self, *args, **kwargs):
+            self.taps.append(("swipe", args[:4]))
+
+    class _MockCombatNav:
+        def __init__(self):
+            self.adb = _MockCombatAdb()
+            self.vision = _StaticVis("")
+
+    c_nav = _MockCombatNav()
+    ca = CombatAdapter(c_nav)
+
+    # Frame A: bright orange 飞剑 (H=15, S=220, V=230 in BGR -> (30, 125, 230)) + bright cyan 剑反 (BGR (220, 220, 20))
+    frame_swords = np.full((720, 1280, 3), 30, dtype=np.uint8)
+    frame_swords[500:570, 272:342] = (30, 130, 235)   # bright orange 飞剑
+    frame_swords[500:570, 938:1008] = (225, 225, 20)  # bright cyan 剑反
+    assert CombatAdapter.is_seasonal_swords_ready(frame_swords) is True
+    assert CombatAdapter.is_seasonal_recall_ready(frame_swords) is True
+    ca._perform_auto_combat_tick(
+        frame_swords, 1, "雪落多人第1局", True, 20.0, 0.0, {},
+        is_arena=False, mvp_state={}, seasonal_event_combat=True,
+    )
+    assert c_nav.adb.taps.count(CombatAdapter.EVENT_SWORDS_XY) == 2, c_nav.adb.taps
+    assert CombatAdapter.EVENT_RECALL_XY not in c_nav.adb.taps, "Must NOT fire 剑反 while 飞剑 still full!"
+    assert CombatAdapter.FLIP_XY not in c_nav.adb.taps, "Must NEVER tap FLIP_XY!"
+    assert CombatAdapter.CHAR_SKILL_2BTN_XY not in c_nav.adb.taps, "Must NEVER blindly tag-switch (60,200)!"
+
+    # Frame B: 飞剑 emptied (dark) + bright cyan 剑反 -> IMMEDIATELY fires 剑反 (972,536)!
+    c_nav.adb.taps.clear()
+    frame_recall = np.full((720, 1280, 3), 30, dtype=np.uint8)
+    frame_recall[500:570, 938:1008] = (225, 225, 20)
+    assert CombatAdapter.is_seasonal_swords_ready(frame_recall) is False
+    assert CombatAdapter.is_seasonal_recall_ready(frame_recall) is True
+    ca._perform_auto_combat_tick(
+        frame_recall, 2, "雪落多人第1局", True, 21.0, 0.0, {},
+        is_arena=False, mvp_state={}, seasonal_event_combat=True,
+    )
+    assert CombatAdapter.EVENT_RECALL_XY in c_nav.adb.taps, c_nav.adb.taps
+
+    # 7. 5-jade Snow Realm Relay (ZERO '勾玉' text, ONLY green jade icons!) -> STRICTLY skips (0 勾玉)!
+    #    Followed by post-death spectate board ('Lv.130何罗神 ... 返回') -> taps 返回(640,667) -> 确定(809,530) -> settles!
+    class _RelaySpectateFlow:
+        def __init__(self):
+            self.stage = 0  # 0=combat HUD, 1=5-jade relay, 2=spectate board, 3=confirm leave, 4=snow_realm lobby
+            self.taps = []
+
+        def screencap_fast(self):
+            return blank
+
+        def screencap(self):
+            return blank
+
+    flow = _RelaySpectateFlow()
+
+    class _RSVis:
+        def has_jade_icon(self, img, roi=None, min_pixels=25):
+            return flow.stage == 1
+
+        def read_text_zones(self, img, rois, min_score=0.45):
+            return [
+                "",
+                "选择忍者接力 本局还可接力2次 5 5 5 跳过",
+                "209:17 Lv.130何罗神 沐沐 1980000 返回",
+                "确认离开队伍？（离开以后将不能返回队伍） 取消 确定",
+                "雪落忍界 单人模式 多人模式",
+            ][flow.stage]
+
+        def read_text_concat(self, img, roi=None):
+            return self.read_text_zones(img, ())
+
+        def find_text(self, img, kws, roi=None):
+            t = self.read_text_zones(img, ())
+            for kw in (kws if isinstance(kws, (list, tuple)) else [kws]):
+                if kw in t:
+                    if kw == "跳过":
+                        return TextBox("跳过", 0.99, 600, 670, 680, 710)
+                    if kw == "返回":
+                        return TextBox("返回", 0.99, 580, 645, 700, 690)
+                    if kw == "确定":
+                        return TextBox("确定", 0.99, 760, 505, 860, 555)
+            return None
+
+    class _RSNav:
+        def __init__(self):
+            self.adb = flow
+            self.vision = _RSVis()
+            self._expected_pages = None
+
+        def check_control(self):
+            pass
+
+        def sleep(self, s):
+            if flow.stage == 0:
+                flow.stage = 1
+
+        def detect_page(self, img):
+            return "snow_realm" if flow.stage == 4 else "unknown"
+
+        def clear_expected_pages(self):
+            pass
+
+        def set_expected_pages(self, p):
+            pass
+
+        def tap(self, x, y, wait=0.0, check_drift=False):
+            flow.taps.append((flow.stage, x, y))
+            if flow.stage == 1 and y >= 650:
+                flow.stage = 2
+            elif flow.stage == 2 and (600 <= x <= 700 and 630 <= y <= 700):
+                flow.stage = 3
+            elif flow.stage == 3 and (750 <= x <= 860 and 490 <= y <= 570):
+                flow.stage = 4
+
+        def tap_text(self, kws, roi=None, wait=0.0, img=None, check_drift=False):
+            box = self.vision.find_text(img, kws, roi=roi)
+            if box is None:
+                return False
+            self.tap(box.cx, box.cy, wait=wait, check_drift=check_drift)
+            return True
+
+    rs_ca = CombatAdapter(_RSNav())
+    orig_has_ctrl = CombatAdapter._has_bottom_run_controls
+    try:
+        CombatAdapter._has_bottom_run_controls = staticmethod(lambda img: flow.stage == 0)
+        settled_rs = rs_ca.run_until_settled(
+            mode="auto", max_seconds=15,
+            allow_free_relay=True, allow_paid_relay=False,
+            label="雪落多人第1局", seasonal_event_combat=True,
+        )
+    finally:
+        CombatAdapter._has_bottom_run_controls = orig_has_ctrl
+
+    assert settled_rs is True, f"Expected clean settlement via 跳过 + spectate fast-exit, taps={flow.taps}"
+    # Verify NEVER tapped any relay slot (y=365) despite allow_free_relay=True because jade icons were present!
+    assert not any(st == 1 and y < 500 for st, _, y in flow.taps), f"Paid 5-jade relay was clicked!! {flow.taps}"
+    assert any(st == 1 and y >= 650 for st, _, y in flow.taps), f"Expected 跳过 tap on stage 1, got {flow.taps}"
+    assert any(st == 2 and 600 <= x <= 700 for st, x, _ in flow.taps), f"Expected 返回 tap on spectate board, got {flow.taps}"
+    assert any(st == 3 and 750 <= x <= 860 for st, x, _ in flow.taps), f"Expected 确定 tap on leave confirm, got {flow.taps}"
 
 
 if __name__ == "__main__":

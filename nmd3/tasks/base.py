@@ -266,14 +266,19 @@ class CombatAdapter:
         return False
 
     @classmethod
-    def detect_ultimate_ready_xy(cls, img: np.ndarray, is_bounty: bool = False) -> Tuple[int, int] | None:
+    def detect_ultimate_ready_xy(
+        cls,
+        img: np.ndarray,
+        is_bounty: bool = False,
+        allow_top: bool = True,
+    ) -> Tuple[int, int] | None:
         """Return exact (cx, cy) of a 100%-ready Ultimate orb, supporting ALL 3 HUD layouts:
-        - Top-left Bounty HUD orb at (63, 67)
+        - Top-left Bounty HUD orb at (63, 67) (disabled when allow_top=False, e.g. 雪落忍界多人/单人!)
         - Mid-left Arena HUD orb at (76, 330)
         - Lower-mid-left Multiplayer/Seasonal Boss HUD orb at (74, 376)
         """
         if is_bounty:
-            if cls._check_ult_ring_at(img, cls.ULTIMATE_TOP_XY[0], cls.ULTIMATE_TOP_XY[1], cls._ULT_TOP_SECTORS, allow_full_gold=True):
+            if allow_top and cls._check_ult_ring_at(img, cls.ULTIMATE_TOP_XY[0], cls.ULTIMATE_TOP_XY[1], cls._ULT_TOP_SECTORS, allow_full_gold=True):
                 return cls.ULTIMATE_TOP_XY
             if cls._check_ult_ring_at(img, cls.ULTIMATE_MID_LOW_XY[0], cls.ULTIMATE_MID_LOW_XY[1], cls._ULT_SECTORS, allow_full_gold=True):
                 return cls.ULTIMATE_MID_LOW_XY
@@ -284,7 +289,7 @@ class CombatAdapter:
             return cls.ULTIMATE_XY
         if cls._check_ult_ring_at(img, cls.ULTIMATE_MID_LOW_XY[0], cls.ULTIMATE_MID_LOW_XY[1], cls._ULT_SECTORS, allow_full_gold=False):
             return cls.ULTIMATE_MID_LOW_XY
-        if cls._check_ult_ring_at(img, cls.ULTIMATE_TOP_XY[0], cls.ULTIMATE_TOP_XY[1], cls._ULT_TOP_SECTORS, allow_full_gold=False):
+        if allow_top and cls._check_ult_ring_at(img, cls.ULTIMATE_TOP_XY[0], cls.ULTIMATE_TOP_XY[1], cls._ULT_TOP_SECTORS, allow_full_gold=False):
             return cls.ULTIMATE_TOP_XY
         return None
 
@@ -293,9 +298,199 @@ class CombatAdapter:
         """Detect TRUE 100% charged Ultimate orb at (76, 330) OR top-left (63, 67)."""
         return cls.detect_ultimate_ready_xy(img, is_bounty=False) is not None
 
+    # Seasonal Warm-Snow / Reskinned Roguelike Event special skills (official in-game manual verified 37_multi_bonus.png):
+    # - 飞剑 (left-orange hand holding 5 golden swords, max 7 swords, shoots straight ahead): (307, 535)
+    # - 剑反 (right-cyan recall/parry burst, pulls all stuck flying swords back & refills ammo): (972, 536)
+    # - 2-button Ninja Character Skill (e.g. 双焰小椒/猎魅 diamond): (60, 200)
+    EVENT_SWORDS_XY = (307, 535)
+    EVENT_RECALL_XY = (972, 536)
+    EVENT_SKILL_SLOTS = (
+        ("飞剑", EVENT_SWORDS_XY),
+        ("剑反", EVENT_RECALL_XY),
+    )
+    CHAR_SKILL_2BTN_XY = (60, 200)
+
+    @staticmethod
+    def is_seasonal_swords_ready(img: np.ndarray) -> bool:
+        """Calibrated 100% detector for Warm-Snow 飞剑 (307, 535): bright orange >= 400 px (live: 926 ready vs 0 empty)."""
+        h, w = img.shape[:2]
+        if h < 580 or w < 355:
+            return False
+        fp = cv2.cvtColor(img[495:575, 267:347], cv2.COLOR_BGR2HSV)
+        ora = int(np.count_nonzero((fp[:, :, 0] <= 26) & (fp[:, :, 1] >= 130) & (fp[:, :, 2] >= 170)))
+        return ora >= 400
+
+    @staticmethod
+    def is_seasonal_recall_ready(img: np.ndarray) -> bool:
+        """Calibrated 100% detector for Warm-Snow 剑反/收剑 (972, 536): bright cyan >= 500 px (live: 1107+ ready vs <=195 CD)."""
+        h, w = img.shape[:2]
+        if h < 580 or w < 1020:
+            return False
+        rp = cv2.cvtColor(img[496:576, 932:1012], cv2.COLOR_BGR2HSV)
+        cyn = int(np.count_nonzero((rp[:, :, 0] >= 75) & (rp[:, :, 0] <= 108) & (rp[:, :, 1] >= 110) & (rp[:, :, 2] >= 160)))
+        return cyn >= 500
+
+    @staticmethod
+    def is_char_skill_2btn_ready(img: np.ndarray) -> bool:
+        """Calibrated 100% detector for left diamond ninja skill (60, 200): warm portrait >= 450 px + dark border >= 400 px
+        (live: 1195 ready vs <=93 on CD vs 0 over bright white Moon — ZERO Moon false positives!).
+        """
+        h, w = img.shape[:2]
+        if h < 250 or w < 110:
+            return False
+        cp = cv2.cvtColor(img[160:245, 18:104], cv2.COLOR_BGR2HSV)
+        c_dark = int(np.count_nonzero(cp[:, :, 2] <= 60))
+        c_warm = int(np.count_nonzero((cp[:, :, 0] <= 28) & (cp[:, :, 1] >= 70) & (cp[:, :, 2] >= 130)))
+        return c_warm >= 450 and c_dark >= 400
+
+    @staticmethod
+    def seasonal_barrage_bands(img: np.ndarray) -> Tuple[int, int]:
+        """Fast 2-band close-range hazard density (x=250..660) returning `(upper_px, lower_px)`:
+        - Band U (`y=150..340`): aerial Ice Blades / 何罗神 upper cyan fireballs & lasers (DO NOT jump into!).
+        - Band L (`y=350..500`): rope/water level hazards right at ninja feet (JUMP over when Band U is safer!).
+        Calibrated 100% on 08_combat_*.png & live2_*.png (Ice Boss U=14358/L=2, 何罗神 rain U=5744/L=1417).
+        """
+        h, w = img.shape[:2]
+        if h < 510 or w < 670:
+            return 0, 0
+        hsv = cv2.cvtColor(img[150:500, 260:760], cv2.COLOR_BGR2HSV)
+        red = ((hsv[:, :, 0] <= 8) | (hsv[:, :, 0] >= 172)) & (hsv[:, :, 1] >= 165) & (hsv[:, :, 2] >= 140)
+        cyn = (hsv[:, :, 0] >= 82) & (hsv[:, :, 0] <= 128) & (hsv[:, :, 1] >= 90) & (hsv[:, :, 2] >= 220)
+        prp = (hsv[:, :, 0] >= 125) & (hsv[:, :, 0] <= 162) & (hsv[:, :, 1] >= 120) & (hsv[:, :, 2] >= 140)
+        hz = red | cyn | prp
+        upper_px = int(np.count_nonzero(hz[:190, :]))   # y=150..340
+        lower_px = int(np.count_nonzero(hz[200:, :]))   # y=350..500
+        return upper_px, lower_px
+
+    @staticmethod
+    def seasonal_direct_hit_px(img: np.ndarray) -> int:
+        """Tight direct-impact corridor right in front of ninja's chest (x=460..820, y=380..500).
+        Calibrated on live 何罗神 & Boss 2 frames: safe=0 px, single cyan fireball=386 px, ice shard=917 px, spear=8777 px!
+        """
+        h, w = img.shape[:2]
+        if h < 510 or w < 830:
+            return 0
+        hsv = cv2.cvtColor(img[380:500, 460:820], cv2.COLOR_BGR2HSV)
+        cyn = int(np.count_nonzero((hsv[:, :, 0] >= 82) & (hsv[:, :, 0] <= 128) & (hsv[:, :, 1] >= 85) & (hsv[:, :, 2] >= 215)))
+        red = int(np.count_nonzero(((hsv[:, :, 0] <= 10) | (hsv[:, :, 0] >= 170)) & (hsv[:, :, 1] >= 160) & (hsv[:, :, 2] >= 140)))
+        prp = int(np.count_nonzero((hsv[:, :, 0] >= 125) & (hsv[:, :, 0] <= 162) & (hsv[:, :, 1] >= 115) & (hsv[:, :, 2] >= 140)))
+        return cyn + red + prp
+
+    @staticmethod
+    def is_upside_down_hud(img: np.ndarray) -> bool:
+        """Calibrated 100% detector for upside-down under-rope HUD: bottom-right (1090,622) displays a thick white ↑
+        arrow (live4_06: shaft=897, lw=148) vs normal top-of-rope Jump ninja (live4_05/09/live2_02/08: lw=0!).
+        When True, tapping JUMP_XY (1090,622) flips back ON TOP of the rope (NEVER tap FLIP_XY which jumps down!).
+        """
+        h, w = img.shape[:2]
+        if h < 660 or w < 1130:
+            return False
+        p = cv2.cvtColor(img[592:650, 1078:1104], cv2.COLOR_BGR2HSV)
+        shaft = int(np.count_nonzero((p[:, :, 2] >= 215) & (p[:, :, 1] <= 50)))
+        lp = cv2.cvtColor(img[596:622, 1062:1078], cv2.COLOR_BGR2HSV)
+        lw = int(np.count_nonzero((lp[:, :, 2] >= 215) & (lp[:, :, 1] <= 55)))
+        return shaft >= 750 and lw >= 60
+
+    _ULT_ACTIVE_RING_SECTORS = _build_ult_sectors.__func__(68, 48.0, 63.0)
+
+    @classmethod
+    def active_ult_ring_sectors_81_338(cls, img: np.ndarray) -> int:
+        """Count bright white outer-ring sectors (0..12) of the expanded active Ult orb at (81, 338).
+        Calibrated on live frames: Standby-Full (live4_09=10, live2_08=11) vs Firing/Draining (live2_09=7, live4_10=8)
+        vs Non-Ult (live4_05=6, 012s=5). Used to kick standby Ults (e.g. 星闪小椒) into active beam firing!
+        """
+        h, w = img.shape[:2]
+        cx, cy, half = 81, 338, 68
+        if cy - half < 0 or cy + half > h or cx - half < 0 or cx + half > w:
+            return 0
+        up = cv2.cvtColor(img[cy - half : cy + half, cx - half : cx + half], cv2.COLOR_BGR2HSV)
+        wm = (up[:, :, 2] >= 220) & (up[:, :, 1] <= 55)
+        return sum(1 for m in cls._ULT_ACTIVE_RING_SECTORS if int(np.count_nonzero(m & wm)) >= 14)
+
+    @staticmethod
+    def is_flip_down_arrow_icon(img: np.ndarray) -> bool:
+        """True if bottom-left (190, 622) displays a ROPE down-arrow (↓) rather than flat-ground SLIDE ninja icon.
+        On Boss 1 & Boss 2 infinite ropes, flipping under the rope dodges sky-filling ice blades safely;
+        on flat ground/water (何罗神), (190, 622) is Slide (crouch under mid-air fireballs, zero pit risk!).
+        """
+        h, w = img.shape[:2]
+        if h < 660 or w < 230:
+            return False
+        # Down-arrow shaft sits vertically right at x=184..198, y=592..646; slide ninja is wide horizontally!
+        p = cv2.cvtColor(img[592:648, 178:204], cv2.COLOR_BGR2HSV)
+        shaft_w = int(np.count_nonzero((p[:, :, 2] >= 215) & (p[:, :, 1] <= 50)))
+        side_p = cv2.cvtColor(img[598:630, 155:176], cv2.COLOR_BGR2HSV)
+        side_w = int(np.count_nonzero((side_p[:, :, 2] >= 215) & (side_p[:, :, 1] <= 50)))
+        return shaft_w >= 600 and side_w <= 120
+
+    @classmethod
+    def has_seasonal_barrage_ahead(cls, img: np.ndarray) -> bool:
+        """True if either close-range band has heavy RED/CYAN/PURPLE Boss barrage."""
+        u_px, l_px = cls.seasonal_barrage_bands(img)
+        return u_px >= 900 or l_px >= 700
+
+    # Smart Roguelike buff picker card columns (1280x720, live-verified on 09_buff_1..6.png):
+    # (x1, y1, x2, y2, select_btn_cx, select_btn_cy)
+    BUFF_CARD_ROIS = (
+        (120, 355, 450, 535, 286, 570),
+        (475, 355, 805, 535, 641, 570),
+        (830, 355, 1160, 535, 996, 570),
+    )
+
+    @classmethod
+    def pick_roguelike_buff(cls, img: np.ndarray, vision) -> Tuple[Tuple[int, int], str]:
+        """Score all 3 Roguelike buff/tome cards ('选择一项增益' / '选择秘籍') and pick the highest-value safe option.
+        Strictly avoids self-harm traps like '走火入魔 (受到的伤害+100%)' and prioritizes stacking DPS on 何罗神
+        (易伤/忍术伤害/武器伤害/飞剑增伤与充能/回复保命). Returns ('', ...) cue if cards haven't rendered Chinese text yet.
+        """
+        best_xy = (641, 570)
+        best_score = -9999
+        best_desc = "未渲染(0字)"
+        total_cjk = 0
+        trap_kws = (
+            "走火入魔", "受到的伤害+", "受到伤害+", "受伤+", "受到的伤害提高",
+            "生命上限-", "扣除生命", "流失生命", "损失生命", "减少生命",
+        )
+        tier0_kws = ("恢复", "回复", "治疗", "护盾", "减伤", "吸血", "生命上限+", "生命值+")
+        tier1_kws = ("忍术能量", "忍术伤害", "易伤", "武器伤害", "所有伤害", "所有攻击", "攻击加成", "攻击力+")
+        tier2_kws = ("飞剑", "固定伤害", "伤害提高", "伤害提升", "暴击", "飞镖球强化")
+        tier3_kws = ("冷却", "飞镖球", "剑反", "攻速")
+
+        for idx, (x1, y1, x2, y2, bx, by) in enumerate(cls.BUFF_CARD_ROIS):
+            txt = (vision.read_text_concat(img, roi=(x1, y1, x2, y2)) or "").replace(" ", "")
+            cjk = len(re.findall(r"[\u4e00-\u9fff]", txt))
+            total_cjk += cjk
+            score = 0
+            if any(bad in txt for bad in trap_kws):
+                score -= 300
+            for kw in tier0_kws:
+                if kw in txt:
+                    score += 55
+            for kw in tier1_kws:
+                if kw in txt:
+                    score += 42
+            for kw in tier2_kws:
+                if kw in txt:
+                    score += 24
+            for kw in tier3_kws:
+                if kw in txt:
+                    score += 14
+            if cjk >= 4:
+                score += 2
+            if score > best_score:
+                best_score = score
+                best_xy = (bx, by)
+                best_desc = f"卡{idx + 1}(分={score}):{txt[:24]}"
+        if total_cjk < 6:
+            return (641, 570), f"未渲染({total_cjk}字)"
+        return best_xy, best_desc
+
     @classmethod
     def detect_ult_sub_orbs(cls, img: np.ndarray) -> List[Tuple[int, int]]:
-        """Detect glowing multi-stage Ultimate sub-buttons beside (76, 330) — e.g. 绯斩小椒 白虎(185,250)/朱雀(205,405)."""
+        """Detect glowing multi-stage Ultimate sub-buttons beside Ult orb:
+        - Fire fork orbs: (185, 250) / (205, 405) (e.g. 绯斩小椒 白虎/朱雀)
+        - White-cyan active-Ult sub-skill orb: (182, 330) (live-verified on 08_combat_065s.png!)
+        """
         hits: List[Tuple[int, int]] = []
         for cx, cy in cls.ULT_SUB_ORBS:
             sub = img[cy - 40 : cy + 40, cx - 40 : cx + 40]
@@ -305,6 +500,13 @@ class CombatAdapter:
             fire_px = int(np.count_nonzero((hsv[:, :, 0] <= 32) & (hsv[:, :, 1] >= 140) & (hsv[:, :, 2] >= 190)))
             if fire_px >= 1600:
                 hits.append((cx, cy))
+        # Also detect bright white/cyan sub-skill orb at (182, 330) inside dark circular casing
+        if img is not None and img.shape[0] >= 375 and img.shape[1] >= 225:
+            sub_m = cv2.cvtColor(img[290:370, 142:222], cv2.COLOR_BGR2HSV)
+            dark_m = int(np.count_nonzero(sub_m[:, :, 2] <= 60))
+            bright_m = int(np.count_nonzero((sub_m[:, :, 2] >= 210) & (sub_m[:, :, 1] <= 90)))
+            if dark_m >= 1800 and bright_m >= 650:
+                hits.append((182, 330))
         return hits
 
     @staticmethod
@@ -575,6 +777,7 @@ class CombatAdapter:
         bounty_mvp_burst: bool = False,
         mvp_state: Optional[Dict[str, Any]] = None,
         hold_opening_runway: bool = True,
+        seasonal_event_combat: bool = False,
     ) -> Tuple[float, float, float]:
         """Execute 1 low-latency combat cycle tailored for Bounty MVP Burst, General Boss, OR Arena:
         - Bounty MVP (`bounty_mvp_burst=True`, e.g. 每日悬赏/召令悬赏/受邀悬赏):
@@ -592,7 +795,12 @@ class CombatAdapter:
         ms = mvp_state if mvp_state is not None else {}
 
         # 0. Pre-scan Ultimate readiness first so early-Ult window knows whether Ult is truly charged!
-        ult_xy = self.detect_ultimate_ready_xy(img, is_bounty=(not is_arena))
+        #    In seasonal_event_combat (雪落忍界), forbid top-left (63,67) so bright snow/sky NEVER false-triggers!
+        ult_xy = self.detect_ultimate_ready_xy(
+            img,
+            is_bounty=(not is_arena),
+            allow_top=(not seasonal_event_combat),
+        )
         ult_ready = ult_xy is not None
 
         #    Bounty / Boss opening coin runway BEFORE trigger:
@@ -612,6 +820,150 @@ class CombatAdapter:
             early_ult_window = (warn_ts > 0.0) and ((now - warn_ts) >= 0.3) and (
                 ult_ready or (now - warn_ts) >= 2.0
             )
+
+        # 0b. Dedicated High-DPS Seasonal / Warm-Snow Boss & Roguelike Combat (雪落忍界多人/单人 & 未来同类肉鸽活动):
+        #     Official mechanics (37_multi_bonus.png):
+        #     - 飞剑 (307, 535): max 7 floating swords, shoots straight ahead -> burst-fire 3-4 taps at rope height!
+        #     - 剑反 (972, 536): recalls all stuck flying swords for massive pull-back burst & refills all 7 swords!
+        #       NEVER fire 剑反 before emptying 飞剑 (wastes 剑反 CD while 6 swords sit unused!).
+        #     - 5.5s Boss hysteresis (`last_boss_seen_ts`) so Ultimate cut-ins & low-HP white bars NEVER stall DPS!
+        #     - Close-range multi-color barrage dodge (`has_seasonal_barrage_ahead`: RED + CYAN Ice/何罗神 + PURPLE)!
+        #     - ZERO downward FLIP_XY on corridors/cliffs/water! Stay near rope height so 100% of 飞剑 hit Boss!
+        if seasonal_event_combat and not is_arena:
+            is_solo_room = "单人" in (label or "")
+            if boss_exposed:
+                ms["last_boss_seen_ts"] = now
+            boss_active = boss_exposed or is_solo_room or (
+                ms.get("last_boss_seen_ts", 0.0) > 0.0 and (now - float(ms.get("last_boss_seen_ts", 0.0))) <= 5.5
+            )
+            band_u, band_l = self.seasonal_barrage_bands(img)
+            direct_hit = self.seasonal_direct_hit_px(img)
+            lower_threat = band_l >= 700 or direct_hit >= 280
+            upper_threat = band_u >= 900
+            swords_ready = self.is_seasonal_swords_ready(img)
+            recall_ready = self.is_seasonal_recall_ready(img)
+
+            def _fire_burst(pts: List[Tuple[int, int]], gap: float = 0.0) -> None:
+                if hasattr(self.nav.adb, "tap_burst"):
+                    self.nav.adb.tap_burst(pts, jitter=4, gap_sec=gap)
+                else:
+                    for bx_t, by_t in pts:
+                        self.nav.adb.tap(bx_t, by_t, jitter=4, delay_after=max(0.02, gap))
+
+            # 1) Multi transition corridor / rope runway between Elite Bosses (NOT Boss fight, NOT active Ult):
+            #    STRICTLY ZERO downward FLIP_XY (avoid wall/pit death after Elite Bosses!).
+            #    If visually upside-down under the rope (right button is ↑), IMMEDIATELY tap JUMP_XY (1090,622)
+            #    to flip back ON TOP of the rope before hitting any cliff/wall!
+            is_upside_down = self.is_upside_down_hud(img)
+            if (not boss_active) and now >= ult_burst_until:
+                if is_upside_down:
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.03)
+                    ms["flipped_under_rope"] = False
+                    return ult_burst_until, ult_ready_since, last_any_weapon_ts
+                ms["flipped_under_rope"] = False
+                if swords_ready and (now - last_slot_tap.get("飞剑", 0.0)) >= 0.85:
+                    self.nav.adb.tap(self.EVENT_SWORDS_XY[0], self.EVENT_SWORDS_XY[1], jitter=4, delay_after=0.02)
+                    last_slot_tap["飞剑"] = time.time()
+                if lower_threat and band_u < max(900, int(band_l * 0.8)):
+                    _fire_burst([self.JUMP_XY, self.JUMP_XY], gap=0.11)
+                return ult_burst_until, ult_ready_since, last_any_weapon_ts
+
+            # 2) Low-Latency 7-Sword Machine Gun: 飞剑 (307,535) 2-shot burst -> instant 剑反 (972,536) recall!
+            #    2-tap burst (~340ms vs 765ms for 4-tap) keeps combat loop reactive at ~2 FPS while still
+            #    emptying all 7 swords within ~1.2s and instantly recalling all 7 the frame 飞剑 darkens!
+            if swords_ready and (now - last_slot_tap.get("飞剑", 0.0)) >= 0.25:
+                _fire_burst([self.EVENT_SWORDS_XY, self.EVENT_SWORDS_XY], gap=0.02)
+                last_slot_tap["飞剑"] = time.time()
+                ms["swords_fired"] = int(ms.get("swords_fired", 0)) + 2
+            elif (not swords_ready) and recall_ready and (now - last_slot_tap.get("剑反", 0.0)) >= 1.2:
+                self.nav.adb.tap(self.EVENT_RECALL_XY[0], self.EVENT_RECALL_XY[1], jitter=4, delay_after=0.02)
+                last_slot_tap["剑反"] = time.time()
+                ms["swords_fired"] = 0
+
+            # 3) Do NOT blindly tap (60,200) on dual/tag-switch ninjas (e.g. 猎魁/双生小椒):
+            #    Live-verified on live7_03->live7_04: Form #1 (Red 小椒) has 4 weapons & deals 1,000,000+ (100万+)
+            #    in ONE single 10s fork-orb Ult! Tapping (60,200) swapped her out to a 2-weapon backup form!
+            #    Keep main ninja in the whole fight so she carries full 4 weapons + 100万 Ult directly into 何罗神!
+
+            # 4) Ultimate orb (ONLY mid-left (74,376)/(76,330), NEVER (63,67)!):
+            #    - Probe-tap (74,376)/(76,330) every 1.4s whenever `not mono_now` so Ult fires the exact ms it hits 100%!
+            #    - Once Ult IS confirmed open (`mono_now == True`):
+            #      * If fork sub-orbs (185,250)/(205,405) are visible (绯斩/神炎小椒 100万 Ult!), ALWAYS pick highest-DPS
+            #        2式 (`active_subs[-1]`)!
+            #      * After fork sub-orbs disappear while still in `mono_now`, tap Ult orb (76,330) every 0.85s to unleash
+            #        3式/4式 final finisher (and ignite standby Ults like 星闪小椒)!
+            sub_hits = self.detect_ult_sub_orbs(img)
+            mono_now = self.is_ult_monochrome_active(img)
+            active_subs = [p for p in sub_hits if p != (182, 330)] if (not mono_now and now >= ult_burst_until) else sub_hits
+
+            if mono_now:
+                if now >= ult_burst_until:
+                    logger.info("[%s] 确认进入大招爆发态(mono=True)，全力打满分段忍术与终结式！", label)
+                    ult_burst_until = now + 11.5
+                    ms["ult_opened_ts"] = now
+                if active_subs and (now - last_slot_tap.get("__seasonal_sub__", 0.0)) >= 0.65:
+                    # Pick 2式 (bottom fork orb) for maximum total Boss DPS!
+                    sx_u, sy_u = active_subs[-1]
+                    logger.info("[%s] 点击高爆发分段忍术子球(%d,%d)！", label, sx_u, sy_u)
+                    self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.02)
+                    last_slot_tap["__seasonal_sub__"] = time.time()
+                elif (now - float(ms.get("ult_opened_ts", 0.0))) >= 1.2 and (now - last_slot_tap.get("__seasonal_ult_fin__", 0.0)) >= 0.85:
+                    # Trigger 3式/4式 finisher or ignite standby laser beam!
+                    u_act_xy = (76, 330)
+                    self.nav.adb.tap(u_act_xy[0], u_act_xy[1], jitter=4, delay_after=0.02)
+                    last_slot_tap["__seasonal_ult_fin__"] = time.time()
+            elif ult_ready and (now - last_slot_tap.get("__seasonal_ult_probe__", 0.0)) >= 1.1:
+                logger.info("[%s] 大招满能(%d,%d)，立即开大爆发！", label, ult_xy[0], ult_xy[1])
+                ms["ult_xy"] = ult_xy
+                ms["ult_opened_ts"] = now
+                self.nav.adb.tap(ult_xy[0], ult_xy[1], jitter=4, delay_after=0.02)
+                last_slot_tap["__seasonal_ult_probe__"] = time.time()
+            elif active_subs and (now - last_slot_tap.get("__seasonal_sub__", 0.0)) >= 0.65:
+                sx_u, sy_u = active_subs[-1]
+                self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.02)
+                last_slot_tap["__seasonal_sub__"] = time.time()
+            elif (now - last_slot_tap.get("__seasonal_ult_probe__", 0.0)) >= 1.5:
+                u_probe_xy = ms.get("ult_xy") or self.ULTIMATE_MID_LOW_XY
+                self.nav.adb.tap(u_probe_xy[0], u_probe_xy[1], jitter=4, delay_after=0.02)
+                last_slot_tap["__seasonal_ult_probe__"] = time.time()
+
+            # 5) Calibrated Weapons / Fire Fist Ult Charges (520,622) / Link / Summon!
+            in_ult = mono_now or (now < ult_burst_until)
+            for name, (sx, sy) in self.SKILL_SLOTS:
+                if name == "角色小技能":
+                    continue
+                slot_cd = 0.55 if (in_ult and name == "副武器") else (1.1 if in_ult else 1.15)
+                if (now - last_slot_tap.get(name, 0.0)) < slot_cd:
+                    continue
+                is_ready_btn = self.is_skill_slot_ready(img, sx, sy) or self.is_skill_slot_ready(img, sx - 8, sy - 6)
+                if (not is_ready_btn) and name == "副武器" and in_ult:
+                    is_ready_btn = self.is_3v3_slot_ready(img, sx, sy)
+                if is_ready_btn:
+                    logger.info("[%s] 检测到「%s」就绪，立即释放消弹幕/打伤充能！", label, name)
+                    self.nav.adb.tap(sx - 4, sy - 3, jitter=4, delay_after=0.02)
+                    ts_w = time.time()
+                    last_slot_tap[name] = ts_w
+                    last_any_weapon_ts = ts_w
+
+            # 6) Top-Only 2-Band Smart Survival Dodge (100% ZERO downward rope flips -> never sliced under Boss 2
+            #    or walled in corridors! On 何罗神 flat water, short safe slide under heavy upper cyan rain!):
+            if is_upside_down:
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.02)
+                ms["flipped_under_rope"] = False
+            elif direct_hit >= 280 and band_u < 3200:
+                if direct_hit >= 1400 and band_u < 1200:
+                    _fire_burst([self.JUMP_XY, self.JUMP_XY], gap=0.11)
+                else:
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.02)
+            elif lower_threat and band_u < int(band_l * 0.85):
+                _fire_burst([self.JUMP_XY, self.JUMP_XY], gap=0.11)
+            elif boss_exposed and (not self.is_flip_down_arrow_icon(img)) and band_u >= 2400 and band_l <= 1600 and (now - last_slot_tap.get("__dodge_low__", 0.0)) >= 2.2:
+                # 何罗神 flat water surface ONLY: safe crouch/slide under dense upper cyan rain (zero pit risk!)
+                self.nav.adb.swipe(self.FLIP_XY[0], self.FLIP_XY[1], self.FLIP_XY[0], self.FLIP_XY[1], duration_ms=300, delay_after=0.02, humanize=False)
+                last_slot_tap["__dodge_low__"] = time.time()
+            elif (not upper_threat) and tick % 5 == 0:
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.02)
+            return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
         if (
             not is_arena
@@ -936,6 +1288,13 @@ class CombatAdapter:
                             self.nav.tap(648, 678, wait=1.3, check_drift=False)
                     continue
 
+                # Seasonal/Multiplayer event settlement ('挑战结束 / 数据统计 / 点击此处返回') -> tap bottom center cleanly!
+                if any(k in s_txt for k in ("挑战结束", "点击此处返回", "数据统计")):
+                    unrecognized_streak = 0
+                    if not self.nav.tap_text(["点击此处返回", "点击继续", "返回"], roi=(300, 560, 980, 718), wait=1.5, img=s_img, check_drift=False):
+                        self.nav.tap(643, 669, wait=1.5, check_drift=False)
+                    continue
+
                 # Bounty / 3V3 drop overlay ('恭喜获得 / 点击空白处关闭') or rank-up / new-record celebration
                 if any(k in s_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续", "点击任意", "忍阶提升", "段位提升", "历史新高", "新纪录")):
                     unrecognized_streak = 0
@@ -944,7 +1303,7 @@ class CombatAdapter:
 
                 is_pure_reward = (
                     hasattr(self.nav, "is_pure_reward_modal")
-                    and self.nav.is_pure_reward_modal(s_txt)
+                    and self.nav.is_pure_reward_modal(s_txt, s_txt)
                 )
                 is_paid_settle = (not is_pure_reward) and (
                     (hasattr(self.nav, "looks_like_purchase_dialog") and self.nav.looks_like_purchase_dialog(s_txt))
@@ -994,20 +1353,26 @@ class CombatAdapter:
         is_arena: bool = False,
         priority_ult: bool = False,
         bounty_mvp_burst: Optional[bool] = None,
+        seasonal_event_combat: Optional[bool] = None,
     ) -> bool:
         """Run active auto-combat (or idle) until settlement/result screen appears, then exit cleanly.
         When max_seconds <= 0 (e.g. Arena endless runner), NEVER timeout or pause-forfeit mid-run —
         keeps running until the character naturally dies and reaches Relay/Settlement (or Stop is pressed)!
         """
         effective_mode = mode if mode in ("auto", "idle") else "auto"
+        use_seasonal_combat = (
+            bool(seasonal_event_combat)
+            if seasonal_event_combat is not None
+            else ((not is_arena) and any(k in (label or "") for k in ("雪落", "暖雪")))
+        )
         use_mvp_burst = (
             bool(bounty_mvp_burst)
             if bounty_mvp_burst is not None
-            else ((not is_arena) and ("悬赏" in (label or "")))
+            else ((not is_arena) and (not use_seasonal_combat) and ("悬赏" in (label or "")))
         )
         # Only hold the 18s opening Boss runway on real Boss/Bounty/Abyss runs — NOT on Clan Prep minigames,
-        # Workshop maps, or Clan War team battles where no Boss HP bar appears at start!
-        use_opening_runway = (not is_arena) and (
+        # Workshop maps, Seasonal events (which handle transitions via boss_exposed), or Clan War team battles!
+        use_opening_runway = (not is_arena) and (not use_seasonal_combat) and (
             use_mvp_burst
             or any(k in (label or "") for k in ("悬赏", "首领", "BOSS", "Boss", "boss", "深渊"))
         )
@@ -1029,7 +1394,11 @@ class CombatAdapter:
         last_slot_tap: Dict[str, float] = {}
         mvp_state: Dict[str, Any] = {}
         relay_attempts: int = 0
-        ocr_interval = 1.1 if is_arena else (2.8 if use_mvp_burst else 1.6)
+        # CRITICAL PERFORMANCE FIX (live-profiled 1963ms per OCR call!):
+        # In seasonal_event_combat (雪落忍界), ALL buff pickers / relay / spectate / settlement screens hide
+        # bottom Flip/Jump controls (`hud_active == False`). Running 2-second CPU OCR every 1.6s WHILE hud_active
+        # froze combat for 60% of the fight! Only OCR while hud_active once every 8.0s (immediate OCR when HUD vanishes)!
+        ocr_interval = 1.1 if is_arena else (8.0 if use_seasonal_combat else (2.8 if use_mvp_burst else 1.6))
 
         while max_seconds <= 0 or (time.time() - start < max_seconds):
             self.nav.check_control()
@@ -1039,8 +1408,13 @@ class CombatAdapter:
             # Only detect Dragon Ride in Arena (Bounty permanently displays a flaming Ult orb at top-left (63,67)!)
             dragon_active = self.is_dragon_ride(img) if is_arena else False
             mono_ult_active = saw_combat_or_settle and (now < ult_burst_until) and self.is_ult_monochrome_active(img)
-            hud_active = dragon_active or self._looks_like_active_combat_hud(img) or mono_ult_active
-            boss_exposed = False if dragon_active else self.has_boss_hp_bar(img)
+            # In seasonal multiplayer, the post-death 5-player damage board (08_combat_154s.png) STILL displays the
+            # Boss HP bar at top with NO bottom Flip/Jump controls! Require Flip/Jump (or monochrome Ult) for HUD!
+            if use_seasonal_combat:
+                hud_active = self._has_bottom_run_controls(img) or mono_ult_active
+            else:
+                hud_active = dragon_active or self._looks_like_active_combat_hud(img) or mono_ult_active
+            boss_exposed = False if (dragon_active or not hud_active) else self.has_boss_hp_bar(img)
             if hud_active:
                 saw_combat_or_settle = True
                 lobby_no_hud_ticks = 0
@@ -1074,23 +1448,32 @@ class CombatAdapter:
                         continue
 
                 # 1.5 Mid-battle Roguelike buff picker ('选择一项增益', e.g. 雪落忍界多人/同类活动)
-                if cur_page == "combat_buff_pick" or "选择一项增益" in txt:
+                #     Smart scoring strictly avoids self-harm debuffs like '走火入魔 (受到的伤害+100%)'!
+                #     NEVER tap until >=6 Chinese characters actually rendered (eliminates fade-animation blind taps!).
+                if cur_page == "combat_buff_pick" or any(k in txt for k in ("选择一项增益", "选择增益", "选择秘籍")):
                     saw_combat_or_settle = True
-                    logger.info("[%s] 检测到战中「选择一项增益」，自动选择增益继续下一波BOSS！", label)
-                    if not self.nav.tap_text(["选择"], roi=(100, 480, 1180, 700), wait=0.7, img=img, check_drift=False):
-                        self.nav.tap(640, 568, wait=0.7, check_drift=False)
+                    pick_xy, pick_desc = self.pick_roguelike_buff(img, self.nav.vision)
+                    if not pick_desc.startswith("未渲染"):
+                        logger.info("[%s] 检测到战中「选择一项增益」，智能选择 %s -> (%d,%d)！", label, pick_desc, pick_xy[0], pick_xy[1])
+                        self.nav.tap(pick_xy[0], pick_xy[1], wait=1.2, check_drift=False)
+                    else:
+                        self.nav.sleep(0.45)
                     continue
 
                 # 2. Relay screen ('选择忍者接力'): exact measured slot Xs (445, 640, 835)!
-                #    Cycles slots on retry (max 3 tries) in case preferred backup ninja is unavailable/dead,
-                #    supports free team-relay in Bounty/Abyss (when no paid jade text), and cancels jade shortages!
+                #    CRITICAL (live-verified on 09b_relay.png): Snow Realm relay shows ONLY green jade icons + '5'
+                #    WITHOUT the text '勾玉'! ALWAYS check vision.has_jade_icon() so paid jade relay NEVER triggers!
                 if "选择忍者接力" in txt:
                     saw_combat_or_settle = True
                     slot_idx = max(1, min(3, int(relay_slot))) - 1 if relay_slot > 0 else -1
                     cur_idx = (slot_idx + relay_attempts) % len(self.RELAY_SLOT_XS) if slot_idx >= 0 else 0
                     relay_x = self.RELAY_SLOT_XS[cur_idx]
+                    has_jade_relay_icon = (
+                        hasattr(self.nav.vision, "has_jade_icon")
+                        and self.nav.vision.has_jade_icon(img, (360, 420, 920, 490), min_pixels=25)
+                    )
                     has_paid_relay_cue = (
-                        any(k in txt for k in ("勾玉", "消耗", "购买", "充值", "龙玉"))
+                        (any(k in txt for k in ("勾玉", "消耗", "购买", "充值", "龙玉")) or has_jade_relay_icon)
                         and ("每日首次接力免费" not in txt)
                     )
                     can_free_relay = (
@@ -1116,6 +1499,37 @@ class CombatAdapter:
                     ult_burst_until = 0.0
                     ult_ready_since = 0.0
                     continue
+
+                # 2.5 Seasonal Multiplayer post-death spectate scoreboard (live-verified on 31_resume_check.png):
+                #     After dying & skipping 5-jade relay, game shows black 5-player damage board + countdown timer
+                #     + bottom yellow '返回 (640,667)'. Leaving via 返回 -> 确认离开队伍 确定(809,530) IMMEDIATELY
+                #     opens '挑战结束 / 数据统计' AND credits 100% of our damage (saving 3+ min of spectating)!
+                if use_seasonal_combat and saw_combat_or_settle and (not hud_active):
+                    if "确认离开队伍" in txt or "离开以后将不能返回队伍" in txt:
+                        logger.info("[%s] 确认离开观战队伍立即结算本局伤害...", label)
+                        if not self.nav.tap_text(["确定", "确认"], roi=(620, 460, 960, 600), wait=2.2, img=img, check_drift=False):
+                            self.nav.tap(809, 530, wait=2.2, check_drift=False)
+                        continue
+                    if (
+                        "选择忍者接力" not in txt
+                        and "挑战结束" not in txt
+                        and "点击此处返回" not in txt
+                        and self.nav.vision.find_text(img, ["返回"], roi=(460, 620, 820, 718)) is not None
+                        and (
+                            "何罗神" in txt
+                            or "Lv." in txt
+                            or "Lv" in txt
+                            or bool(re.search(r"\d{2,3}\s*[:：]\s*\d{2}", txt))
+                        )
+                    ):
+                        logger.info("[%s] 已阵亡跳过接力进入观战计分板，主动点击「返回」立即结算本局伤害！", label)
+                        self.nav.tap(640, 667, wait=1.3, check_drift=False)
+                        chk_lv = self.nav.adb.screencap_fast()
+                        chk_lv_txt = self.nav.vision.read_text_concat(chk_lv, roi=(240, 220, 1040, 600))
+                        if "确认离开队伍" in chk_lv_txt or "离开" in chk_lv_txt:
+                            if not self.nav.tap_text(["确定", "确认"], roi=(620, 460, 960, 600), wait=2.2, img=chk_lv, check_drift=False):
+                                self.nav.tap(809, 530, wait=2.2, check_drift=False)
+                        continue
 
                 # 3. Settlement / end-of-run detection:
                 #    CRITICAL (verified on live Arena mid-run screenshot 20261225_104531_settle_竞技场首次进组.png):
@@ -1188,11 +1602,15 @@ class CombatAdapter:
                     bounty_mvp_burst=use_mvp_burst,
                     mvp_state=mvp_state,
                     hold_opening_runway=use_opening_runway,
+                    seasonal_event_combat=use_seasonal_combat,
                 )
                 tick += 1
                 self.nav.sleep(
-                    0.10 if (now < ult_burst_until and use_mvp_burst)
-                    else (0.12 if now < ult_burst_until else (0.15 if use_mvp_burst else (0.18 if is_arena else 0.25)))
+                    0.04 if use_seasonal_combat
+                    else (
+                        0.10 if (now < ult_burst_until and use_mvp_burst)
+                        else (0.12 if now < ult_burst_until else (0.15 if use_mvp_burst else (0.18 if is_arena else 0.25)))
+                    )
                 )
             else:
                 self.nav.sleep(0.40 if effective_mode == "auto" else 2.0)

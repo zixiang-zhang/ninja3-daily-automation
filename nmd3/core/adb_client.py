@@ -16,7 +16,7 @@ import time
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -914,6 +914,31 @@ class AdbClient:
         elif self.action_delay_ms > 0:
             base = self.action_delay_ms / 1000.0
             time.sleep(max(0.04, base * random.uniform(0.85, 1.15)))
+
+    def tap_burst(
+        self,
+        points: Sequence[Tuple[int, int]],
+        jitter: int = 4,
+        gap_sec: float = 0.0,
+    ) -> None:
+        """Fire multiple rapid taps in a SINGLE persistent ADB shell command (~3-4x lower latency for combat combos)."""
+        if not points:
+            return
+        serial = self.ensure_connected()
+        cmds: List[str] = []
+        for x, y in points:
+            tx = x + random.randint(-jitter, jitter) if jitter > 0 else x
+            ty = y + random.randint(-jitter, jitter) if jitter > 0 else y
+            sx, sy = self._scale_xy(tx, ty)
+            cmds.append(f"input tap {sx} {sy}")
+            if gap_sec > 0.0:
+                cmds.append(f"sleep {gap_sec:.2f}")
+        if gap_sec > 0.0 and cmds:
+            cmds.pop()
+        joined = "; ".join(cmds)
+        if self._exec_shell_fast(joined, timeout=5.0) is None:
+            for x, y in points:
+                self.tap(x, y, jitter=jitter, delay_after=max(0.02, gap_sec))
 
     def swipe(
         self,
