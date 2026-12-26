@@ -1427,7 +1427,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
             self.confirm_text = confirm_text
             self.calls = 0
 
-        def find_text(self, img, kws, roi=None):
+        def find_text(self, img, kws, roi=None, exact=False):
             class _Box:
                 cx, cy = 150, 380
             return _Box()
@@ -1603,7 +1603,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 return self.right_txt
             return "队长 已准备 队员2 已准备 离开队伍 准备"
 
-        def find_text(self, img, kws, roi=None):
+        def find_text(self, img, kws, roi=None, exact=False):
             return self.right_box
 
     class _Box:
@@ -2117,7 +2117,7 @@ def test_shop_limit_dragon_blood_and_maotai():
             self.bot_txt = bot_txt
             self.bright = bright
 
-        def find_text(self, img, kws, roi=None):
+        def find_text(self, img, kws, roi=None, exact=False):
             return TextBox("每周免费福利", 0.95, 34, 135, 178, 160)
 
         def mean_brightness(self, img, roi=None):
@@ -2227,7 +2227,7 @@ def test_shop_limit_dragon_blood_and_maotai():
                 return "SS级未鉴定图卷"
             return "已购买" if self.st["rem"] <= 0 else f"剩余次数:{self.st['rem']} 2000"
 
-        def find_text(self, img, kws, roi=None):
+        def find_text(self, img, kws, roi=None, exact=False):
             return TextBox("购买", 0.95, 580, 560, 700, 620)
 
         def mean_brightness(self, img, roi=None):
@@ -3217,7 +3217,7 @@ def test_silver_key_drain_arena_rank_bar_quiz_chests_and_no_free_refresh():
         def read_text_concat(self, img, roi=None):
             return "今天的问题已经全部答完了，记得明天再来哦！"
 
-        def find_text(self, img, kws, roi=None):
+        def find_text(self, img, kws, roi=None, exact=False):
             return None
 
     class _QuizChestNav:
@@ -3367,7 +3367,7 @@ def test_combat_escape_rank_offpage_and_repeat_signin_fixes():
                 return "竞技场跑酷1次 前往"
             return "9513"
 
-        def find_text(self, img, kws, roi=None):
+        def find_text(self, img, kws, roi=None, exact=False):
             return TextBox("主线任务", 0.95, 620, 460, 720, 490) if self.on_rank else None
 
         def find_all_text(self, img, kws, roi=None):
@@ -3416,7 +3416,7 @@ def test_combat_escape_rank_offpage_and_repeat_signin_fixes():
                 return "属性石 x3" if self.tooltip_open else "本月累计签到 15 次"
             return ""
 
-        def find_text(self, img, kws, roi=None):
+        def find_text(self, img, kws, roi=None, exact=False):
             if "第16天" in (kws if isinstance(kws, list) else [kws]):
                 return TextBox("第16天", 0.95, 320, 520, 390, 560)
             return None
@@ -3652,7 +3652,7 @@ def test_bp_exit_rank_green_return_claim_and_home_gate():
         def find_all_text(self, img, kws, roi=None):
             return []
 
-        def find_text(self, img, kws, roi=None):
+        def find_text(self, img, kws, roi=None, exact=False):
             if "一键领取" in kws:
                 return TextBox("一键领取", 0.99, 595, 640, 690, 674)
             return None
@@ -3731,7 +3731,7 @@ def test_bp_exit_rank_green_return_claim_and_home_gate():
         def has_red_dot(self, img, roi=None):
             return False
 
-        def find_text(self, img, kws, roi=None):
+        def find_text(self, img, kws, roi=None, exact=False):
             return None
 
     class _GreenFirstEntryNav:
@@ -5559,7 +5559,7 @@ def test_2026_12_25_update_dynamic_tabs_s0_arena_promo():
                 return state_sm["selected"] and any(k in ("白银武库", "送铁锤") for k in kws)
             return False
 
-        def find_text(self, img, kws, roi=None):
+        def find_text(self, img, kws, roi=None, exact=False):
             if state_sm["scrolled"] and any("白银" in k for k in kws):
                 return TextBox("白银武库", 0.98, 45, 505, 160, 540)
             return None
@@ -6425,7 +6425,7 @@ def test_non_ideal_runtime_state_hardening(tmp_path: Path):
             t = self.read_text_concat(img, roi)
             return any(k in t for k in kws)
 
-        def find_text(self, img, kws, roi=None):
+        def find_text(self, img, kws, roi=None, exact=False):
             return None
 
     class _ShortageSummonNav:
@@ -6546,7 +6546,7 @@ def test_non_ideal_runtime_state_hardening(tmp_path: Path):
         def has_text(self, img, kws, roi=None):
             return any(k in "周常挑战 抽5次 抽1次" for k in kws)
 
-        def find_text(self, img, kws, roi=None):
+        def find_text(self, img, kws, roi=None, exact=False):
             if "一键领取" in kws and not cat_state["chest_claimed"]:
                 return TextBox("一键领取", 0.99, 1140, 560, 1220, 595)
             if "抽5次" in kws:
@@ -6763,7 +6763,7 @@ def test_snow_realm_all_buttons_combat_and_reskin_guards():
 
     # 2. Reskin entry fallback: renamed seasonal event card with '后结束' is found; permanent 悬赏令 card is excluded!
     class _ReskinVis:
-        def find_text(self, img, kws, roi=None):
+        def find_text(self, img, kws, roi=None, exact=False):
             return None
 
         def find_all_text(self, img, kws, roi=None):
@@ -6932,7 +6932,7 @@ def test_snow_realm_all_buttons_combat_and_reskin_guards():
         def read_text_concat(self, img, roi=None):
             return self.read_text_zones(img, ())
 
-        def find_text(self, img, kws, roi=None):
+        def find_text(self, img, kws, roi=None, exact=False):
             t = self.read_text_zones(img, ())
             for kw in (kws if isinstance(kws, (list, tuple)) else [kws]):
                 if kw in t:
@@ -7000,6 +7000,202 @@ def test_snow_realm_all_buttons_combat_and_reskin_guards():
     assert any(st == 1 and y >= 650 for st, _, y in flow.taps), f"Expected 跳过 tap on stage 1, got {flow.taps}"
     assert any(st == 2 and 600 <= x <= 700 for st, x, _ in flow.taps), f"Expected 返回 tap on spectate board, got {flow.taps}"
     assert any(st == 3 and 750 <= x <= 860 for st, x, _ in flow.taps), f"Expected 确定 tap on leave confirm, got {flow.taps}"
+
+
+def test_snow_realm_solo_buddha_hall_and_multi_milestone_claiming():
+    """Unit tests for fresh Solo 佛堂 hub, centered 恭喜获得/确定 modal, Talent tree, Solo pause,
+    smart-skip when all daily rows are 已领取, squad slot override, and verified one-by-one Multi milestone claiming."""
+    import copy
+    import cv2
+    import numpy as np
+    from nmd3.core.config import DEFAULT_CONFIG
+    from nmd3.core.navigator import GameNavigator
+    from nmd3.core.vision import TextBox
+    from nmd3.tasks.parrot_parity import SnowRealmDailyTask
+
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    class _TxtVis:
+        def __init__(self, txt):
+            self._t = txt
+
+        def match_template(self, *a, **kw):
+            return None
+
+        def read_text_concat(self, img, roi=None):
+            return self._t
+
+        def ocr_multi_roi(self, img, rois):
+            return []
+
+        def read_text_zones(self, img, rois):
+            return self._t
+
+    # 1. detect_page: 佛堂 / 难度弹窗 / 流派确认 / 未拾取的奖励 / 天赋树(重置+返回主界面) MUST classify as snow_realm!
+    for sample in (
+        "1045/1045 单局 尚未开始 强化天赋",
+        "1045/1045 尚未开始 狂雪 保留当前难度 5/5",
+        "七剑修罗 确认选择流派 确定选择【七剑修罗·连击】吗？ 确认选择",
+        "未拾取的奖励 当前尚有未拾取的奖励，是否进入下一个地图？ 取消 继续前往",
+        "29 命 杀 炼 重置 返回主界面",
+    ):
+        pg = GameNavigator(adb=None, vision=_TxtVis(sample), cfg=DEFAULT_CONFIG).detect_page(blank)
+        assert pg == "snow_realm", f"Expected snow_realm for {sample!r}, got {pg!r}"
+
+    # 2. return_home on centered '恭喜获得 / 确定' (WITHOUT '再抽/再炼') MUST search full width & tap (640,645), NOT (330,650)!
+    class _CenteredRewardAdb:
+        action_delay_ms = 0
+
+        def __init__(self):
+            self.taps = []
+            self.closed = False
+
+        def is_game_foreground(self):
+            return True
+
+        def screencap(self):
+            return blank
+
+        def screencap_fast(self):
+            return blank
+
+        def tap(self, x, y, jitter=0, delay_after=0.0):
+            self.taps.append((x, y))
+            if 560 <= x <= 720 and 580 <= y <= 700:
+                self.closed = True
+
+    class _CenteredRewardVis:
+        def __init__(self, adb_ref):
+            self.adb_ref = adb_ref
+
+        def match_template(self, *a, **kw):
+            return None
+
+        def screen_diff(self, a, b):
+            return 10.0
+
+        def read_text_concat(self, img, roi=None):
+            return "" if self.adb_ref.closed else "恭喜获得 纯净雪花 x250 确定"
+
+        def ocr_multi_roi(self, img, rois):
+            return []
+
+        def read_text_zones(self, img, rois):
+            return self.read_text_concat(img)
+
+        def find_text(self, img, kws, roi=None, exact=False):
+            if self.adb_ref.closed:
+                return None
+            # Centered '确定' sits at x=640, y=645 — MUST be inside roi!
+            if roi is not None and not (roi[0] <= 640 <= roi[2] and roi[1] <= 645 <= roi[3]):
+                return None
+            for kw in (kws if isinstance(kws, (list, tuple)) else [kws]):
+                if kw == "确定":
+                    return TextBox("确定", 0.99, 580, 620, 700, 670)
+            return None
+
+    cr_adb = _CenteredRewardAdb()
+    cr_vis = _CenteredRewardVis(cr_adb)
+    cr_nav = GameNavigator(adb=cr_adb, vision=cr_vis, cfg=DEFAULT_CONFIG)
+    cr_nav.handle_global_popups = lambda im: im
+    cr_nav.sleep = lambda _s: None
+    orig_dp = cr_nav.detect_page
+    cr_nav.detect_page = lambda im: "home" if cr_adb.closed else orig_dp(im)
+    assert cr_nav.return_home(max_steps=4) is True, f"Failed to dismiss centered reward_modal! taps={cr_adb.taps}"
+    assert cr_adb.taps == [(640, 645)], f"Expected centered (640,645) tap, got {cr_adb.taps}"
+
+    # 3. _parse_daily_task_progress: all daily tasks '已领取' (with X/Y hidden) emits satisfied sentinel so Solo skips!
+    all_done = SnowRealmDailyTask._parse_daily_task_progress(
+        "每日任务 在单人模式累计击杀3个怪物 已领取 在单人模式中累计获得3个圣物 已领取 成就任务 1/5"
+    )
+    assert all_done == [("每日已领", 1, 1)], f"Expected satisfied sentinel, got {all_done}"
+    has_pending = SnowRealmDailyTask._parse_daily_task_progress(
+        "每日任务 0/3 在单人模式累计击杀3个怪物 前往 在单人模式中累计获得3个圣物 已领取 成就任务"
+    )
+    assert has_pending == [("怪物", 0, 3)], has_pending
+
+    # 4. required_squad_slot honors squad.enabled AND parrot.squad_extra.雪落忍界位置!
+    cfg_sq = copy.deepcopy(DEFAULT_CONFIG)
+    cfg_sq["squad"]["enabled"] = False
+    cfg_sq["parrot"]["squad_extra"]["雪落忍界位置"] = {"enabled": True, "slot": 4}
+    assert SnowRealmDailyTask(cr_nav, cfg_sq).required_squad_slot() == 0
+    cfg_sq["squad"]["enabled"] = True
+    assert SnowRealmDailyTask(cr_nav, cfg_sq).required_squad_slot() == 4
+
+    # 5. _inspect_multi_milestone_slot + _claim_multi_milestones:
+    #    Claimed (dark) vs Claimable (golden glowing border) -> claims 150万 & 300万 ONE BY ONE, closing 恭喜获得 each time!
+    def _make_multi_lobby(unclaimed_indices):
+        im = np.full((720, 1280, 3), 40, dtype=np.uint8)
+        for idx, (cx, cy) in enumerate(SnowRealmDailyTask.MULTI_REWARD_SLOTS):
+            if idx in unclaimed_indices:
+                # Golden glowing border (BGR (30, 210, 245) -> H~24, S~223, V~245) + bright core (V~180)
+                im[cy - 36:cy + 36, cx - 36:cx + 36] = (30, 210, 245)
+                im[cy - 22:cy + 22, cx - 22:cx + 22] = (180, 180, 180)
+            else:
+                # Claimed dimmed dark slot (V~50, no gold)
+                im[cy - 36:cy + 36, cx - 36:cx + 36] = (55, 45, 50)
+        return im
+
+    lob_2 = _make_multi_lobby({1, 3})  # 150万 (idx 1) and 300万 (idx 3) unclaimed; 100/200/400万 claimed!
+    g0, v0 = SnowRealmDailyTask._inspect_multi_milestone_slot(lob_2, 682, 188)
+    g1, v1 = SnowRealmDailyTask._inspect_multi_milestone_slot(lob_2, 781, 188)
+    assert g0 < 100 and v0 < 95.0, (g0, v0)
+    assert g1 >= 600 and v1 >= 120.0, (g1, v1)
+
+    state = {"unclaimed": {1, 3}, "popup": False, "taps": []}
+
+    class _ClaimVis:
+        def ocr(self, img, roi=None):
+            if state["popup"]:
+                return []
+            return [
+                TextBox(lbl, 0.99, cx - 25, 222, cx + 25, 245)
+                for lbl, (cx, _) in zip(("100万", "150万", "200万", "300万", "400万"), SnowRealmDailyTask.MULTI_REWARD_SLOTS)
+            ]
+
+        def read_text_concat(self, img, roi=None):
+            return "恭喜获得 纯净雪花 确定" if state["popup"] else "多人模式 日常挑战 队伍列表 造成伤害"
+
+        def find_text(self, img, kws, roi=None, exact=False):
+            if state["popup"] and "确定" in (kws if isinstance(kws, (list, tuple)) else [kws]):
+                return TextBox("确定", 0.99, 590, 620, 690, 670)
+            return None
+
+    class _ClaimNav:
+        def __init__(self):
+            self.vision = _ClaimVis()
+
+        def capture(self, handle_interrupts=False, check_drift=False):
+            return blank if state["popup"] else _make_multi_lobby(state["unclaimed"])
+
+        def tap(self, x, y, wait=0.0, check_drift=False):
+            state["taps"].append((x, y, state["popup"]))
+            if state["popup"] and 560 <= x <= 720 and 580 <= y <= 700:
+                state["popup"] = False
+                return
+            if not state["popup"]:
+                for idx, (cx, cy) in enumerate(SnowRealmDailyTask.MULTI_REWARD_SLOTS):
+                    if abs(x - cx) <= 25 and abs(y - cy) <= 25 and idx in state["unclaimed"]:
+                        state["unclaimed"].remove(idx)
+                        state["popup"] = True
+                        return
+
+        def tap_text(self, kws, roi=None, wait=0.0, img=None, check_drift=False):
+            b = self.vision.find_text(img, kws, roi=roi)
+            if b is None:
+                return False
+            self.tap(b.cx, b.cy, wait=wait, check_drift=check_drift)
+            return True
+
+        def dismiss_reward_popups(self, n=2):
+            state["popup"] = False
+
+    sr_claim_task = SnowRealmDailyTask(_ClaimNav(), DEFAULT_CONFIG)
+    got_cnt = sr_claim_task._claim_multi_milestones(cur_dmg=497.0)
+    assert got_cnt == 2, f"Expected 2 verified milestone claims (150万 + 300万), got {got_cnt}, taps={state['taps']}"
+    assert state["unclaimed"] == set() and state["popup"] is False, state
+    # Verify exact sequential order: tap 150万 -> close popup (640,645) -> tap 300万 -> close popup (640,645)!
+    assert state["taps"] == [(781, 188, False), (640, 645, True), (980, 188, False), (640, 645, True)], state["taps"]
 
 
 if __name__ == "__main__":

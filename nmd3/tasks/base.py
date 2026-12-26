@@ -795,11 +795,13 @@ class CombatAdapter:
         ms = mvp_state if mvp_state is not None else {}
 
         # 0. Pre-scan Ultimate readiness first so early-Ult window knows whether Ult is truly charged!
-        #    In seasonal_event_combat (雪落忍界), forbid top-left (63,67) so bright snow/sky NEVER false-triggers!
+        #    In seasonal Multiplayer (雪落多人), forbid top-left (63,67) so bright snow/sky NEVER false-triggers;
+        #    in seasonal Solo (雪落单人, single ninja e.g. 极刃·血影), top-left (63,67) IS the actual Ult orb!
+        is_solo_seasonal = seasonal_event_combat and ("单人" in (label or ""))
         ult_xy = self.detect_ultimate_ready_xy(
             img,
             is_bounty=(not is_arena),
-            allow_top=(not seasonal_event_combat),
+            allow_top=((not seasonal_event_combat) or is_solo_seasonal),
         )
         ult_ready = ult_xy is not None
 
@@ -908,8 +910,8 @@ class CombatAdapter:
                     self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.02)
                     last_slot_tap["__seasonal_sub__"] = time.time()
                 elif (now - float(ms.get("ult_opened_ts", 0.0))) >= 1.2 and (now - last_slot_tap.get("__seasonal_ult_fin__", 0.0)) >= 0.85:
-                    # Trigger 3式/4式 finisher or ignite standby laser beam!
-                    u_act_xy = (76, 330)
+                    # Trigger 3式/4式 finisher or ignite standby laser beam (Solo uses top-left (63,67), Multi uses (76,330))!
+                    u_act_xy = self.ULTIMATE_TOP_XY if is_solo_room else (76, 330)
                     self.nav.adb.tap(u_act_xy[0], u_act_xy[1], jitter=4, delay_after=0.02)
                     last_slot_tap["__seasonal_ult_fin__"] = time.time()
             elif ult_ready and (now - last_slot_tap.get("__seasonal_ult_probe__", 0.0)) >= 1.1:
@@ -923,7 +925,7 @@ class CombatAdapter:
                 self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.02)
                 last_slot_tap["__seasonal_sub__"] = time.time()
             elif (now - last_slot_tap.get("__seasonal_ult_probe__", 0.0)) >= 1.5:
-                u_probe_xy = ms.get("ult_xy") or self.ULTIMATE_MID_LOW_XY
+                u_probe_xy = (self.ULTIMATE_TOP_XY if is_solo_room else (ms.get("ult_xy") or self.ULTIMATE_MID_LOW_XY))
                 self.nav.adb.tap(u_probe_xy[0], u_probe_xy[1], jitter=4, delay_after=0.02)
                 last_slot_tap["__seasonal_ult_probe__"] = time.time()
 

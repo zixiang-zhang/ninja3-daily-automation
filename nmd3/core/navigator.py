@@ -314,6 +314,9 @@ class GameNavigator:
             return "promo_popup"
 
         # High-priority overlays/modals already visible in Top/Bot/Modal-Title strips
+        # Exclude Warm-Snow Solo Talent Tree ('重置' + '返回主界面') from combat_confirm_exit!
+        if "重置" in zone_txt and "返回主界面" in zone_txt:
+            return "snow_realm"
         if (
             any(k in zone_txt for k in ("确定返回", "回到主界面", "放弃本次", "退出本局", "退出战斗", "结束本局", "返回主界面", "确认退出"))
             and not self.looks_like_purchase_dialog(zone_txt)
@@ -412,6 +415,8 @@ class GameNavigator:
             return "unknown"
 
         # Re-check centered overlays/modals that live strictly inside CENTER_BODY_ROI
+        if "重置" in txt and "返回主界面" in txt:
+            return "snow_realm"
         if (
             any(k in txt for k in ("确定返回", "回到主界面", "放弃本次", "退出本局", "退出战斗", "结束本局", "返回主界面", "确认退出"))
             and not self.looks_like_purchase_dialog(txt)
@@ -521,6 +526,11 @@ class GameNavigator:
             or ("点击邀请好友" in txt and "战斗部署" in txt)
             or ("每日任务" in txt and "成就任务" in txt and "活动剩余" in txt)
             or ("战斗内用时" in txt)
+            or ("确认选择流派" in txt)
+            or ("未拾取的奖励" in txt)
+            or ("尚未开始" in txt and any(k in txt for k in ("单局", "强化天赋", "选择角色", "圣物图鉴", "选择难度", "保留当前难度", "选择该难度", "七剑修罗", "离开佛堂", "细雪", "中雪", "大雪", "虐雪", "狂雪")))
+            or (any(k in txt for k in ("保留当前难度", "选择该难度", "切换难度")) and any(k in txt for k in ("细雪", "中雪", "大雪", "虐雪", "狂雪")))
+            or ("七剑修罗" in txt and any(k in txt for k in ("连击", "无影", "冷血", "确认选择")))
             or ("已获得秘籍" in txt and "核心" in txt and "力量" in txt)
             or ("暂时离开" in txt and "放弃本局" in txt)
         ):
@@ -1852,8 +1862,11 @@ class GameNavigator:
                 self.tap(1168, 52, wait=1.0, check_drift=False)
                 continue
             if page == "reward_modal":
-                if not self.tap_text(["确定", "确认"], roi=(100, 560, 620, 718), wait=1.0, img=img, check_drift=False):
-                    self.tap(330, 650, wait=1.0, check_drift=False)
+                has_again = any(k in txt for k in ("再抽一", "再抽十", "再抽", "再炼"))
+                roi_ok = (100, 560, 620, 718) if has_again else (100, 560, 1180, 718)
+                fb_xy = (330, 650) if has_again else (640, 645)
+                if not self.tap_text(["确定", "确认"], roi=roi_ok, wait=1.0, img=img, check_drift=False):
+                    self.tap(fb_xy[0], fb_xy[1], wait=1.0, check_drift=False)
                 continue
             if page == "recharge_popup":
                 self.tap(1186, 136, wait=1.0, check_drift=False)
@@ -1935,9 +1948,9 @@ class GameNavigator:
                 same_page_streak = 0
             prev_img = img
             prev_page = page
-            # Multi-layer hub like snow_realm legitimately steps through 3-5 sub-screens (Refine -> Courtyard ->
+            # Multi-layer hub like snow_realm legitimately steps through 4-7 sub-screens (Diff/Sect -> 佛堂 ->
             # Build -> Pause -> Snow Home) all tagged 'snow_realm'; don't trip stagnation while screen keeps changing!
-            effective_stuck = stuck_count if (page == "snow_realm" and same_page_streak < 6) else max(stuck_count, same_page_streak)
+            effective_stuck = stuck_count if (page == "snow_realm" and same_page_streak < 8) else max(stuck_count, same_page_streak)
 
             full_txt = self._read_zones(img, (self.TOP_ZONE_ROI, self.BOT_ZONE_ROI, self.MODAL_TITLE_ROI, self.DIALOG_BTN_ROI))
             if any(cue in full_txt for cue in ("确定", "确认", "取消", "退出", "再玩", "离开", "解散", "兑换码", "龙玉")):
@@ -1949,14 +1962,33 @@ class GameNavigator:
                 self.sleep(0.65)
                 continue
 
-            # Active combat escape: tap Pause (1242, 34) at most 2 times — multiplayer raids (e.g. 雪落忍界多人)
-            # have NO pause button at (1242, 34) (that's the teammate damage list), so don't spam it forever!
+            # Unquittable Solo-combat pause overlay (ONLY '▶ 回到游戏' centered at y=425..465, no '主界面'/'退出'):
+            # Check small center box (500,395,780,485) too because y=440 sits just above DIALOG_BTN_ROI(y>=455)!
+            if page == "unknown":
+                pause_mid_txt = full_txt
+                if "回到游戏" not in pause_mid_txt:
+                    pause_mid_txt = f"{pause_mid_txt} {self.vision.read_text_concat(img, roi=(500, 395, 780, 485))}"
+                if "回到游戏" in pause_mid_txt and not any(
+                    k in pause_mid_txt for k in ("主界面", "关卡选择", "退出", "放弃", "结束", "暂时离开")
+                ):
+                    logger.info("[回主界面] 检测到无退出按钮的纯暂停界面(仅「回到游戏」)，点击中央(640,360)恢复战斗...")
+                    self.tap(640, 360, wait=1.5, check_drift=False)
+                    continue
+
+            # Active combat escape: tap Pause (1242, 34) at most 2 times — multiplayer raids & Warm-Snow solo rooms
+            # have NO quit button in pause, so wait cleanly if Warm-Snow 飞剑/剑反 HUD is present!
             if page == "unknown" and self._looks_like_combat_hud(img):
-                if same_page_streak < 2:
+                sw_h = cv2.cvtColor(img[495:575, 267:347], cv2.COLOR_BGR2HSV)
+                rc_h = cv2.cvtColor(img[496:576, 932:1012], cv2.COLOR_BGR2HSV)
+                is_warm_snow_hud = (
+                    int(np.count_nonzero((sw_h[:, :, 0] >= 8) & (sw_h[:, :, 0] <= 32) & (sw_h[:, :, 1] >= 120) & (sw_h[:, :, 2] >= 140))) >= 350
+                    or int(np.count_nonzero((rc_h[:, :, 0] >= 75) & (rc_h[:, :, 0] <= 108) & (rc_h[:, :, 1] >= 100) & (rc_h[:, :, 2] >= 130))) >= 450
+                )
+                if (not is_warm_snow_hud) and same_page_streak < 2:
                     logger.info("[回主界面] 检测到仍处于战斗中，点击右上角暂停按钮(1242, 34)尝试退出...")
                     self.tap(1242, 34, wait=1.0, check_drift=False)
                 else:
-                    logger.info("[回主界面] 战斗画面无暂停按钮(多人副本/实时对战中)，暂停盲点等待本局自然结束...")
+                    logger.info("[回主界面] 战斗画面无退出暂停项(多人/雪落副本战斗中)，暂停盲点等待本局自然结束...")
                     self.sleep(2.5)
                 continue
 
@@ -2107,9 +2139,13 @@ class GameNavigator:
                     self.tap(771 if "再来一局" in full_txt else 520, 574 if "再来一局" in full_txt else 505, wait=1.5)
                 continue
             if page == "reward_modal":
-                # Tap left yellow '确定' — NEVER tap right '再抽一次/再抽十次'!
-                if not self.tap_text(["确定", "确认"], roi=(100, 560, 620, 718), wait=1.0, img=img):
-                    self.tap(330, 650, wait=1.0)
+                # Gacha modals ('再抽一次/再抽十次/再炼化') put '确定' on the LEFT (330,650);
+                # centered '恭喜获得' modals (e.g. 雪落多人档位奖励) put '确定' dead-center (640,645)!
+                has_again = any(k in full_txt for k in ("再抽一", "再抽十", "再抽", "再炼"))
+                roi_ok = (100, 560, 620, 718) if has_again else (100, 560, 1180, 718)
+                fb_xy = (330, 650) if has_again else (640, 645)
+                if not self.tap_text(["确定", "确认"], roi=roi_ok, wait=1.0, img=img):
+                    self.tap(fb_xy[0], fb_xy[1], wait=1.0)
                 continue
             if page == "recharge_popup":
                 if any(k in full_txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉")):
@@ -2221,15 +2257,29 @@ class GameNavigator:
                     return True
                 continue
             if page == "snow_realm":
-                # Clean progress-preserving escape from Solo Refine / Courtyard / Build / Pause / Task Modal / Multi Lobby/Room
-                sr_txt = f"{full_txt} {self.vision.read_text_concat(img, roi=(200, 160, 1080, 660))}"
-                if "暂时离开" in sr_txt:
+                # Clean progress-preserving escape from Solo Refine / Diff / Sect / 佛堂 / Courtyard / Build / Pause / Task Modal / Multi Lobby/Room
+                sr_txt = f"{full_txt} {self.vision.read_text_concat(img, roi=(140, 120, 1140, 680))}"
+                if "点击任意位置关闭" in sr_txt:
+                    self.tap(640, 360, wait=0.9, check_drift=False)
+                elif "重置" in sr_txt and "返回主界面" in sr_txt:
+                    if not self.tap_text(["返回主界面"], roi=(600, 610, 980, 715), wait=1.8, img=img, check_drift=False):
+                        self.tap(786, 667, wait=1.8, check_drift=False)
+                elif "确认选择流派" in sr_txt or "未拾取的奖励" in sr_txt:
+                    x_sr = self._find_close_x(img, roi=(760, 180, 960, 290)) or (888, 226)
+                    self.tap(x_sr[0], x_sr[1], wait=1.0, check_drift=False)
+                elif "暂时离开" in sr_txt:
                     self.tap_text(["暂时离开"], roi=(440, 340, 840, 490), wait=1.8, img=img, check_drift=False)
                 elif "放弃精炼" in sr_txt or "选择精炼圣物的属性" in sr_txt:
                     self.tap_text(["放弃精炼"], roi=(460, 540, 820, 680), wait=1.0, img=img, check_drift=False)
+                elif (
+                    any(k in sr_txt for k in ("保留当前难度", "选择该难度", "切换难度"))
+                    or ("七剑修罗" in sr_txt and ("选择" in sr_txt or "冷血" in sr_txt))
+                ):
+                    x_sr = self._find_close_x(img) or (1184, 106)
+                    self.tap(x_sr[0], x_sr[1], wait=1.0, check_drift=False)
                 elif "已获得秘籍" in sr_txt and "核心" in sr_txt:
                     self.tap(52, 54, wait=1.1, check_drift=False)  # Open 菜单 -> 暂时离开
-                elif "战斗内用时" in sr_txt:
+                elif "战斗内用时" in sr_txt or "尚未开始" in sr_txt:
                     self.tap(1222, 56, wait=1.1, check_drift=False)  # Open Build -> top-left ≡ -> 暂时离开
                 elif "每日任务" in sr_txt and "成就任务" in sr_txt:
                     x_sr = self._find_close_x(img) or (1191, 110)
@@ -2251,7 +2301,7 @@ class GameNavigator:
 
             # Default: standard top-left circular back arrow (60, 52) — guarded by _tap_top_left_back()
             # so a fading Home frame NEVER triggers a double-tap onto Home's 忍阶 avatar icon at (55, 65)!
-            if _tap_top_left_back(60, 52, wait=1.45):
+            if _tap_top_left_back(60, 52, wait=1.8):
                 return True
 
         return self.is_home(self.capture(handle_interrupts=True, check_drift=False))
@@ -2361,8 +2411,8 @@ class GameNavigator:
                     continue
                 top = self.vision.read_text_concat(img, roi=(380, 30, 900, 200))
                 if any(k in top for k in self.REWARD_TITLE_KEYWORDS):
-                    if not self.tap_text(["确定", "确认"], roi=(100, 560, 780, 718), wait=0.7, img=img, check_drift=False):
-                        self.tap(640, 665, wait=0.7, check_drift=False)
+                    if not self.tap_text(["确定", "确认"], roi=(100, 560, 1180, 718), wait=0.75, img=img, check_drift=False):
+                        self.tap(640, 645, wait=0.75, check_drift=False)
                     dismissed += 1
                     continue
                 break
