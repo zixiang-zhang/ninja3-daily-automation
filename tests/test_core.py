@@ -1836,7 +1836,9 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
         runner_mod.TASK_CLASSES[:] = [_MockArenaShort, _MockOtherEarner]
         with tempfile.TemporaryDirectory() as td_r:
             r_cfg = copy.deepcopy(DEFAULT_CONFIG)
-            r_cfg["logging"]["log_dir"] = td_r
+            r_cfg["logging"]["log_dir"] = td
+            r_cfg["clan"]["clan_war"] = False  # Isolate Rank return-claim test from real Sat/Sun 20:00 clock!_r
+            r_cfg["clan"]["clan_war"] = False  # Isolate rice-ball defer/retry test from real Sat/Sun 20:00 clock!
             dr = runner_mod.DailyRunner(r_cfg, Path(td_r))
             dr.prepare = lambda: None
             dr.adb.close_shell = lambda: None
@@ -3811,6 +3813,7 @@ def test_bp_exit_rank_green_return_claim_and_home_gate():
         with tempfile.TemporaryDirectory() as td:
             r_cfg = copy.deepcopy(DEFAULT_CONFIG)
             r_cfg["logging"]["log_dir"] = td
+            r_cfg["clan"]["clan_war"] = False  # Isolate Rank return-claim test from real Sat/Sun 20:00 clock!
             dr = runner_mod.DailyRunner(r_cfg, Path(td))
             dr.prepare = lambda: None
             dr.adb.close_shell = lambda: None
@@ -3851,6 +3854,7 @@ def test_bp_exit_rank_green_return_claim_and_home_gate():
         with tempfile.TemporaryDirectory() as td2:
             r_cfg2 = copy.deepcopy(DEFAULT_CONFIG)
             r_cfg2["logging"]["log_dir"] = td2
+            r_cfg2["clan"]["clan_war"] = False  # Isolate circuit-breaker test from real Sat/Sun 20:00 clock!
             dr2 = runner_mod.DailyRunner(r_cfg2, Path(td2))
             dr2.prepare = lambda: None
             dr2.adb.close_shell = lambda: None
@@ -7844,6 +7848,66 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
     rt_nav = _SNS(vision=_RegTabVis())
     rx, ry = RegionHangupTask(rt_nav, copy.deepcopy(DEFAULT_CONFIG))._locate_region_tab_xy(blank)
     assert 575 <= rx <= 695, f"Region tab X leaked outside chat drawer: {(rx, ry)}"
+
+    # (i) Live-calibrated Clan War Team Battle regressions (2026-12-26 20:03 screenshots):
+    #     1) Top header '本场积分' MUST NOT set 'summary' flag!
+    cw_hdr_flags = ClanDailyTask._classify_clan_war_text("本场积分 团队战 参战阶段 全员参战 胜者获得3积分 进入战场 参与家族战即可领取 先锋战1")
+    assert "list" in cw_hdr_flags and "preparing" in cw_hdr_flags and "summary" not in cw_hdr_flags, cw_hdr_flags
+    #     2) Real 290px vertical span between 团队战(y=205) and 进入战场(y=495) MUST match!
+    cw_boxes = [
+        TextBox("团队战", 0.99, 583, 185, 699, 225),
+        TextBox("参战阶段", 0.99, 455, 255, 564, 288),
+        TextBox("全员参战", 0.99, 559, 324, 739, 372),
+        TextBox("进入战场", 0.99, 581, 475, 702, 515),
+    ]
+    assert ClanDailyTask._find_joinable_team_battle(cw_boxes) == (641, 495, 205), ClanDailyTask._find_joinable_team_battle(cw_boxes)
+    #     3) Inside team battle: settlement ('挑战结束 本局贡献 点击任意位置继续') -> tap (641,662) ->
+    #        team scoreboard ('成绩总和 再次挑战 只提交更好的成绩') -> NEVER tap 再次挑战, tap (60,52) back to list -> returns 'joined'!
+    tb_stage = {"s": 0, "taps": [], "relay_args": None}
+
+    class _TbVis:
+        def read_text_zones(self, img, rois):
+            s = tb_stage["s"]
+            if s == 0:
+                return "挑战结束 本局贡献 点击任意位置继续 分享和收藏"
+            if s == 1:
+                return "云岫听澜 殇之空 团队战 收集礼带 成绩总和 已参战：26 剩余可参战时间：44秒 再次挑战 只提交更好的成绩"
+            return "本场积分 团队战 参战阶段 44秒 进入战场 奖励可领取 先锋战1"
+
+        def read_text_concat(self, img, roi=None):
+            return self.read_text_zones(img, ())
+
+        def ocr(self, img, roi=None):
+            return []
+
+    class _TbNav:
+        vision = _TbVis()
+        strict_no_jade = True
+
+        def capture(self, **kw):
+            return blank
+
+        def save_shot(self, *a, **kw):
+            pass
+
+        def sleep(self, s):
+            pass
+
+        def tap(self, x, y, **kw):
+            tb_stage["taps"].append((x, y))
+            if tb_stage["s"] == 0 and (x, y) == (641, 662):
+                tb_stage["s"] = 1
+            elif tb_stage["s"] == 1 and (x, y) == (60, 52):
+                tb_stage["s"] = 2
+
+        def tap_text(self, *a, **kw):
+            return False
+
+    tb_task = ClanDailyTask(_TbNav(), copy.deepcopy(DEFAULT_CONFIG))
+    tb_task.combat._looks_like_active_combat_hud = lambda _im: False
+    tb_out = tb_task._handle_team_battle_inside()
+    assert tb_out == "joined", (tb_out, tb_stage)
+    assert (641, 662) in tb_stage["taps"] and (60, 52) in tb_stage["taps"], tb_stage["taps"]
 
 
 if __name__ == "__main__":

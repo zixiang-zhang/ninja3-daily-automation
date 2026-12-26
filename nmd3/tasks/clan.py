@@ -794,8 +794,12 @@ class ClanDailyTask(BaseTask):
             flags.add("not_started")
         if "查看战报" in t or "我方胜利" in t or "敌方胜利" in t:
             flags.add("finished")
-        if "家族战奖励" in t or "领取倒计时" in t or "本场积分" in t:
+        # NOTE: '本场积分' permanently sits in the top blue/red header on EVERY Clan War list screen
+        # (live-proven 2026-12-26 media_1798286502033_68a933a1.jpg) — NEVER treat it as bottom 'summary'!
+        if "家族战奖励" in t or "领取倒计时" in t or "家族战总结" in t:
             flags.add("summary")
+        if "奖励可领取" in t:
+            flags.add("participation_reward_ready")
         if "奖励已领取" in t:
             flags.add("summary_claimed")
             flags.add("summary")
@@ -856,6 +860,10 @@ class ClanDailyTask(BaseTask):
         titles = [b for b in boxes
                   if ("团队战" in _txt(b) or "团体战" in _txt(b))
                   and 450 <= b.cx <= 830]
+        # Crisp printed fallback: '全员参战' is unique to 团队战 cards (guards brush-font OCR misses!)
+        if not titles:
+            titles = [b for b in boxes
+                      if "全员参战" in _txt(b) and 450 <= b.cx <= 830]
         buttons = [b for b in boxes
                    if "进入战场" in _txt(b) and 500 <= b.cx <= 780]
         other_titles = [b for b in boxes
@@ -863,15 +871,18 @@ class ClanDailyTask(BaseTask):
                                ("先锋战", "副将战", "主将战", "王牌对战", "终极头目战"))]
         for title in sorted(titles, key=lambda b: b.cy):
             for btn in sorted(buttons, key=lambda b: b.cy):
-                if not (120 <= btn.cy - title.cy <= 280):
+                # Live-measured on 2026-12-26 1280x720 团队战: title.cy=210, btn.cy=490 -> dy=280..310px
+                # (for 全员参战 fallback at cy=348 -> dy=142px). Allow 90..360px cleanly!
+                if not (90 <= btn.cy - title.cy <= 360):
                     continue
-                band = [b for b in boxes if title.cy - 10 <= b.cy <= btn.cy]
+                band_top = title.cy - (130 if "全员参战" in _txt(title) else 15)
+                band = [b for b in boxes if band_top <= b.cy <= btn.cy]
                 band_txt = "".join(_txt(b) for b in band)
                 if "准备阶段" not in band_txt and "参战阶段" not in band_txt:
                     continue
                 if any(k in band_txt for k in ("提交成绩", "正在进行中", "查看战报")):
                     continue
-                if any(title.cy < o.cy < btn.cy for o in other_titles):
+                if any(band_top < o.cy < btn.cy for o in other_titles):
                     continue
                 return btn.cx, btn.cy, title.cy
         return None
@@ -1025,6 +1036,60 @@ class ClanDailyTask(BaseTask):
             flags = self._read_clan_war_flags(img)
         if "list" not in flags:
             return claimed, flags, unverified
+        # 优先领取左下角红金礼盒「奖励可领取」(2026-12-26 实测 4a502d2c: 气泡(237,570)，红金礼盒中心(193,645), red_px=1461 vs 灰盒0)
+        gift_patch = img[605:678, 155:232] if (img is not None and img.shape[0] >= 680 and img.shape[1] >= 240) else None
+        gift_red_px = 0
+        if gift_patch is not None and gift_patch.size > 0:
+            ghsv = cv2.cvtColor(gift_patch, cv2.COLOR_BGR2HSV)
+            gift_red_px = int(
+                np.count_nonzero(
+                    ((ghsv[:, :, 0] <= 12) | (ghsv[:, :, 0] >= 168))
+                    & (ghsv[:, :, 1] >= 130)
+                    & (ghsv[:, :, 2] >= 110)
+                )
+            )
+        if ("participation_reward_ready" in flags) or (gift_red_px >= 600 and "not_participated_hint" not in flags):
+            gift_b = self.nav.vision.find_text(img, ["奖励可领取"], roi=(130, 535, 340, 610))
+            gx = max(165, min(220, gift_b.cx - 44)) if gift_b is not None else 193
+            gy = 645
+            logger.info("[家族战] 检测到左下角参战礼盒可领取 (red_px=%d)，点击 (%d, %d) 领取...", gift_red_px, gx, gy)
+            self.nav.tap(gx, gy, wait=1.5, jitter=3, check_drift=False)
+            # 可能是直出恭喜获得弹窗，也可能是带「领取/一键领取」按钮的宝箱弹窗，统一收完再关闭
+            for _g_step in range(4):
+                rew_g = self.nav.capture(handle_interrupts=False, check_drift=False)
+                rew_txt = self.nav.vision.read_text_concat(rew_g, roi=(220, 80, 1060, 715))
+                if any(k in rew_txt for k in ("恭喜获得", "获得奖励", "参与奖励", "胜利奖励")):
+                    if not self.nav.tap_text(["确定", "确认"], roi=(420, 540, 860, 715), wait=1.1, img=rew_g, check_drift=False):
+                        self.nav.tap(640, 645, wait=1.1, check_drift=False)
+                    claimed += 1
+                    continue
+                claim_b = self.nav.vision.find_text(rew_g, ["一键领取", "领取奖励", "领取"], roi=(220, 180, 1080, 690))
+                if claim_b is not None and "已领取" not in (claim_b.text or "") and "可领取" not in (claim_b.text or ""):
+                    c_roi = (max(0, claim_b.x1 - 45), max(0, claim_b.y1 - 20), min(1280, claim_b.x2 + 45), min(720, claim_b.y2 + 20))
+                    if self.nav.vision.is_safe_non_jade_roi(rew_g, c_roi, strict_no_jade=self.nav.strict_no_jade):
+                        self.nav.tap(claim_b.cx, claim_b.cy, wait=1.2, jitter=3, check_drift=False)
+                        self.nav.dismiss_reward_popups(2)
+                        claimed += 1
+                        continue
+                break
+            self.nav.dismiss_reward_popups(2)
+            rew_after = self.nav.capture(handle_interrupts=False, check_drift=False)
+            # 若仍停留在宝箱子弹窗（不在列表页），点右上角 X 或空白处关闭回到列表页
+            after_flags = self._read_clan_war_flags(rew_after)
+            if "list" not in after_flags:
+                x_g = self.nav._find_close_x(rew_after) if hasattr(self.nav, "_find_close_x") else None
+                if x_g is not None:
+                    self.nav.tap(x_g[0], x_g[1], wait=1.0, check_drift=False)
+                else:
+                    self.nav.tap(640, 660, wait=1.0, check_drift=False)
+                rew_after = self.nav.capture(handle_interrupts=False, check_drift=False)
+                after_flags = self._read_clan_war_flags(rew_after)
+            if not self.nav.vision.has_text(rew_after, ["奖励可领取"], roi=(130, 535, 340, 610)):
+                logger.info("[家族战] ✓ 左下角参战奖励礼盒领取完成！")
+                if claimed == 0:
+                    claimed = 1
+            img = rew_after
+            flags = after_flags
         # 每领一个就重新检测：半屏滑动/领取后旧坐标失效，沿用旧宝箱列表
         # 会点到错位位置；未核验的同一宝箱本视图只试一次防反复 tap。
         attempted: list = []
@@ -1186,7 +1251,8 @@ class ClanDailyTask(BaseTask):
                     return "failed"
                 self.nav.sleep(1.5)  # 可能还在载入
                 continue
-            if any(k in t for k in ("载入中", "加载中", "正在进入")):
+            if BossRoomHelper.is_loading_screen(img, t) or any(k in t for k in ("载入中", "加载中", "正在进入")):
+                unknown_streak = 0
                 self.nav.sleep(1.5)
                 continue
             if any(k in t for k in ("购买", "消耗勾玉", "饭团不足", "确认购买")):
@@ -1195,28 +1261,42 @@ class ClanDailyTask(BaseTask):
                 self.nav.tap_text(["取消", "关闭", "返回"], roi=(160, 420, 1120, 718),
                                   wait=1.2, img=img, check_drift=False)
                 return "unknown"
-            # 结算画面：只点确定/关闭/返回/继续，绝不点再来一次
-            if any(k in t for k in ("恭喜获得", "分享和收藏", "伤害排行", "本次得分",
-                                     "本局得分", "战斗胜利", "战斗失败", "挑战成功",
-                                     "挑战失败", "点击空白处", "点击屏幕继续")):
+            # 团队战结算页（2026-12-26 实测 0a2969bb：挑战结束 / 本局贡献 / 点击任意位置继续(641,662)）：
+            # 绝不点再来一次/再次挑战，点击底部继续回到团队战积分页！
+            if any(k in t for k in ("挑战结束", "本局贡献", "点击任意位置继续", "恭喜获得", "分享和收藏",
+                                     "伤害排行", "本次得分", "本局得分", "战斗胜利", "战斗失败",
+                                     "挑战成功", "挑战失败", "点击空白处", "点击屏幕继续")):
                 entered_inside = True
                 saw_settlement = True
                 unknown_streak = 0
                 self.nav.save_shot(img, "clan_war_team_settlement")
-                if not self.nav.tap_text(["确定", "关闭", "返回", "继续"],
-                                         roi=(160, 420, 1240, 718), wait=1.4,
-                                         img=img, check_drift=False):
-                    self.nav.sleep(1.5)
+                if any(k in t for k in ("点击任意位置继续", "点击任意", "点击空白处", "点击屏幕继续", "挑战结束", "本局贡献")):
+                    self.nav.tap(641, 662, wait=1.5, check_drift=False)
+                elif not self.nav.tap_text(["确定", "关闭", "返回", "继续"],
+                                           roi=(160, 420, 1240, 718), wait=1.4,
+                                           img=img, check_drift=False):
+                    self.nav.tap(640, 668, wait=1.4, check_drift=False)
+                continue
+            # 团队战内页已打完一场的铁证（2026-12-26 实测 ff3cf4a4：底部按钮变为「再次挑战 / 只提交更好的成绩」）：
+            # 绝不再点再次挑战，立刻点左上角返回箭头 (60, 52) 干净退回家族战列表页！
+            if "再次挑战" in t or "只提交更好的成绩" in t:
+                entered_inside = True
+                entered_combat = True
+                unknown_streak = 0
+                logger.info("[家族战] 检测到「再次挑战」(本场团队战已打完)，点击左上角返回 (60, 52) 退回列表领宝箱...")
+                self.nav.tap(60, 52, wait=1.5, check_drift=False)
                 continue
             if any(k in t for k in ("人数已满", "队伍已满", "战场已满", "已达上限", "已结束", "无法参战", "未满足", "无参战资格")):
                 logger.warning("[家族战] 无法进入团队战(%s)，关闭提示返回列表。", t[:35])
                 self.nav.tap_text(["确定", "确认", "关闭", "返回"], roi=(240, 400, 1040, 680), wait=1.2, img=img, check_drift=False)
                 return "failed"
-            # 明确的开始类按钮（限定右下角操作区 + 精确匹配，避免误点玩家昵称或「准备阶段」文案）
+            # 明确的开始类按钮（2026-12-26 实测按钮在 x=720..980, y=625..710；限定底部操作区 + 精确匹配，绝不点再次挑战！）
             start_btn = None
-            for b in self.nav.vision.ocr(img, roi=(840, 520, 1275, 718)):
+            for b in self.nav.vision.ocr(img, roi=(660, 560, 1265, 718)):
                 bt = re.sub(r"\s+", "", b.text or "")
-                if bt in ("准备", "开始", "开始战斗", "出战", "进入战斗", "确认出战"):
+                if "再次" in bt or "再来" in bt:
+                    continue
+                if bt in ("准备", "开始", "开始战斗", "开始挑战", "出战", "出发", "进入战斗", "立即参战", "参加战斗", "确认出战", "参战"):
                     start_btn = b
                     break
             if start_btn is not None:
@@ -1228,25 +1308,36 @@ class ClanDailyTask(BaseTask):
                         img, roi, strict_no_jade=self.nav.strict_no_jade):
                     logger.warning("[家族战] 开始按钮附近检出勾玉图标，安全跳过。")
                     return "unknown"
-                logger.info("[家族战] 点击团队战开始按钮「%s」...", start_btn.text)
+                logger.info("[家族战] 点击团队战开始按钮「%s」(%d,%d)...", start_btn.text, start_btn.cx, start_btn.cy)
                 self.nav.tap(start_btn.cx, start_btn.cy, wait=2.0, jitter=3,
                              check_drift=False)
                 continue
-            # 战斗 HUD：交给现有自动战斗打完
+            # 战斗 HUD：交给现有自动战斗打完（严格不接力：allow_free_relay=False, allow_paid_relay=False, relay_slot=0！）
             hud_check = getattr(self.combat, "_looks_like_active_combat_hud", None)
             if hud_check is not None and hud_check(img):
                 entered_inside = True
                 unknown_streak = 0
-                logger.info("[家族战] 已进入团队战战斗，自动战斗打完...")
-                if self.combat.run_until_settled(mode="auto", max_seconds=300, label="家族战团队战"):
+                logger.info("[家族战] 已进入团队战战斗，自动战斗打完（不接力）...")
+                if self.combat.run_until_settled(
+                    mode="auto",
+                    max_seconds=300,
+                    allow_free_relay=False,
+                    allow_paid_relay=False,
+                    relay_slot=0,
+                    label="家族战团队战",
+                ):
                     entered_combat = True
                 continue
-            # 场内等待类画面（等待参战/提交成绩等）：只等不点
-            if any(k in t for k in ("团队战", "团体战", "参战", "提交成绩",
+            # 场内等待类画面（等待参战/提交成绩/成绩总和榜）：如果已打过则直接点返回退回列表
+            if any(k in t for k in ("成绩总和", "剩余可参战时间", "团队战", "团体战", "参战", "提交成绩",
                                      "等待", "全员参战")):
                 entered_inside = True
                 unknown_streak = 0
-                self.nav.sleep(3.0)
+                if entered_combat or saw_settlement:
+                    logger.info("[家族战] 团队战已结算并回到积分页，点击左上角返回 (60, 52) 退回列表...")
+                    self.nav.tap(60, 52, wait=1.5, check_drift=False)
+                else:
+                    self.nav.sleep(2.5)
                 continue
             unknown_streak += 1
             if not saved_unknown:
@@ -1375,21 +1466,14 @@ class ClanDailyTask(BaseTask):
         not_list_since = None  # 连续不在列表页起始时刻（玩家战斗中/大厅无入口等）
         while True:
             round_no += 1
-            # 先全列表巡逻领箱：单场宝箱只有 10 分钟窗口，晚启动时已有
-            # 可领宝箱必须先领，别等参战完过期；参战放在领箱之后交错进行。
-            claimed, flags, unverified, saw_list = self._clan_war_patrol_round()
-            if "not_participated_hint" in flags:
-                saw_not_participated_hint = True
-            total_claimed += claimed
-            total_unverified += unverified
-            # 再尝试自动参加一场团队战解锁参与奖励宝箱（只打一场，失败
-            # 最多重试 2 次；无可进入的团队战不计次数——第一场已结束、
-            # 第二场未开始时继续在巡逻期内等它可进入，不放弃解锁）
-            if saw_list and not self._clan_war_round_done(flags, claimed) and \
-                    self._clan_war_should_join(auto_join, participated, join_attempts):
+            # 1) 若尚未参战且开启自动打一场团队战：优先直接检查/加入可进的团队战！
+            #    (20:00 开局团队战就在列表顶部，参战窗口仅 3~5 分钟，绝不能先花 60s 上下翻 32 屏找空宝箱错过参战！)
+            if self._clan_war_should_join(auto_join, participated, join_attempts):
                 outcome, join_flags = self._try_join_team_battle()
                 if "not_participated_hint" in join_flags:
                     saw_not_participated_hint = True
+                if "participation_reward_ready" in join_flags:
+                    participated = True
                 if outcome in ("joined", "joined_unverified"):
                     participated = True
                     join_unverified = outcome == "joined_unverified"
@@ -1398,10 +1482,19 @@ class ClanDailyTask(BaseTask):
                     join_attempts += 1
                     logger.warning("[家族战] 自动参战团队战%s（第%d/2次尝试）",
                                    outcome, join_attempts)
-                elif "summary" in join_flags:
-                    # 两场团队战都结束、全部战斗结束只剩总结区：放弃参战
+                elif "summary" in join_flags and not (join_flags & {"preparing", "running", "not_started", "settling"}):
+                    # 真正到底部总结区且全部战斗结束（无准备/进行/未开始）才放弃参战
                     join_attempts = 2
-                    logger.info("[家族战] 已见总结区且无可进入的团队战，放弃自动参战。")
+                    logger.info("[家族战] 已见总结区且全部战斗结束，无可进入的团队战，放弃自动参战。")
+
+            # 2) 全列表巡逻领箱：逐场查单场宝箱、左下角「奖励可领取」红金礼盒与底部总结奖励宝箱
+            claimed, flags, unverified, saw_list = self._clan_war_patrol_round()
+            if "not_participated_hint" in flags:
+                saw_not_participated_hint = True
+            if "participation_reward_ready" in flags:
+                participated = True
+            total_claimed += claimed
+            total_unverified += unverified
             waited_min = (_time.time() - t0) / 60.0
             logger.info(
                 "[家族战] 第%d轮巡逻完成：本轮领箱%d，累计%d，状态=%s，已等%.1f分钟",

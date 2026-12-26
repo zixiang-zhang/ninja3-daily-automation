@@ -380,7 +380,7 @@ class GameNavigator:
             )
             or (
                 any(k in zone_txt for k in ("挑战成功", "挑战失败", "战斗胜利", "战斗失败", "挑战结束"))
-                and any(k in bot_bar for k in ("确定", "确认", "点击此处返回", "点击继续"))
+                and any(k in bot_bar for k in ("确定", "确认", "点击此处返回", "点击继续", "点击任意位置继续", "点击任意"))
                 and not self.looks_like_purchase_dialog(zone_txt)
             )
         ):
@@ -488,7 +488,7 @@ class GameNavigator:
             )
             or (
                 any(k in txt for k in ("挑战成功", "挑战失败", "战斗胜利", "战斗失败", "挑战结束"))
-                and any(k in bot_bar for k in ("确定", "确认", "点击此处返回", "点击继续"))
+                and any(k in bot_bar for k in ("确定", "确认", "点击此处返回", "点击继续", "点击任意位置继续", "点击任意"))
                 and not self.looks_like_purchase_dialog(txt)
             )
         ):
@@ -567,6 +567,8 @@ class GameNavigator:
             or ("奖励预览" in txt and "详细规则" in txt)
             or ("领取倒计时" in txt and "本场积分" in txt)
             or ("查看战报" in txt and "胜者获得" in txt and "积分" in txt)
+            or ("成绩总和" in txt and ("已参战" in txt or "剩余可参战时间" in txt or "团队战" in txt))
+            or ("全员参战" in txt and "进入战场" in txt)
         ):
             return "clan_war"
 
@@ -2293,6 +2295,8 @@ class GameNavigator:
             if page == "combat_settle":
                 if "本局获得宝箱" in full_txt:
                     self.tap(640, 595, wait=1.2)
+                elif "点击任意位置继续" in full_txt or "点击任意" in full_txt:
+                    self.tap(640, 662, wait=1.3)
                 elif "最高分" in full_txt or "距离" in full_txt:
                     self.tap(1038, 655, wait=1.4)
                 else:

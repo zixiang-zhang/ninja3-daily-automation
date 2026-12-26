@@ -1288,6 +1288,14 @@ class CombatAdapter:
                         self.nav.tap(771 if "再来一局" in s_txt else 520, 574 if "再来一局" in s_txt else 505, wait=1.3, check_drift=False)
                     continue
 
+                # Clan War Team Battle / Seasonal settlement ('挑战结束 / 本局贡献 / 点击任意位置继续' — may also
+                # display '分享和收藏' at bottom-left, so MUST run BEFORE generic '分享和收藏'!)
+                if any(k in s_txt for k in ("挑战结束", "点击此处返回", "点击任意位置继续", "本局贡献", "数据统计")):
+                    unrecognized_streak = 0
+                    if not self.nav.tap_text(["点击此处返回", "点击任意位置继续", "点击继续", "返回"], roi=(300, 560, 980, 718), wait=1.4, img=s_img, check_drift=False):
+                        self.nav.tap(641, 662, wait=1.4, check_drift=False)
+                    continue
+
                 # Final settlement screen ('分享和收藏'):
                 # - Bounty / team settlement has centered yellow '确定' at (648, 678)!
                 # - Arena score screen ('最高分' / '经典模式' / '疾风模式' / '距离') has right '确定' at (1065, 658)!
@@ -1307,13 +1315,6 @@ class CombatAdapter:
                             self.nav.tap(m_btn[0], m_btn[1], wait=1.3, check_drift=False)
                         else:
                             self.nav.tap(648, 678, wait=1.3, check_drift=False)
-                    continue
-
-                # Seasonal/Multiplayer event settlement ('挑战结束 / 数据统计 / 点击此处返回') -> tap bottom center cleanly!
-                if any(k in s_txt for k in ("挑战结束", "点击此处返回", "数据统计")):
-                    unrecognized_streak = 0
-                    if not self.nav.tap_text(["点击此处返回", "点击继续", "返回"], roi=(300, 560, 980, 718), wait=1.5, img=s_img, check_drift=False):
-                        self.nav.tap(643, 669, wait=1.5, check_drift=False)
                     continue
 
                 # Bounty / 3V3 drop overlay ('恭喜获得 / 点击空白处关闭') or rank-up / new-record celebration

@@ -453,6 +453,11 @@ class DailyRunner:
         if target_set is None:
             self._pending_rice_ball_ids.clear()
         mode = mode_label or ("单模块调试" if target_set else "一键执行日常")
+        # Explicit single-module debugging of a non-Clan module shouldn't be hijacked by Sat/Sun 20:00 preemption;
+        # full daily runs (一键日常) & 24h daemon ALWAYS preempt immediately at Sat/Sun 20:00!
+        prev_inh_run = bool(getattr(self.nav, "_preempt_inhibited", False))
+        if target_set is not None and ClanDailyTask.task_id not in target_set:
+            setattr(self.nav, "_preempt_inhibited", True)
 
         try:
             sq_cfg = self.cfg.get("squad", {})
@@ -758,6 +763,7 @@ class DailyRunner:
             stopped = True
             raise
         finally:
+            setattr(self.nav, "_preempt_inhibited", prev_inh_run)
             if not stopped:
                 # After Stop / 顶号, do NOT keep clicking (squad switch /
                 # return-home) on whatever screen is showing.
