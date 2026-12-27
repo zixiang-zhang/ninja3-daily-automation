@@ -2382,8 +2382,10 @@ class GameNavigator:
                     self.tap(270, 110, wait=1.3)  # 主界面
                 continue
             if page == "combat_relay":
-                # NEVER spend jade on relay while returning home -> tap 跳过 at (640, 695)
-                self.tap(640, 695, wait=1.4)
+                # Only a verified skip button is safe; never blind-tap a relay overlay.
+                if not self.tap_text(["跳过"], roi=(420, 580, 860, 718), wait=1.4, img=img, check_drift=False):
+                    logger.warning("[返回主界面] 接力跳过按钮未核验，不盲点。")
+                    self.sleep(0.6)
                 continue
             if page == "combat_settle":
                 if "本局获得宝箱" in full_txt:

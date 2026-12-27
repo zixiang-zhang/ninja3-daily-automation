@@ -1273,10 +1273,11 @@ class CombatAdapter:
                         continue
 
                 # Relay modal that popped right at settlement -> tap 跳过 (NEVER pay jade!)
-                if "选择忍者接力" in s_txt:
+                if cur_page == "combat_relay" or "选择忍者接力" in s_txt:
                     unrecognized_streak = 0
                     if not self.nav.tap_text(["跳过"], roi=(420, 580, 860, 718), wait=1.2, img=s_img, check_drift=False):
-                        self.nav.tap(640, 695, wait=1.2, check_drift=False)
+                        logger.warning("[%s] 接力跳过按钮未核验，禁止坐标盲点。", label)
+                        self.nav.sleep(0.6)
                     continue
 
                 # Arena post-run chest popup ('本局获得宝箱' -> '确定' at 640, 595)
@@ -1431,6 +1432,7 @@ class CombatAdapter:
         last_slot_tap: Dict[str, float] = {}
         mvp_state: Dict[str, Any] = {}
         relay_attempts: int = 0
+        unreadable_relay_streak = 0
         # CRITICAL PERFORMANCE FIX (live-profiled 1963ms per OCR call!):
         # In seasonal_event_combat (雪落忍界), ALL buff pickers / relay / spectate / settlement screens hide
         # bottom Flip/Jump controls (`hud_active == False`). Running 2-second CPU OCR every 1.6s WHILE hud_active
@@ -1511,7 +1513,7 @@ class CombatAdapter:
                 # 2. Relay screen ('选择忍者接力'): exact measured slot Xs (445, 640, 835)!
                 #    CRITICAL (live-verified on 09b_relay.png): Snow Realm relay shows ONLY green jade icons + '5'
                 #    WITHOUT the text '勾玉'! ALWAYS check vision.has_jade_icon() so paid jade relay NEVER triggers!
-                if "选择忍者接力" in txt:
+                if cur_page == "combat_relay" or "选择忍者接力" in txt:
                     saw_combat_or_settle = True
                     slot_idx = max(1, min(3, int(relay_slot))) - 1 if relay_slot > 0 else -1
                     cur_idx = (slot_idx + relay_attempts) % len(self.RELAY_SLOT_XS) if slot_idx >= 0 else 0
@@ -1529,7 +1531,8 @@ class CombatAdapter:
                         and allow_free_relay
                         and (("每日首次接力免费" in txt) or ((not is_arena) and (not has_paid_relay_cue)))
                     )
-                    if relay_attempts < 3 and (can_free_relay or (relay_slot > 0 and allow_paid_relay)):
+                    if "选择忍者接力" in txt and relay_attempts < 3 and (can_free_relay or (relay_slot > 0 and allow_paid_relay)):
+                        unreadable_relay_streak = 0
                         relay_attempts += 1
                         mode_tag = "免费接力" if can_free_relay else "勾玉接力"
                         logger.info("[%s] 检测到接力界面(%s)，点击位置%d (%d,365) 接力续跑(第%d次)！", label, mode_tag, cur_idx + 1, relay_x, relay_attempts)
@@ -1543,7 +1546,13 @@ class CombatAdapter:
                     else:
                         logger.info("[%s] 检测到接力界面，点击「跳过」(0勾玉) 进入结算...", label)
                         if not self.nav.tap_text(["跳过"], roi=(420, 580, 860, 718), wait=1.3, img=img, check_drift=False):
-                            self.nav.tap(640, 695, wait=1.3, check_drift=False)
+                            unreadable_relay_streak += 1
+                            logger.warning("[%s] 接力跳过按钮未核验，禁止坐标盲点。", label)
+                            if unreadable_relay_streak >= 3:
+                                return False
+                            self.nav.sleep(0.6)
+                        else:
+                            unreadable_relay_streak = 0
                     ult_burst_until = 0.0
                     ult_ready_since = 0.0
                     continue

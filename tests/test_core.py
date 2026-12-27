@@ -8148,6 +8148,53 @@ def test_live_20261227_state_regressions():
     assert ClanDailyTask._prep_progress_signature("奖励信息 134/200 领取 134/400 领取") == ((134, 200), (134, 400))
     assert ClanDailyTask._prep_progress_signature("134 / 200 己领 134/400") == ((134, 200), (134, 400))
     assert ClanDailyTask._prep_progress_signature("无有效分数") == ()
+    assert ClanDailyTask._parse_prep_reward_status("奖励信息 200/200 已领取") == (1, 1, False)
+    assert ClanDailyTask._parse_prep_reward_status("奖励信息 200/200 已领取 200/200 已领取") == (2, 2, False)
+    assert ClanDailyTask._parse_prep_reward_status("奖励信息 200/200 已领取 200/400 已领取") == (2, 1, False)
+    assert ClanDailyTask._parse_prep_reward_status("奖励信息 70/70 已领取 130/130 已领取") == (2, 2, True)
+    assert ClanDailyTask._parse_prep_reward_status("奖励信息 1200/1200 已领取 2400/2400 已领取") == (2, 2, True)
+
+
+def test_clan_prep_relay_no_slot_or_blind_clicks():
+    import numpy as np
+    from types import SimpleNamespace
+    from nmd3.tasks.base import CombatAdapter
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+    for cue, skip_visible, expected in (
+        ("选择忍者接力 每日首次接力免费 跳过", True, True),
+        ("选择忍者接力 勾玉5 跳过", True, True),
+        ("选择忍者接力 勾玉5", False, False),
+        ("", False, False),
+    ):
+        state = {"lobby": False, "skip": 0, "blind": []}
+        def text(*_a, **_kw):
+            return "备战副本" if state["lobby"] else cue
+        def tap_text(keywords, **_kw):
+            assert keywords == ["跳过"]
+            if skip_visible:
+                state["skip"] += 1
+                state["lobby"] = True
+                return True
+            return False
+        nav = SimpleNamespace(
+            adb=SimpleNamespace(screencap=lambda: blank, screencap_fast=lambda: blank),
+            vision=SimpleNamespace(read_text_concat=text, read_text_zones=text,
+                                   has_jade_icon=lambda *_a, **_k: "勾玉" in cue),
+            check_control=lambda: None, sleep=lambda *_a: None,
+            detect_page=lambda _img: "clan_prep" if state["lobby"] else "combat_relay",
+            tap_text=tap_text, tap=lambda *a, **_k: state["blind"].append(a),
+            _expected_pages=None, clear_expected_pages=lambda: None,
+        )
+        ca = CombatAdapter(nav)
+        assert ca.run_until_settled(mode="auto", max_seconds=10,
+                                    allow_free_relay=False, allow_paid_relay=False,
+                                    relay_slot=0, label="家族备战副本") is expected
+        assert state["blind"] == []
+        assert state["skip"] == int(expected)
+        state.update(lobby=False, skip=0)
+        assert ca._clear_settlement_screens("家族备战副本", blank, save_settlement=False) is expected
+        assert state["blind"] == []
+        assert state["skip"] == int(expected)
 
 
 if __name__ == "__main__":

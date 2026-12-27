@@ -589,10 +589,19 @@ class ClanDailyTask(BaseTask):
         one module) says nothing about the other modules.
         """
         t = re.sub(r"\s+", " ", txt or "")  # keep spaces: deleting them merges 0/200 0/400 into 0/2000/400
-        pairs = re.findall(r"(\d+)\s*/\s*(\d+)", t)
+        pairs = list(re.finditer(r"(\d+)\s*/\s*(\d+)", t))
         rows = len(pairs)
-        claimed = t.count("已领取")
-        return rows, claimed, rows > 0 and claimed >= rows
+        claimed = 0
+        for i, pair in enumerate(pairs):
+            end = pairs[i + 1].start() if i + 1 < rows else len(t)
+            cur, target = map(int, pair.groups())
+            if target > 0 and cur >= target and "已领取" in t[pair.end():end]:
+                claimed += 1
+        # All three known prep maps have exactly two distinct reward thresholds.
+        # OCR losing a row or duplicating a row must never turn partial into complete.
+        targets = {int(pair.group(2)) for pair in pairs}
+        complete = rows == 2 and len(targets) == 2 and claimed == 2
+        return rows, claimed, complete
 
     @staticmethod
     def _prep_progress_signature(txt: str) -> tuple[tuple[int, int], ...]:
@@ -773,12 +782,16 @@ class ClanDailyTask(BaseTask):
                 challenges += 1
                 logger.info("[备战副本] %s 奖励未领满，点击挑战（第%d次）...", name, challenges)
                 self.nav.tap(btn.cx, btn.cy, wait=3.0)
-                settled = self.combat.run_until_settled(mode="auto", max_seconds=150, label=f"家族备战副本-{name}")
+                settled = self.combat.run_until_settled(
+                    mode="auto", max_seconds=150, allow_free_relay=False,
+                    allow_paid_relay=False, relay_slot=0, label=f"家族备战副本-{name}",
+                )
                 if not settled:
                     self.nav.save_shot(self.nav.capture(check_drift=False), "prep_settlement_unverified", subfolder="errors")
-                    summaries.append(f"{name}挑战结算未核验，停止重复挑战")
-                    all_done = False
-                    break
+                    summaries.append(f"{name}挑战结算未核验，停止全部备战挑战")
+                    # A combat/result overlay is not a prep menu. Do not select
+                    # another card or blindly tap back until the outer home gate.
+                    return f"备战副本未全部完成（{'；'.join(summaries)}）"
                 self.nav.dismiss_reward_popups(2)
             if not module_done:
                 all_done = False
@@ -2409,8 +2422,12 @@ class ClanDailyTask(BaseTask):
             do_hall_part()
         else:
             do_hall_part()
-            if want_war:
+            if want_war and not any("挑战结算未核验" in d for d in details):
                 do_war()
+
+        if any("挑战结算未核验" in d for d in details):
+            # BaseTask/runner independently verify Home before the next module.
+            return TaskResult(self.display_name, "partial", "；".join(details), details=details)
 
         # Abyss Friday 20:00-21:00 helper (auto-leave-if-leader & room timeout guard)
         if c_cfg.get("abyss_enabled", False):
