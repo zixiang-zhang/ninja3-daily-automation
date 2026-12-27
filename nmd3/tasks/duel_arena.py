@@ -336,6 +336,18 @@ class ArenaDailyTask(BaseTask):
         return "unknown"
 
     @classmethod
+    def is_verified_arena_lobby(cls, img: np.ndarray, vision) -> bool:
+        """Require independent lobby text, never a transient page label alone."""
+        txt = vision.read_text_concat(img, roi=(0, 0, 1275, 718)) or ""
+        if any(k in txt for k in ("选择忍者接力", "本局获得宝箱", "点击任意", "挑战结束",
+                                  "分享和收藏", "开始游戏", "确认进组", "备战道具")):
+            return False
+        in_group = any(k in txt for k in ("组别榜", "好友榜", "周常挑战", "当前排名奖励", "距离奖杯结算"))
+        pre_group = any(k in txt for k in ("忍王之旅", "参加小组赛", "未进组", "尚未进组"))
+        chrome = any(k in txt for k in ("经典模式", "疾风模式", "老板娘问答", "竞技商店", "经典 模式", "得分翻倍"))
+        return (in_group or pre_group) and chrome
+
+    @classmethod
     def is_already_in_weekly_group(cls, img: np.ndarray, vision) -> bool:
         """True if the account is already in this week's Arena leaderboard group (Figure 2)."""
         return cls.check_weekly_group_state(img, vision) == "in_group"
@@ -1146,27 +1158,44 @@ class ArenaDailyTask(BaseTask):
             is_arena=True,
             priority_ult=priority_ult,
         )
-        # Ensure we are back on Arena main lobby (or Home after timeout quit)
-        for _ in range(5):
+        # The classifier can briefly say arena before the score / chest overlay renders.
+        # Require two fresh confirmed lobby frames; a Home frame is not a completed Arena run.
+        stable = 0
+        for _ in range(18):
             back_img = nav.capture(check_drift=False)
             pg_back = nav.detect_page(back_img)
-            if pg_back in ("arena", "home"):
-                nav.dismiss_reward_popups(2)
+            if pg_back == "arena" and ArenaDailyTask.is_verified_arena_lobby(back_img, nav.vision):
+                stable += 1
+                if stable >= 2:
+                    return "ok" if settled else "timeout"
+                nav.sleep(1.0)
+                continue
+            stable = 0
+            b_txt = read_zones_safe(nav.vision, back_img, ((0, 20, 1275, 245), (260, 220, 1020, 560), (0, 520, 1275, 718)))
+            if pg_back == "home":
                 break
-            b_txt = read_zones_safe(nav.vision, back_img, ((260, 20, 1020, 195), (120, 540, 1265, 718)))
-            if "载入中" in b_txt:
-                nav.sleep(0.8)
+            if any(k in b_txt for k in ("载入中", "加载中", "连接中")):
+                nav.sleep(1.0)
                 continue
             if "本局获得宝箱" in b_txt:
-                nav.tap(640, 595, wait=1.2, check_drift=False)
+                nav.tap(640, 595, wait=1.3, check_drift=False)
                 continue
             if "分享和收藏" in b_txt or ("最高分" in b_txt and "距离" in b_txt):
                 nav.tap(1065, 658, wait=1.3, check_drift=False)
                 continue
-            if nav.tap_text(["确定", "继续", "返回"], roi=(200, 500, 1250, 718), wait=1.1, img=back_img, check_drift=False):
+            if any(k in b_txt for k in ("选择忍者接力", "挑战结束", "点击任意", "恭喜获得")):
+                if "选择忍者接力" in b_txt:
+                    nav.tap_text(["跳过"], roi=(420, 580, 860, 718), wait=1.3, img=back_img, check_drift=False)
+                elif "点击任意" in b_txt:
+                    nav.tap(640, 665, wait=1.3, check_drift=False)
+                else:
+                    nav.dismiss_reward_popups(2)
                 continue
-            nav.tap(640, 665, wait=0.9, check_drift=False)
-        return "ok" if settled else "timeout"
+            # No blind click on an indistinct frame, particularly after a paid/relay dialog.
+            nav.sleep(1.0)
+        logger.warning("[%s] 结算后未核验稳定竞技场大厅，禁止继续问答/周常。", run_label)
+        nav.save_shot(back_img, "arena_settlement_unverified", subfolder="errors")
+        return "unverified_settlement"
 
     def _run_one_arena_match(
         self, a_cfg: dict, difficulty: str, run_label: str, priority_ult: bool = False
@@ -1193,26 +1222,35 @@ class ArenaDailyTask(BaseTask):
         img = None
         for _attempt in range(2):
             duel_img = self.nav.capture(check_drift=False)
-            duel_txt = self.nav.vision.read_text_concat(duel_img, roi=(140, 100, 1180, 700))
-            if "当前排名第" in duel_txt:
-                duel_hint_in_group = True
-            a_card = self.nav.vision.find_text(duel_img, ["竞技场"], roi=(100, 100, 900, 680))
-            if a_card is not None:
-                self.nav.tap(a_card.cx, min(460, max(240, a_card.cy + 160)), wait=2.0)
-            else:
-                self.nav.tap(430, 400, wait=2.0)
-            # Clear any Monday weekly settlement / daily rank reward popup
-            self.nav.dismiss_reward_popups(3)
-            img = self.nav.capture(check_drift=False)
-            page = self.nav.detect_page(img)
-            arena_txt = self.nav.vision.read_text_concat(img, roi=(60, 10, 1265, 700))
-            if page in ("arena", "arena_quiz", "arena_shop") or any(
-                k in arena_txt for k in ("周常挑战", "当前排名奖励", "组别榜", "经典模式", "忍王之旅", "参加小组赛")
-            ):
+            duel_page = self.nav.detect_page(duel_img)
+            if duel_page == "arena" and self.is_verified_arena_lobby(duel_img, self.nav.vision):
+                img = duel_img
                 entered_arena = True
                 break
-            logger.warning("[竞技场一站式] 点击竞技场卡后未核验进页(page=%s)，%s",
-                           page, "重试一次" if _attempt == 0 else "中止")
+            if duel_page != "duel":
+                # An unrendered Arena or combat frame must not receive a second card tap.
+                self.nav.sleep(1.0)
+                continue
+            duel_txt = self.nav.vision.read_text_concat(duel_img, roi=(140, 100, 1180, 700))
+            if re.search(r"当前排名\s*第\s*\d+", duel_txt):
+                duel_hint_in_group = True
+            # Actual first card is x=283..574; never use an OCR hit outside that card.
+            self.nav.tap(430, 335, wait=2.0)
+            # Allow the weekly/group/reward transition to render before deciding to retry.
+            for _ in range(9):
+                img = self.nav.capture(check_drift=False)
+                page = self.nav.detect_page(img)
+                if page == "arena" and self.is_verified_arena_lobby(img, self.nav.vision):
+                    entered_arena = True
+                    break
+                if page == "reward_modal":
+                    self.nav.dismiss_reward_popups(2)
+                elif page.startswith("combat"):
+                    break
+                self.nav.sleep(0.8)
+            if entered_arena:
+                break
+            logger.warning("[竞技场一站式] 点击竞技场卡后未核验进页(page=%s)，仅在决斗大厅才允许重试", page)
         if not entered_arena:
             self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
             return TaskResult(self.display_name, "error",
@@ -1235,9 +1273,13 @@ class ArenaDailyTask(BaseTask):
                 logger.info("[竞技场一站式] 检测到本周尚未进组（新周期重置页），选择「%s」跑 1 局进组以开启排行榜与周常...", difficulty)
                 res_fg0 = self._run_one_arena_match(a_cfg, difficulty, "竞技场首次进组")
                 if res_fg0 == "ok":
-                    details.append("已完成首次进组跑图x1")
-                    self.nav.dismiss_reward_popups(3)
                     img = self.nav.capture(check_drift=False)
+                    if not self.is_verified_arena_lobby(img, self.nav.vision):
+                        self.nav.save_shot(img, "arena_first_group_unverified", subfolder="errors")
+                        return TaskResult(self.display_name, "partial", "首次进组结算后大厅未核验，停止后续操作")
+                    if self.check_weekly_group_state(img, self.nav.vision) != "in_group":
+                        return TaskResult(self.display_name, "partial", "首次进组已结算但分组未核验，停止后续操作")
+                    details.append("已完成首次进组跑图x1")
                     # Clear any post-join group welcome prompt ('加入小组' / '确定') before scanning leaderboard
                     if self.nav.vision.has_text(img, ["确定", "继续"], roi=(320, 440, 960, 680)) and not self.nav.vision.has_text(
                         img, ["组别榜", "周常挑战"], roi=(0, 80, 1265, 520)
@@ -1255,10 +1297,11 @@ class ArenaDailyTask(BaseTask):
                     has_unverified = True
                     details.append(f"本周首次进组未完成({res_fg0})")
                     chk_fg = self.nav.capture(check_drift=False)
-                    if self.nav.detect_page(chk_fg) == "home":
-                        logger.warning("[竞技场一站式] 首次进组异常后已回到主界面，中止后续竞技场子步骤防主界面误点。")
+                    if not self.is_verified_arena_lobby(chk_fg, self.nav.vision):
+                        logger.warning("[竞技场一站式] 首次进组异常后大厅未核验，停止后续子步骤。")
                         return TaskResult(self.display_name, "partial", "；".join(details), details=details)
-                    logger.warning("[竞技场一站式] 本周首次进组未完成(%s)，继续检查问答与猫猫抽奖后退出。", res_fg0)
+                    img = chk_fg
+                    logger.warning("[竞技场一站式] 本周首次进组未完成(%s)，仅在已核验大厅继续免费子步骤。", res_fg0)
 
         # Record proven in-group state IMMEDIATELY on initial verified Figure-2 lobby (before Quiz/Cat Lottery!)
         already_in_group = (not still_pre_group) and (

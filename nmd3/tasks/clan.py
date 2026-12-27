@@ -317,7 +317,12 @@ class ClanDailyTask(BaseTask):
                 stop_note = "自动战斗未正常结算（未核验）"
                 break
 
-            stop_note = "无领取/挑战/创建队伍入口"
+            # 实机：雷龙困难/12只召唤门槛未达时无挑战按钮，并非漏点或所有难度完成。
+            gate_txt = self.nav.vision.read_text_concat(img, roi=(560, 350, 862, 450))
+            if "可以召唤" in gate_txt and "累计达到" in gate_txt:
+                stop_note = "下一难度尚未达到家族召唤门槛，等待族员推进"
+            else:
+                stop_note = "无领取/挑战/创建队伍入口（未核验全部难度）"
             break
 
         self._safe_back_to_clan_hall(2)
@@ -584,10 +589,16 @@ class ClanDailyTask(BaseTask):
         one module) says nothing about the other modules.
         """
         t = re.sub(r"\s+", " ", txt or "")  # keep spaces: deleting them merges 0/200 0/400 into 0/2000/400
-        pairs = re.findall(r"(\d+)/(\d+)", t)
+        pairs = re.findall(r"(\d+)\s*/\s*(\d+)", t)
         rows = len(pairs)
         claimed = t.count("已领取")
         return rows, claimed, rows > 0 and claimed >= rows
+
+    @staticmethod
+    def _prep_progress_signature(txt: str) -> tuple[tuple[int, int], ...]:
+        """Compare only actual personal reward progress; ignore OCR label/color noise."""
+        pairs = re.findall(r"(\d+)\s*/\s*(\d+)", txt or "")
+        return tuple(sorted((int(cur), int(target)) for cur, target in pairs if int(target) > 0))
 
     def _is_prep_page(self, img) -> bool:
         txt = read_zones_safe(self.nav.vision, img, ((60, 10, 560, 125), (140, 390, 700, 500)))
@@ -632,8 +643,8 @@ class ClanDailyTask(BaseTask):
         return None, ""
 
     def _close_prep_rewards(self) -> None:
-        # Popup X sits at ~(1015, 228) (2026-12-17 screenshot).
-        self.nav.tap(1015, 228, wait=0.8)
+        # Live 2026-12-27 reward popup X center (985, 200).
+        self.nav.tap(985, 200, wait=0.8)
 
     def _do_prep_dungeon(self) -> str:
         """备战副本: for EACH of the 3 modules, open 奖励入口 and verify every
@@ -652,7 +663,7 @@ class ClanDailyTask(BaseTask):
         for slot_idx, (card_x, card_y) in enumerate(self.PREP_MODULE_SLOTS):
             module_done = False
             challenges = 0
-            last_progress_sig = ""
+            last_progress_sig = ()
             stagnant = 0
             for _round in range(max_challenges_per_module + 3):
                 cur = self.nav.capture(check_drift=False)
@@ -675,7 +686,8 @@ class ClanDailyTask(BaseTask):
                     all_done = False
                     break
                 rows, claimed, complete = self._parse_prep_reward_status(pop_txt)
-                logger.info("[备战副本] %s 奖励核验: %d/%d 档已领取", name, claimed, rows)
+                logger.info("[备战副本] %s 奖励核验: %d/%d 档已领取，实际进度=%s",
+                            name, claimed, rows, self._prep_progress_signature(pop_txt))
                 if complete:
                     self._close_prep_rewards()
                     summaries.append(f"{name}奖励全部已领取")
@@ -736,11 +748,15 @@ class ClanDailyTask(BaseTask):
                     all_done = False
                     break
                 # Stagnation guard: same progress signature after a fight = stuck.
-                sig = re.sub(r"\s+", "", pop_txt)
+                sig = self._prep_progress_signature(pop_txt)
+                if not sig:
+                    summaries.append(f"{name}个人贡献进度未核验，停止重复挑战")
+                    all_done = False
+                    break
                 if sig == last_progress_sig:
                     stagnant += 1
                     if stagnant >= 2:
-                        summaries.append(f"{name}进度无变化停止({claimed}/{rows}档已领取)")
+                        summaries.append(f"{name}实际贡献连续无变化停止({claimed}/{rows}档已领取，{sig})")
                         all_done = False
                         break
                 else:
@@ -757,7 +773,12 @@ class ClanDailyTask(BaseTask):
                 challenges += 1
                 logger.info("[备战副本] %s 奖励未领满，点击挑战（第%d次）...", name, challenges)
                 self.nav.tap(btn.cx, btn.cy, wait=3.0)
-                self.combat.run_until_settled(mode="auto", max_seconds=150, label=f"家族备战副本-{name}")
+                settled = self.combat.run_until_settled(mode="auto", max_seconds=150, label=f"家族备战副本-{name}")
+                if not settled:
+                    self.nav.save_shot(self.nav.capture(check_drift=False), "prep_settlement_unverified", subfolder="errors")
+                    summaries.append(f"{name}挑战结算未核验，停止重复挑战")
+                    all_done = False
+                    break
                 self.nav.dismiss_reward_popups(2)
             if not module_done:
                 all_done = False

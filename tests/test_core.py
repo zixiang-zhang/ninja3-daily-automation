@@ -1431,65 +1431,8 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     assert ms_task.should_buy_slot("星穹·小黑碎片", has_jade=False, ms_cfg=ms_fine) is False
     assert "碎片" not in ms_fine["buy_items"] and "碎片" not in ms_fine["jade_buy_items"]
 
-    # (b) MaotaiGiftTask directly buys with 龙玉 when enabled (even with strict_no_rmb=True),
-    #     and immediately aborts if game pops up real-money 龙玉充值!
-    class _FakeMaotaiVision:
-        def __init__(self, confirm_text: str):
-            self.confirm_text = confirm_text
-            self.calls = 0
-
-        def find_text(self, img, kws, roi=None, exact=False):
-            class _Box:
-                cx, cy = 150, 380
-            return _Box()
-
-        def read_text_concat(self, img, roi=None):
-            self.calls += 1
-            if self.calls == 1:
-                return "6龙玉购买"
-            return self.confirm_text
-
-        def has_rmb_symbol(self, img, roi=None):
-            return False
-
-        def has_longyu_icon(self, img, roi=None, check_gold_pixels=False):
-            return True
-
-    class _FakeMaotaiNav:
-        def __init__(self, confirm_text: str):
-            self.strict_no_rmb = True
-            self.strict_no_jade = True
-            self.vision = _FakeMaotaiVision(confirm_text)
-            self.confirm_tapped = False
-
-        def return_home(self):
-            return True
-
-        def capture(self, check_drift=True):
-            return blank
-
-        def tap(self, x, y, wait=0.0):
-            pass
-
-        def tap_text(self, kws, roi=None, wait=0.0, img=None):
-            self.confirm_tapped = True
-            return True
-
-        def dismiss_reward_popups(self, n=2):
-            pass
-
-        def set_expected_pages(self, pages):
-            pass
-
-    cfg_mt = copy.deepcopy(DEFAULT_CONFIG)
-    cfg_mt["daily"]["maotai_daily_gift"] = True
-    nav_mt_ok = _FakeMaotaiNav("确定花费6龙玉购买")
-    res_mt_ok = MaotaiGiftTask(nav_mt_ok, cfg_mt).run()
-    assert res_mt_ok.status == "ok" and "使用龙玉购买" in res_mt_ok.summary and nav_mt_ok.confirm_tapped is True
-
-    nav_mt_low = _FakeMaotaiNav("龙玉充值 一个龙玉 ¥6")
-    res_mt_low = MaotaiGiftTask(nav_mt_low, cfg_mt).run()
-    assert res_mt_low.status == "ok" and "龙玉不足" in res_mt_low.summary and nav_mt_low.confirm_tapped is False
+    # (b) Current opt-in only claims the TOP limited-event weekly reward; never purchases.
+    test_maotai_weekly_top_hub_regression()
 
     # (c) Non-opt-in navigator safety guard ALWAYS stays strict_no_jade=True!
     nav_guard = GameNavigator(adb=None, vision=v, cfg=DEFAULT_CONFIG)
@@ -2152,50 +2095,11 @@ def test_shop_limit_dragon_blood_and_maotai():
     assert ShopAllInOneTask.inspect_weekly_free_card(blank, _FakeWeeklyVision("已购买", bright=76.0))[0] == "sold_out"
     assert ShopAllInOneTask.inspect_weekly_free_card(blank, _FakeWeeklyVision("30"))[0] == "not_found"
 
-    # 5. MaotaiGiftTask: detects icon via home_maotai template AND skips '¥ 6 购买' even when OCR drops '¥' -> '6购买'!
-    class _FakeMaotaiRmbVision:
-        def match_template(self, img, name, roi=None, threshold=0.78):
-            assert name == "home_maotai"
-            return (138, 362, 0.96)
-
-        def read_text_concat(self, img, roi=None):
-            return "6购买"
-
-        def has_rmb_symbol(self, img, roi=None):
-            return False
-
-        def has_longyu_icon(self, img, roi=None, check_gold_pixels=False):
-            return False
-
-    class _FakeMaotaiRmbNav:
-        strict_no_rmb = True
-        strict_no_jade = True
-
-        def __init__(self):
-            self.vision = _FakeMaotaiRmbVision()
-            self.taps = []
-
-        def return_home(self):
-            return True
-
-        def capture(self, check_drift=True):
-            return blank
-
-        def is_home(self, img):
-            return False
-
-        def tap(self, x, y, wait=0.0):
-            self.taps.append((x, y))
-
-        def set_expected_pages(self, pages):
-            pass
-
-    cfg_mt = copy.deepcopy(DEFAULT_CONFIG)
-    cfg_mt["daily"]["maotai_daily_gift"] = True
-    nav_rmb = _FakeMaotaiRmbNav()
-    res_rmb = MaotaiGiftTask(nav_rmb, cfg_mt).run()
-    assert res_rmb.status == "ok" and "显示¥直充" in res_rmb.summary, f"Unexpected Maotai RMB result: {res_rmb}"
-    assert nav_rmb.taps == [(138, 362)], f"Must ONLY tap Home icon and NEVER tap ¥6 buy button! taps={nav_rmb.taps}"
+    # 5. Left Home paid-only 猫太 popup must never be treated as the top limited-event hub.
+    from types import SimpleNamespace
+    paid_nav = SimpleNamespace(detect_page=lambda _img: "maotai")
+    status, summary = MaotaiGiftTask.claim_weekly_in_hub(paid_nav, blank)
+    assert status == "partial" and "页面未核验" in summary
 
     # 6. ShenlongContractTask modal detection works without brush-font title AND never false-matches underlying 超值特惠 card!
     class _FakeShenlongVision:
@@ -8171,6 +8075,79 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
     ok_bf, msg_bf = bf_task._claim_free_daily_count()
     assert ok_bf is True and "0->1" in msg_bf, (ok_bf, msg_bf, bf_state)
     assert bf_state["taps"][0] == (386, 169), f"Expected 每日首次免费 anchor (386,169), got {bf_state['taps']}"
+
+
+def test_maotai_weekly_top_hub_regression():
+    from types import SimpleNamespace
+    from nmd3.tasks.shop_summon import MaotaiGiftTask
+    from nmd3.core.vision import TextBox
+
+    class Vision:
+        def read_text_concat(self, img, roi=None):
+            return {
+                "entry": "雪寂寒芒现 活动时间",
+                "claim": "猫太酬宾礼 活动时间 每日限购1个礼包",
+                "reward": "恭喜获得 金钥匙",
+                "claimed": "猫太酬宾礼 活动时间 每日限购1个礼包",
+                "blocked": "猫太酬宾礼 活动时间",
+            }.get(img, "")
+        def find_text(self, img, keywords, roi=None):
+            if roi == MaotaiGiftTask.SIDEBAR_ROI:
+                return TextBox("猫太酬宾礼", .99, 55, 475, 190, 508)
+            if roi == MaotaiGiftTask.WEEKLY_ROI and img in ("claim", "blocked"):
+                return TextBox("每周惊喜", .99, 833, 232, 930, 260)
+            return None
+        def has_red_dot_badge(self, img, roi, threshold=.52):
+            return img in ("claim", "blocked")
+        def is_safe_non_jade_roi(self, img, roi, strict_no_jade=True):
+            return img != "blocked"
+
+    class Nav:
+        vision = Vision()
+        def __init__(self, stage="entry"):
+            self.stage = stage
+            self.taps = []
+        def detect_page(self, img):
+            return "reward_modal" if img == "reward" else "limited_event"
+        def tap(self, x, y, **kw):
+            self.taps.append((x, y))
+            self.stage = "claim" if self.stage == "entry" else "reward"
+        def capture(self, **kw):
+            return self.stage
+        def dismiss_reward_popups(self, _n):
+            self.stage = "claimed"
+            return 1
+
+    nav = Nav()
+    status, summary = MaotaiGiftTask.claim_weekly_in_hub(nav, "entry")
+    assert status == "ok" and "已领取" in summary
+    assert len(nav.taps) == 2 and nav.taps[-1] == (881, 246), nav.taps
+    assert MaotaiGiftTask.claim_weekly_in_hub(nav, "claimed")[0] == "skipped"
+    assert len(nav.taps) == 2  # No repeat or paid click.
+    blocked = Nav("blocked")
+    assert MaotaiGiftTask.claim_weekly_in_hub(blocked, "blocked")[0] == "partial"
+    assert not blocked.taps
+
+
+def test_live_20261227_state_regressions():
+    import numpy as np
+    from types import SimpleNamespace
+    from nmd3.tasks.clan import ClanDailyTask
+    from nmd3.tasks.duel_arena import ArenaDailyTask
+    from nmd3.tasks.base import CombatAdapter
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+    def vision(txt):
+        return SimpleNamespace(read_text_concat=lambda *_a, **_k: txt)
+    assert ArenaDailyTask.is_verified_arena_lobby(blank, vision("黄金组 组别榜 周常挑战 经典模式 老板娘问答"))
+    assert ArenaDailyTask.is_verified_arena_lobby(blank, vision("忍王之旅 参加小组赛 经典模式"))
+    assert not ArenaDailyTask.is_verified_arena_lobby(blank, vision("组别榜 周常挑战 经典模式 本局获得宝箱"))
+    assert not ArenaDailyTask.is_verified_arena_lobby(blank, vision("经典模式 备战道具 开始游戏"))
+    assert not ArenaDailyTask.is_verified_arena_lobby(blank, vision("载入中"))
+    assert "挑战结束" in CombatAdapter.SETTLE_OVERLAY_BLOCKERS
+    assert "选择忍者接力" in CombatAdapter.SETTLE_OVERLAY_BLOCKERS
+    assert ClanDailyTask._prep_progress_signature("奖励信息 134/200 领取 134/400 领取") == ((134, 200), (134, 400))
+    assert ClanDailyTask._prep_progress_signature("134 / 200 己领 134/400") == ((134, 200), (134, 400))
+    assert ClanDailyTask._prep_progress_signature("无有效分数") == ()
 
 
 if __name__ == "__main__":

@@ -259,7 +259,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "limit_shop_free_claim": True,  # 商店→限购商店→每周特惠「每周免费福利」(1万忍币袋：未领时亮在最左，领完移到最右变暗)
         "limit_shop_ss_scroll_blood": False,  # 商店→限购商店→宝物养成 2000神龙之血换随机SS未鉴定图卷 (默认关)
         "limit_shop_ss_scroll_count": 2,  # 每周兑换上限：1=仅换1次(开神龙也保留第2次)，2=全部换完(未开神龙1次/开神龙2次)
-        "maotai_daily_gift": False,  # 限时活动·猫太酬宾礼(主界面左侧招财猫独立入口，非商店常驻；默认关，勾选即用龙玉买，仍严防¥真钱直充)
+        "maotai_daily_gift": False,  # 顶部限时活动·猫太酬宾礼（默认关，只领免费每周惊喜，绝不购买）
         "cum_recharge_daily": True,  # 累充每日奖励(免费领取)
         # Summon & Shop
         "summon_free_silver": True,  # 白银武库每日免费+清银钥匙+忍币抽 (免费|4000|8000)

@@ -1222,6 +1222,8 @@ class CombatAdapter:
         "战斗失败",
         "挑战成功",
         "挑战失败",
+        "挑战结束",
+        "选择忍者接力",
         "再来一次",
         "再来一局",
     )
@@ -1234,6 +1236,7 @@ class CombatAdapter:
         saved_exp = self.nav._expected_pages
         self.nav.clear_expected_pages()
         unrecognized_streak = 0
+        lobby_streak = 0
         try:
             for _ in range(18):
                 self.nav.sleep(0.95)
@@ -1243,7 +1246,11 @@ class CombatAdapter:
 
                 if cur_page in self.LOBBY_PAGES:
                     if not any(k in s_txt for k in self.SETTLE_OVERLAY_BLOCKERS):
-                        return True
+                        lobby_streak += 1
+                        if lobby_streak >= 2:
+                            return True
+                        continue
+                lobby_streak = 0
 
                 if any(k in s_txt for k in ("载入中", "加载中", "连接中", "同步中")):
                     unrecognized_streak = 0
@@ -1292,6 +1299,14 @@ class CombatAdapter:
                 # display '分享和收藏' at bottom-left, so MUST run BEFORE generic '分享和收藏'!)
                 if any(k in s_txt for k in ("挑战结束", "点击此处返回", "点击任意位置继续", "本局贡献", "数据统计")):
                     unrecognized_streak = 0
+                    if "挑战结束" in s_txt and "点击任意" not in s_txt and "点击此处返回" not in s_txt:
+                        # Result animation initially displays only 挑战结束; wait for contribution/continue.
+                        detail = self.nav.vision.read_text_concat(s_img, roi=self.SETTLE_MID_ROI)
+                        if "本局贡献" not in detail and "数据统计" not in detail:
+                            self.nav.sleep(0.6)
+                            continue
+                    if save_settlement and ("本局贡献" in s_txt or "挑战结束" in s_txt):
+                        self.nav.save_shot(s_img, f"settle_detail_{label}")
                     if not self.nav.tap_text(["点击此处返回", "点击任意位置继续", "点击继续", "返回"], roi=(300, 560, 980, 718), wait=1.4, img=s_img, check_drift=False):
                         self.nav.tap(641, 662, wait=1.4, check_drift=False)
                     continue
@@ -1464,8 +1479,15 @@ class CombatAdapter:
                         if saw_combat_or_settle and cur_page in self.LOBBY_PAGES and not any(
                             rk in txt for rk in ("点击邀请族员", "点击邀请好友", "队伍至少需要", "未就绪")
                         ):
-                            logger.info("[%s] 已自动回到页面 %s，战斗结束。", label, cur_page)
-                            return True
+                            # Recheck a second fresh frame; Arena settlement may overlay a transient lobby.
+                            self.nav.sleep(0.8)
+                            follow = self.nav.adb.screencap()
+                            follow_page = self.nav.detect_page(follow)
+                            follow_txt = read_zones_safe(self.nav.vision, follow, (self.SETTLE_TOP_ROI, self.SETTLE_BOT_ROI, self.SETTLE_MID_ROI))
+                            if follow_page == cur_page and not any(k in follow_txt for k in self.SETTLE_OVERLAY_BLOCKERS):
+                                logger.info("[%s] 已连续核验回到页面 %s，战斗结束。", label, cur_page)
+                                return True
+                            continue
                         lobby_no_hud_ticks += 1
                         if (lobby_no_hud_ticks >= 4 and (now - start) >= 3.5) or lobby_no_hud_ticks >= 8:
                             logger.warning("[%s] 始终停留在页面 %s / 组队房且未检测到战斗 HUD/结算，判定未开局。", label, cur_page)

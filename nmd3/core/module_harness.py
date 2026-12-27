@@ -307,7 +307,7 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
         ("daily.mystery_shop.max_buy_per_slot", "单格买满上限"),
     ],
     "maotai_daily_gift": [
-        ("daily.maotai_daily_gift", "猫太酬宾礼(龙玉)"),
+        ("daily.maotai_daily_gift", "猫太酬宾礼(免费每周惊喜)"),
     ],
     "mystery_shop": [
         ("daily.mystery_shop.jade_refresh_count", "勾玉刷新次数"),
@@ -597,7 +597,7 @@ MODULE_OPTION_WIDGETS: Dict[str, Dict[str, Any]] = {
 }
 
 # 临时改到这些路径且值非零/为真时，实机确认必须醒目提示（花资源护栏）
-SPEND_OPTION_HINTS = ("jade", "勾玉", "paid", "付费", "龙玉", "maotai", "ss_scroll_blood", "cat_lottery", "extra_food")
+SPEND_OPTION_HINTS = ("jade", "勾玉", "paid", "付费", "龙玉", "ss_scroll_blood", "cat_lottery", "extra_food")
 
 
 def get_option_widget_spec(path: str) -> Dict[str, Any]:

@@ -1595,11 +1595,8 @@ class SummonFreeTask(BaseTask):
 
 
 class MaotaiGiftTask(BaseTask):
-    idempotent = False  # spends currency; never replay whole task after an error
-    """Opt-in 限时活动·猫太酬宾礼 daily gift claim / Dragon Jade purchase (DEFAULT OFF).
-    NOTE: 猫太酬宾礼 is a limited-time event on the Home-screen left panel (NOT a permanent 商店 item!);
-    when active it dynamically sits at row 3 (140, 365) or row 4 (140, 450), and auto-skips cleanly when inactive.
-    """
+    """Opt-in top limited event weekly FREE 猫太 surprise; never purchase."""
+    idempotent = False  # never replay a claim with an unverified result
 
     task_id = "maotai_daily_gift"
     display_name = "限时活动·猫太酬宾礼(免费每周惊喜)"
@@ -1624,50 +1621,82 @@ class MaotaiGiftTask(BaseTask):
             return int(tap_x), int(max(165, mb.cy - 18))
         return None
 
+    WEEKLY_ROI = (750, 200, 990, 285)
+    WEEKLY_DOT_ROI = (935, 200, 980, 241)
+    SIDEBAR_ROI = (10, 95, 245, 705)
+
+    @staticmethod
+    def _is_selected_top_maotai(nav, img) -> bool:
+        # Distinguish the top event tab from the Home lucky-cat paid-only overlay.
+        if nav.detect_page(img) != "limited_event":
+            return False
+        header = nav.vision.read_text_concat(img, roi=(245, 10, 1255, 195))
+        return ("猫太" in header or "酬宾礼" in header) and "活动时间" in header
+
+    @classmethod
+    def claim_weekly_in_hub(cls, nav, img) -> tuple[str, str]:
+        """Shared by standalone and limited-event sweep; never touches paid card.
+        Live verified: x=880,y=245, red dot x=959,y=219; after claim both vanish.
+        """
+        if nav.detect_page(img) != "limited_event":
+            return "partial", "顶部限时活动页面未核验"
+        tab = None
+        for attempt in range(3):
+            tab = nav.vision.find_text(img, ["猫太酬宾礼", "猫太", "酬宾礼"], roi=cls.SIDEBAR_ROI)
+            if tab is not None:
+                break
+            if attempt < 2:
+                nav.swipe(115, 190 if attempt == 0 else 580, 115, 595 if attempt == 0 else 190, ms=450, wait=0.85)
+                img = nav.capture(check_drift=False)
+        if tab is None:
+            return "skipped", "顶部限时活动未找到猫太页签，本次无可领入口"
+        sidebar_dot = (195, max(90, tab.cy - 65), 245, min(710, tab.cy + 18))
+        if not cls._is_selected_top_maotai(nav, img):
+            nav.tap(tab.cx, tab.cy, wait=1.5)
+            img = nav.capture(check_drift=False)
+        if not cls._is_selected_top_maotai(nav, img):
+            return "partial", "猫太页签切换后未核验"
+        wk_box = nav.vision.find_text(img, ["每周惊喜"], roi=cls.WEEKLY_ROI)
+        has_dot = nav.vision.has_red_dot_badge(img, cls.WEEKLY_DOT_ROI, threshold=0.52)
+        if wk_box is None:
+            if not has_dot and not nav.vision.has_red_dot_badge(img, sidebar_dot, threshold=0.55):
+                return "skipped", "猫太每周惊喜按钮及红点均不存在，本周当前无可领取奖励"
+            return "partial", "猫太仍有红点但未核验到每周惊喜，安全跳过"
+        if not has_dot:
+            return "skipped", "猫太每周惊喜无红点，本次不重复领取"
+        if not nav.vision.is_safe_non_jade_roi(img, cls.WEEKLY_ROI, strict_no_jade=True):
+            return "partial", "每周惊喜按钮未核验为免费，禁止点击"
+        if not (750 <= wk_box.cx <= 990 and 200 <= wk_box.cy <= 285):
+            return "partial", "每周惊喜按钮坐标超出实测区域，禁止点击"
+        nav.tap(wk_box.cx, wk_box.cy, wait=1.5)
+        reward = nav.capture(check_drift=False)
+        reward_txt = nav.vision.read_text_concat(reward, roi=(350, 60, 915, 575))
+        if "恭喜获得" in reward_txt:
+            nav.dismiss_reward_popups(3)
+        after = nav.capture(check_drift=False)
+        if cls._is_selected_top_maotai(nav, after):
+            remaining = nav.vision.find_text(after, ["每周惊喜"], roi=cls.WEEKLY_ROI)
+            if remaining is None and not nav.vision.has_red_dot_badge(after, cls.WEEKLY_DOT_ROI, threshold=0.52):
+                return "ok", "已领取并核验猫太每周惊喜免费礼包"
+        return "partial", "每周惊喜点击后未核验按钮消失，禁止重复点击"
+
     def run(self) -> TaskResult:
         if not self.nav.return_home():
             return TaskResult(self.display_name, "error", "无法返回主界面")
-
-        home = self.nav.capture()
-        icon_xy = self._find_home_maotai_icon(home)
-        if not icon_xy:
-            return TaskResult(self.display_name, "ok", "主界面当前未开启猫太酬宾礼限时活动，跳过")
-
-        self.nav.tap(icon_xy[0], icon_xy[1], wait=1.6)
-        pop = self.nav.capture(check_drift=False)
-        if hasattr(self.nav, "is_home") and self.nav.is_home(pop):
-            return TaskResult(self.display_name, "partial", "点击猫太酬宾礼后未打开活动弹窗，未核验")
-        # Verify the opened popup is genuinely 猫太酬宾礼 before inspecting/tapping purchase buttons!
-        if hasattr(self.nav, "detect_page"):
-            pop_hdr = self.nav.vision.read_text_concat(pop, roi=(140, 40, 1180, 460))
-            if pop_hdr and not any(k in pop_hdr for k in ("猫太", "酬宾", "喵呜", "每日限购", "首日礼", "次日礼", "累计购买")):
-                if self.nav.detect_page(pop) != "maotai":
-                    logger.warning("[猫太酬宾礼] 点击图标后打开的页面非猫太酬宾礼(%s)，安全退出绝不误买！", pop_hdr[:40])
-                    self.nav.return_home()
-                    return TaskResult(self.display_name, "partial", "点击后未核验打开猫太酬宾礼弹窗，已安全退出")
-        self.nav.set_expected_pages({"maotai", "recharge_popup"})
-
-        # 仅领取顶部免费「每周惊喜」（每周刷新一次，红点核验），绝不触碰右下角 ¥6 / 龙玉购买按钮！
-        wk_box = (
-            self.nav.vision.find_text(pop, ["每周惊喜", "惊喜"], roi=(540, 200, 860, 340))
-            if hasattr(self.nav.vision, "find_text")
-            else None
-        )
-        if wk_box is not None:
-            dot_roi = (wk_box.x2 - 20, max(180, wk_box.y1 - 35), min(920, wk_box.x2 + 55), wk_box.y2 + 25)
-            has_dot = self.nav.vision.has_red_dot_badge(pop, dot_roi, threshold=0.52) if hasattr(self.nav.vision, "has_red_dot_badge") else True
-            wk_roi = (max(0, wk_box.x1 - 40), max(0, wk_box.y1 - 25), min(1280, wk_box.x2 + 40), min(720, wk_box.y2 + 25))
-            if has_dot and self.nav.vision.is_safe_non_jade_roi(pop, wk_roi, strict_no_jade=True):
-                logger.info("[猫太酬宾礼] 检测到免费「每周惊喜」红点 (%d, %d)，点击领取...", wk_box.cx, wk_box.cy)
-                self.nav.tap(wk_box.cx, wk_box.cy, wait=1.3)
-                self.nav.dismiss_reward_popups(3)
-                self.nav.return_home()
-                return TaskResult(self.display_name, "ok", "已领取猫太酬宾礼免费「每周惊喜」")
+        home = self.nav.capture(check_drift=False)
+        banner = self.nav.vision.find_text(home, ["刃间", "飘雪", "限时"], roi=(420, 10, 660, 82))
+        self.nav.tap(banner.cx if banner else 505, 52, wait=2.2)
+        img = self.nav.capture(check_drift=False)
+        if self.nav.is_home(img):
+            self.nav.tap(505, 52, wait=2.2)
+            img = self.nav.capture(check_drift=False)
+        if self.nav.detect_page(img) != "limited_event":
             self.nav.return_home()
-            return TaskResult(self.display_name, "ok", "猫太酬宾礼本周「每周惊喜」已领取")
-
+            return TaskResult(self.display_name, "partial", "顶部限时活动入口未核验")
+        self.nav.set_expected_pages({"limited_event", "maotai", "reward_modal"})
+        status, summary = self.claim_weekly_in_hub(self.nav, img)
         self.nav.return_home()
-        return TaskResult(self.display_name, "ok", "猫太酬宾礼未检测到「每周惊喜」按钮，安全跳过")
+        return TaskResult(self.display_name, status, summary)
 
 
 class ShopAllInOneTask(BaseTask):

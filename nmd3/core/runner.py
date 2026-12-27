@@ -706,6 +706,10 @@ class DailyRunner:
                         logger.info("[主界面门禁] ✓ 已强制退回主界面，安全继续执行下一模块。")
                     else:
                         cascade_aborted = True
+                        try:
+                            self.nav.save_shot(self.nav.capture(check_drift=False), "runner_home_recovery_failed", subfolder="errors")
+                        except Exception as shot_exc:
+                            logger.warning("[熔断保护] 保存现场截图失败: %s", shot_exc)
                         logger.error(
                             "[熔断保护] 上一模块「%s」未正确结束且无法自动返回主界面，已停止继续检测后续 %d 个模块（%s），避免连锁报错！",
                             task.display_name,
