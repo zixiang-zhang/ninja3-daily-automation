@@ -781,10 +781,31 @@ class ClanDailyTask(BaseTask):
                     break
                 challenges += 1
                 logger.info("[备战副本] %s 奖励未领满，点击挑战（第%d次）...", name, challenges)
-                self.nav.tap(btn.cx, btn.cy, wait=3.0)
+                timed_route = None
+                if slot_idx == 2 and self.cfg.get("clan", {}).get("prep_bats_timed_route", True):
+                    try:
+                        from nmd3.tasks.prep_bats_route import BatsTimedRoute
+                        candidate = BatsTimedRoute()
+                        if (candidate.matches_loadout(cur) and
+                                getattr(self.nav.adb, "actual_w", 0) == 1280 and
+                                getattr(self.nav.adb, "actual_h", 0) == 720 and
+                                hasattr(self.nav.adb, "precise_route_tap")):
+                            timed_route = candidate
+                        else:
+                            logger.info("[备战副本] 蝙蝠定时路线阵容/分辨率不匹配，保留原跑法")
+                    except (OSError, ValueError, AttributeError) as exc:
+                        logger.warning("[备战副本] 定时路线不可用：%s", exc)
+                self.nav.tap(btn.cx, btn.cy, wait=0.15 if timed_route else 3.0)
+                if timed_route is not None:
+                    try:
+                        timed_route.play(self.nav)
+                    except (RuntimeError, OSError) as exc:
+                        # Do not fall back to taps mid-round after a failed timed input.
+                        logger.warning("[备战副本] 路线输入中止，等待无接力结算：%s", exc)
                 settled = self.combat.run_until_settled(
-                    mode="auto", max_seconds=150, allow_free_relay=False,
-                    allow_paid_relay=False, relay_slot=0, label=f"家族备战副本-{name}",
+                    mode="idle" if timed_route else "auto", max_seconds=60 if timed_route else 150,
+                    allow_free_relay=False, allow_paid_relay=False, relay_slot=0,
+                    label=f"家族备战副本-{name}",
                 )
                 if not settled:
                     self.nav.save_shot(self.nav.capture(check_drift=False), "prep_settlement_unverified", subfolder="errors")

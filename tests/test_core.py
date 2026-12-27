@@ -8197,6 +8197,69 @@ def test_clan_prep_relay_no_slot_or_blind_clicks():
         assert state["skip"] == int(expected)
 
 
+def test_prep_bats_timed_route_landmarks_and_no_relay():
+    import numpy as np
+    from types import SimpleNamespace
+    from nmd3.tasks.prep_bats_route import BatsTimedRoute, POINTS
+    route = BatsTimedRoute()
+    assert len(route.actions) == 89
+    assert all(point[0] < 300 or point[1] > 550 for point in POINTS.values())
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+    assert not route.matches_loadout(blank)
+    loadout = blank.copy()
+    loadout[416:470, 615:954] = route.templates["loadout"]
+    assert route.matches_loadout(loadout)
+    orb = blank.copy()
+    orb[372:426, 894:948] = route.templates["orb"]
+    assert abs(route.try_orb_offset(orb)) < .002
+    moved = blank.copy()
+    moved[372:426, 1030:1084] = route.templates["orb"]
+    assert abs(route.try_orb_offset(moved) - 136 / 880) < .002
+    edge = blank.copy()
+    edge[498:569, 744:804] = route.templates["edge"]
+    assert abs(route.try_edge_shift(edge, 17.334 - 300/720)) < .002
+    # A relay frame before combat must cause zero taps, even with the test plan armed.
+    relay = blank.copy()
+    relay[49:100, 499:780] = route.templates["relay"]
+    taps = []
+    adb = SimpleNamespace(screencap_fast=lambda: relay,
+                          precise_route_tap=lambda *a, **k: taps.append(a),
+                          release_route_touches=lambda: None)
+    assert route.play(SimpleNamespace(adb=adb, check_control=lambda: None)) is False
+    assert not taps
+    # A combat frame can play a fixed tap; when relay appears, no subsequent tap runs.
+    live = blank.copy()
+    live[21:51, 580:702] = route.templates["title"]
+    step = {"n": 0}
+    def shot():
+        step["n"] += 1
+        return live if step["n"] <= 6 else relay
+    route.actions = [(0.05, "J"), (1.00, "O")]
+    adb.screencap_fast = shot
+    assert route.play(SimpleNamespace(adb=adb, check_control=lambda: None)) is True
+    assert taps == [POINTS["J"]]
+
+
+def test_precise_route_tap_uses_ack_and_releases_failed_contact():
+    from nmd3.core.adb_client import AdbClient
+    from nmd3.core.touch_input import TouchDevice
+    adb = AdbClient.__new__(AdbClient)
+    adb._get_touch_device = lambda: TouchDevice("/dev/input/event2", 0, 1279, 0, 719, 53, 54)
+    calls, tracked, releases = [], [], []
+    adb._exec_shell_fast = lambda cmd, timeout: calls.append(cmd) or "__NMD3_TOUCH_RC:0"
+    adb._track_touch_state = lambda ev, confirmed: tracked.append((ev, confirmed))
+    adb.release_route_touches = lambda: releases.append(True)
+    adb.precise_route_tap(1090, 622)
+    assert "3 53 1090" in calls[0] and "sleep 0.035" in calls[0] and "3 57 -1" in calls[0]
+    assert [confirmed for _, confirmed in tracked] == [False, True] and not releases
+    adb._exec_shell_fast = lambda *_a, **_k: None
+    try:
+        adb.precise_route_tap(1090, 622)
+        assert False, "Missing ack must fail"
+    except RuntimeError:
+        assert releases == [True]
+
+
 if __name__ == "__main__":
     import inspect as _inspect
     import tempfile as _tempfile

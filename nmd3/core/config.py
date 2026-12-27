@@ -438,6 +438,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "boss_wait_seconds": 90,  # 家族首领创建队伍后邀请族员+发家族聊天等待凑齐人数超时(秒)
         "boss_recruit_attempts": 3,  # 家族首领尝试拉人遍数(1~10遍，拉完仍无人凑齐即安全退房执行下个模块)
         "prep_dungeon": True,  # 备战副本奖励领取 / 进图(idle占位)
+        "prep_bats_timed_route": True,  # 仅匹配已实测蝙蝠阵容和1280x720时使用固定时间轴
         "prep_max_challenges_per_module": 6,  # 备战副本单模块最多挑战次数 (防死循环)
         "clan_war": True,  # 家族战奖励领取 / 混团本参战箱子(到点开启时)
         "clan_war_patrol_minutes": 120,  # 家族战巡逻等待上限(分钟, 0=只查一轮; 默认120覆盖20:00~全部结束约21:30, 全部结束提前退出)

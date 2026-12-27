@@ -356,6 +356,7 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
         ("clan.pray_jade_count", "额外勾玉祈福"),
         ("clan.boss_claim_and_run", "家族首领领奖/参战"),
         ("clan.prep_dungeon", "备战副本领奖/参战"),
+        ("clan.prep_bats_timed_route", "蝙蝠定时跑法(匹配阵容)"),
         ("clan.prep_max_challenges_per_module", "备战单模块最多局数"),
         ("clan.clan_war", "家族战领宝箱"),
         ("clan.clan_war_auto_join_team", "自动打一场团队战"),

@@ -221,6 +221,7 @@ clan:
   boss_wait_seconds: 90
   boss_recruit_attempts: 3
   prep_dungeon: true
+  prep_bats_timed_route: true  # 匹配实测阵容/1280x720时使用固定时间轴
   prep_max_challenges_per_module: 6
   clan_war: true
   clan_war_patrol_minutes: 120

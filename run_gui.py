@@ -2414,6 +2414,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g_cl, c4, "clan.prep_dungeon", "备战副本领奖 / 参战", c["prep_dungeon"], 2, 0)
         self._add_circle(g_cl, c4, "clan.clan_war", "家族战领宝箱", c["clan_war"], 2, 1)
         self._add_circle(g_cl, c4, "clan.clan_war_auto_join_team", "家族战自动打一场团队战(领特殊宝箱)", c.get("clan_war_auto_join_team", True), 3, 0)
+        self._add_circle(g_cl, c4, "clan.prep_bats_timed_route", "蝙蝠定时跑法(匹配阵容)", c.get("prep_bats_timed_route", True), 3, 1)
 
         # 5. 深渊挑战
         v_ab = self._get_bool_var("clan.abyss_enabled", c.get("abyss_enabled", False))

@@ -915,6 +915,31 @@ class AdbClient:
             base = self.action_delay_ms / 1000.0
             time.sleep(max(0.04, base * random.uniform(0.85, 1.15)))
 
+    def precise_route_tap(self, x: int, y: int, tracking_id: int = 1000) -> None:
+        """One acknowledged fixed-coordinate touch, matching recorded route timing."""
+        device = self._get_touch_device()
+        if not device.multitouch:
+            raise RuntimeError("当前触控设备不支持定时路线的多点触控帧")
+        down = [(3, 47, 0), (3, 57, tracking_id), (3, 53, x), (3, 54, y),
+                (3, 58, 2), (1, 330, 1), (0, 0, 0)]
+        up = [(3, 57, -1), (1, 330, 0), (0, 0, 0)]
+        down = [scale_touch_event(e, device) for e in down]
+        up = [scale_touch_event(e, device) for e in up]
+        def commands(events):
+            return [f"sendevent {device.path} {typ} {code} {val} || __nmd3_touch_failed=1"
+                    for typ, code, val in events]
+        cmd = "; ".join(["__nmd3_touch_failed=0", *commands(down), "sleep 0.035",
+                         *commands(up), "echo __NMD3_TOUCH_RC:$__nmd3_touch_failed"])
+        self._track_touch_state(down, confirmed=False)
+        try:
+            result = self._exec_shell_fast(cmd, timeout=3.0)
+            if result is None or "__NMD3_TOUCH_RC:0" not in result:
+                raise RuntimeError("定时路线触控未确认执行")
+            self._track_touch_state(up, confirmed=True)
+        except Exception:
+            self.release_route_touches()
+            raise
+
     def tap_burst(
         self,
         points: Sequence[Tuple[int, int]],
