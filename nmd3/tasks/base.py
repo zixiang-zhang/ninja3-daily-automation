@@ -14,7 +14,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from nmd3.core.navigator import GameNavigator, arena_rank_rise_text, arena_rank_rise_layout, handle_arena_rank_rise
+from nmd3.core.navigator import (GameNavigator, arena_rank_rise_text, arena_rank_rise_layout, handle_arena_rank_rise,
+    snow_spectate_scoreboard_layout, dismiss_snow_spectate_board,
+    snow_spectate_confirm_text, confirm_snow_spectate_leave)
 
 logger = logging.getLogger("nmd3.task")
 
@@ -1421,12 +1423,18 @@ class CombatAdapter:
             use_mvp_burst
             or any(k in (label or "") for k in ("悬赏", "首领", "BOSS", "Boss", "boss", "深渊"))
         )
-        limit_desc = "不限时(直至角色阵亡正常结算)" if max_seconds <= 0 else f"{max_seconds}s"
+        snow_multi = use_seasonal_combat and ("多人" in (label or ""))
+        limit_desc = ("不限时(直至角色阵亡正常结算)" if max_seconds<=0 else
+                      f"连续无真实计时进展 {max_seconds}s（不限制单局总时长）" if snow_multi else f"{max_seconds}s")
         logger.info(
             "[%s] 已进入战斗 (模式=%s, 竞技场=%s, 悬赏抢MVP11爆发=%s, 时长=%s)...",
             label, effective_mode, is_arena, use_mvp_burst, limit_desc,
         )
         start = time.time()
+        last_multi_progress=start
+        last_multi_timer=None
+        saw_spectate=False
+        pending_spectate_leave=False
         tick = 0
         dragon_tick = 0
         hud_first_seen_ts: float = 0.0
@@ -1446,10 +1454,30 @@ class CombatAdapter:
         # froze combat for 60% of the fight! Only OCR while hud_active once every 8.0s (immediate OCR when HUD vanishes)!
         ocr_interval = 1.1 if is_arena else (8.0 if use_seasonal_combat else (2.8 if use_mvp_burst else 1.6))
 
-        while max_seconds <= 0 or (time.time() - start < max_seconds):
+        while max_seconds <= 0 or (time.time() - (last_multi_progress if snow_multi else start) < max_seconds):
             self.nav.check_control()
             img = self.nav.adb.screencap_fast()
             now = time.time()
+            # Highest-priority spectator detection must precede monochrome
+            # and HUD detection. Black scoreboards previously re-triggered
+            # the Ultimate skill until the 240s hard timeout.
+            if snow_multi and snow_spectate_scoreboard_layout(img):
+                saw_combat_or_settle=True
+                ult_burst_until=0.0
+                if not saw_spectate:
+                    saw_spectate=True
+                    last_multi_progress=now
+                    note=getattr(self.nav,"note_task_progress",None)
+                    if note:note("snow_multi_spectate",label)
+                pending_spectate_leave=dismiss_snow_spectate_board(self.nav,img)
+                if not pending_spectate_leave:self.nav.sleep(.45)
+                continue
+            if snow_multi and pending_spectate_leave:
+                if confirm_snow_spectate_leave(self.nav,img):
+                    pending_spectate_leave=False
+                    last_multi_progress=now
+                    continue
+                pending_spectate_leave=False
 
             # Only detect Dragon Ride in Arena (Bounty permanently displays a flaming Ult orb at top-left (63,67)!)
             dragon_active = self.is_dragon_ride(img) if is_arena else False
@@ -1503,6 +1531,20 @@ class CombatAdapter:
                             return False
                         self.nav.sleep(0.5)
                         continue
+
+                if snow_multi and hud_active:
+                    # Actual top-center game countdown (e.g. 286:4) must
+                    # decrease; a moving animation or repeated tap is not
+                    # evidence. Renew both local and global progress timers.
+                    clock_text=self.nav.vision.read_text_concat(img,roi=(565,8,780,142)) or ""
+                    m=re.search(r"(?<!\d)(\d{1,3})\s*[:：]\s*(\d{1,2})(?!\d)",clock_text)
+                    if m:
+                        sec=int(m.group(1))
+                        if last_multi_timer is None or sec<last_multi_timer:
+                            last_multi_timer=sec
+                            last_multi_progress=now
+                            note=getattr(self.nav,"note_task_progress",None)
+                            if note:note("snow_multi_timer",(label,sec))
 
                 # 1.5 Mid-battle Roguelike buff picker ('选择一项增益', e.g. 雪落忍界多人/同类活动)
                 #     Smart scoring strictly avoids self-harm debuffs like '走火入魔 (受到的伤害+100%)'!
@@ -1568,11 +1610,12 @@ class CombatAdapter:
                 #     After dying & skipping 5-jade relay, game shows black 5-player damage board + countdown timer
                 #     + bottom yellow '返回 (640,667)'. Leaving via 返回 -> 确认离开队伍 确定(809,530) IMMEDIATELY
                 #     opens '挑战结束 / 数据统计' AND credits 100% of our damage (saving 3+ min of spectating)!
-                if use_seasonal_combat and saw_combat_or_settle and (not hud_active):
-                    if "确认离开队伍" in txt or "离开以后将不能返回队伍" in txt:
-                        logger.info("[%s] 确认离开观战队伍立即结算本局伤害...", label)
-                        if not self.nav.tap_text(["确定", "确认"], roi=(620, 460, 960, 600), wait=2.2, img=img, check_drift=False):
-                            self.nav.tap(809, 530, wait=2.2, check_drift=False)
+                if snow_multi and saw_combat_or_settle and (not hud_active):
+                    if snow_spectate_confirm_text(txt):
+                        if confirm_snow_spectate_leave(self.nav,img,txt):
+                            last_multi_progress=now
+                        else:
+                            self.nav.sleep(.5)
                         continue
                     if (
                         "选择忍者接力" not in txt
@@ -1590,9 +1633,11 @@ class CombatAdapter:
                         self.nav.tap(640, 667, wait=1.3, check_drift=False)
                         chk_lv = self.nav.adb.screencap_fast()
                         chk_lv_txt = self.nav.vision.read_text_concat(chk_lv, roi=(240, 220, 1040, 600))
-                        if "确认离开队伍" in chk_lv_txt or "离开" in chk_lv_txt:
-                            if not self.nav.tap_text(["确定", "确认"], roi=(620, 460, 960, 600), wait=2.2, img=chk_lv, check_drift=False):
-                                self.nav.tap(809, 530, wait=2.2, check_drift=False)
+                        confirm_snow_spectate_leave(self.nav,chk_lv,chk_lv_txt)
+                        if not saw_spectate:
+                            saw_spectate=True
+                            last_multi_progress=now
+                        ult_burst_until=0.0
                         continue
 
                 # 3. Settlement / end-of-run detection:
@@ -1681,6 +1726,14 @@ class CombatAdapter:
             else:
                 self.nav.sleep(0.40 if effective_mode == "auto" else 2.0)
 
+        if snow_multi:
+            # Never press a presumed solo Pause icon on multiplayer
+            # combat/spectator. A local inactivity timeout is partial, not
+            # a reason to forfeit or blindly tap through live combat.
+            frame=self.nav.adb.screencap_fast()
+            self.nav.save_shot(frame,f"snow_multi_no_progress_{label}",subfolder="errors")
+            logger.warning("[%s] 连续%d秒未核验新的战斗进展，保留现场，不强退多人战斗。",label,max_seconds)
+            return False
         logger.warning("[%s] 战斗等待超时 (%ds)，尝试安全退出...", label, max_seconds)
         # Tap pause icon top-right (with Android BACK fallback if needed), then ONLY proceed on positively-read
         # pause/exit wording. Blind-tapping on an unrecognised screen can confirm a purchase dialog.

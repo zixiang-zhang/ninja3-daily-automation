@@ -60,6 +60,73 @@ def handle_arena_rank_rise(nav, img, observed_text: str = "") -> Optional[bool]:
     return True
 
 
+def snow_spectate_scoreboard_layout(img) -> bool:
+    """Real multiplayer post-death board: black side panels, five blue/gray
+    damage rows, and a centered yellow 返回 button (08_combat_154s/31_resume).
+    Fast reject active colorful combat; never infer death from monochrome alone.
+    """
+    if not isinstance(img,np.ndarray) or img.ndim!=3 or img.shape[:2]!=(720,1280):
+        return False
+    btn=cv2.cvtColor(img[646:689,545:735],cv2.COLOR_BGR2HSV)
+    if float(((btn[:,:,0]>=12)&(btn[:,:,0]<=42)&(btn[:,:,1]>=85)&(btn[:,:,2]>=150)).mean())<.50:
+        return False
+    for side in (img[270:560,280:390],img[270:560,900:1050]):
+        if float((side.max(axis=2)<28).mean())<.82:
+            return False
+    rows=0
+    for y in (283,346,407,468,530):
+        h=cv2.cvtColor(img[y-22:y+22,420:875],cv2.COLOR_BGR2HSV)
+        band=((h[:,:,0]>=88)&(h[:,:,0]<=126)&(h[:,:,1]>=65)&(h[:,:,2]>=80))|((h[:,:,1]<=45)&(h[:,:,2]>=65)&(h[:,:,2]<=200))
+        rows+=float(band.mean())>=.63
+    return rows>=4
+
+
+def snow_spectate_confirm_text(text: str) -> bool:
+    flat=re.sub(r"\s+","",text or "")
+    return ("确认离开队伍" in flat or "离开以后将不能返回队伍" in flat) and not any(
+        k in flat for k in ("购买","勾玉","龙玉","消耗","充值"))
+
+
+def confirm_snow_spectate_leave(nav,img,text="") -> bool:
+    """Only confirm the explicit post-death leave-team prompt."""
+    if not snow_spectate_confirm_text(text):
+        text=nav.vision.read_text_concat(img,roi=(330,320,965,420)) or ""
+    if not snow_spectate_confirm_text(text):
+        return False
+    b=nav.vision.find_text(img,["确定","确认"],roi=(690,485,930,575))
+    if b and re.sub(r"\s+","",b.text) in ("确定","确认"):
+        nav.tap(b.cx,b.cy,wait=1.1,check_drift=False)
+        return True
+    if isinstance(img,np.ndarray) and img.shape[:2]==(720,1280):
+        h=cv2.cvtColor(img[502:550,715:900],cv2.COLOR_BGR2HSV)
+        yellow=(h[:,:,0]>=12)&(h[:,:,0]<=43)&(h[:,:,1]>=85)&(h[:,:,2]>=150)
+        if float(yellow.mean())>=.55:
+            nav.tap(809,530,wait=1.1,check_drift=False)
+            return True
+    return False
+
+
+def dismiss_snow_spectate_board(nav,img) -> bool:
+    if not snow_spectate_scoreboard_layout(img):
+        return False
+    # Strong visual evidence + exact return label; if the label is missed,
+    # the known boss name supports the verified yellow button position.
+    b=nav.vision.find_text(img,"返回",roi=(525,625,755,707))
+    boss=nav.vision.read_text_concat(img,roi=(285,147,530,232)) or ""
+    if b and re.sub(r"\s+","",b.text)=="返回":
+        xy=(b.cx,b.cy)
+    elif "何罗神" in boss:
+        xy=(640,667)
+    else:
+        logger.warning("[雪落多人] 观战榜返回入口未核验，等待稳定。")
+        return False
+    logger.info("[雪落多人] 已核验阵亡观战五人计分板，点击返回结算本人伤害。")
+    nav.tap(*xy,wait=.9,check_drift=False)
+    after=nav.adb.screencap_fast()
+    confirm_snow_spectate_leave(nav,after)
+    return True
+
+
 class StopRequested(Exception):
     """Raised cleanly when user clicks Stop / Pause."""
 
@@ -2223,6 +2290,10 @@ class GameNavigator:
             step = for_step
             for_step += 1
             img = self.capture(handle_interrupts=True, check_drift=False)
+            if snow_spectate_scoreboard_layout(img):
+                if not dismiss_snow_spectate_board(self,img):
+                    self.sleep(.5)
+                continue
             page = self.detect_page(img)
             if page == "home":
                 return True
@@ -2263,6 +2334,8 @@ class GameNavigator:
             if any(cue in full_txt for cue in ("确定", "确认", "取消", "退出", "再玩", "离开", "解散", "兑换码", "龙玉")):
                 full_txt = f"{full_txt} {self.vision.read_text_concat(img, roi=self.DIALOG_MSG_ROI)}"
             logger.debug("[回主界面 step=%d] 当前页面=%s stuck=%d streak=%d", step + 1, page, stuck_count, same_page_streak)
+            if snow_spectate_confirm_text(full_txt) and confirm_snow_spectate_leave(self,img,full_txt):
+                continue
 
             # Never tap top-left or burn escape steps while a loading transition (or co-op '0% 0%' loading card) is in progress!
             if page != "clan_war" and self._looks_like_team_loading_screen(img, full_txt):

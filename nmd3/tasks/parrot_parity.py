@@ -748,10 +748,13 @@ class SnowRealmDailyTask(SafeEventTask):
         return claimed, daily_tasks
 
     def _exit_multi_room(self) -> None:
-        """安全退出多人组队房间回到多人大厅。"""
+        """安全退出已核验的多人组队房间，不能把战斗/观战当房间退出。"""
         for _ in range(3):
             cur = self._capture_raw()
             if self._is_multi_lobby(cur):
+                return
+            if not self._is_multi_room(cur):
+                logger.warning("[雪落多人] 当前不是已核验组队房间，不点击退房。")
                 return
             self.nav.tap(*self.MULTI_BACK_BTN, wait=1.0, check_drift=False)
             pop = self._capture_raw()
@@ -836,8 +839,19 @@ class SnowRealmDailyTask(SafeEventTask):
             if self._is_multi_room(cur):
                 self._exit_multi_room()
                 continue
-            self.nav.tap(52, 54, wait=1.1, check_drift=False)
-        return self._verify_page()
+            from nmd3.core.navigator import snow_spectate_scoreboard_layout, dismiss_snow_spectate_board, snow_spectate_confirm_text, confirm_snow_spectate_leave
+            if snow_spectate_scoreboard_layout(cur):
+                dismiss_snow_spectate_board(self.nav,cur)
+                continue
+            if snow_spectate_confirm_text(txt):
+                confirm_snow_spectate_leave(self.nav,cur,txt)
+                continue
+            if self._is_multi_lobby(cur):
+                self.nav.tap(52,54,wait=1.1,check_drift=False)
+                continue
+            logger.warning("[雪落忍界] 未核验雪落主页/多人大厅/房间，等待新帧，不盲点。")
+            self.nav.sleep(.7)
+        return self._is_snow_entry_home(self._page_text(self._capture_raw()))
 
     def _dismiss_multi_settlement(self, img) -> bool:
         """关闭多人模式「挑战结束 / 点击此处返回」结算界面及可能紧随的奖励弹窗（最多连清 3 层）。"""
@@ -1049,10 +1063,14 @@ class SnowRealmDailyTask(SafeEventTask):
                             self.nav.sleep(10.0)
                         cur = self._capture_raw()
                         if not self._is_multi_lobby(cur):
-                            return played, True, f"多人日常已完成 {played}/{max_matches} 局（队友结算中，伤害稍后自动入账）"
+                            return played, False, f"多人已结算 {played} 局；队友仍结算中，今日伤害及领奖尚未核验"
                     else:
                         self._enter_multi_lobby()
                         cur = self._capture_raw()
+                if not self._is_multi_lobby(cur) and hasattr(self.nav,"detect_page") and self.nav.detect_page(cur)=="home":
+                    re_state,_=self._enter_event()
+                    if re_state=="entered" and self._enter_multi_lobby():
+                        cur=self._capture_raw()
                 if not self._is_multi_lobby(cur):
                     logger.warning("[雪落多人] 多人大厅页面偏离: %s", self._page_text(cur)[:120])
                     return played, False, "多人大厅页面偏离，已停止"
@@ -1079,7 +1097,7 @@ class SnowRealmDailyTask(SafeEventTask):
 
             if played >= max_matches or time.time() >= deadline:
                 dmg_s = f"{cur_dmg:g}万/{max_target:g}万" if (cur_dmg is not None and max_target is not None) else "未读出"
-                return played, (played >= max_matches), f"多人日常已完成 {played}/{max_matches} 局(当前进度{dmg_s})"
+                return played, False, f"多人已结算 {played} 局，当前伤害{dmg_s}未核验达标，保留进度续做"
 
             # 1) 优先从「队伍列表」点 + 加入人数最多(4/5 -> 3/5 -> 2/5 -> 1/5)的未满队伍，秒开不空等！
             entered_room = False
@@ -1188,6 +1206,18 @@ class SnowRealmDailyTask(SafeEventTask):
                 label=f"雪落多人第{played + 1}局",
                 seasonal_event_combat=True,
             )
+            # 未核验结算时不能把战斗中的黄色按钮当奖励/退房按钮。
+            # 只在确认回到已知结算或大厅后继续，不盲点游戏画面。
+            if not settled:
+                post_img=self._capture_raw()
+                if self._dismiss_multi_settlement(post_img):
+                    post_img=self._capture_raw()
+                    if self._is_multi_lobby(post_img) or self._is_multi_room(post_img) or ("单人模式" in self._page_text(post_img) and "多人模式" in self._page_text(post_img)):
+                        settled=True
+                if not settled:
+                    if self._is_multi_room(post_img):
+                        self._exit_multi_room()
+                    return played,False,"多人战斗未核验结算，保留进度并停止继续开局"
             self.nav.dismiss_reward_popups(2)
             # 若仍停在「挑战结束 / 点击此处返回」结算页，主动点返回回到多人大厅以便下一轮重检伤害进度
             post_img = self._capture_raw()
@@ -1196,10 +1226,7 @@ class SnowRealmDailyTask(SafeEventTask):
             if settled:
                 played += 1
                 logger.info("[雪落多人] 第 %d 局结束，返回多人大厅复核今日累计伤害...", played)
-            else:
-                self._exit_multi_room()
-
-        return played, True, f"多人模式完成 {played} 局"
+        return played, False, f"多人已结算 {played} 局，伤害及累计奖励未核验完成"
 
     def _start_fresh_solo_from_buddha_hall(
         self,
@@ -1869,7 +1896,19 @@ class SnowRealmDailyTask(SafeEventTask):
                     ran_any = True
                 details.append(msg)
                 all_settled = all_settled and ok_multi
-                self._back_to_snow_home()
+                if not self._back_to_snow_home():
+                    # If the game returned Home naturally, re-enter the event
+                    # once. Never start the solo mode over an unknown battle.
+                    cur=self._capture_raw()
+                    if hasattr(self.nav,"detect_page") and self.nav.detect_page(cur)=="home":
+                        re_state,re_details=self._enter_event()
+                        details.extend(re_details)
+                        if re_state=="entered":
+                            continue
+                    details.append("雪落主页尚未核验，停止切换单人，保留待续做")
+                    all_settled=False
+                    ran_any=False
+                    break
                 continue
 
             # 单人模式（完整实机适配：宝箱/圣物精炼/清怪/保进度退出）

@@ -8521,6 +8521,81 @@ def test_arena_rank_rise_confirm_only_left_and_wait_for_lobby():
     assert state["taps"]==[(467,651),(1065,658)]
 
 
+def test_snow_online_battle_timer_can_exceed_old_cap_and_spectate_wins_over_mono():
+    import numpy as np
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import nmd3.tasks.base as bm
+    from nmd3.core.navigator import snow_spectate_scoreboard_layout
+    from nmd3.core.vision import TextBox
+    C=bm.CombatAdapter
+    active=np.full((720,1280,3),60,np.uint8)
+    board=np.zeros_like(active)
+    for y in (283,346,407,468,530):
+        board[y-22:y+22,420:875]=(125,125,125)
+    board[646:689,545:735]=(60,205,250)
+    confirm=np.full_like(active,30)
+    lobby=np.full_like(active,90)
+    assert snow_spectate_scoreboard_layout(board)
+    assert not snow_spectate_scoreboard_layout(active)
+    assert not snow_spectate_scoreboard_layout(confirm)
+    state={"now":100.,"count":0,"stage":"active","taps":[],"progress":[],"freeze":False}
+    def frame():
+        return {"active":active,"board":board,"confirm":confirm,"lobby":lobby}[state["stage"]]
+    class V:
+        def read_text_concat(self,img,roi=None):
+            if img is active:
+                timer=180 if state["freeze"] else 180-9*state["count"]
+                return f"{timer}:01 何罗神"
+            if img is board:return "250:7 Lv.130 何罗神 返回"
+            if img is confirm:return "确认离开队伍（离开以后将不能返回队伍） 确定"
+            return "雪落忍界 单人模式 多人模式"
+        def read_text_zones(self,img,rois):return self.read_text_concat(img)
+        def find_text(self,img,kws,roi=None,**kw):
+            if img is board:return TextBox("返回",.99,590,645,690,689)
+            if img is confirm:return TextBox("确定",.99,760,500,860,560)
+            return None
+    class N:
+        vision=V()
+        _expected_pages=None
+        def __init__(self):self.adb=SimpleNamespace(screencap_fast=frame,screencap=frame)
+        def check_control(self):pass
+        def sleep(self,*a):
+            state["now"]+=9 if state["stage"]=="active" else .2
+            if state["stage"]=="active":
+                state["count"]+=1
+                if not state["freeze"] and state["count"]==4:state["stage"]="board"
+        def note_task_progress(self,key,value):state["progress"].append((key,value))
+        def detect_page(self,img):return "snow_realm" if img is lobby else "unknown"
+        def tap(self,x,y,**kw):
+            state["taps"].append((state["stage"],x,y))
+            if state["stage"]=="board":
+                assert 580<=x<=700 and 630<=y<=700
+                state["stage"]="confirm"
+            elif state["stage"]=="confirm":
+                assert 750<=x<=870 and 490<=y<=575
+                state["stage"]="lobby"
+            else:raise AssertionError("不得点战斗暂停/观战大招")
+        def save_shot(self,*a,**kw):pass
+    # The old total cap would cut off this progressing battle after 10s.
+    # Force a monochrome detector false-positive even on the dead scoreboard.
+    with patch.object(bm.time,"time",side_effect=lambda:state["now"]), \
+         patch.object(C,"_has_bottom_run_controls",side_effect=lambda img:img is active), \
+         patch.object(C,"is_ult_monochrome_active",return_value=True), \
+         patch.object(C,"has_boss_hp_bar",return_value=True), \
+         patch.object(C,"_perform_auto_combat_tick",return_value=(10000.,0.,0.)):
+        c=C(N())
+        assert c.run_until_settled(max_seconds=10,label="雪落多人第1局",seasonal_event_combat=True)
+        assert state["now"]>130 and state["taps"]==[("board",640,667),("confirm",810,530)],state
+        assert len([k for k,_ in state["progress"] if k=="snow_multi_timer"])>=4
+        # A real frozen timer does not renew a no-progress budget; the
+        # multiplayer timeout returns partial without touching Pause/back.
+        state.update(now=100.,count=0,stage="active",taps=[],progress=[],freeze=True)
+        assert not c.run_until_settled(max_seconds=10,label="雪落多人第2局",seasonal_event_combat=True)
+        assert not state["taps"],state["taps"]
+
+
+
 if __name__ == "__main__":
     import inspect as _inspect
     import tempfile as _tempfile
