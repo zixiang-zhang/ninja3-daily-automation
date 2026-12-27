@@ -216,6 +216,7 @@ class DailyRunner:
         # Tasks paused midway due to rice-ball shortage (e.g. arena_daily / rank_prestige_claim);
         # automatically resumed whenever rice balls recover during tail camping maintenance OR 24h daemon polling!
         self._pending_rice_ball_ids: List[str] = []
+        self._pending_daily_retry_ids: List[str] = []
         # Sat/Sun 20:00 (China Time) highest-priority Clan War preemption tracker (persisted in checkpoint.json)
         self._clan_war_done_cn_date: str = self._load_clan_war_done_date()
         self.nav._preempt_check = self._check_clan_war_preempt
@@ -356,7 +357,11 @@ class DailyRunner:
         logger.info("---------- [定时穿插] %s：暂停蹲守，快速巡检已勾选定时任务 ----------", reason)
         self.nav.clear_expected_pages()
         self.nav.return_home(max_steps=8)
-        for tid in self.TIMED_MAINTENANCE_IDS:
+        # An indefinite tail camper may never return to run_daemon: service
+        # safe partially-completed tasks during its regular maintenance too.
+        pending = list(getattr(self,"_pending_daily_retry_ids",[]))
+        maintenance_ids = list(dict.fromkeys([*self.TIMED_MAINTENANCE_IDS,*pending]))
+        for tid in maintenance_ids:
             self.nav.check_control()
             cls = reg.get(tid)
             if cls is None:
@@ -369,6 +374,7 @@ class DailyRunner:
                 res = task.execute(force=False)
                 ran += 1
                 self._notify(cls.task_id, res.status, res.summary)
+                self._remember_safe_daily_retry(cls,res)
             except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                 raise
             except Exception as exc:
@@ -475,6 +481,7 @@ class DailyRunner:
         target_set = set(only_task_ids) if only_task_ids else None
         if target_set is None:
             self._pending_rice_ball_ids.clear()
+            self._pending_daily_retry_ids.clear()
         mode = mode_label or ("单模块调试" if target_set else "一键执行日常")
         # Explicit single-module debugging of a non-Clan module shouldn't be hijacked by Sat/Sun 20:00 preemption;
         # full daily runs (一键日常) & 24h daemon ALWAYS preempt immediately at Sat/Sun 20:00!
@@ -652,6 +659,8 @@ class DailyRunner:
                 res_idx = len(results)
                 results.append(res)
                 self._notify(cls.task_id, res.status, res.summary)
+                if not force_single:
+                    self._remember_safe_daily_retry(cls,res)
 
                 if cls.task_id == RankPrestigeTask.task_id and res.status != "skipped":
                     rank_res_idx = res_idx
@@ -823,6 +832,44 @@ class DailyRunner:
             self._log_summary(results, res_before, res_after)
         return results
 
+    def _remember_safe_daily_retry(self, cls, res):
+        pending = getattr(self,"_pending_daily_retry_ids",None)
+        if pending is None:
+            pending = self._pending_daily_retry_ids = []
+        safe = getattr(cls,"idempotent",False) and cls.task_id not in ("region_hangup","call_bounty_camp","bounty_daily")
+        if getattr(res,"needs_rice_ball_retry",False):
+            rice_pending = getattr(self,"_pending_rice_ball_ids",None)
+            if rice_pending is None:
+                rice_pending = self._pending_rice_ball_ids = []
+            if cls.task_id not in rice_pending:
+                rice_pending.append(cls.task_id)
+        if safe and res.status in ("partial","error") and not res.needs_rice_ball_retry:
+            if cls.task_id not in pending:
+                pending.append(cls.task_id)
+        elif cls.task_id in pending:
+            pending.remove(cls.task_id)
+
+    def _daily_retry_ids(self, results: List[TaskResult], requested_ids=None) -> List[str]:
+        """Retry unfinished safe work, not the entire completed daily routine.
+
+        A task missing from results (e.g. cascade recovery stopped the pass)
+        never ran, so even a spending task can be entered for the first time.
+        Unknown outcomes of non-idempotent tasks must not be blindly replayed.
+        Rice-ball-dependent work has its own resource-triggered retry.
+        """
+        by_name = {r.name: r for r in results}
+        requested = set(requested_ids) if requested_ids is not None else None
+        pending = []
+        for cls in TASK_CLASSES:
+            if requested is not None and cls.task_id not in requested:
+                continue
+            if not self._safe_is_enabled(cls(self.nav,self.cfg)):
+                continue
+            r = by_name.get(cls.display_name)
+            if r is None or (r.status in ("partial","error") and cls.idempotent and not r.needs_rice_ball_retry):
+                pending.append(cls.task_id)
+        return pending
+
     def run_daemon(self) -> None:
         """24/7 unattended mode: full run at start & after daily 5:05 reset + periodic patrol/cabin checks."""
         sched = self.cfg.get("schedule", {})
@@ -832,8 +879,10 @@ class DailyRunner:
         kicked_min = max(5, int(self.cfg.get("safety", {}).get("kicked_relogin_minutes", 60)))
 
         last_full_day: Optional[str] = None
-        full_attempt_day: Optional[str] = None
-        full_attempts = 0
+        retry_day: Optional[str] = None
+        pending_daily_ids: List[str] = []
+        retry_at: float = 0.0
+        retry_streak = 0
         arena_21h_claimed_day: Optional[str] = None
         poll_cycle = 0
         pending_rice_ball_ids: List[str] = []
@@ -853,20 +902,19 @@ class DailyRunner:
                 cn_now = datetime.now(cn_tz)
                 effective_day = (now - timedelta(hours=reset_h, minutes=reset_m)).strftime("%Y-%m-%d")
 
-                if last_full_day != effective_day and not (
-                    full_attempt_day == effective_day and full_attempts >= 2
-                ):
-                    if full_attempt_day != effective_day:
-                        full_attempt_day = effective_day
-                        full_attempts = 0
+                if last_full_day != effective_day:
+                    if retry_day != effective_day:
+                        retry_day = effective_day
+                        pending_daily_ids = []
+                        retry_at = 0.0
+                        retry_streak = 0
                         pending_rice_ball_ids = []
                         self._pending_rice_ball_ids.clear()
                     started_cn = datetime.now(cn_tz)
-                    logger.info("[定时调度] 开始新一轮全量日常任务 (游戏日: %s, 第%d次尝试)", effective_day, full_attempts + 1)
+                    logger.info("[定时调度] 开始新一轮全量日常任务 (游戏日: %s)", effective_day)
                     day_results = self.run_once(mode_label="24h定时全量")
-                    # Only count attempt toward daily cap if at least 1 real task ran (don't burn retries on 05:05 maintenance/ADB blip!)
-                    if any(r.status != "skipped" for r in day_results):
-                        full_attempts += 1
+                    pending_daily_ids = self._daily_retry_ids(day_results)
+                    retry_at = time.time() + poll_min * 60
                     arena_res = [r for r in day_results if name_to_id.get(r.name) == "arena_daily"]
                     if _is_in_arena_21h_window(started_cn) and arena_res and all(r.status != "error" for r in arena_res):
                         arena_21h_claimed_day = effective_day
@@ -878,15 +926,29 @@ class DailyRunner:
                     if pending_rice_ball_ids:
                         logger.info("[定时调度] 本轮以下模块因饭团不足暂留，饭团自然恢复后将自动续跑: %s", pending_rice_ball_ids)
                     incomplete = [r.name for r in day_results if r.status in ("partial", "error")]
-                    if incomplete:
-                        logger.info("[定时调度] 本轮仍有未完成模块 %s，不标记全量完成，将补跑", incomplete)
-                    else:
-                        last_full_day = effective_day
+                    if incomplete or pending_daily_ids:
+                        logger.info("[定时调度] 本轮未完成 %s；安全待续做 %s（不重放已完成/未知消费结果）", incomplete, pending_daily_ids)
+                    # Marks the initial pass as dispatched, not all tasks done.
+                    # Pending work below is revisited on each eligible poll.
+                    last_full_day = effective_day
                     poll_cycle = 0
                 else:
                     poll_cycle += 1
                     self.prepare()
                     home_img = self.nav.capture(check_drift=False)
+                    if pending_daily_ids and time.time() >= retry_at:
+                        logger.info("[定时调度] 续做未完成/未启动模块: %s", pending_daily_ids)
+                        previous = list(pending_daily_ids)
+                        retry_results = self.run_once(only_task_ids=previous, mode_label="24h未完成续做", force=False)
+                        pending_daily_ids = self._daily_retry_ids(retry_results, previous)
+                        retry_streak = retry_streak + 1 if pending_daily_ids == previous else 0
+                        # No fixed attempt count: back off unchanged failures, never abandon.
+                        retry_at = time.time() + min(max(poll_min,60), poll_min * (2 ** min(retry_streak,4))) * 60
+                        for r in retry_results:
+                            tid = name_to_id.get(r.name)
+                            if tid and r.needs_rice_ball_retry and tid not in pending_rice_ball_ids:
+                                pending_rice_ball_ids.append(tid)
+                        home_img = self.nav.capture(check_drift=False)
                     a_cfg = self.cfg.get("duel", {}).get("arena", {})
                     if (
                         a_cfg.get("enabled", True)

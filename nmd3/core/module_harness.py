@@ -357,7 +357,7 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
         ("clan.boss_claim_and_run", "家族首领领奖/参战"),
         ("clan.prep_dungeon", "备战副本领奖/参战"),
         ("clan.prep_bats_timed_route", "蝙蝠定时跑法(匹配阵容)"),
-        ("clan.prep_max_challenges_per_module", "备战单模块最多局数"),
+        ("clan.prep_no_progress_rounds", "备战连续无进展停局数"),
         ("clan.clan_war", "家族战领宝箱"),
         ("clan.clan_war_auto_join_team", "自动打一场团队战"),
         ("clan.clan_war_patrol_minutes", "家族战巡逻上限(分)"),
@@ -548,7 +548,7 @@ MODULE_OPTION_WIDGETS: Dict[str, Dict[str, Any]] = {
     "duel.mode_3v3.max_matches": {"kind": "int", "lo": 1, "hi": 20, "step": 1},
     # 家族与深渊
     "clan.pray_jade_count": {"kind": "int", "lo": 0, "hi": 4, "step": 1},
-    "clan.prep_max_challenges_per_module": {"kind": "int", "lo": 1, "hi": 10, "step": 1},
+    "clan.prep_no_progress_rounds": {"kind": "int", "lo": 1, "hi": 5, "step": 1},
     "clan.clan_war_patrol_minutes": {"kind": "int", "lo": 0, "hi": 240, "step": 10},
     "clan.abyss_auto_leave_timeout_sec": {"kind": "int", "lo": 30, "hi": 240, "step": 15},
     "parrot.clan.card_pct_time": {"kind": "choice", "choices": _ABYSS_TIME_CHOICES, "width": 11},

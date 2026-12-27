@@ -217,7 +217,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "max_error_retries": 2,  # 模块意外异常后最多重试次数 (0~2, base.py 读取)
         "resume_skip_completed": True,  # 抗干扰断点续做：今日(游戏日)已ok完成的模块重跑时跳过，force单模块调试不受影响
         "checkpoint_path": "logs/checkpoint.json",  # 完成记录文件（默认随 logging.log_dir；改成其他路径则按所填路径）
-        "task_timeout_sec": 1800,  # 全局看门狗：单模块超时秒数，超时退回主界面记partial下次续做；0=关闭；地区/召令蹲守/家族巡逻自动豁免
+        "task_timeout_sec": 1800,  # 全局看门狗：连续无已核验进展秒数，超时退回主界面记partial下次续做；0=关闭；地区/召令蹲守/家族巡逻自动豁免
         "speed_profile": "normal",  # "fast" (极速) / "normal" (标准流畅, 默认) / "safe" (稳健/云手机)
         "ocr_backend": "auto",  # "auto"(优先RapidOCR离线高精度，未装回退WinRT) / "rapidocr" / "winrt"
         "action_delay_ms": 120,  # Base delay jitter for human-like pacing
@@ -438,8 +438,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "boss_wait_seconds": 90,  # 家族首领创建队伍后邀请族员+发家族聊天等待凑齐人数超时(秒)
         "boss_recruit_attempts": 3,  # 家族首领尝试拉人遍数(1~10遍，拉完仍无人凑齐即安全退房执行下个模块)
         "prep_dungeon": True,  # 备战副本奖励领取 / 进图(idle占位)
+        "prep_no_progress_rounds": 2,  # 连续贡献无进展才停止，不限制正常推进的总场数
         "prep_bats_timed_route": True,  # 仅匹配已实测蝙蝠阵容和1280x720时使用固定时间轴
-        "prep_max_challenges_per_module": 6,  # 备战副本单模块最多挑战次数 (防死循环)
         "clan_war": True,  # 家族战奖励领取 / 混团本参战箱子(到点开启时)
         "clan_war_patrol_minutes": 120,  # 家族战巡逻等待上限(分钟, 0=只查一轮; 默认120覆盖20:00~全部结束约21:30, 全部结束提前退出)
         "clan_war_patrol_interval_sec": 20,  # 家族战巡逻轮间隔(秒)

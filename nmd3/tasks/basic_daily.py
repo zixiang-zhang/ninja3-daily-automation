@@ -709,13 +709,25 @@ class RankPrestigeTask(BaseTask):
         on_rank_page = True
         logged_initial_quests = False
         if auto_do:
-            max_arena_runs = 6
             noted_3v3 = False
-            for _pass in range(max_arena_runs + 4):
+            seen_quest_states = set()
+            stagnant = 0
+            arena_blocked = False
+            while True:
                 cur = self.nav.capture()
                 quests = self._read_active_daily_quests(cur)
                 if not quests:
                     break
+                quest_state = tuple((re.sub(r"\s+","",q),re.sub(r"\s+","",b)) for q,b,_ in quests)
+                if quest_state in seen_quest_states:
+                    stagnant += 1
+                    if stagnant >= 2:
+                        details.append("忍阶每日任务连续两次无已核验进展，保留待续做")
+                        break
+                else:
+                    seen_quest_states.add(quest_state)
+                    stagnant = 0
+                    self.note_progress("rank_daily",quest_state)
                 if not logged_initial_quests:
                     logged_initial_quests = True
                     logger.info(
@@ -743,7 +755,7 @@ class RankPrestigeTask(BaseTask):
                             details.append("跳过3V3每日任务(暂不自动打3V3)")
                         continue
                     is_arena_quest = any(k in q_txt for k in ("竞技场", "竞技", "跑酷", "场酷", "酷1次", "酷2次", "酷3次", "经典模式", "疾风模式"))
-                    if is_arena_quest and arena_runs_done < max_arena_runs and not rice_ball_shortage:
+                    if is_arena_quest and not arena_blocked and not rice_ball_shortage:
                         res_arena = self._do_arena_run_from_rank(tap_xy, q_txt)
                         navigated_away = True
                         if res_arena == "ok":
@@ -753,10 +765,10 @@ class RankPrestigeTask(BaseTask):
                             details.append("忍阶竞技场任务因饭团不足暂退，待饭团恢复再来续跑")
                         elif res_arena == "timeout":
                             details.append("忍阶竞技场跑图超时已安全退出")
-                            arena_runs_done = max_arena_runs
+                            arena_blocked = True
                         else:
                             # Could not start Arena run -> don't spin infinitely
-                            arena_runs_done = max_arena_runs
+                            arena_blocked = True
                         break
                 if claimed_in_place:
                     # Stay right on 下一忍阶 (NEVER exit & re-enter Home!) and sweep any newly green cards / chests!

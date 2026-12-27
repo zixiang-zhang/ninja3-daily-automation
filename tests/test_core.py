@@ -8296,7 +8296,23 @@ def test_weekly_bulk_claim_unlocks_next_tier_and_refuses_stuck_claim():
     n,done,inc=task._claim_weekly_panel_rewards(ready)
     assert n==0 and any("未核验" in t for t in inc) and len(state["taps"])==1
     nav._task_deadline=time.time()+100
-    assert task._run_one_arena_match({},"经典模式","测试")=="budget"
+    task.run_single_arena_match=lambda *a,**k:"ok"
+    assert task._run_one_arena_match({},"经典模式","测试")=="ok"
+    # OCR spelling must not disguise a repeated progress state.
+    assert task._weekly_progress_key(2,["武器大师 [19/24]"]) == task._weekly_progress_key(2,["武器大 师 [19/24]"])
+    assert task._weekly_progress_key(2,["武器大师 [19/24]"]) != task._weekly_progress_key(2,["武器大师 [20/24]"])
+
+    # More than seven tier claims, all at the SAME row positions. The
+    # previously fixed claim cap and position-only signature must not stop it.
+    step={"n":0}
+    nav.capture=lambda:ready
+    nav.vision.read_text_concat=lambda img,roi=None: f"{step['n']+1}/{step['n']+1}"
+    nav.tap=lambda *a,**k:step.update(n=step["n"]+1)
+    task.is_verified_arena_lobby=lambda *a:True
+    task._weekly_bulk_claim_available=lambda *a:step["n"]<9
+    task.inspect_weekly_challenges=lambda *a: (0,[215],[]) if step["n"]<9 else (3,[],[])
+    count,done,inc=task._claim_weekly_panel_rewards(ready)
+    assert (count,done,inc)==(9,3,[])
 
 
 def test_clan_firstclear_two_chests_and_all_four_tiers():
@@ -8361,6 +8377,70 @@ def test_clan_firstclear_two_chests_and_all_four_tiers():
     task._handle_clan_boss_room=fight
     msg=task._do_clan_boss()
     assert st["fight_count"]==4 and st["claims"]==4 and "全部击杀" in msg,msg
+
+
+def test_progress_watchdog_allows_long_valid_work_but_not_oscillation():
+    from nmd3.core import navigator as nm
+    nav=nm.GameNavigator(adb=object(),vision=object(),cfg={})
+    orig=nm.time.time
+    clock=[100.]
+    try:
+        nm.time.time=lambda:clock[0]
+        nav.set_task_deadline(10,"进度测试")
+        for i in range(15):
+            clock[0]+=9
+            nav.check_control()
+            assert nav.note_task_progress("quest",(i,15))
+        # Total elapsed 135s > original 10s cap, but every interval advanced.
+        last=nav._task_deadline
+        clock[0]+=4
+        assert not nav.note_task_progress("quest",(13,15))
+        assert not nav.note_task_progress("quest",(14,15))
+        assert nav._task_deadline==last
+        clock[0]+=7
+        try:
+            nav.check_control()
+        except nm.TaskTimeoutError:
+            pass
+        else:
+            raise AssertionError("重复/来回跳动的状态必须触发看门狗")
+        nav.clear_task_deadline()
+        assert not nav.note_task_progress("quest",(16,16))
+    finally:
+        nm.time.time=orig
+
+
+def test_daily_retry_only_unfinished_or_never_started_and_not_unknown_spend():
+    from nmd3.core import runner as rm
+    from nmd3.tasks.base import BaseTask,TaskResult
+    from types import SimpleNamespace
+    class Mock(BaseTask):
+        def is_enabled(self): return True
+        def run(self): raise AssertionError("纯调度测试不得执行任务")
+    def mk(name,safe=True):
+        return type(name,(Mock,),{"task_id":name,"display_name":name,"idempotent":safe})
+    classes=[mk("done"),mk("partial"),mk("never",False),mk("spend",False),mk("rice",False)]
+    old=rm.TASK_CLASSES
+    try:
+        rm.TASK_CLASSES=classes
+        dr=rm.DailyRunner.__new__(rm.DailyRunner)
+        dr.nav=SimpleNamespace()
+        dr.cfg={}
+        results=[TaskResult("done","ok"),TaskResult("partial","partial"),
+                 TaskResult("spend","error"),TaskResult("rice","partial",needs_rice_ball_retry=True)]
+        pending=dr._daily_retry_ids(results)
+        assert pending==["partial","never"]
+        # Repeated partial remains pending even after arbitrary retry counts.
+        for _ in range(8):
+            assert dr._daily_retry_ids([TaskResult("partial","partial")],pending)==pending
+        assert dr._daily_retry_ids([TaskResult("partial","ok"),TaskResult("never","ok")],pending)==[]
+        dr._remember_safe_daily_retry(classes[1],TaskResult("partial","partial"))
+        dr._remember_safe_daily_retry(classes[3],TaskResult("spend","error"))
+        assert dr._pending_daily_retry_ids==["partial"]
+        dr._remember_safe_daily_retry(classes[1],TaskResult("partial","ok"))
+        assert dr._pending_daily_retry_ids==[]
+    finally:
+        rm.TASK_CLASSES=old
 
 
 if __name__ == "__main__":

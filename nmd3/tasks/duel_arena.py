@@ -1003,11 +1003,39 @@ class ArenaDailyTask(BaseTask):
             incomplete.append(title)
         return completed,claimable_ys,incomplete
 
+    @staticmethod
+    def _weekly_progress_key(done, incomplete):
+        # Ignore OCR spelling/spacing wobble. Compare actual counters or
+        # visual progress in coarse 5% buckets, ordered by the visible rows.
+        counters = []
+        for row in incomplete:
+            ratios = re.findall(r"(\d+)\s*[/／]\s*(\d+)", row)
+            if ratios:
+                counters.append(tuple(map(int, ratios[-1])))
+            else:
+                bar = re.search(r"进度条(\d+)%", row)
+                counters.append(("bar", int(bar.group(1)) // 5) if bar else ("unknown",))
+        return done, tuple(counters)
+
+    def _weekly_claim_key(self, img, done, pending, incomplete, bulk):
+        # Pending rows are omitted from incomplete; retain their tier target
+        # so successive fully-completed tiers (4/4 -> 6/6) remain distinct.
+        tiers = []
+        for y in pending:
+            band = next(((a,b) for a,b in self.WEEKLY_ROW_BANDS if a <= y < b), None)
+            if band is None:
+                continue
+            text = self.nav.vision.read_text_concat(img,roi=(899,band[0],1135,band[1])) or ""
+            ratios = re.findall(r"(\d+)\s*[/／]\s*(\d+)",text)
+            tiers.append((y, tuple(map(int, ratios[-1])) if ratios else ("unknown",)))
+        return self._weekly_progress_key(done,incomplete),tuple(tiers),bulk
+
     def _claim_weekly_panel_rewards(self, initial_img=None) -> Tuple[int,int,List[str]]:
         """Claim bulk reward first; verify newly unlocked tiers before running."""
         claimed=0
         cur=initial_img if initial_img is not None else self.nav.capture()
-        for _ in range(7):
+        seen = set()
+        while True:
             if not self.is_verified_arena_lobby(cur,self.nav.vision):
                 self.nav.sleep(.5)
                 cur=self.nav.capture()
@@ -1015,6 +1043,12 @@ class ArenaDailyTask(BaseTask):
                     return claimed,0,["竞技场周常大厅未核验"]
             done,pending,incomplete=self.inspect_weekly_challenges(cur,self.nav.vision)
             bulk=self._weekly_bulk_claim_available(cur,self.nav.vision)
+            key=self._weekly_claim_key(cur,done,pending,incomplete,bulk)
+            if key in seen:
+                return claimed,done,incomplete+["领奖状态重复（未核验）"]
+            seen.add(key)
+            if not any("未核验" in t for t in incomplete):
+                self.note_progress("arena_weekly",key)
             if bulk:
                 logger.info("[竞技场周常] 顶部一键领取可用，优先领奖并复查下一档。")
                 self.nav.tap(1180,146,wait=1.0,check_drift=False)
@@ -1031,15 +1065,11 @@ class ArenaDailyTask(BaseTask):
                 return claimed,done,["领奖后大厅未核验"]
             nd,npending,ni=self.inspect_weekly_challenges(after,self.nav.vision)
             nb=self._weekly_bulk_claim_available(after,self.nav.vision)
-            if (nd,npending,ni,nb)==(done,pending,incomplete,bulk):
+            if self._weekly_claim_key(after,nd,npending,ni,nb)==key:
                 return claimed,nd,ni+["一键领取后无状态进展（未核验）"]
             claimed+=1
             logger.info("[竞技场周常] 领取核验：终档 %d/3，待领%d项，未满=%s",nd,len(npending),ni)
             cur=after
-        done,pending,incomplete=self.inspect_weekly_challenges(cur,self.nav.vision)
-        if pending or self._weekly_bulk_claim_available(cur,self.nav.vision):
-            return claimed,done,incomplete+["领奖循环达保护上限（未核验）"]
-        return claimed,done,incomplete
 
     @staticmethod
     def _is_prep_item_checked(img: np.ndarray, row_y1: int, row_y2: int) -> bool:
@@ -1227,11 +1257,7 @@ class ArenaDailyTask(BaseTask):
     def _run_one_arena_match(
         self, a_cfg: dict, difficulty: str, run_label: str, priority_ult: bool = False
     ) -> str:
-        """Do not start another expensive run if the watchdog cannot leave time for a safe settlement."""
-        deadline = getattr(self.nav, "_task_deadline", None)
-        if deadline is not None and deadline - time.time() < 990:
-            logger.warning("[竞技场周常] 剩余看门狗预算不足一局(900s+90s安全收尾)，在大厅暂退保留下次续做。")
-            return "budget"
+        """The match has its own settlement timeout; verified progress renews the global inactivity watchdog."""
         return self.run_single_arena_match(
             self.nav,
             self.combat,
@@ -1463,9 +1489,6 @@ class ArenaDailyTask(BaseTask):
                     elif res_fg == "no_ticket":
                         rice_ball_shortage = True
                         stopped_reason = "饭团不足暂退，先做其他任务待饭团恢复再来续跑"
-                    elif res_fg == "budget":
-                        fatal_stop = True
-                        stopped_reason = "剩余时间不足一局，暂退等待下次续做"
                     elif res_fg == "jade_blocked":
                         fatal_stop = True
                         stopped_reason = "检测到勾玉拦截停止"
@@ -1477,7 +1500,6 @@ class ArenaDailyTask(BaseTask):
 
             # 5b. 清完周常挑战 (3/3): run until all 3 done & claimed (only pauses on rice-ball shortage or abnormal safety fuse!)
             if run_until_weekly and not rice_ball_shortage and not fatal_stop:
-                safety_fuse = 50  # Internal anti-hang circuit breaker only; normal flow runs until 3/3 or rice=0!
                 weekly_runs_done = 0
                 wc_pre, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
                 weekly_checked = True
@@ -1487,9 +1509,9 @@ class ArenaDailyTask(BaseTask):
                     logger.info("[竞技场一站式] ⑤ 自动跑图：本周周常已满 3/3，直接跳过不消耗饭团！")
                 else:
                     logger.info("[竞技场一站式] ⑤ 自动跑图：周常未满 (%d/3)，持续跑图直至跑满 3/3（饭团不足自动暂退稍后续跑）...", weekly_done_now)
-                    last_progress = None
                     stagnant_rounds = 0
-                    for r in range(safety_fuse):
+                    seen_progress = set()
+                    while True:
                         wc_c, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
                         if wc_c:
                             details.append(f"周常领奖x{wc_c}")
@@ -1499,9 +1521,10 @@ class ArenaDailyTask(BaseTask):
                             fatal_stop = True
                             stopped_reason = "周常领奖/进度未核验，禁止继续盲跑"
                             break
-                        progress = (weekly_done_now, tuple(re.sub(r"\s+", "", t) for t in weekly_incomplete))
-                        stagnant_rounds = stagnant_rounds + 1 if progress == last_progress and not wc_c else 0
-                        last_progress = progress
+                        progress = self._weekly_progress_key(weekly_done_now, weekly_incomplete)
+                        stagnant_rounds = stagnant_rounds + 1 if progress in seen_progress and not wc_c else 0
+                        seen_progress.add(progress)
+                        self.note_progress("arena_weekly_round",progress)
                         if stagnant_rounds >= 2:
                             fatal_stop = True
                             stopped_reason = "周常连续两局无进展（未核验），停止重复跑图"
@@ -1512,10 +1535,10 @@ class ArenaDailyTask(BaseTask):
                             weekly_done_now,
                             "、".join(weekly_incomplete) or "进行中",
                             "，忍术优先" if priority_ult else "",
-                            r + 1,
+                            weekly_runs_done + 1,
                         )
                         res_run = self._run_one_arena_match(
-                            a_cfg, difficulty, f"竞技场清周常第{r + 1}局", priority_ult=priority_ult
+                            a_cfg, difficulty, f"竞技场清周常第{weekly_runs_done + 1}局", priority_ult=priority_ult
                         )
                         if res_run == "ok":
                             runs_done += 1
@@ -1523,10 +1546,6 @@ class ArenaDailyTask(BaseTask):
                         elif res_run == "no_ticket":
                             rice_ball_shortage = True
                             stopped_reason = "饭团不足暂退，先做其他任务待饭团恢复再来续跑"
-                            break
-                        elif res_run == "budget":
-                            fatal_stop = True
-                            stopped_reason = "剩余时间不足一局，暂退等待下次续做"
                             break
                         elif res_run == "jade_blocked":
                             fatal_stop = True
@@ -2725,6 +2744,8 @@ class Mode3v3Task(BaseTask):
         # Always claim any already-completed 每日任务 rewards on entry
         progress, daily_claimed = self._read_daily_progress(claim=True)
         claimed += daily_claimed
+        if progress:
+            self.note_progress("3v3_daily",tuple(sorted(progress.items())))
 
         if not m3.get("auto_match_enabled", False) or claim_only:
             self._ensure_on_3v3_main()
@@ -2765,6 +2786,8 @@ class Mode3v3Task(BaseTask):
             self._ensure_on_3v3_main()
             progress, c_daily = self._read_daily_progress(claim=True)
             claimed += c_daily
+            if progress:
+                self.note_progress("3v3_daily",tuple(sorted(progress.items())))
 
         # Post-loop final claim of 限定活动 & 赛季充电站 if red dots appeared after playing!
         if played > 0:

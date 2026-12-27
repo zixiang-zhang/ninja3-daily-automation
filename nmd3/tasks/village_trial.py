@@ -217,6 +217,7 @@ class VillageTrialTask(BaseTask):
         stop_note = ""
         skipped_unsweepable = 0
         stop_out_of_rice = False
+        progress_unverified = False
         exhausted_resources = set()
 
         for target_res in priority:
@@ -264,8 +265,9 @@ class VillageTrialTask(BaseTask):
                     # Sweep ALL remaining attempts on this BOSS floor using '扫荡' ONLY!
                     sweeps_done = 0
                     stagnant_tries = 0
-                    max_loops = max(card_rem or 0, 3) + 1
-                    for _ in range(max_loops):
+                    # Actual remaining attempts drive the loop; the first OCR
+                    # reading is not a reliable maximum.
+                    while True:
                         rice_before = self._read_rice_balls(sel_img)
                         if rice_before is not None and rice_before < 5:
                             stop_out_of_rice = True
@@ -275,7 +277,11 @@ class VillageTrialTask(BaseTask):
                         rem_before = self._read_selected_remaining(sel_img)
                         if rem_before is None:
                             rem_before = self._read_card_remaining(sel_img, x1, x2)
-                        if rem_before is None or rem_before <= 0:
+                        if rem_before is None:
+                            progress_unverified = True
+                            stop_note = "扫荡剩余次数未核验，暂退"
+                            break
+                        if rem_before <= 0:
                             break
 
                         sweep_xy = self._find_sweep_button_xy(sel_img)
@@ -324,6 +330,11 @@ class VillageTrialTask(BaseTask):
                         if verified_decrement:
                             sweeps_done += 1
                             stagnant_tries = 0
+                            self.note_progress("village_sweep",(floor_name,target_res,rem_after,rice_after))
+                            if rem_after is None or rem_after >= rem_before:
+                                progress_unverified = True
+                                stop_note = "扫荡扣除饭团但剩余次数未核验减少，暂退"
+                                break
                             logger.info(
                                 "[忍村试炼] %s 扫荡核验成功 (剩余 %d -> %s, 饭团 %s -> %s)。",
                                 floor_name,
@@ -346,6 +357,8 @@ class VillageTrialTask(BaseTask):
                                 self.nav.tap(640, 645, wait=0.8)
                                 sel_img = self.nav.capture()
                             if stagnant_tries >= 2:
+                                progress_unverified = True
+                                stop_note = "扫荡连续两次未核验进展，暂退"
                                 break
 
                     if sweeps_done > 0:
@@ -387,4 +400,4 @@ class VillageTrialTask(BaseTask):
                 f"{summary}；收尾未能退出回主界面",
                 details=swept_log + ([stop_note] if stop_note else []) + ["收尾未能退出回主界面"],
             )
-        return TaskResult(self.display_name, "ok", summary, details=swept_log + ([stop_note] if stop_note else []))
+        return TaskResult(self.display_name, "partial" if progress_unverified else "ok", summary, details=swept_log + ([stop_note] if stop_note else []))

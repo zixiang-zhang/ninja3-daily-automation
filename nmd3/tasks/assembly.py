@@ -2341,12 +2341,14 @@ class WorkshopDailyTask(BaseTask):
         if bounty_mins > 0:
             deadline = time.time() + bounty_mins * 60.0
             self.nav.tap_text("工坊赏金", roi=(60, 50, 1220, 260), wait=1.4, img=inner, check_drift=False)
-            while time.time() < deadline and runs_done < 20:
+            stop_reason = ""
+            while time.time() < deadline:
                 self.nav.check_control()
                 ws_cur = self.nav.capture(check_drift=False)
                 ws_cur_txt = read_zones_safe(self.nav.vision, ws_cur, ((40, 10, 1240, 250), (60, 560, 1245, 718)))
                 if not any(k in ws_cur_txt for k in ("地图作品", "工坊挑战", "工坊赏金", "随机匹配", "单人挑战")):
                     logger.warning("[创意工坊] 未核验停留在创意工坊页面，停止继续盲点。")
+                    stop_reason = "工坊页面未核验"
                     break
                 if "工坊赏金" in ws_cur_txt and "单人挑战" not in ws_cur_txt:
                     self.nav.tap_text("工坊赏金", roi=(60, 50, 1220, 260), wait=1.0, img=ws_cur, check_drift=False)
@@ -2355,6 +2357,7 @@ class WorkshopDailyTask(BaseTask):
                 if not self.nav.tap_text(["单人挑战", "开始挑战", "开始"], roi=(760, 620, 1275, 718), wait=2.2, img=detail, check_drift=False):
                     if not self.nav.vision.has_text(detail, ["地图", "作者", "通关", "挑战", "工坊"], roi=(100, 80, 1180, 680)):
                         logger.warning("[创意工坊] 未检测到地图详情/开始按钮，停止本轮。")
+                        stop_reason = "地图详情/开始按钮未核验"
                         break
                     self.nav.tap(956, 682, wait=2.2, check_drift=False)
                 self.nav.clear_expected_pages()
@@ -2364,12 +2367,16 @@ class WorkshopDailyTask(BaseTask):
                     return TaskResult(self.display_name, "partial",
                                       f"创意工坊赏金第{runs_done + 1}局未正常结算（未核验），已核验完成 {runs_done} 局")
                 runs_done += 1
+                self.note_progress("workshop_settled",runs_done)
                 self.nav.dismiss_reward_popups(2)
-                if self.nav.is_home():
+                if self.nav.is_home() and time.time() < deadline:
+                    stop_reason = "限时尚未结束但已返回主界面"
                     break
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             if runs_done == 0:
                 return TaskResult(self.display_name, "partial", "创意工坊赏金未核验完成任何一局，下次重试")
+            if stop_reason:
+                return TaskResult(self.display_name, "partial", f"创意工坊已结算{runs_done}局，{stop_reason}，等待续做")
             return TaskResult(self.display_name, "ok", f"创意工坊赏金限时({bounty_mins}分钟)完成 {runs_done} 局（已结算）")
 
         # Default: Open first featured map card at (490, 315) and tap '单人挑战' (works for both solo-only right corner & co-op left-of-2!)

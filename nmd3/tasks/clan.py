@@ -302,9 +302,9 @@ class ClanDailyTask(BaseTask):
         firstclear_cnt = 0
         fights_without_claim = 0
         stop_note = ""
-        # Each tier takes TWO operations (fight + personal claim), not one.
-        # A six-step cap silently exited immediately after the third tier.
-        for _tier_round in range(20):
+        # Continue through verified tiers, not a fixed number of operations.
+        seen_claimed_tiers = set()
+        while True:
             img = _enter_boss_page()
             if img is None:
                 stop_note = "未能进入家族首领界面（未核验）"
@@ -325,6 +325,10 @@ class ClanDailyTask(BaseTask):
                 if self.nav.vision.is_safe_non_jade_roi(img, c_roi, strict_no_jade=self.nav.strict_no_jade):
                     logger.info("[家族首领] 检测到「%s」，点击领取并检查下一难度首领...", claim_box.text)
                     before_tier = self.nav.vision.read_text_concat(img, roi=(550,205,815,275)) or ""
+                    normalized_tier = re.sub(r"\s+", "", before_tier)
+                    if normalized_tier and normalized_tier in seen_claimed_tiers:
+                        stop_note = "首领奖励档位重复（未核验），避免重复挑战"
+                        break
                     self.nav.tap(claim_box.cx, claim_box.cy, wait=1.2,check_drift=False)
                     self.nav.dismiss_reward_popups(3)
                     after = self.nav.capture(check_drift=False)
@@ -338,6 +342,9 @@ class ClanDailyTask(BaseTask):
                         stop_note = "家族首领奖励点击后未核验领取"
                         break
                     claimed_cnt += 1
+                    if normalized_tier:
+                        seen_claimed_tiers.add(normalized_tier)
+                        self.note_progress("clan_boss_claim",normalized_tier)
                     fights_without_claim = 0
                     continue
                 stop_note = "家族首领奖励按钮安全性未核验"
@@ -401,8 +408,6 @@ class ClanDailyTask(BaseTask):
             else:
                 stop_note = "无领取/挑战/创建队伍入口（未核验全部难度）"
             break
-        else:
-            stop_note = "首领循环达保护上限（未核验全部难度）"
 
         self._safe_back_to_clan_hall(2)
         parts = []
@@ -746,16 +751,20 @@ class ClanDailyTask(BaseTask):
             self._safe_back_to_clan_hall(2)
             return "未能进入备战副本界面"
 
-        max_challenges_per_module = max(1, int(self.cfg.get("clan", {}).get("prep_max_challenges_per_module", 6)))
+        try:
+            no_progress_limit = max(1,min(5,int(self.cfg.get("clan",{}).get("prep_no_progress_rounds",2))))
+        except (TypeError,ValueError):
+            no_progress_limit = 2
         summaries: List[str] = []
         all_done = True
 
         for slot_idx, (card_x, card_y) in enumerate(self.PREP_MODULE_SLOTS):
             module_done = False
             challenges = 0
-            last_progress_sig = ()
+            seen_progress = set()
+            seen_claim_states = set()
             stagnant = 0
-            for _round in range(max_challenges_per_module + 3):
+            while True:
                 cur = self.nav.capture(check_drift=False)
                 if not self._is_prep_page(cur):
                     # Combat settlement may land on abyss/hall: re-enter prep page.
@@ -784,6 +793,7 @@ class ClanDailyTask(BaseTask):
                     module_done = True
                     break
 
+                initial_claim_state = (rows, claimed, self._prep_progress_signature(pop_txt))
                 # Claim ONLY genuinely unlocked tiers (yellow/gold button + progress cur >= req);
                 # NEVER click disabled GRAY 「领取」 buttons (e.g. 0/70, 0/130) — close & go fight 「挑战」!
                 claimed_in_popup = 0
@@ -829,29 +839,32 @@ class ClanDailyTask(BaseTask):
                     break
                 if claimed_in_popup > 0:
                     self._close_prep_rewards()
+                    if initial_claim_state in seen_claim_states:
+                        summaries.append(f"{name}领奖状态反复出现（未核验）")
+                        all_done = False
+                        break
+                    seen_claim_states.add(initial_claim_state)
+                    self.note_progress("clan_prep_claim",(slot_idx,rows,claimed,self._prep_progress_signature(pop_txt)))
                     continue
 
                 # Progress incomplete -> close popup and challenge.
                 self._close_prep_rewards()
-                if challenges >= max_challenges_per_module:
-                    summaries.append(f"{name}挑战{challenges}次后奖励仍未领满({claimed}/{rows}档)")
-                    all_done = False
-                    break
                 # Stagnation guard: same progress signature after a fight = stuck.
                 sig = self._prep_progress_signature(pop_txt)
                 if not sig:
                     summaries.append(f"{name}个人贡献进度未核验，停止重复挑战")
                     all_done = False
                     break
-                if sig == last_progress_sig:
+                if (sig,claimed) in seen_progress:
                     stagnant += 1
-                    if stagnant >= 2:
+                    if stagnant >= no_progress_limit:
                         summaries.append(f"{name}实际贡献连续无变化停止({claimed}/{rows}档已领取，{sig})")
                         all_done = False
                         break
                 else:
                     stagnant = 0
-                    last_progress_sig = sig
+                    seen_progress.add((sig,claimed))
+                    self.note_progress("clan_prep",(slot_idx,sig,claimed))
 
                 cur = self.nav.capture(check_drift=False)
                 btn = self.nav.vision.find_text(cur, "挑战", roi=(880, 420, 1230, 560))

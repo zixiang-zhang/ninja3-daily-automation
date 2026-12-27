@@ -2452,6 +2452,11 @@ class BaseTask(ABC):
             reset = timedelta(hours=5, minutes=5)
         return (now - reset).date()
 
+    def note_progress(self, milestone: str, state) -> bool:
+        """Report a verified game-state change, never just a click or elapsed time."""
+        note = getattr(self.nav, "note_task_progress", None)
+        return bool(note and note(milestone, state))
+
     def _watchdog_timeout_sec(self) -> float:
         """本任务的看门狗上限秒数；0 = 关闭/豁免（长蹲守类任务）。"""
         if self.watchdog_exempt or self.task_id in self.WATCHDOG_EXEMPT_TASK_IDS:
@@ -2553,7 +2558,7 @@ class BaseTask(ABC):
             # 先关看门狗再归位，否则 return_home 内部 check_control 会立刻再抛超时。
             if hasattr(self.nav, "clear_task_deadline"):
                 self.nav.clear_task_deadline()
-            logger.error("[看门狗] %s，正在退回主界面恢复（未完成，不写 checkpoint，下次续做）...", exc)
+            logger.warning("[看门狗] %s，正在退回主界面恢复（未完成，不写 checkpoint，下次续做）...", exc)
             home_ok = False
             try:
                 home_ok = bool(self.nav.return_home(max_steps=10))
@@ -2567,7 +2572,7 @@ class BaseTask(ABC):
                 name=self.display_name,
                 status="partial",
                 summary=(
-                    f"任务超时({timeout_sec:g}s)看门狗中断，已{'退回主界面' if home_ok else '尝试恢复'}，"
+                    f"连续无已核验进展超时({timeout_sec:g}s)看门狗中断，已{'退回主界面' if home_ok else '尝试恢复'}，"
                     "下次将从断点续做"
                 ),
                 duration_sec=round(time.time() - t0, 1),

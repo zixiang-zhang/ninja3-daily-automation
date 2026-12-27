@@ -18,6 +18,7 @@ safety:
   max_error_retries: 2
   resume_skip_completed: true
   checkpoint_path: logs/checkpoint.json
+  # 连续无已核验进展的秒数（不是模块总时长）；0 为关闭
   task_timeout_sec: 1800
   speed_profile: normal
   ocr_backend: auto
@@ -221,8 +222,8 @@ clan:
   boss_wait_seconds: 90
   boss_recruit_attempts: 3
   prep_dungeon: true
+  prep_no_progress_rounds: 2
   prep_bats_timed_route: true  # 匹配实测阵容/1280x720时使用固定时间轴
-  prep_max_challenges_per_module: 6
   clan_war: true
   clan_war_patrol_minutes: 120
   clan_war_patrol_interval_sec: 20

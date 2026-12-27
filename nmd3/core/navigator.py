@@ -32,7 +32,7 @@ class ClanWarPreemptError(Exception):
 
 
 class TaskTimeoutError(Exception):
-    """Raised by the global watchdog when a task exceeds safety.task_timeout_sec.
+    """Raised when a task has no new verified progress for safety.task_timeout_sec.
 
     check_control() 在每次 sleep/capture/tap 前检查任务 deadline，超时即抛
     本异常打断卡死/无限循环的模块；BaseTask.execute 捕获后退回主界面并
@@ -42,7 +42,7 @@ class TaskTimeoutError(Exception):
     def __init__(self, label: str = "", timeout_sec: float = 0.0):
         self.label = label
         self.timeout_sec = timeout_sec
-        super().__init__(f"任务「{label}」超过看门狗上限 {timeout_sec:g}s")
+        super().__init__(f"任务「{label}」连续 {timeout_sec:g}s 无已核验进展")
 
 
 class PageDriftError(Exception):
@@ -158,6 +158,7 @@ class GameNavigator:
         self._task_deadline: Optional[float] = None
         self._task_deadline_label: str = ""
         self._task_timeout_sec: float = 0.0
+        self._task_progress_seen: set = set()
         # 最高优先级定时抢占钩子（周六/周日北京时间20:00家族战）：非空返回触发原因时立即抛 ClanWarPreemptError。
         self._preempt_check: Optional[Callable[[], Optional[str]]] = None
         self._preempt_inhibited: bool = False
@@ -177,9 +178,10 @@ class GameNavigator:
         self._last_drift_verified_img = None
 
     def set_task_deadline(self, timeout_sec: float, label: str = "") -> None:
-        """启动全局看门狗：timeout_sec 秒后 check_control 抛 TaskTimeoutError。
+        """启动无进展看门狗：连续 timeout_sec 秒无已核验进展才抛 TaskTimeoutError。
         timeout_sec <= 0 表示关闭（长蹲守类任务由 BaseTask 豁免，不调用本方法）。"""
         if timeout_sec and float(timeout_sec) > 0:
+            self._task_progress_seen.clear()
             self._task_timeout_sec = float(timeout_sec)
             self._task_deadline = time.time() + float(timeout_sec)
             self._task_deadline_label = label
@@ -190,6 +192,25 @@ class GameNavigator:
         self._task_deadline = None
         self._task_deadline_label = ""
         self._task_timeout_sec = 0.0
+        self._task_progress_seen.clear()
+
+    def note_task_progress(self, milestone: str, state) -> bool:
+        """Renew the inactivity deadline only for new, verified semantic milestones.
+
+        A repeated frame, animation, button click, or A/B page oscillation is
+        not progress. Callers must pass a hashable, verified state (e.g.
+        quest counters or a claimed tier). The set is scoped to this task.
+        """
+        if self._task_deadline is None:
+            return False
+        token = (milestone, state)
+        if token in self._task_progress_seen:
+            return False
+        self.check_control()
+        self._task_progress_seen.add(token)
+        self._task_deadline = time.time() + self._task_timeout_sec
+        logger.debug("[看门狗] 已核验新进展 %s=%s，重新计算无进展计时", milestone, state)
+        return True
 
     def check_control(self) -> None:
         if self._stop_check and self._stop_check():
@@ -749,6 +770,8 @@ class GameNavigator:
         actual = self.detect_page(img)
         if actual != "unknown" and actual not in exp_set:
             raise PageDriftError(exp_set, actual)
+        if actual in exp_set and actual not in ("home", "unknown", "reward_modal", "combat_active"):
+            self.note_task_progress("verified_page", actual)
         return img
 
     def capture(self, handle_interrupts: bool = True, check_drift: bool = True) -> np.ndarray:
@@ -796,6 +819,8 @@ class GameNavigator:
             actual = self.detect_page(img)
             if actual == "unknown" and self._looks_like_combat_hud(img):
                 actual = "combat_active"
+            if actual in self._expected_pages and actual not in ("home", "unknown", "reward_modal", "combat_active"):
+                self.note_task_progress("verified_page", actual)
             was_invite = bool(getattr(self, "_invite_interrupted_task", False))
             if actual not in ("unknown", "reward_modal") and actual not in self._expected_pages:
                 self._last_img = img
@@ -2722,10 +2747,11 @@ class GameNavigator:
             target_page = ENTRY_PAGE.get(entry_key, entry_key)
             try:
                 if self.navigate_via_graph(target_page):
+                    self.note_task_progress("verified_entry", entry_key)
                     if expected_pages is not None:
                         self.set_expected_pages(expected_pages)
                     return True
-            except (StopRequested, KickedOfflineError, ClanWarPreemptError):
+            except (StopRequested, KickedOfflineError, ClanWarPreemptError, TaskTimeoutError):
                 raise
             except Exception as exc:  # 图导航异常不拖垮旧逻辑
                 logger.warning("[页面图] 导航异常，回退旧逻辑: %s", exc)
@@ -2747,6 +2773,7 @@ class GameNavigator:
                 if expected_pages is not None and pre_page in expected_pages:
                     logger.info("[入口确认] 延迟加载已完成，当前已进入目标页面(%s)！", pre_page)
                     self.set_expected_pages(expected_pages)
+                    self.note_task_progress("verified_entry", entry_key)
                     return True
                 logger.warning("[入口保护] 即将点击 %s 前检测到已离开主界面(%s)，先返回主界面！", entry_key, pre_page)
                 if not self.return_home():
@@ -2776,6 +2803,8 @@ class GameNavigator:
                     return False
             if actual != "home":
                 if expected_pages is None or actual in expected_pages:
+                    if actual != "unknown":
+                        self.note_task_progress("verified_entry", entry_key)
                     if expected_pages is not None:
                         self.set_expected_pages(expected_pages)
                     return True
@@ -2848,6 +2877,7 @@ class GameNavigator:
             else self.capture(handle_interrupts=True, check_drift=False)
         )
         if cur is not None and self.detect_page(cur) == hub_entry:
+            self.note_task_progress("verified_entry", hub_entry)
             logger.info("[无缝衔接] 已在「%s」同一入口大厅内，直接切入下一板块无需退回主界面！", hub_entry)
             if expected_pages is not None:
                 self.set_expected_pages(expected_pages)
