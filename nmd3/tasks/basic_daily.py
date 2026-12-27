@@ -267,6 +267,12 @@ class DailySignInTask(BaseTask):
                 "partial",
                 f"已点击 {target_txt} 但累计签到未增长({days_before}→{days_after})，未确认签到成功",
             )
+        if days_before >= 25:
+            return TaskResult(
+                self.display_name,
+                "ok",
+                f"本月25天签到奖励已全部领满(累计 {days_before} 次)",
+            )
         return TaskResult(
             self.display_name,
             "partial",
@@ -1356,10 +1362,32 @@ class LimitedEventTask(BaseTask):
                     break
                 if not clicked or limited_unverified:
                     break
-            # Also scroll the left sidebar DOWN once to inspect bottom limited tabs (e.g. 新/幻化武器秘闻「雪原剑客行」):
-            # ONLY enter tabs that have a red dot (never click claimed weapon-lore rows into story replay!)
+            # Also scroll the left sidebar DOWN once to inspect bottom limited tabs:
+            # 1) 「猫太酬宾礼」带红点时只点顶部免费「每周惊喜」（每周刷新一次，绝不点 ¥6 购买！）
+            # 2) 「雪原剑客行」等武器秘闻页签主动点开核验4章是否全部领完！
             if not limited_unverified:
                 cur_sb = self.nav.capture()
+                # 先检查当前可视左侧栏里「猫太酬宾礼」是否带红点（每周惊喜免费领）
+                for b_mt in self.nav.vision.ocr(cur_sb, roi=(10, 95, 245, 705)):
+                    if "猫太" in (b_mt.text or ""):
+                        mt_dot_roi = (170, max(85, b_mt.cy - 68), 248, min(710, b_mt.cy + 22))
+                        if self.nav.vision.has_red_dot_badge(cur_sb, mt_dot_roi, threshold=0.55):
+                            logger.info("[限时活动] 检测到「猫太酬宾礼」红点，切换仅检查免费「每周惊喜」(绝不碰¥6购买)...")
+                            self.nav.tap(b_mt.cx, b_mt.cy, wait=1.2)
+                            mt_img = self.nav.capture()
+                            wk_box = self.nav.vision.find_text(mt_img, ["每周惊喜", "惊喜"], roi=(540, 200, 840, 340))
+                            if wk_box is not None and self.nav.vision.has_red_dot_badge(
+                                mt_img, (wk_box.x2 - 20, max(180, wk_box.y1 - 35), min(900, wk_box.x2 + 55), wk_box.y2 + 25), threshold=0.52
+                            ):
+                                wk_roi = (max(0, wk_box.x1 - 40), max(0, wk_box.y1 - 25), min(1280, wk_box.x2 + 40), min(720, wk_box.y2 + 25))
+                                if self.nav.vision.is_safe_non_jade_roi(mt_img, wk_roi, strict_no_jade=True):
+                                    logger.info("[限时活动] 点击猫太酬宾礼免费「每周惊喜」(%d, %d)...", wk_box.cx, wk_box.cy)
+                                    self.nav.tap(wk_box.cx, wk_box.cy, wait=1.2)
+                                    self.nav.dismiss_reward_popups(3)
+                                    claimed_limited += 1
+                                    details.append("猫太每周惊喜免费领x1")
+                        break
+
                 self.nav.swipe(115, 580, 115, 180, ms=450, wait=0.9)
                 bot_sb = self.nav.capture()
                 for b in self.nav.vision.ocr(bot_sb, roi=(10, 95, 245, 705)):
@@ -1370,19 +1398,22 @@ class LimitedEventTask(BaseTask):
                         or any(skip in s_lbl for skip in ("修罗", "累充", "充值", "累积", "特惠", "猫太"))
                     ):
                         continue
+                    is_sword_lore = any(k in s_lbl for k in ("雪原剑客", "剑客行"))
                     tab_dot_roi = (170, max(85, b.cy - 68), 248, min(710, b.cy + 22))
                     has_dot = self.nav.vision.has_red_dot_badge(bot_sb, tab_dot_roi, threshold=0.58)
-                    if not has_dot:
+                    if not has_dot and not is_sword_lore:
                         continue
-                    logger.info("[限时活动] 左侧栏下方发现带红点活动页签「%s」(%d, %d)，切换核验免费奖励...", s_lbl, b.cx, b.cy)
+                    logger.info("[限时活动] 左侧栏下方切换至活动页签「%s」(%d, %d, red_dot=%s)核验免费奖励...", s_lbl, b.cx, b.cy, has_dot)
                     self.nav.tap(b.cx, b.cy, wait=1.2)
                     pg_img = self.nav.capture()
                     pg_txt = self.nav.vision.read_text_concat(pg_img, roi=(250, 90, 1180, 620))
-                    if self._is_weapon_lore_page(pg_txt):
+                    if self._is_weapon_lore_page(pg_txt) or is_sword_lore:
                         lore_c = self._claim_weapon_lore_chapters(pg_img, tab_has_red_dot=True)
                         if lore_c > 0:
                             claimed_limited += lore_c
-                            details.append(f"武器秘闻免费领x{lore_c}")
+                            details.append(f"武器秘闻({s_lbl})免费领x{lore_c}")
+                        else:
+                            details.append(f"武器秘闻({s_lbl})4章已核验")
                     elif not self._is_cum_recharge_page(pg_txt) and not any(k in pg_txt for k in ("猫太酬宾", "猫太")):
                         # Standard free claim button on any other newly-scrolled limited tab (strict filter + verify!)
                         for b_c in self.nav.vision.find_all_text(

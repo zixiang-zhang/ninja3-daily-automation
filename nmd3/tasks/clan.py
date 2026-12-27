@@ -229,78 +229,106 @@ class ClanDailyTask(BaseTask):
         return msg
 
     def _do_clan_boss(self) -> str:
-        # In Clan Right Room: 首领 lantern high up at (225, 168)
-        entered = False
-        img = None
-        for _ in range(2):
-            self.nav.tap(225, 168, wait=1.8)
-            img = self.nav.capture()
-            if self._dismiss_stray_profile(img):
-                continue
-            boss_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 520, 125), (150, 470, 860, 680)))
-            if any(k in boss_txt for k in ("家族首领", "本周已完成首领击杀", "首领击杀", "切换")):
-                entered = True
+        """家族首领连打循环：进首领页 -> 有「领取奖励」先领奖并自动刷新下一难度(如普通→精英) ->
+        继续「创建队伍」拉人开打 -> 打完领奖再打下一阶，直到全部击杀或没人来达到重试上限后安全退出。"""
+        def _enter_boss_page():
+            for _ in range(2):
+                cur = self.nav.capture()
+                if self._dismiss_stray_profile(cur):
+                    continue
+                b_txt = read_zones_safe(self.nav.vision, cur, ((60, 10, 520, 125), (150, 470, 860, 680)))
+                if any(k in b_txt for k in ("家族首领", "本周已完成首领击杀", "首领击杀", "切换")):
+                    return cur
+                self.nav.tap(225, 168, wait=1.8)
+            cur = self.nav.capture()
+            b_txt = read_zones_safe(self.nav.vision, cur, ((60, 10, 520, 125), (150, 470, 860, 680)))
+            if any(k in b_txt for k in ("家族首领", "本周已完成首领击杀", "首领击杀", "切换")):
+                return cur
+            return None
+
+        claimed_cnt = 0
+        fought_cnt = 0
+        stop_note = ""
+        for _tier_round in range(6):
+            img = _enter_boss_page()
+            if img is None:
+                if claimed_cnt or fought_cnt:
+                    break
+                return "未能进入家族首领界面"
+
+            mid_txt = self.nav.vision.read_text_concat(img, roi=(150, 480, 860, 680))
+
+            # 1) 有「领取奖励」先领奖（领完会出现下一难度如 雷龙·精英，立刻继续循环！）
+            claim_box = self.nav.vision.find_text(img, ["领取奖励", "领取"], roi=(150, 450, 860, 700))
+            if claim_box and "已领取" not in claim_box.text:
+                c_roi = (max(0, claim_box.x1 - 50), max(0, claim_box.y1 - 20), min(1280, claim_box.x2 + 50), min(720, claim_box.y2 + 20))
+                if self.nav.vision.is_safe_non_jade_roi(img, c_roi, strict_no_jade=self.nav.strict_no_jade):
+                    logger.info("[家族首领] 检测到「%s」，点击领取并检查下一难度首领...", claim_box.text)
+                    self.nav.tap(claim_box.cx, claim_box.cy, wait=1.2)
+                    self.nav.dismiss_reward_popups(3)
+                    after = self.nav.capture()
+                    still = self.nav.vision.find_text(after, ["领取奖励", "领取"], roi=(150, 450, 860, 700))
+                    after_txt = self.nav.vision.read_text_concat(after, roi=(150, 450, 860, 700))
+                    if still is not None and "已领取" not in still.text and "已领取" not in after_txt:
+                        stop_note = "家族首领奖励点击后未核验领取"
+                        break
+                    claimed_cnt += 1
+                    continue
+
+            if any(k in mid_txt for k in ("本周已完成首领击杀", "已击杀", "今日已挑战", "剩余挑战次数:0", "剩余挑战次数：0", "未召唤", "暂无首领")):
+                stop_note = "本周首领已全击杀或无剩余次数"
                 break
-        if not entered or img is None:
-            return "未能进入家族首领界面"
 
-        mid_txt = self.nav.vision.read_text_concat(img, roi=(150, 480, 860, 680))
-
-        # Check for claimable rewards first (strictly skip 已领取 & paid buttons; x <= 860 avoids leaderboard!)
-        claim_box = self.nav.vision.find_text(img, ["领取奖励", "领取"], roi=(150, 450, 860, 700))
-        if claim_box and "已领取" not in claim_box.text:
-            c_roi = (max(0, claim_box.x1 - 50), max(0, claim_box.y1 - 20), min(1280, claim_box.x2 + 50), min(720, claim_box.y2 + 20))
-            if self.nav.vision.is_safe_non_jade_roi(img, c_roi, strict_no_jade=self.nav.strict_no_jade):
-                self.nav.tap(claim_box.cx, claim_box.cy, wait=1.2)
-                self.nav.dismiss_reward_popups(3)
-                after = self.nav.capture()
-                still = self.nav.vision.find_text(after, ["领取奖励", "领取"], roi=(150, 450, 860, 700))
-                after_txt = self.nav.vision.read_text_concat(after, roi=(150, 450, 860, 700))
-                self._safe_back_to_clan_hall(1)
-                if still is not None and "已领取" not in still.text and "已领取" not in after_txt:
-                    return "家族首领奖励点击后未核验领取"
-                return "已领取家族首领奖励（已核验）"
-
-        if any(k in mid_txt for k in ("本周已完成首领击杀", "已击杀", "今日已挑战", "剩余挑战次数:0", "剩余挑战次数：0", "未召唤", "暂无首领")):
-            self._safe_back_to_clan_hall(1)
-            return "家族首领本周已击杀或今日无剩余次数/未召唤"
-
-        # Prefer explicit 创建队伍 BEFORE generic 挑战 (so '剩余挑战次数' header never shadows 创建队伍!)
-        create_btn = self.nav.vision.find_text(img, "创建队伍", roi=(200, 480, 850, 690))
-        if create_btn is not None:
-            if self.nav.vision.has_jade_icon(
-                    img, (create_btn.x1 - 50, create_btn.y1 - 20,
-                          create_btn.x2 + 50, create_btn.y2 + 20)):
-                self._safe_back_to_clan_hall(1)
-                return "家族首领创建队伍按钮附近检出勾玉，未核验跳过"
-            logger.info("[家族首领] 点击创建队伍，防御式进入首领房...")
-            self.nav.clear_expected_pages()
-            self.nav.tap(create_btn.cx, create_btn.cy, wait=2.5, check_drift=False)
-            outcome = self._handle_clan_boss_room()
-            self._safe_back_to_clan_hall(2)
-            self.nav.set_expected_pages({"clan", "clan_pray", "clan_boss", "clan_prep", "profile"})
-            if outcome == "fought":
-                return "已参与家族首领(创建队伍邀请族员并自动战斗)"
-            if outcome.startswith("wait_timeout"):
-                return f"已创建家族首领队伍并发送族员邀请+家族聊天招募，{outcome.split(':', 1)[-1]}，已安全退房"
-            return f"家族首领创建队伍后{outcome}（未核验）"
-
-        # Direct challenge button fallback (exclude '挑战次数'/'挑战时间' labels!)
-        btn = None
-        for cand in self.nav.vision.find_all_text(img, ["开始挑战", "挑战", "进入"], roi=(200, 480, 850, 690)):
-            if not any(bad in cand.text for bad in ("次数", "时间", "记录", "排行", "已挑战")):
-                btn = cand
+            # 2) 「创建队伍」拉人开打：打完后继续循环领奖并打下一难度；若没人来达到重试上限则直接结束进入下一模块！
+            create_btn = self.nav.vision.find_text(img, "创建队伍", roi=(200, 480, 850, 690))
+            if create_btn is not None:
+                if self.nav.vision.has_jade_icon(
+                        img, (create_btn.x1 - 50, create_btn.y1 - 20,
+                              create_btn.x2 + 50, create_btn.y2 + 20)):
+                    stop_note = "创建队伍按钮附近检出勾玉，跳过"
+                    break
+                logger.info("[家族首领] 点击创建队伍（第%d阶），防御式进入首领房...", fought_cnt + 1)
+                self.nav.clear_expected_pages()
+                self.nav.tap(create_btn.cx, create_btn.cy, wait=2.5, check_drift=False)
+                outcome = self._handle_clan_boss_room()
+                self.nav.set_expected_pages({"clan", "clan_pray", "clan_boss", "clan_prep", "profile"})
+                if outcome == "fought":
+                    fought_cnt += 1
+                    logger.info("[家族首领] 第%d阶首领战斗结束，返回首领页领奖并检查下一难度...", fought_cnt)
+                    continue
+                if outcome.startswith("wait_timeout"):
+                    stop_note = f"招募达重试上限({outcome.split(':', 1)[-1]})已退房"
+                    break
+                stop_note = f"创建队伍后{outcome}"
                 break
-        if btn and not self.nav.vision.has_jade_icon(img, (btn.x1 - 50, btn.y1 - 20, btn.x2 + 50, btn.y2 + 20)):
-            self.nav.tap(btn.cx, btn.cy, wait=3.0)
-            settled = self.combat.run_until_settled(mode="auto", max_seconds=150, label="家族首领")
-            self._safe_back_to_clan_hall(2)
-            if not settled:
-                return "家族首领自动战斗未正常结算（未核验）"
-            return "已参与家族首领(自动战斗，已结算)"
 
-        self._safe_back_to_clan_hall(1)
-        return "家族首领状态未核验（无领取/挑战/创建队伍入口）"
+            # 3) Direct challenge button fallback
+            btn = None
+            for cand in self.nav.vision.find_all_text(img, ["开始挑战", "挑战", "进入"], roi=(200, 480, 850, 690)):
+                if not any(bad in cand.text for bad in ("次数", "时间", "记录", "排行", "已挑战")):
+                    btn = cand
+                    break
+            if btn and not self.nav.vision.has_jade_icon(img, (btn.x1 - 50, btn.y1 - 20, btn.x2 + 50, btn.y2 + 20)):
+                self.nav.tap(btn.cx, btn.cy, wait=3.0)
+                settled = self.combat.run_until_settled(mode="auto", max_seconds=150, label="家族首领")
+                if settled:
+                    fought_cnt += 1
+                    continue
+                stop_note = "自动战斗未正常结算（未核验）"
+                break
+
+            stop_note = "无领取/挑战/创建队伍入口"
+            break
+
+        self._safe_back_to_clan_hall(2)
+        parts = []
+        if fought_cnt:
+            parts.append(f"连打首领{fought_cnt}场")
+        if claimed_cnt:
+            parts.append(f"领取首领奖励{claimed_cnt}次")
+        if stop_note:
+            parts.append(stop_note)
+        return "家族首领：" + "，".join(parts) if parts else "家族首领已检查"
 
     def _invite_clan_members_and_chat(self, room_img) -> tuple[int, bool]:
         """Inside 家族Boss room: click an empty '+ 点击邀请族员' slot to open right drawer ->
@@ -654,23 +682,42 @@ class ClanDailyTask(BaseTask):
                     module_done = True
                     break
 
-                # Claim ALL claimable tiers inside one open popup (strictly excluding 已领取/不可领取/未领取/未达成)!
+                # Claim ONLY genuinely unlocked tiers (yellow/gold button + progress cur >= req);
+                # NEVER click disabled GRAY 「领取」 buttons (e.g. 0/70, 0/130) — close & go fight 「挑战」!
                 claimed_in_popup = 0
                 for _claim_i in range(5):
                     claim_btn = None
                     for b in self.nav.vision.find_all_text(pop, ["领取"], roi=(600, 240, 1020, 540)):
-                        if not any(bad in b.text for bad in ("已领取", "己领取", "已领", "不可领取", "未领取", "无法领取", "未达成")):
-                            claim_btn = b
-                            break
+                        if any(bad in b.text for bad in ("已领取", "己领取", "已领", "不可领取", "未领取", "无法领取", "未达成")):
+                            continue
+                        # 1) 按钮颜色核验：未达成时「领取」是灰底(低饱和度 S<55)，可领取时为高亮黄/橙底
+                        bp = pop[max(0, b.y1 - 10):min(720, b.y2 + 10), max(0, b.x1 - 28):min(1280, b.x2 + 28)]
+                        if bp.size > 0:
+                            bhsv = cv2.cvtColor(bp, cv2.COLOR_BGR2HSV)
+                            if float(bhsv[:, :, 1].mean()) < 55.0:
+                                continue
+                        # 2) 同行进度分数核验：0/70、0/130 (cur < req) 绝不点击！
+                        row_txt = self.nav.vision.read_text_concat(
+                            pop, roi=(420, max(200, b.y1 - 18), max(430, b.x1 - 5), min(560, b.y2 + 18))
+                        )
+                        m_prog = re.search(r"(\d+)\s*/\s*(\d+)", row_txt)
+                        if m_prog and int(m_prog.group(1)) < int(m_prog.group(2)):
+                            continue
+                        claim_btn = b
+                        break
                     if claim_btn is None:
                         break
                     logger.info("[备战副本] %s 有可领取奖励档，点击领取...", name)
+                    prev_claimed = claimed
                     self.nav.tap(claim_btn.cx, claim_btn.cy, wait=1.2)
-                    self.nav.dismiss_reward_popups(2)
-                    claimed_in_popup += 1
+                    pop_dis = self.nav.dismiss_reward_popups(2)
                     pop = self.nav.capture(check_drift=False)
                     pop_txt = self.nav.vision.read_text_concat(pop, roi=(260, 200, 1040, 560))
                     rows, claimed, complete = self._parse_prep_reward_status(pop_txt)
+                    if claimed > prev_claimed or pop_dis > 0:
+                        claimed_in_popup += 1
+                    else:
+                        break
                     if complete:
                         break
                 if complete:
@@ -701,7 +748,7 @@ class ClanDailyTask(BaseTask):
                     last_progress_sig = sig
 
                 cur = self.nav.capture(check_drift=False)
-                btn = self.nav.vision.find_text(cur, "挑战", roi=(900, 390, 1230, 500))
+                btn = self.nav.vision.find_text(cur, "挑战", roi=(880, 420, 1230, 560))
                 if btn is None:
                     logger.warning("[备战副本] %s 未找到「挑战」按钮。", name)
                     summaries.append(f"{name}未找到挑战按钮(未核验)")
