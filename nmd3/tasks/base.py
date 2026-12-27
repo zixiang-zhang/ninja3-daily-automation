@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from nmd3.core.navigator import GameNavigator
+from nmd3.core.navigator import GameNavigator, arena_rank_rise_text, arena_rank_rise_layout, handle_arena_rank_rise
 
 logger = logging.getLogger("nmd3.task")
 
@@ -1213,6 +1213,7 @@ class CombatAdapter:
         "点击屏幕继续",
         "点击任意",
         "本局获得宝箱",
+        "排名上升",
         "分享和收藏",
         "悬赏成功",
         "悬赏失败",
@@ -1243,6 +1244,12 @@ class CombatAdapter:
                 s_img = self.nav.adb.screencap()
                 s_txt = read_zones_safe(self.nav.vision, s_img, (self.SETTLE_TOP_ROI, self.SETTLE_BOT_ROI))
                 cur_page = self.nav.detect_page(s_img)
+                rank_result=handle_arena_rank_rise(self.nav,s_img,s_txt)
+                if rank_result is not None:
+                    unrecognized_streak=0
+                    lobby_streak=0
+                    if not rank_result:self.nav.sleep(.5)
+                    continue
 
                 if cur_page in self.LOBBY_PAGES:
                     if not any(k in s_txt for k in self.SETTLE_OVERLAY_BLOCKERS):
@@ -1316,13 +1323,13 @@ class CombatAdapter:
                 # - Bounty / team settlement has centered yellow '确定' at (648, 678)!
                 # - Arena score screen ('最高分' / '经典模式' / '疾风模式' / '距离') has right '确定' at (1065, 658)!
                 # Search the FULL bottom bar (420..1255) first so BOTH Bounty & Arena exit immediately on attempt 1!
-                if "分享和收藏" in s_txt or ("最高分" in s_txt and ("距离" in s_txt or "忍币" in s_txt)):
+                if "分享和收藏" in s_txt or (any(k in s_txt for k in ("最高分","本轮最佳")) and ("距离" in s_txt or "忍币" in s_txt)):
                     unrecognized_streak = 0
                     if self.nav.tap_text(["确定", "确认"], roi=(420, 540, 1255, 718), wait=1.3, img=s_img, check_drift=False):
                         continue
                     if self.nav.tap_text(["返回"], roi=(280, 520, 920, 660), wait=1.3, img=s_img, check_drift=False):
                         continue
-                    is_arena_score = any(k in s_txt for k in ("最高分", "经典模式", "疾风模式", "距离"))
+                    is_arena_score = any(k in s_txt for k in ("最高分", "本轮最佳", "经典模式", "疾风模式", "距离"))
                     if is_arena_score:
                         self.nav.tap(1065, 658, wait=1.3, check_drift=False)
                     else:
@@ -1622,7 +1629,9 @@ class CombatAdapter:
                     "本局得分",
                     "恭喜获得",
                 )
-                is_strong_settle = any(k in txt for k in strong_settle_kws)
+                rank_popup = is_arena and not hud_active and arena_rank_rise_layout(img) and arena_rank_rise_text(
+                    self.nav.vision.read_text_concat(img,roi=(455,25,825,112)))
+                is_strong_settle = any(k in txt for k in strong_settle_kws) or arena_rank_rise_text(txt) or rank_popup
                 is_hud_gated_settle = (not hud_active) and (
                     any(k in txt for k in hud_gated_settle_kws)
                     and not (is_arena and any(k in txt for k in ("挑战成功", "挑战失败")))

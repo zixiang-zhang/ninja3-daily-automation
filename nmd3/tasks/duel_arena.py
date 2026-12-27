@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
+from nmd3.core.navigator import arena_rank_rise_text, handle_arena_rank_rise
 
 logger = logging.getLogger("nmd3.tasks.duel")
 
@@ -339,7 +340,7 @@ class ArenaDailyTask(BaseTask):
     def is_verified_arena_lobby(cls, img: np.ndarray, vision) -> bool:
         """Require independent lobby text, never a transient page label alone."""
         txt = vision.read_text_concat(img, roi=(0, 0, 1275, 718)) or ""
-        if any(k in txt for k in ("选择忍者接力", "本局获得宝箱", "点击任意", "挑战结束",
+        if arena_rank_rise_text(txt) or any(k in txt for k in ("选择忍者接力", "本局获得宝箱", "点击任意", "挑战结束",
                                   "分享和收藏", "开始游戏", "确认进组", "备战道具")):
             return False
         in_group = any(k in txt for k in ("组别榜", "好友榜", "周常挑战", "当前排名奖励", "距离奖杯结算"))
@@ -1229,6 +1230,10 @@ class ArenaDailyTask(BaseTask):
                 continue
             stable = 0
             b_txt = read_zones_safe(nav.vision, back_img, ((0, 20, 1275, 245), (260, 220, 1020, 560), (0, 520, 1275, 718)))
+            rank_result=handle_arena_rank_rise(nav,back_img,b_txt)
+            if rank_result is not None:
+                if not rank_result:nav.sleep(.5)
+                continue
             if pg_back == "home":
                 break
             if any(k in b_txt for k in ("载入中", "加载中", "连接中")):
@@ -1237,7 +1242,7 @@ class ArenaDailyTask(BaseTask):
             if "本局获得宝箱" in b_txt:
                 nav.tap(640, 595, wait=1.3, check_drift=False)
                 continue
-            if "分享和收藏" in b_txt or ("最高分" in b_txt and "距离" in b_txt):
+            if "分享和收藏" in b_txt or (any(k in b_txt for k in ("最高分","本轮最佳")) and "距离" in b_txt):
                 nav.tap(1065, 658, wait=1.3, check_drift=False)
                 continue
             if any(k in b_txt for k in ("选择忍者接力", "挑战结束", "点击任意", "恭喜获得")):

@@ -8459,6 +8459,68 @@ def test_daily_retry_only_unfinished_or_never_started_and_not_unknown_spend():
         rm.TASK_CLASSES=old
 
 
+def test_arena_rank_rise_confirm_only_left_and_wait_for_lobby():
+    import numpy as np
+    from types import SimpleNamespace
+    from nmd3.core.navigator import arena_rank_rise_text,arena_rank_rise_layout,handle_arena_rank_rise
+    from nmd3.core.vision import TextBox
+    from nmd3.tasks.base import CombatAdapter
+    # Geometry of the supplied 1280x720 screenshot: left yellow confirmation
+    # and right blue share; deliberately no full screenshot / player info.
+    popup=np.zeros((720,1280,3),np.uint8)
+    popup[615:688,335:600]=(75,210,252)
+    popup[615:688,700:960]=(220,150,50)
+    score=np.zeros_like(popup)
+    lobby=np.zeros_like(popup)
+    state={"img":popup,"taps":[],"title":"排名上升了！","ocr_confirm":True}
+    class V:
+        def read_text_concat(self,img,roi=None):
+            if img is popup:return state["title"]+" 确定 分享 最高分 距离"
+            if img is score:return "本轮最佳 距离 忍币 确定"
+            return "竞技场 组别榜 周常挑战 经典模式"
+        def find_text(self,img,kws,roi=None,**kw):
+            if img is popup and state["ocr_confirm"] and roi==(330,610,610,695):
+                return TextBox("确定",.99,430,630,504,672)
+            return None
+    class N:
+        vision=V()
+        _expected_pages=None
+        def __init__(self):
+            self.adb=SimpleNamespace(screencap=lambda:state["img"])
+        def sleep(self,*a):pass
+        def clear_expected_pages(self):pass
+        def detect_page(self,img):return "arena" if img is lobby else "combat_settle"
+        def tap(self,x,y,**kw):
+            state["taps"].append((x,y))
+            if state["img"] is popup:
+                assert 330<=x<=610 and 610<=y<=695,"排名上升严禁点分享"
+                state["img"]=score
+            elif state["img"] is score:
+                assert x==1065 and y==658
+                state["img"]=lobby
+        def tap_text(self,*a,**kw):return False
+    nav=N()
+    assert arena_rank_rise_text("排 名 上 升 了!")
+    assert arena_rank_rise_layout(popup)
+    # Normal OCR and OCR-button-missing path both use the left verified button.
+    assert handle_arena_rank_rise(nav,popup)==True
+    assert state["taps"]==[(467,651)]
+    state.update(img=popup,taps=[],ocr_confirm=False)
+    assert handle_arena_rank_rise(nav,popup)==True
+    assert state["taps"]==[(467,651)]
+    state.update(img=popup,taps=[],title="购买确认")
+    assert handle_arena_rank_rise(nav,popup) is None
+    assert not state["taps"],"相似颜色但非排名上升不得点确定"
+    state.update(title="排名上升了！",img=popup,taps=[])
+    dim=popup.copy();dim[615:688,335:600]=30
+    assert handle_arena_rank_rise(nav,dim,"排名上升了") is False
+    assert not state["taps"]
+    # Real settlement dispatcher must consume overlay then underlying score,
+    # and succeed only when stable lobby is confirmed, not at popup dismissal.
+    assert CombatAdapter(nav)._clear_settlement_screens("竞技场",popup,save_settlement=False)
+    assert state["taps"]==[(467,651),(1065,658)]
+
+
 if __name__ == "__main__":
     import inspect as _inspect
     import tempfile as _tempfile

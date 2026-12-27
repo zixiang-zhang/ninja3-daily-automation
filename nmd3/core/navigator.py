@@ -19,6 +19,47 @@ from .vision import ROI, VisionEngine, imwrite_unicode
 logger = logging.getLogger("nmd3.nav")
 
 
+def arena_rank_rise_text(text: str) -> bool:
+    """Recognize the specific Arena rank-up overlay, not a generic score."""
+    return "排名上升" in re.sub(r"\s+", "",text or "")
+
+
+def arena_rank_rise_layout(img) -> bool:
+    """The submitted 1280x720 popup has two distinct yellow/blue buttons.
+    This is only a candidate cue; the rank-up title must also be verified.
+    """
+    if not isinstance(img,np.ndarray) or img.ndim!=3 or img.shape[:2]!=(720,1280):
+        return False
+    left=cv2.cvtColor(img[620:684,345:590],cv2.COLOR_BGR2HSV)
+    right=cv2.cvtColor(img[620:684,715:945],cv2.COLOR_BGR2HSV)
+    yellow=(left[:,:,0]>=12)&(left[:,:,0]<=43)&(left[:,:,1]>=85)&(left[:,:,2]>=170)
+    blue=(right[:,:,0]>=82)&(right[:,:,0]<=115)&(right[:,:,1]>=75)&(right[:,:,2]>=135)
+    return float(yellow.mean())>=.45 and float(blue.mean())>=.40
+
+
+def handle_arena_rank_rise(nav, img, observed_text: str = "") -> Optional[bool]:
+    """None: other screen, True: tapped verified left Confirm, False:
+    rank-up recognized but not safe to tap (caller must wait/re-read).
+    Never touch the blue Share button or the underlying score screen.
+    """
+    layout=arena_rank_rise_layout(img)
+    if not arena_rank_rise_text(observed_text) and not layout:
+        return None
+    title=nav.vision.read_text_concat(img,roi=(455,25,825,112)) or ""
+    if not arena_rank_rise_text(title):
+        return False if arena_rank_rise_text(observed_text) else None
+    if not layout:
+        logger.warning("[竞技场] 排名上升弹窗按钮尚未核验，等待渲染，不点分享。")
+        return False
+    left=nav.vision.find_text(img,["确定","确认"],roi=(330,610,610,695))
+    # With exact title + paired colored buttons, fallback stays at the
+    # verified yellow button center even if OCR misses its glyphs.
+    x,y=(left.cx,left.cy) if left and re.sub(r"\s+","",left.text) in ("确定","确认") else (467,651)
+    logger.info("[竞技场] 排名上升弹窗，点击左侧黄色确定(%d,%d)，不分享。",x,y)
+    nav.tap(x,y,wait=.8,check_drift=False)
+    return True
+
+
 class StopRequested(Exception):
     """Raised cleanly when user clicks Stop / Pause."""
 
@@ -408,7 +449,8 @@ class GameNavigator:
         ):
             return "combat_result"
         if (
-            "本局获得宝箱" in zone_txt
+            arena_rank_rise_text(zone_txt)
+            or "本局获得宝箱" in zone_txt
             or (
                 "分享和收藏" in zone_txt
                 and any(k in zone_txt for k in ("最高分", "经典模式", "疾风模式", "确定", "伤害排行", "每日悬赏", "召令悬赏"))
@@ -516,7 +558,8 @@ class GameNavigator:
         ):
             return "combat_result"
         if (
-            "本局获得宝箱" in txt
+            arena_rank_rise_text(txt)
+            or "本局获得宝箱" in txt
             or (
                 "分享和收藏" in txt
                 and any(k in txt for k in ("最高分", "经典模式", "疾风模式", "确定", "伤害排行", "每日悬赏", "召令悬赏"))
@@ -1512,6 +1555,13 @@ class GameNavigator:
             if is_clean_home:
                 return img
 
+            rank_result=handle_arena_rank_rise(self,img)
+            if rank_result is not None:
+                if rank_result:
+                    img=self.adb.screencap()
+                    continue
+                return img
+
             # 2. Universal "恭喜获得" reward popup (both centered and bottom-left '确定' + right '再抽一次')
             m_confirm = self.vision.match_template(
                 img, "btn_confirm_yellow", roi=(150, 570, 780, 712), threshold=0.82
@@ -2413,6 +2463,10 @@ class GameNavigator:
                     self.sleep(0.6)
                 continue
             if page == "combat_settle":
+                rank_result=handle_arena_rank_rise(self,img,full_txt)
+                if rank_result is not None:
+                    if not rank_result:self.sleep(.5)
+                    continue
                 if "本局获得宝箱" in full_txt:
                     self.tap(640, 595, wait=1.2)
                 elif "点击任意位置继续" in full_txt or "点击任意" in full_txt:
@@ -2653,6 +2707,12 @@ class GameNavigator:
                 # Fast <3ms exit: brightness-guarded clean Home screen has no blocking reward popup
                 # (raw match_template alone is brightness-invariant and wrongly matches dimmed modals!)
                 if self._is_home_fast(img):
+                    break
+                rank_result=handle_arena_rank_rise(self,img)
+                if rank_result is not None:
+                    if rank_result:
+                        dismissed+=1
+                        continue
                     break
                 # Yellow '确定' template alone is NOT proof of a reward popup:
                 # purchase confirmations & cancel-training modals use the same button.
@@ -2900,6 +2960,10 @@ class GameNavigator:
             if pg == "home":
                 return True
             if pg == "combat_settle":
+                rank_result=handle_arena_rank_rise(self,cur)
+                if rank_result is not None:
+                    if not rank_result:self.sleep(.5)
+                    continue
                 self.tap(640, 675, wait=1.1, check_drift=False)
                 continue
             self.tap(60, 52, wait=1.2, check_drift=False)
