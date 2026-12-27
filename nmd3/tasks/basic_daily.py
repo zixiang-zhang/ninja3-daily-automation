@@ -877,8 +877,54 @@ class BattlePassTask(BaseTask):
         if any(k in bar_txt for k in ("试炼奖励", "月度试炼", "每日试炼")):
             logger.warning("[战令] 顶部页签栏(%s)未找到「%s」，拒绝盲点固定坐标。", bar_txt[:36], tab_name)
             return False
-        self.nav.tap(fallback_xy[0], fallback_xy[1], wait=wait)
-        return True
+        logger.warning("[战令] 顶部页签栏未核验，拒绝盲点「%s」。", tab_name)
+        return False
+
+    def _read_daily_trial_progress(self, img) -> str:
+        """Positive evidence of daily trial content, not just the common top tab."""
+        text = self.nav.vision.read_text_concat(img, roi=(330, 580, 520, 695))
+        if "试炼进度" not in text:
+            # Minor OCR clipping on the left edge must not hide an available page.
+            wider = self.nav.vision.read_text_concat(img, roi=(315, 575, 585, 705))
+            if "试炼进度" in wider:
+                text = wider
+        if "试炼进度" not in text or not re.search(r"\d+", text):
+            return ""
+        if self.nav.vision.has_text(img, ["进阶战令", "购买等级"], roi=(620, 560, 1265, 718)):
+            return ""
+        return text
+
+    def _open_daily_trial_tab(self):
+        """Return (state, image, progress), retrying the tab on a verified reward page.
+
+        The initial tap may be absorbed during a transition; the reward tab
+        being visible is a reason to retry the correct tab, not to abort.
+        """
+        tapped = False
+        img = self.nav.capture(check_drift=False)
+        progress = self._read_daily_trial_progress(img)
+        if progress:
+            return "ready", img, progress
+        for attempt in range(3):
+            top = self.nav.vision.find_text(img, ["每日试炼"], roi=(1040, 45, 1265, 135))
+            if top is not None and "每日试炼" in top.text:
+                self.nav.tap(top.cx, top.cy, wait=1.0 + .2 * attempt)
+                tapped = True
+            # Some OCR frames miss the tab immediately after a page change.
+            # Always poll content before another click, even on reward tab.
+            for _ in range(3):
+                img = self.nav.capture(check_drift=False)
+                progress = self._read_daily_trial_progress(img)
+                if progress:
+                    return "ready", img, progress
+                sleep = getattr(self.nav, "sleep", None)
+                if sleep:
+                    sleep(.4)
+        if not tapped:
+            bar_txt = self.nav.vision.read_text_concat(img, roi=(520, 45, 1265, 135))
+            if "每日试炼" not in bar_txt and any(k in bar_txt for k in ("试炼奖励", "月度试炼")):
+                return "unavailable", img, ""
+        return "unverified", img, ""
 
     def _claim_monthly_trial_tab(self) -> int:
         """Inside 战令 → 月度试炼 (OCR-located top tab): claim any completed monthly trial mission rewards!"""
@@ -925,20 +971,10 @@ class BattlePassTask(BaseTask):
         details = []
         # Step 1: 每日试炼 (OCR-located top tab) — verify tab actually opened (season-end may hide 每日试炼;
         # NEVER tap DAILY_CHESTS onto 试炼奖励's 进阶战令/购买等级!).
-        opened_daily = self._tap_bp_top_tab("每日试炼", (1150, 92), wait=1.0)
-        img = self.nav.capture()
-        progress_txt = self.nav.vision.read_text_concat(img, roi=(330, 580, 520, 695))
-        on_reward_tab = self.nav.vision.has_text(img, ["进阶战令", "购买等级"], roi=(620, 560, 1265, 718))
-        if (not opened_daily) or on_reward_tab or (not progress_txt):
-            if not on_reward_tab:
-                self.nav.tap(180, 670, wait=0.6)
-                opened_daily = self._tap_bp_top_tab("每日试炼", (1150, 92), wait=1.1)
-                img = self.nav.capture()
-                progress_txt = self.nav.vision.read_text_concat(img, roi=(330, 580, 520, 695))
-                on_reward_tab = self.nav.vision.has_text(img, ["进阶战令", "购买等级"], roi=(620, 560, 1265, 718))
+        daily_state, img, progress_txt = self._open_daily_trial_tab()
 
         m_prog = None
-        if opened_daily and (not on_reward_tab) and progress_txt:
+        if daily_state == "ready":
             details.append(progress_txt if "进度" in progress_txt else f"今日试炼进度: {progress_txt}")
             m_prog = re.search(r"(\d+)", progress_txt)
             prog_val = int(m_prog.group(1)) if m_prog else 0
@@ -989,13 +1025,13 @@ class BattlePassTask(BaseTask):
                 details.append(f"领取每日试炼宝箱 {chest_claimed} 次")
             else:
                 logger.info("[战令一站式] ① 每日试炼：%s，已解锁宝箱均已领完。", progress_txt)
-        elif not opened_daily:
-            logger.info("[战令一站式] ① 每日试炼：当前未找到「每日试炼」页签（可能赛季已结束），直接跳过查领试炼奖励。")
+        elif daily_state == "unavailable":
+            logger.info("[战令一站式] ① 每日试炼：多帧复核未找到页签（可能赛季已结束），继续其他免费项目。")
             details.append("每日试炼页签不可用（已安全跳过）")
-            m_prog = True  # Season ended -> don't false-downgrade to partial
+            m_prog = True
         else:
-            self.nav.return_home()
-            return TaskResult(self.display_name, "error", "未能打开战令「每日试炼」页，拒绝假成功")
+            logger.warning("[战令一站式] ① 每日试炼：多次切换后仍未核验进度面板，不点击宝箱，继续检查其他页签。")
+            details.append("每日试炼进度页未核验，待下次续做")
 
         # Step 2: 月度试炼 (925, 92) — check & claim any completed monthly trial points in the SAME visit!
         monthly_claimed = self._claim_monthly_trial_tab()

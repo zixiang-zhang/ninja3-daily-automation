@@ -7552,7 +7552,7 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
     #     2) If 好友/族员 fill the room (0 empty slots) during the grace window, MUST SKIP 聊天->发送消息 completely!
     from nmd3.tasks.assembly import BountyDailyTask
 
-    def _run_own_s_recruit_case(room_fills_during_grace=False, open_fails=False, send_ack=True):
+    def _run_own_s_recruit_case(room_fills_during_grace=False, open_fails=False, send_ack=True, fill_after_friend=False):
         events=[]
         state={"drawer":False,"tab":"friends","invited":set(),"sent":False,"filled":False}
         class _RecVis:
@@ -7604,7 +7604,7 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
                     if not open_fails:state.update(drawer=True,tab="friends")
                 elif (x,y)==(700,90):
                     state["drawer"]=False
-                    if room_fills_during_grace and len(state["invited"])==2:state["filled"]=True
+                    if (room_fills_during_grace and len(state["invited"])==2) or (fill_after_friend and "friends" in state["invited"]):state["filled"]=True
                 elif y<=90 and state["drawer"]:
                     state["tab"]="friends" if x<960 else "clan" if x<1125 else "chat"
                 elif 1170<=x<=1245 and 200<=y<=240:
@@ -7619,13 +7619,47 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
         result=bt._recruit_in_room(nav.capture(),invite_friends=True,invite_clan=True,send_chat=True,priority_wait_sec=.05)
         return events,result
     ev,result=_run_own_s_recruit_case()
-    assert ev==["open","invite_friends","invite_clan","open","send_chat"] and result==(2,"sent"),(ev,result)
+    assert ev==["open","invite_friends","open","invite_clan","open","send_chat"] and result==(2,"sent"),(ev,result)
     ev,result=_run_own_s_recruit_case(room_fills_during_grace=True)
-    assert ev==["open","invite_friends","invite_clan"] and result==(2,"not_needed"),(ev,result)
+    assert ev==["open","invite_friends","open","invite_clan"] and result==(2,"not_needed"),(ev,result)
+    ev,result=_run_own_s_recruit_case(fill_after_friend=True)
+    assert ev==["open","invite_friends"] and result==(1,"not_needed"),(ev,result)
     ev,result=_run_own_s_recruit_case(open_fails=True)
     assert ev==["open","open"] and result==(0,"failed"),(ev,result)
     ev,result=_run_own_s_recruit_case(send_ack=False)
     assert ev[-1]=="send_chat" and result==(2,"unverified"),(ev,result)
+
+    class _GateVision:
+        text="队伍至少需要三人"
+        def read_text_concat(self,img,roi=None):return self.text
+        def find_text(self,img,kws,roi=None):
+            return TextBox("出发",.99,1030,640,1170,691) if self.text=="出发" else None
+        def find_all_text(self,*a,**k):return []
+    from types import SimpleNamespace
+    gv=_GateVision()
+    gate_task=BountyDailyTask(SimpleNamespace(vision=gv),copy.deepcopy(DEFAULT_CONFIG))
+    room=np.zeros((720,1280,3),dtype=np.uint8)
+    # Gold card + white cross survives missing OCR ("点击邀请好友").
+    room[145:575,270:505]=(85,140,177)
+    room[332:343,362:415]=(255,255,255)
+    room[310:365,382:394]=(255,255,255)
+    assert gate_task._leader_room_gate(room)==("short",None)
+    # The white reward-limit toast occupies a similar header location but
+    # MUST NOT be mistaken for a slate-blue selected drawer tab.
+    room[74:82,866:906]=(114,114,114)
+    assert not gate_task._active_drawer_tab(room)
+    assert gate_task._leader_room_gate(room)==("short",None)
+    assert [b.cx for b in gate_task._empty_invite_boxes(room)]==[388]
+    dim=(room.astype(np.float32)*.53).astype(np.uint8)
+    assert gate_task._visual_empty_invite_slots(dim,810)==[388]
+    gv.text="队员未准备"
+    assert gate_task._leader_room_gate(room)==("waiting",None)
+    gv.text="出发"
+    assert gate_task._leader_room_gate(room)==("unknown",None),"灰/黑出发绝不点击"
+    room[630:700,955:1260]=(25,220,100)
+    assert gate_task._leader_room_gate(room)[0]=="ready"
+    gv.text=""
+    assert gate_task._leader_room_gate(room)==("unknown",None),"仅绿色无文字不得开战"
 
     # (g) Saturday/Sunday 20:00 (Beijing Time) Clan War highest-priority global preemption + log fixes:
     from datetime import datetime as _dt, timezone as _tz, timedelta as _td

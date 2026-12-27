@@ -527,6 +527,71 @@ class SnowRealmDailyTask(SafeEventTask):
             return TextBox(card_txt[:12] or "限时活动", 0.9, eb.cx - 80, 310, eb.cx + 80, 410)
         return None
 
+    def _is_snow_entry_home(self, img) -> bool:
+        """Require the actual two-mode activity homepage, never its Assembly card."""
+        txt = self._page_text(img)
+        return "集会所" not in txt and "四象探秘" not in txt and "单人模式" in txt and "多人模式" in txt
+
+    def _enter_event(self) -> Tuple[str, List[str]]:
+        """Use the same verified carousel card entry as the preceding event-claim module.
+
+        A handoff leaves the carousel animating briefly. The former generic
+        path abandoned the whole module on one missing OCR frame, and tapped
+        the title (y~167) instead of the actual card body (y~327).
+        """
+        from nmd3.tasks.assembly import find_and_tap_assembly_card
+        self._entered_hub = ""
+        self._page_drifted = False
+        details: List[str] = []
+        if not self._open_hub("assembly"):
+            return "hub_error", ["assembly入口未能打开"]
+        self.nav.clear_expected_pages()
+        # Allow a second verified search after transient OCR/slide loss or a
+        # missed first card tap; do not turn a single missed frame into absent.
+        for attempt in range(2):
+            landed = find_and_tap_assembly_card(
+                self.nav, ["雪落忍界", "雪落"],
+                verify_fn=self._is_snow_entry_home, card_label="雪落忍界",
+            )
+            if landed is not None:
+                self._entered_hub = "assembly"
+                return "entered", details
+            if attempt == 0 and not self._open_hub("assembly"):
+                return "unverified", ["雪落入口首轮未核验，集会所恢复失败"]
+            self.nav.clear_expected_pages()
+
+        # Future event renames may show a different non-permanent card with
+        # a countdown. Preserve this fallback, but verify its current frame,
+        # use the card body and require both mode labels after entry.
+        if not self._open_hub("assembly"):
+            return "unverified", ["雪落入口复核失败，未能恢复集会所"]
+        self.nav.clear_expected_pages()
+        box = self._search_entry_in_hub("assembly")
+        if box is None:
+            return "absent", ["assembly内未找到雪落忍界/限时活动卡"]
+        fresh_box = None
+        for _ in range(3):
+            cur = self._capture_raw()
+            if self._is_snow_entry_home(cur):
+                self._entered_hub = "assembly"
+                return "entered", details
+            if self.nav.detect_page(cur) == "assembly":
+                fresh_box = self._find_entry_box(cur)
+                if fresh_box is not None:
+                    break
+            self.nav.sleep(.3)
+        if fresh_box is None:
+            return "unverified", ["限时活动卡新帧复核未通过，保留下次续做"]
+        tx = min(1220, max(200, fresh_box.cx))
+        ty = min(500, max(320, fresh_box.cy + 160)) if fresh_box.cy < 300 else min(520, max(280, fresh_box.cy))
+        self.nav.tap(tx, ty, wait=1.8, check_drift=False)
+        for _ in range(4):
+            if self._is_snow_entry_home(self._capture_raw()):
+                self._entered_hub = "assembly"
+                return "entered", details
+            self.nav.sleep(.5)
+        return "unverified", ["限时活动卡已点击，但未核验单人/多人主页"]
+
     def _modes(self) -> List[Tuple[str, str]]:
         p_cfg = self.parity_cfg()
         if "modes" not in p_cfg or p_cfg.get("modes") is None:

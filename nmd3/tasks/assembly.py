@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from nmd3.tasks.base import BaseTask, BossRoomHelper, TaskResult, read_zones_safe
+from nmd3.core.vision import TextBox
 
 logger = logging.getLogger("nmd3.tasks.assembly")
 
@@ -266,7 +267,10 @@ class BountyDailyTask(BaseTask):
         vals = []
         for key,x in (("friends",886),("clan",1041),("chat",1197)):
             patch=img[74:82,x-20:x+20]
-            vals.append((float(np.median(patch.max(axis=2))) if patch.size else 0,key))
+            blue,green,red=map(float,np.median(patch,axis=(0,1))) if patch.size else (0.,0.,0.)
+            # White text in the daily-reward-limit toast can be bright at
+            # the same coordinates. Only the blue slate tab is selected.
+            vals.append((blue if blue-red>=15 and blue-green>=8 else 0.,key))
         vals.sort(reverse=True)
         return vals[0][1] if vals[0][0]>=55 and vals[0][0]-vals[1][0]>=18 else ""
 
@@ -278,10 +282,67 @@ class BountyDailyTask(BaseTask):
         hsv=cv2.cvtColor(patch,cv2.COLOR_BGR2HSV)
         return float(((hsv[:,:,0]>=10)&(hsv[:,:,0]<=45)&(hsv[:,:,1]>=100)&(hsv[:,:,2]>=170)).mean())>=.25
 
+    @staticmethod
+    def _visual_empty_invite_slots(img, max_x=1270) -> list:
+        """White cross on the large flat gold empty player card, not a name.
+        Calibrated at the real 1280x720 S and A room card centers. The
+        evidence is positive (gold background + white plus in both axes).
+        """
+        out=[]
+        for x in (388,641,894,1145):
+            if x+36>max_x or img.shape[0]<390 or img.shape[1]<x+36:
+                continue
+            bg=img[257:302,x-55:x+55]
+            hsv=cv2.cvtColor(bg,cv2.COLOR_BGR2HSV)
+            gold=((hsv[:,:,0]>=12)&(hsv[:,:,0]<=40)&(hsv[:,:,1]>=65)&(hsv[:,:,2]>=75))
+            if float(gold.mean())<.85:
+                continue
+            roi=img[302:372,x-34:x+34]
+            hsv=cv2.cvtColor(roi,cv2.COLOR_BGR2HSV)
+            neutral=(hsv[:,:,1]<65)&(hsv[:,:,2]>=max(100,float(np.median(bg.max(axis=2)))+25))
+            # Drawer dimming lowers both brightnesses; relative contrast
+            # and the shape still distinguish the white plus from gold.
+            yy,xx=np.where(neutral)
+            if len(xx)<250 or len(xx)>1700:
+                continue
+            if np.ptp(xx)<35 or np.ptp(yy)<35:
+                continue
+            if float(neutral[29:40,8:60].mean())<.40 or float(neutral[9:62,29:40].mean())<.40:
+                continue
+            out.append(x)
+        return out
+
     def _empty_invite_boxes(self, img) -> list:
-        return [b for b in self.nav.vision.find_all_text(
-            img, ["点击邀请好友"], roi=(260, 295, 1270, 480))
-            if self._recruit_text(b.text) == "点击邀请好友"]
+        boxes=[b for b in self.nav.vision.find_all_text(
+            img, ["点击邀请好友"], roi=(260,295,1270,480))
+            if self._recruit_text(b.text)=="点击邀请好友"]
+        # OCR can miss an actual empty card. Fall back only to its distinctive
+        # white-plus and gold card geometry; never infer "full" from zero OCR.
+        for x in self._visual_empty_invite_slots(img):
+            if not any(abs(b.cx-x)<65 for b in boxes):
+                boxes.append(TextBox("点击邀请好友",.95,x-30,306,x+30,366))
+        return boxes
+
+    def _leader_room_gate(self,img):
+        """Read the game's authoritative bottom-right leader state.
+        '队伍至少需要三人' = short, '队员未准备' = waiting; only an
+        explicitly labeled enabled green 出发/开始 button allows starting.
+        An OCR miss is unknown, not a full room.
+        """
+        if self._active_drawer_tab(img):
+            return "unknown",None
+        roi=(920,620,1270,711)
+        txt=self._recruit_text(self.nav.vision.read_text_concat(img,roi=roi))
+        if "至少需要" in txt or "人数不足" in txt:
+            return "short",None
+        if any(k in txt for k in ("队员未准备","队员未就绪","未全部准备","等待队员准备")):
+            return "waiting",None
+        if any(k in txt for k in ("出发","开始挑战","开始战斗")):
+            pt=BossRoomHelper.find_green_ready_button(img)
+            btn=self.nav.vision.find_text(img,["出发","开始挑战","开始战斗"],roi=roi)
+            if pt and btn and self._recruit_text(btn.text) in ("出发","开始挑战","开始战斗"):
+                return "ready",(btn.cx,btn.cy)
+        return "unknown",None
 
     def _recruit_room_text(self, img) -> str:
         return read_zones_safe(self.nav.vision, img, ((40, 10, 760, 145), (20, 300, 1270, 718)))
@@ -326,57 +387,69 @@ class BountyDailyTask(BaseTask):
         return any(k in t for k in ("已邀请","己邀请","邀请成功","邀请已发送","等待接受")) or bool(re.search(r"\d+秒",t))
 
     def _invite_drawer_tab_members(
-        self, tab_keywords: List[str], tab_label: str, max_pages: int = 5, max_invites: int = 16,
+        self, tab_keywords: List[str], tab_label: str, max_pages: int = 2, max_invites: int = 2,
     ) -> Tuple[int,int]:
-        """Return attempted and positively acknowledged invitations separately."""
-        img = self.nav.capture(handle_interrupts=False, check_drift=False)
-        tabs = self._drawer_tabs(img)
-        key = "clan" if tab_label == "族员" else "friends"
-        tab = tabs.get(key)
-        if len(tabs) < 2 or tab is None:
+        """Bound the initial batch, validate each fresh row, and stop when
+        visible slots change. The caller checks the full room after every tab.
+        Reuse one cropped right-column OCR result for both next tap and receipt.
+        """
+        img=self.nav.capture(handle_interrupts=False,check_drift=False)
+        tabs=self._drawer_tabs(img)
+        key="clan" if tab_label=="族员" else "friends"
+        tab=tabs.get(key)
+        if len(tabs)<2 or tab is None:
             logger.warning("[招募] %s页签未核验。",tab_label)
             return 0,0
-        self.nav.tap(tab.cx, tab.cy, wait=.7, check_drift=False)
-        drawer = self.nav.capture(handle_interrupts=False, check_drift=False)
-        attempted = confirmed = 0
+        if self._active_drawer_tab(img)!=key:
+            self.nav.tap(tab.cx,tab.cy,wait=.35,check_drift=False)
+        drawer=self.nav.capture(handle_interrupts=False,check_drift=False)
+        attempted=confirmed=0
         for page in range(max_pages):
-            if not self._drawer_is_open(drawer) or self._active_drawer_tab(drawer)!=key:
+            if self._active_drawer_tab(drawer)!=key:
                 logger.warning("[招募] %s页签未核验选中，停止邀请。",tab_label)
                 break
-            # A send panel is not an online-member list.
-            if self.nav.vision.find_text(drawer, "发送消息", roi=(925,550,1175,650)):
-                logger.warning("[招募] 切换%s后仍在聊天页，未邀请。",tab_label)
-                break
-            touched_rows = set()
-            while attempted < max_invites:
-                statuses = sorted(self.nav.vision.ocr(drawer, roi=(1110,102,1275,690)), key=lambda b:b.cy)
-                candidate = next((b for b in statuses if 115 <= b.cy <= 685
+            touched_rows=set()
+            statuses=sorted(self.nav.vision.ocr(drawer,roi=(1110,102,1275,690)),key=lambda b:b.cy)
+            visible_before=set(self._visual_empty_invite_slots(drawer,max_x=810))
+            changed=False
+            while attempted<max_invites:
+                candidate=next((b for b in statuses if 115<=b.cy<=685
                     and self._recruit_text(b.text) in ("邀请","组队邀请")
                     and self._recruit_yellow_button(drawer,b)
                     and all(abs(b.cy-y)>24 for y in touched_rows)),None)
                 if not candidate:
                     break
                 touched_rows.add(candidate.cy)
-                self.nav.tap(candidate.cx,candidate.cy,wait=.22,jitter=2,check_drift=False)
-                attempted += 1
-                after = self.nav.capture(handle_interrupts=False,check_drift=False)
-                if not self._drawer_is_open(after):
+                self.nav.tap(candidate.cx,candidate.cy,wait=.16,jitter=2,check_drift=False)
+                attempted+=1
+                after=self.nav.capture(handle_interrupts=False,check_drift=False)
+                if self._active_drawer_tab(after)!=key:
                     logger.warning("[招募] 点击%s邀请后抽屉状态变化，未核验发送。",tab_label)
                     drawer=after
+                    changed=True
                     break
-                status = self.nav.vision.read_text_concat(after, roi=(1110,max(102,candidate.cy-32),1275,min(690,candidate.cy+32)))
-                toast = self.nav.vision.read_text_concat(after,roi=(320,240,950,480))
-                if self._invite_status(status) or ("邀请成功" in toast or "邀请已发送" in toast):
-                    confirmed += 1
+                statuses=sorted(self.nav.vision.ocr(after,roi=(1110,102,1275,690)),key=lambda b:b.cy)
+                status=" ".join(b.text for b in statuses if abs(b.cy-candidate.cy)<=32)
+                if self._invite_status(status):
+                    confirmed+=1
                 else:
-                    logger.warning("[招募] %s邀请按钮已点击，但未核验收到邀请状态（不计发送成功）。",tab_label)
+                    toast=self.nav.vision.read_text_concat(after,roi=(320,240,950,480))
+                    if "邀请成功" in toast or "邀请已发送" in toast:
+                        confirmed+=1
+                    else:
+                        logger.warning("[招募] %s邀请按钮已点击，但回执未核验。",tab_label)
                 drawer=after
-            if not self._drawer_is_open(drawer) or attempted>=max_invites or page==max_pages-1:
+                if visible_before-set(self._visual_empty_invite_slots(drawer,max_x=810)):
+                    # A visible slot filled: don't keep inviting on stale
+                    # assumptions. Close the drawer and read game readiness.
+                    changed=True
+                    break
+            if changed or attempted>=max_invites or page==max_pages-1:
                 break
-            if any("离线" in (b.text or "") for b in self.nav.vision.ocr(drawer,roi=(1110,102,1275,690))):
+            if any("离线" in (b.text or "") for b in statuses):
                 break
             prev=drawer
-            self.nav.swipe(1040,560,1040,310,ms=1100,wait=.65,humanize=False,check_drift=False)
+            self.nav.swipe(1040,560,1040,310,ms=700,wait=.4,humanize=False,check_drift=False)
             drawer=self.nav.capture(handle_interrupts=False,check_drift=False)
             if self.nav.vision.screen_diff(prev,drawer,roi=(820,115,1270,695))<1.2:
                 break
@@ -422,14 +495,14 @@ class BountyDailyTask(BaseTask):
                 logger.warning("[招募] %s发送被游戏拒绝或限频。",channel)
                 return "failed"
             if any(k in last_text for k in ("发送成功","消息已发送","已发送消息","招募已发布","发布成功")):
-                logger.info("[招募] %s招募已发送（游戏回执已核验）。",channel)
+                logger.info("[招募] 地区招募（%s）已发送（游戏回执已核验）。",channel)
                 return "sent"
             status=self.nav.vision.read_text_concat(after,roi=(925,550,1175,650))
             if re.search(r"\d+\s*秒",status) or "已发送" in status:
-                logger.info("[招募] %s招募按钮已变为发送冷却/已发送（已核验）。",channel)
+                logger.info("[招募] 地区招募（%s）按钮已变为发送冷却/已发送（已核验）。",channel)
                 return "sent"
             self.nav.sleep(.2)
-        logger.warning("[招募] 已点击%s发送消息，未核验游戏回执；不计已发送。",channel)
+        logger.warning("[招募] 已点击地区招募（%s）发送消息，未核验游戏回执；不计已发送。",channel)
         return "unverified"
 
     @staticmethod
@@ -441,39 +514,54 @@ class BountyDailyTask(BaseTask):
         self, room_img, invite_clan: bool = True, invite_friends: bool = True,
         send_chat: bool = True, priority_wait_sec: float = 0.0,
     ) -> Tuple[int,str]:
-        """Friends/clan first; then send to verified team channel if seats remain."""
+        """Quick first-wave recruitment. After each small batch, close and
+        check the actual leader button; once enough members joined, no more
+        invites or broadcasts. If still short, post to the regional team
+        channel after only a short grace period, never exhaust long lists.
+        """
         attempted=confirmed=0
+        cur=self.nav.capture(handle_interrupts=False,check_drift=False)
+        gate,_=self._leader_room_gate(cur)
+        if gate in ("ready","waiting"):
+            logger.info("[招募] 游戏已显示%s，不再发邀请。","可以出发" if gate=="ready" else "人数达标等待准备")
+            return 0,"not_needed"
         if invite_friends or invite_clan:
-            self._recruit_initial_invites_pending = True
-            if not self._open_invite_drawer(room_img):
-                return 0,"failed"
-            self._recruit_initial_invites_pending = False
-            if invite_friends:
-                n,c=self._invite_drawer_tab_members(["邀请好友","好友"],"好友",max_pages=4,max_invites=15)
+            self._recruit_initial_invites_pending=True
+            for enabled,keywords,label in ((invite_friends,["邀请好友","好友"],"好友"),
+                                          (invite_clan,["邀请族员","族员"],"族员")):
+                if not enabled:
+                    continue
+                if not self._open_invite_drawer(cur):
+                    return confirmed,"failed"
+                self._recruit_initial_invites_pending=False
+                n,c=self._invite_drawer_tab_members(keywords,label,max_pages=2,max_invites=2)
                 attempted+=n;confirmed+=c
-            if invite_clan:
-                n,c=self._invite_drawer_tab_members(["邀请族员","族员"],"族员",max_pages=6,max_invites=20)
-                attempted+=n;confirmed+=c
-            if not self._close_invite_drawer():
-                return confirmed,"failed"
+                if not self._close_invite_drawer():
+                    return confirmed,"failed"
+                cur=self.nav.capture(handle_interrupts=False,check_drift=False)
+                gate,_=self._leader_room_gate(cur)
+                if gate in ("ready","waiting"):
+                    logger.info("[招募] %s批次后人数已达标(%s)，结束招募。",label,gate)
+                    return confirmed,"not_needed"
             if send_chat and priority_wait_sec>0 and attempted:
-                logger.info("[招募] 好友/族员邀请点击%d次、核验%d次，等待%.0f秒优先进房。",attempted,confirmed,priority_wait_sec)
-                grace_end=time.time()+priority_wait_sec
-                while time.time()<grace_end:
+                grace=min(2.0,priority_wait_sec)
+                logger.info("[招募] 好友/族员已尝试%d次、核验%d次，最多等待%.1f秒即复核地区招募。",attempted,confirmed,grace)
+                end=time.time()+grace
+                while time.time()<end:
                     self.nav.check_control()
-                    chk=self.nav.capture(handle_interrupts=False,check_drift=False)
-                    txt=self._recruit_room_text(chk)
-                    if not any(k in txt for k in ("点击邀请好友","至少需要","队长","队员未准备","出发","开始挑战","开始战斗")):
+                    cur=self.nav.capture(handle_interrupts=False,check_drift=False)
+                    gate,_=self._leader_room_gate(cur)
+                    if gate in ("ready","waiting"):
                         return confirmed,"not_needed"
-                    if not self._empty_invite_boxes(chk) and "至少需要" not in txt and "队员未准备" in txt:
-                        logger.info("[招募] 未检测到可用空位，等待队员准备，不补发。")
-                        return confirmed,"not_needed"
-                    if "队员未准备" not in txt and "至少需要" not in txt and self.nav.vision.find_text(chk,["出发","开始挑战","开始战斗"],roi=(880,590,1270,718)):
-                        return confirmed,"not_needed"
-                    self.nav.sleep(1.5)
+                    self.nav.sleep(.25)
         if not send_chat:
             return confirmed,"disabled"
-        if not self._open_invite_drawer(room_img):
+        cur=self.nav.capture(handle_interrupts=False,check_drift=False)
+        gate,_=self._leader_room_gate(cur)
+        if gate in ("ready","waiting"):
+            return confirmed,"not_needed"
+        if not self._open_invite_drawer(cur):
+            logger.warning("[招募] 人数/空位未核验，无法打开地区招募，不虚报满员或已发送。")
             return confirmed,"failed"
         result=self._broadcast_bounty_room()
         self._close_invite_drawer()
@@ -486,7 +574,7 @@ class BountyDailyTask(BaseTask):
             invite_friends=True,
             invite_clan=True,
             send_chat=True,
-            priority_wait_sec=8.0,
+            priority_wait_sec=2.0,
         )
 
     @staticmethod
@@ -2074,9 +2162,9 @@ class BountyDailyTask(BaseTask):
                 invite_friends=True,
                 invite_clan=True,
                 send_chat=True,
-                priority_wait_sec=12.0,
+                priority_wait_sec=2.0,
             )
-            logger.info("[自持S] 首轮招募核验：成功邀请%d人，组队频道=%s。",invited,self._recruit_result_label(broadcast))
+            logger.info("[自持S] 首轮招募核验：成功邀请%d人，地区招募(组队频道)=%s。",invited,self._recruit_result_label(broadcast))
             fought = self._wait_leader_room_and_fight(combat_mode, wait_team_sec, relay_slot)
             if fought:
                 cleared += 1
@@ -2103,6 +2191,25 @@ class BountyDailyTask(BaseTask):
         last_shout = time.time()
         while time.time() - start < wait_team_sec:
             img = self._fast_cap()
+            gate, start_xy=self._leader_room_gate(img)
+            if gate=="ready" and start_xy:
+                logger.info("[自持S] 绿色出发按钮已核验，人数及准备均达标，立即开战。")
+                self.nav.tap(*start_xy,wait=.7,check_drift=False)
+                self.nav.sleep(.3)
+                continue
+            if gate=="waiting":
+                # Enough players but not all ready. Do not invite more.
+                self.nav.sleep(.45)
+                continue
+            if gate=="short":
+                if time.time()-last_shout>=25:
+                    logger.info("[自持S] 游戏仍提示人数不足，尝试补发地区招募。")
+                    retry_invites=bool(getattr(self,"_recruit_initial_invites_pending",False))
+                    _, result=self._recruit_in_room(img,invite_friends=retry_invites,invite_clan=retry_invites,send_chat=True,priority_wait_sec=2.0 if retry_invites else 0.0)
+                    logger.info("[自持S] 补发地区招募结果：%s。",self._recruit_result_label(result))
+                    last_shout=time.time()
+                self.nav.sleep(.45)
+                continue
             txt = read_zones_safe(self.nav.vision, img, ((40, 10, 760, 145), (20, 300, 1270, 718)))
             # Combat already started (leader pressed start / auto-start; active combat classifies as "unknown"!)
             page = self.nav.detect_page(img)
@@ -2135,22 +2242,12 @@ class BountyDailyTask(BaseTask):
                     allow_free_relay=(relay_slot > 0), relay_slot=max(1, relay_slot),
                     label="清理自持S悬赏",
                 ))
-            # Start button is green '出发' bottom-right, shown only when >=3
-            # players AND everyone is 已准备; otherwise it reads 队员未准备 /
-            # 队伍至少需要三人 (user screenshots 2026-12-17). Tap 出发 only.
-            if "队员未准备" not in txt and "至少需要" not in txt:
-                btn = self.nav.vision.find_text(img, ["出发", "开始挑战", "开始战斗"], roi=(880, 590, 1270, 718))
-                if btn:
-                    logger.info("[自持S] 队员已准备，点击「%s」出发开战...", btn.text)
-                    self.nav.tap(btn.cx, btn.cy, wait=2.0, check_drift=False)
-                    self.nav.sleep(1.0)
-                    continue
             # Room disbanded / kicked back to board
             if self._is_call_scroll_fast(img) or "寻找队伍" in txt:
                 logger.warning("[自持S] 房间已解散或回到召令列表。")
                 return False
             # Re-shout every ~45s while still short of players
-            if time.time() - last_shout >= 45:
+            if time.time() - last_shout >= 25:
                 empty = len(self._empty_invite_boxes(img))
                 if empty == 0:
                     # Room full: no empty slot to open the drawer from; just
@@ -2159,7 +2256,7 @@ class BountyDailyTask(BaseTask):
                 else:
                     logger.info("[自持S] 仍有空位≈%d，尝试重新招募...", empty)
                     retry_invites=bool(getattr(self,"_recruit_initial_invites_pending",False))
-                    _, result = self._recruit_in_room(img, invite_friends=retry_invites, invite_clan=retry_invites, send_chat=True, priority_wait_sec=12.0 if retry_invites else 0.0)
+                    _, result = self._recruit_in_room(img, invite_friends=retry_invites, invite_clan=retry_invites, send_chat=True, priority_wait_sec=2.0 if retry_invites else 0.0)
                     logger.info("[自持S] 补发招募结果：%s。",self._recruit_result_label(result))
                 last_shout = time.time()
             self.nav.sleep(1.2)
