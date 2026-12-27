@@ -268,6 +268,32 @@ class CombatAdapter:
         return False
 
     @classmethod
+    def seasonal_ult_ready_xy(cls, img: np.ndarray, solo: bool = False):
+        """Locate the actual charged orb. Multiplayer starts with the top-left
+        orb on the first boss and moves it to the mid-left later. A bright
+        background or a neighboring skill is not an orb."""
+        candidates = [(cls.ULTIMATE_TOP_XY, cls._ULT_TOP_SECTORS)]
+        if not solo:
+            candidates += [(cls.ULTIMATE_MID_LOW_XY, cls._ULT_SECTORS), (cls.ULTIMATE_XY, cls._ULT_SECTORS)]
+        scored = []
+        for (x,y), sectors in candidates:
+            if not cls._check_ult_ring_at(img,x,y,sectors,allow_full_gold=True):
+                continue
+            if solo:
+                return x,y
+            patch = cv2.cvtColor(img[y-50:y+50,x-50:x+50],cv2.COLOR_BGR2HSV)
+            h,s,v = cv2.split(patch)
+            yy,xx = np.ogrid[-50:50,-50:50]
+            rr = xx*xx+yy*yy
+            inner = rr <= 29**2
+            ring = (rr >= 35**2) & (rr <= 49**2)
+            vivid = int(np.count_nonzero(inner & (s>=100) & (v>=135)))
+            dark_fraction = np.count_nonzero(ring & (v<=60)) / np.count_nonzero(ring)
+            if vivid >= 1200 and dark_fraction >= .24:
+                scored.append((vivid,(x,y)))
+        return max(scored)[1] if scored else None
+
+    @classmethod
     def detect_ultimate_ready_xy(
         cls,
         img: np.ndarray,
@@ -806,6 +832,8 @@ class CombatAdapter:
             is_bounty=(not is_arena),
             allow_top=((not seasonal_event_combat) or is_solo_seasonal),
         )
+        if seasonal_event_combat:
+            ult_xy = self.seasonal_ult_ready_xy(img, solo=is_solo_seasonal)
         ult_ready = ult_xy is not None
 
         #    Bounty / Boss opening coin runway BEFORE trigger:
@@ -837,9 +865,15 @@ class CombatAdapter:
         if seasonal_event_combat and not is_arena:
             is_solo_room = "单人" in (label or "")
             if boss_exposed:
+                if not ms.get("boss_visible"):
+                    logger.info("[%s] Boss血条已核验，结束跑图保能量阶段，启用飞剑/剑反和武器爆发；大招%s。", label, "已满" if ult_ready else "尚未满")
                 ms["last_boss_seen_ts"] = now
-            boss_active = boss_exposed or is_solo_room or (
-                ms.get("last_boss_seen_ts", 0.0) > 0.0 and (now - float(ms.get("last_boss_seen_ts", 0.0))) <= 5.5
+                ms["boss_visible"] = True
+            elif now - float(ms.get("last_boss_seen_ts", 0.0)) > 3.0:
+                ms["boss_visible"] = False
+            boss_active = boss_exposed or (
+                ms.get("last_boss_seen_ts", 0.0) > 0.0 and now < ult_burst_until
+                and (now - float(ms.get("last_boss_seen_ts", 0.0))) <= 5.5
             )
             band_u, band_l = self.seasonal_barrage_bands(img)
             direct_hit = self.seasonal_direct_hit_px(img)
@@ -866,11 +900,8 @@ class CombatAdapter:
                     ms["flipped_under_rope"] = False
                     return ult_burst_until, ult_ready_since, last_any_weapon_ts
                 ms["flipped_under_rope"] = False
-                if swords_ready and (now - last_slot_tap.get("飞剑", 0.0)) >= 0.85:
-                    self.nav.adb.tap(self.EVENT_SWORDS_XY[0], self.EVENT_SWORDS_XY[1], jitter=4, delay_after=0.02)
-                    last_slot_tap["飞剑"] = time.time()
-                if lower_threat and band_u < max(900, int(band_l * 0.8)):
-                    _fire_burst([self.JUMP_XY, self.JUMP_XY], gap=0.11)
+                # Both modes: reserve flying swords and energy until a boss
+                # actually appears. No blind jumping on the two coin rows.
                 return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
             # 2) Low-Latency 7-Sword Machine Gun: 飞剑 (307,535) 2-shot burst -> instant 剑反 (972,536) recall!
@@ -899,6 +930,8 @@ class CombatAdapter:
             #        3式/4式 final finisher (and ignite standby Ults like 星闪小椒)!
             sub_hits = self.detect_ult_sub_orbs(img)
             mono_now = self.is_ult_monochrome_active(img)
+            if is_solo_room:
+                mono_now = mono_now and (now - float(ms.get("ult_opened_ts", 0.0))) <= 12.0
             active_subs = [p for p in sub_hits if p != (182, 330)] if (not mono_now and now >= ult_burst_until) else sub_hits
 
             if mono_now:
@@ -914,7 +947,7 @@ class CombatAdapter:
                     last_slot_tap["__seasonal_sub__"] = time.time()
                 elif (now - float(ms.get("ult_opened_ts", 0.0))) >= 1.2 and (now - last_slot_tap.get("__seasonal_ult_fin__", 0.0)) >= 0.85:
                     # Trigger 3式/4式 finisher or ignite standby laser beam (Solo uses top-left (63,67), Multi uses (76,330))!
-                    u_act_xy = self.ULTIMATE_TOP_XY if is_solo_room else (76, 330)
+                    u_act_xy = ms.get("ult_xy") or (self.ULTIMATE_TOP_XY if is_solo_room else (76, 330))
                     self.nav.adb.tap(u_act_xy[0], u_act_xy[1], jitter=4, delay_after=0.02)
                     last_slot_tap["__seasonal_ult_fin__"] = time.time()
             elif ult_ready and (now - last_slot_tap.get("__seasonal_ult_probe__", 0.0)) >= 1.1:
@@ -923,14 +956,10 @@ class CombatAdapter:
                 ms["ult_opened_ts"] = now
                 self.nav.adb.tap(ult_xy[0], ult_xy[1], jitter=4, delay_after=0.02)
                 last_slot_tap["__seasonal_ult_probe__"] = time.time()
-            elif active_subs and (now - last_slot_tap.get("__seasonal_sub__", 0.0)) >= 0.65:
+            elif (not is_solo_room) and active_subs and (now - last_slot_tap.get("__seasonal_sub__", 0.0)) >= 0.65:
                 sx_u, sy_u = active_subs[-1]
                 self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.02)
                 last_slot_tap["__seasonal_sub__"] = time.time()
-            elif (now - last_slot_tap.get("__seasonal_ult_probe__", 0.0)) >= 1.5:
-                u_probe_xy = (self.ULTIMATE_TOP_XY if is_solo_room else (ms.get("ult_xy") or self.ULTIMATE_MID_LOW_XY))
-                self.nav.adb.tap(u_probe_xy[0], u_probe_xy[1], jitter=4, delay_after=0.02)
-                last_slot_tap["__seasonal_ult_probe__"] = time.time()
 
             # 5) Calibrated Weapons / Fire Fist Ult Charges (520,622) / Link / Summon!
             in_ult = mono_now or (now < ult_burst_until)
@@ -966,7 +995,7 @@ class CombatAdapter:
                 # 何罗神 flat water surface ONLY: safe crouch/slide under dense upper cyan rain (zero pit risk!)
                 self.nav.adb.swipe(self.FLIP_XY[0], self.FLIP_XY[1], self.FLIP_XY[0], self.FLIP_XY[1], duration_ms=300, delay_after=0.02, humanize=False)
                 last_slot_tap["__dodge_low__"] = time.time()
-            elif (not upper_threat) and tick % 5 == 0:
+            elif (not is_solo_room) and (not upper_threat) and tick % 5 == 0:
                 self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.02)
             return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
@@ -1424,8 +1453,10 @@ class CombatAdapter:
             or any(k in (label or "") for k in ("悬赏", "首领", "BOSS", "Boss", "boss", "深渊"))
         )
         snow_multi = use_seasonal_combat and ("多人" in (label or ""))
+        snow_solo = use_seasonal_combat and ("单人" in (label or ""))
+        snow_timed = snow_multi or snow_solo
         limit_desc = ("不限时(直至角色阵亡正常结算)" if max_seconds<=0 else
-                      f"连续无真实计时进展 {max_seconds}s（不限制单局总时长）" if snow_multi else f"{max_seconds}s")
+                      f"连续无真实计时进展 {max_seconds}s（不限制单局总时长）" if snow_timed else f"{max_seconds}s")
         logger.info(
             "[%s] 已进入战斗 (模式=%s, 竞技场=%s, 悬赏抢MVP11爆发=%s, 时长=%s)...",
             label, effective_mode, is_arena, use_mvp_burst, limit_desc,
@@ -1435,6 +1466,7 @@ class CombatAdapter:
         last_multi_timer=None
         saw_spectate=False
         pending_spectate_leave=False
+        snow_opening_frames = set()
         tick = 0
         dragon_tick = 0
         hud_first_seen_ts: float = 0.0
@@ -1454,7 +1486,7 @@ class CombatAdapter:
         # froze combat for 60% of the fight! Only OCR while hud_active once every 8.0s (immediate OCR when HUD vanishes)!
         ocr_interval = 1.1 if is_arena else (8.0 if use_seasonal_combat else (2.8 if use_mvp_burst else 1.6))
 
-        while max_seconds <= 0 or (time.time() - (last_multi_progress if snow_multi else start) < max_seconds):
+        while max_seconds <= 0 or (time.time() - (last_multi_progress if snow_timed else start) < max_seconds):
             self.nav.check_control()
             img = self.nav.adb.screencap_fast()
             now = time.time()
@@ -1494,6 +1526,14 @@ class CombatAdapter:
                 lobby_no_hud_ticks = 0
                 if hud_first_seen_ts == 0.0:
                     hud_first_seen_ts = now
+                if snow_solo and not boss_exposed:
+                    elapsed = now - hud_first_seen_ts
+                    for stamp in (0, 3, 6, 10):
+                        if elapsed >= stamp and stamp not in snow_opening_frames:
+                            snow_opening_frames.add(stamp)
+                            if hasattr(self.nav, "save_shot"):
+                                self.nav.save_shot(img, f"snow_solo_runway_{stamp}s", subfolder="snow_explore")
+                            break
 
             # Fast-path combat loop: check tight settlement/relay ROIs every 1.1s (Arena) / 1.6s (Bounty),
             # or immediately whenever HUD disappears (NEVER run full-screen OCR while actively fighting!)
@@ -1509,6 +1549,10 @@ class CombatAdapter:
                         self.nav.vision, img, (self.SETTLE_TOP_ROI, self.SETTLE_BOT_ROI, self.SETTLE_MID_ROI)
                     )
                     cur_page = self.nav.detect_page(img)
+                # A generic snow_realm page may be a loading/cutscene; solo only
+                # finishes when the courtyard/menu or actual result is visible.
+                if snow_solo and cur_page == "snow_realm" and "战斗内用时" not in txt and "尚未开始" not in txt and not ("单人模式" in txt and "多人模式" in txt):
+                    cur_page = "unknown"
                 if cur_page in self.LOBBY_PAGES or any(
                     rk in txt for rk in ("点击邀请族员", "点击邀请好友", "队伍至少需要", "未就绪")
                 ):
@@ -1532,7 +1576,7 @@ class CombatAdapter:
                         self.nav.sleep(0.5)
                         continue
 
-                if snow_multi and hud_active:
+                if snow_timed and hud_active:
                     # Actual top-center game countdown (e.g. 286:4) must
                     # decrease; a moving animation or repeated tap is not
                     # evidence. Renew both local and global progress timers.
@@ -1544,7 +1588,7 @@ class CombatAdapter:
                             last_multi_timer=sec
                             last_multi_progress=now
                             note=getattr(self.nav,"note_task_progress",None)
-                            if note:note("snow_multi_timer",(label,sec))
+                            if note:note("snow_multi_timer" if snow_multi else "snow_solo_timer",(label,sec))
 
                 # 1.5 Mid-battle Roguelike buff picker ('选择一项增益', e.g. 雪落忍界多人/同类活动)
                 #     Smart scoring strictly avoids self-harm debuffs like '走火入魔 (受到的伤害+100%)'!
@@ -1726,13 +1770,13 @@ class CombatAdapter:
             else:
                 self.nav.sleep(0.40 if effective_mode == "auto" else 2.0)
 
-        if snow_multi:
+        if snow_timed:
             # Never press a presumed solo Pause icon on multiplayer
             # combat/spectator. A local inactivity timeout is partial, not
             # a reason to forfeit or blindly tap through live combat.
             frame=self.nav.adb.screencap_fast()
-            self.nav.save_shot(frame,f"snow_multi_no_progress_{label}",subfolder="errors")
-            logger.warning("[%s] 连续%d秒未核验新的战斗进展，保留现场，不强退多人战斗。",label,max_seconds)
+            self.nav.save_shot(frame,f"snow_no_progress_{label}",subfolder="errors")
+            logger.warning("[%s] 连续%d秒未核验新的战斗进展，保留现场，不强退雪落战斗。",label,max_seconds)
             return False
         logger.warning("[%s] 战斗等待超时 (%ds)，尝试安全退出...", label, max_seconds)
         # Tap pause icon top-right (with Android BACK fallback if needed), then ONLY proceed on positively-read

@@ -32,6 +32,8 @@ from __future__ import annotations
 import logging
 import re
 import time
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
@@ -459,6 +461,49 @@ class JueshengXialuTask(SafeEventTask):
     hub_key = "duel"
 
 
+@lru_cache(maxsize=1)
+def _snow_ground_templates():
+    import cv2
+    root = Path(__file__).resolve().parents[2] / "assets" / "templates"
+    return tuple(cv2.imread(str(root / f"snow_{kind}.png"), cv2.IMREAD_GRAYSCALE) for kind in ("refine", "pickup"))
+
+
+def _snow_ground_action_pair(img):
+    import cv2
+    templates = _snow_ground_templates()
+    if any(t is None for t in templates):
+        return None
+    gray = cv2.cvtColor(img[390:665, 40:1240], cv2.COLOR_BGR2GRAY)
+    matches = []
+    for t in templates:
+        score = cv2.matchTemplate(gray, t, cv2.TM_CCOEFF_NORMED)
+        _, confidence, _, loc = cv2.minMaxLoc(score)
+        if confidence < .68:
+            return None
+        matches.append((loc[0] + t.shape[1]//2 + 40, loc[1] + t.shape[0]//2 + 390))
+    a, b = matches
+    return (a, b) if 72 <= b[0]-a[0] <= 130 and abs(a[1]-b[1]) <= 18 else None
+
+
+@lru_cache(maxsize=1)
+def _snow_scroll_template():
+    import cv2
+    root = Path(__file__).resolve().parents[2] / "assets" / "templates"
+    return cv2.imread(str(root / "snow_scroll.png"), cv2.IMREAD_GRAYSCALE)
+
+
+def _snow_ground_scroll(img):
+    """Find the glowing paper scroll lying on the ground, never a portal label."""
+    import cv2
+    t = _snow_scroll_template()
+    if t is None:
+        return None
+    gray = cv2.cvtColor(img[475:675, 40:1240], cv2.COLOR_BGR2GRAY)
+    score = cv2.matchTemplate(gray, t, cv2.TM_CCOEFF_NORMED)
+    _, confidence, _, loc = cv2.minMaxLoc(score)
+    return (loc[0] + t.shape[1]//2 + 40, loc[1] + t.shape[0]//2 + 475) if confidence >= .78 else None
+
+
 class SnowRealmDailyTask(SafeEventTask):
     """雪落忍界及同类肉鸽/联机换皮活动 单人/多人每日任务（2026-12-26 实机全流程核验）。
 
@@ -680,6 +725,7 @@ class SnowRealmDailyTask(SafeEventTask):
         """进入活动主页右上角「任务」弹窗，核验打开后领取所有已完成奖励并解析每日任务进度，然后安全关闭。
         修复旧版误调用 _verify_page() 导致任务弹窗直接判漂移、一个奖励都领不到的 bug！
         """
+        self._daily_claimed_verified = set()
         cur = self._capture_raw()
         t_box = self.nav.vision.find_text(cur, "任务", roi=(920, 15, 1255, 160))
         if t_box is None:
@@ -692,7 +738,25 @@ class SnowRealmDailyTask(SafeEventTask):
             logger.warning("[%s] 点击「任务」后未核验打开任务弹窗，安全跳过领取。", self.display_name)
             return 0, []
 
-        daily_tasks = self._parse_daily_task_progress(chk_txt)
+        self._daily_claimed_verified = set()
+        def read_daily_rows(frame):
+            out = []
+            claimed_tags = set()
+            for y1, y2 in ((160, 255), (265, 360)):
+                row = self.nav.vision.read_text_concat(frame, roi=(285, y1, 1090, y2))
+                tag = "圣物" if "圣物" in row else ("怪物" if "怪物" in row or "击杀" in row else "")
+                if not tag:
+                    continue
+                m = re.search(r"(\d+)\s*/\s*(\d+)", row)
+                if m:
+                    out.append((tag, int(m.group(1)), int(m.group(2))))
+                elif "已领取" in row or "己领取" in row:
+                    out.append((tag, 3, 3))
+                    claimed_tags.add(tag)
+            self._daily_claimed_verified = claimed_tags
+            return out or self._parse_daily_task_progress(self.nav.vision.read_text_concat(frame, roi=(140, 80, 1180, 660)))
+
+        daily_tasks = read_daily_rows(chk)
         claimed = 0
 
         def _claim_visible_modal_buttons() -> int:
@@ -728,11 +792,10 @@ class SnowRealmDailyTask(SafeEventTask):
 
         claimed += _claim_visible_modal_buttons()
         # Re-read daily progress if we just claimed a ready daily reward before combat!
-        if claimed > 0:
-            re_m = self._capture_raw()
-            re_txt = self.nav.vision.read_text_concat(re_m, roi=(140, 80, 1180, 660))
-            if "每日任务" in re_txt:
-                daily_tasks = self._parse_daily_task_progress(re_txt)
+        re_m = self._capture_raw()
+        re_txt = self.nav.vision.read_text_concat(re_m, roi=(140, 80, 1180, 660))
+        if "每日任务" in re_txt:
+            daily_tasks = read_daily_rows(re_m)
         # 向下滚动一屏再扫成就/下方任务
         self.nav.swipe(640, 560, 640, 260, ms=550, wait=0.8, check_drift=False)
         claimed += _claim_visible_modal_buttons()
@@ -823,7 +886,7 @@ class SnowRealmDailyTask(SafeEventTask):
             if hasattr(self.nav, "detect_page") and self.nav.detect_page(cur) == "home":
                 return False
             txt = self.nav.vision.read_text_concat(cur)
-            if "单人模式" in txt and "多人模式" in txt:
+            if self._is_snow_entry_home(cur):
                 return True
             if "个人信息" in txt and any(k in txt for k in ("搭配", "作战小队", "录像收藏", "人气值")):
                 x_p = self.nav._find_close_x(cur) if hasattr(self.nav, "_find_close_x") else None
@@ -851,7 +914,7 @@ class SnowRealmDailyTask(SafeEventTask):
                 continue
             logger.warning("[雪落忍界] 未核验雪落主页/多人大厅/房间，等待新帧，不盲点。")
             self.nav.sleep(.7)
-        return self._is_snow_entry_home(self._page_text(self._capture_raw()))
+        return self._is_snow_entry_home(self._capture_raw())
 
     def _dismiss_multi_settlement(self, img) -> bool:
         """关闭多人模式「挑战结束 / 点击此处返回」结算界面及可能紧随的奖励弹窗（最多连清 3 层）。"""
@@ -869,30 +932,32 @@ class SnowRealmDailyTask(SafeEventTask):
             break
         return dismissed
 
-    def _enter_multi_lobby(self, max_retries: int = 8) -> bool:
-        for _retry in range(max(1, int(max_retries))):
+    def _enter_multi_lobby(self, max_retries: int = 2) -> bool:
+        """Only click a verified homepage. Pending teammate fights are deferred,
+        not hammered with blind taps; run() revisits after solo dailies."""
+        self._multi_pending = False
+        for _ in range(max(1, int(max_retries))):
             cur = self._capture_raw()
             if self._dismiss_multi_settlement(cur):
                 cur = self._capture_raw()
             if self._is_multi_lobby(cur):
                 return True
+            if not self._is_snow_entry_home(cur):
+                return False
             box = self.nav.vision.find_text(cur, "多人模式", roi=(600, 120, 1200, 620))
-            if box is not None and not self._text_forbidden(box.text):
-                self.nav.tap(box.cx, box.cy, wait=1.8, check_drift=False)
-            else:
-                self.nav.tap(*self.MULTI_ENTRY_BTN, wait=1.8, check_drift=False)
-            after = self._capture_raw()
-            if self._dismiss_multi_settlement(after):
+            if box is None or self._text_forbidden(box.text):
+                return False
+            self.nav.tap(box.cx, box.cy, wait=.45, check_drift=False)
+            for _frame in range(3):
                 after = self._capture_raw()
-            if self._is_multi_lobby(after):
-                return True
-            # 提前退出观战后队友可能仍在打何罗神，点击多人模式会提示「请等待战斗结束」，耐心等待结算后自动进入！
-            after_txt = self._page_text(after)
-            if "请等待战斗结束" in after_txt or "多人模式" in after_txt:
-                logger.info("[雪落多人] 上一局队友仍在结算中（请等待战斗结束），等待 12s 后重试进入多人大厅...")
-                self.nav.sleep(12.0)
-                continue
-            break
+                if self._is_multi_lobby(after):
+                    return True
+                after_txt = self._page_text(after)
+                if "请等待战斗结束" in after_txt:
+                    self._multi_pending = True
+                    logger.info("[雪落多人] 队友尚未打完；暂缓多人，稍后复核累计伤害。")
+                    return False
+                self.nav.sleep(.45)
         return False
 
     @staticmethod
@@ -1021,9 +1086,7 @@ class SnowRealmDailyTask(SafeEventTask):
         total_claimed_slots = 0
         max_seconds = self._cfg_int("max_run_seconds", 360, 30, 600)
         room_wait_sec = 40
-        max_attempts = max(4, max_matches * 4 + 2)
-
-        for _attempt in range(max_attempts):
+        while time.time() < deadline:
             self.nav.check_control()
             cur = self._capture_raw()
             # Clear any transient overlay sitting on top of Multi Lobby (accidental player 个人信息 modal,
@@ -1056,17 +1119,11 @@ class SnowRealmDailyTask(SafeEventTask):
                 elif "多人模式" in self._page_text(cur):
                     # 提前退出观战结算后会落回雪落忍界主页，直接重进多人大厅复核伤害进度！
                     # 若已打满 max_matches 且队友仍在打何罗神（请等待战斗结束），短等后即可直接收尾不报错！
-                    if played >= max_matches:
-                        for _w in range(3):
-                            if self._enter_multi_lobby(max_retries=1):
-                                break
-                            self.nav.sleep(10.0)
-                        cur = self._capture_raw()
-                        if not self._is_multi_lobby(cur):
-                            return played, False, f"多人已结算 {played} 局；队友仍结算中，今日伤害及领奖尚未核验"
-                    else:
-                        self._enter_multi_lobby()
-                        cur = self._capture_raw()
+                    if not self._enter_multi_lobby():
+                        if played > 0 and self._is_snow_entry_home(self._capture_raw()):
+                            self._multi_pending = True
+                        return played, False, (f"多人已结算 {played} 局，队友仍在战斗，待单人完成后复核" if getattr(self, "_multi_pending", False) else "多人大厅未核验")
+                    cur = self._capture_raw()
                 if not self._is_multi_lobby(cur) and hasattr(self.nav,"detect_page") and self.nav.detect_page(cur)=="home":
                     re_state,_=self._enter_event()
                     if re_state=="entered" and self._enter_multi_lobby():
@@ -1088,6 +1145,11 @@ class SnowRealmDailyTask(SafeEventTask):
                 logger.info("[雪落多人] 本次共逐档核验领取 %d 个累计伤害奖励！", claimed_slots)
 
             if cur_dmg is not None and max_target is not None and cur_dmg >= max_target:
+                verified = self._capture_raw()
+                if not self._is_multi_lobby(verified) or any(self._inspect_multi_milestone_slot(verified, rx, ry)[1] >= 95.0 for _, rx, ry in self._locate_multi_milestone_slots(verified)):
+                    logger.warning("[雪落多人] 伤害已满但仍有档位未核验变暗，继续复核领奖。")
+                    self.nav.sleep(1.0)
+                    continue
                 claim_s = f"，逐档领奖 {total_claimed_slots} 项" if total_claimed_slots > 0 else ""
                 return played, True, f"多人日常伤害已达标({cur_dmg:g}万/{max_target:g}万)，共打 {played} 局{claim_s}"
 
@@ -1155,6 +1217,7 @@ class SnowRealmDailyTask(SafeEventTask):
             # 2) 房内：队员点「准备」，队长等满3人点「开始战斗」；超时自动退房防卡死
             room_deadline = min(deadline, time.time() + room_wait_sec)
             started_combat = False
+            last_empty = None
             while time.time() < room_deadline:
                 self.nav.check_control()
                 rimg = self._capture_raw()
@@ -1173,9 +1236,14 @@ class SnowRealmDailyTask(SafeEventTask):
                         break
                     self.nav.sleep(1.0)
                     continue
+                # Renew room wait for newly arrived teammates, not repeats of a static screen.
+                empty_now = len(self.nav.vision.find_all_text(rimg, ["点击邀请好友"], roi=(260, 140, 1270, 575)))
+                if last_empty is not None and empty_now < last_empty:
+                    room_deadline = min(deadline, time.time() + room_wait_sec)
+                last_empty = empty_now
                 btn_roi = (920, 600, 1260, 710)
-                room_mid_txt = self.nav.vision.read_text_concat(rimg, roi=(180, 120, 1180, 640))
-                need_more_players = any(k in room_mid_txt for k in ("至少需要", "人数不足", "队员未准备"))
+                gate_txt = self.nav.vision.read_text_concat(rimg, roi=btn_roi)
+                need_more_players = any(k in gate_txt for k in ("至少需要", "人数不足", "队员未准备"))
                 if (not need_more_players) and self.nav.vision.find_text(rimg, ["开始战斗", "开始挑战", "开始"], roi=btn_roi):
                     self.nav.tap_text(["开始战斗", "开始挑战", "开始"], roi=btn_roi, wait=2.0, img=rimg, check_drift=False)
                     chk_s = self._capture_raw()
@@ -1249,6 +1317,7 @@ class SnowRealmDailyTask(SafeEventTask):
         at_far_left = False
         gate_taps = 0
         prev_walk_img = None
+        last_start_scroll = None
         target_diff = "狂雪" if is_push_avatar_mode else "细雪"
         sect_names = ("七剑修罗", "无量尊者", "三川苦寒", "神饮明王", "圣威怒雷", "三尸慈")
 
@@ -1269,6 +1338,20 @@ class SnowRealmDailyTask(SafeEventTask):
                 return True
             if "单人模式" in txt and "多人模式" in txt:
                 return False
+
+            if "尚未开始" in txt and "已获得秘籍" not in txt and "选择精炼圣物" not in txt:
+                scroll = _snow_ground_scroll(img)
+                if scroll and scroll != last_start_scroll:
+                    last_start_scroll = scroll
+                    self.nav.tap(*scroll, wait=1.5, check_drift=False)
+                    continue
+            if any(k in txt for k in ("选择一项增益", "选择秘籍", "选择祝福")):
+                xy, desc = self.combat.pick_roguelike_buff(img, self.nav.vision)
+                if not desc.startswith("未渲染"):
+                    self.nav.tap(*xy, wait=1.2, check_drift=False)
+                else:
+                    self.nav.sleep(.5)
+                continue
 
             # 0. Reject stray invite / close tutorial letter / close accidental Build or Character modal
             if "拒绝" in txt and "同意" in txt:
@@ -1480,6 +1563,44 @@ class SnowRealmDailyTask(SafeEventTask):
 
         return False
 
+    @staticmethod
+    def _relic_rarity(img, x1, x2):
+        import cv2
+        import numpy as np
+        hsv = cv2.cvtColor(img[135:188, x1:x2], cv2.COLOR_BGR2HSV)
+        h, sat, v = cv2.split(hsv)
+        vivid = (sat > 120) & (v > 145)
+        ranks = [(h>=38)&(h<=85), (h>85)&(h<=125), (h>125)&(h<=165), (h>=5)&(h<=32)]
+        counts = [int(np.count_nonzero(vivid & mask)) for mask in ranks]
+        return 1+int(np.argmax(counts)) if max(counts)>50 else 0
+
+    def _choose_solo_relic(self, img, txt):
+        """Only replace after identifying the comparison and a demonstrably
+        better/empty slot. Same-rarity items are refined unless the new effect
+        clearly improves the flying-sword/energy/attack build."""
+        if not any(k in txt for k in ("替换", "装备", "装配")):
+            return False
+        old_txt = self.nav.vision.read_text_concat(img, roi=(300, 130, 650, 560))
+        new_txt = self.nav.vision.read_text_concat(img, roi=(725, 130, 1080, 560))
+        old_rank = self._relic_rarity(img, 300, 650)
+        new_rank = self._relic_rarity(img, 725, 1080)
+        if "未装备" in old_txt or "未选择" in old_txt:
+            return new_rank > 0
+        if old_rank == 0 or new_rank == 0:
+            return False
+        if new_rank != old_rank:
+            return new_rank > old_rank
+        def score(text):
+            return sum(weight for kw, weight in (("忍术能量", 5), ("怒气", 4), ("飞剑", 4), ("剑反", 3), ("伤害", 3), ("攻击", 3), ("冷却", 2), ("回血", 2), ("回复", 2)) if kw in text)
+        return score(new_txt) >= score(old_txt) + 5
+
+    @staticmethod
+    def _solo_ground_actions(img):
+        """Find actual refine/pickup bubbles as a pair (same height, ~100px apart).
+        Use local icon templates cropped from real courtyard frames; dark scenery
+        and colored portals alone are never a pickup signal."""
+        return _snow_ground_action_pair(img)
+
     def _run_solo_roguelike_daily(
         self,
         max_rooms: int,
@@ -1500,6 +1621,7 @@ class SnowRealmDailyTask(SafeEventTask):
         if (
             (not is_push_avatar_mode)
             and incomplete_daily
+            and ({t for t, _, _ in incomplete_daily} >= {"圣物", "怪物"} or any(t == "每日已领" for t, _, _ in incomplete_daily))
             and all(cur >= tgt for _, cur, tgt in incomplete_daily)
         ):
             return 0, True, "单人每日任务已全部达标，跳过单人模式"
@@ -1531,6 +1653,8 @@ class SnowRealmDailyTask(SafeEventTask):
         last_portal_xy = None
         same_portal_taps = 0
         portal_transition_until = 0.0
+        last_ground = None
+        missed_reward = 0
         for _step in range(room_budget * 8):
             if rooms_done >= room_budget or time.time() >= deadline:
                 break
@@ -1538,7 +1662,7 @@ class SnowRealmDailyTask(SafeEventTask):
             if (not is_push_avatar_mode) and incomplete_daily:
                 monsters_ok = (missing_monsters <= 0) or (combat_rooms_done >= missing_monsters)
                 relics_ok = (missing_relics <= 0) or (relics_got >= missing_relics)
-                if monsters_ok and relics_ok and (combat_rooms_done > 0 or relics_got > 0):
+                if monsters_ok and relics_ok and (combat_rooms_done > 0 or relics_got > 0) and not last_ground:
                     logger.info(
                         "[雪落单人] 单人每日目标已满足(清怪房=%d/%d, 圣物=%d/%d)，准备保进度退回领奖...",
                         combat_rooms_done, missing_monsters, relics_got, missing_relics,
@@ -1596,7 +1720,7 @@ class SnowRealmDailyTask(SafeEventTask):
                 courtyard_walks = 0
                 portal_transition_until = 0.0
                 logger.info("[雪落单人] 进入单人战斗房间，启动飞剑/剑反/全技能自动清怪...")
-                self.combat.run_until_settled(
+                settled = self.combat.run_until_settled(
                     mode="auto",
                     max_seconds=min(max_run_sec, max(30, int(deadline - time.time()))),
                     allow_free_relay=False,
@@ -1604,6 +1728,8 @@ class SnowRealmDailyTask(SafeEventTask):
                     label=f"雪落单人第{rooms_done + 1}房",
                     seasonal_event_combat=True,
                 )
+                if not settled:
+                    return rooms_done, False, "单人战斗未结算，保留现场待续做"
                 combat_rooms_done += 1
                 rooms_done += 1
                 continue
@@ -1614,8 +1740,13 @@ class SnowRealmDailyTask(SafeEventTask):
                 chest_taps = 0
                 logger.info("[雪落单人] 精炼圣物选择「攻击」(755, 380)（保留现有装备并+1圣物计数）...")
                 self.nav.tap(755, 380, wait=1.4, check_drift=False)
-                relics_got += 1
-                rooms_done += 1
+                after_refine = self._capture_raw()
+                after_txt = self.nav.vision.read_text_concat(after_refine)
+                if "选择精炼圣物的属性" not in after_txt and "放弃精炼" not in after_txt:
+                    relics_got += 1
+                    rooms_done += 1
+                    last_ground = None
+                    missed_reward = 0
                 continue
 
             # 3. Tome / Buff 3-pick screen ('选择一项增益' / '选择秘籍' / '选择祝福')
@@ -1631,19 +1762,35 @@ class SnowRealmDailyTask(SafeEventTask):
                 rooms_done += 1
                 continue
 
-            # 4. Relic Equip modal opened accidentally -> close via X (1160, 108) (preserve user's orange build!)
+            # Relic comparison: equip an empty/improved slot, otherwise refine
+            # the dropped lower-quality relic (never overwrite a higher rarity).
             if "已获得秘籍" in txt and "核心" in txt:
+                if self._choose_solo_relic(img, txt):
+                    self.nav.tap(1150, 547, wait=1.2, check_drift=False)
+                    after_relic = self._capture_raw()
+                    if "替换" not in self.nav.vision.read_text_concat(after_relic):
+                        relics_got += 1
+                        rooms_done += 1
+                        last_ground = None
+                    continue
                 self.nav.tap(1160, 108, wait=1.0, check_drift=False)
+                last_ground = "refine"
                 continue
 
             # 4b. Explicit Boss / Next-Act / Unclaimed-Reward entry confirmation (MUST run BEFORE '战斗内用时'!)
-            if "未拾取的奖励" in txt or "是否进入下一个地图" in txt or "继续前往" in txt:
-                stagnant = 0
-                same_portal_taps = 0
+            if "未拾取的奖励" in txt:
+                portal_transition_until = 0.0
+                logger.info("[雪落单人] 发现未拾取奖励，取消进门，返回地面拾取。")
+                if not self.nav.tap_text(["取消", "返回"], roi=(330, 405, 680, 550), wait=1.2, img=img, check_drift=False):
+                    self.nav.tap(510, 466, wait=1.2, check_drift=False)
+                missed_reward += 1
+                if missed_reward >= 5:
+                    break
+                continue
+            if "是否进入下一个地图" in txt or "继续前往" in txt:
                 portal_transition_until = time.time() + 45.0
-                logger.info("[雪落单人] 检测到「未拾取的奖励」进入确认框，点击「继续前往」(764,468)...")
                 if not self.nav.tap_text(["继续前往", "确定", "确认"], roi=(580, 410, 940, 540), wait=2.8, img=img, check_drift=False):
-                    self.nav.tap(764, 468, wait=2.8, check_drift=False)
+                    self.nav.sleep(.7)
                 continue
             if any(k in txt for k in ("挑战首领", "是否进入章节", "进入下一幕", "进入战斗")):
                 stagnant = 0
@@ -1667,33 +1814,45 @@ class SnowRealmDailyTask(SafeEventTask):
                 #     (live-verified on 18_solo_chest_opened.png@(505,540), 41_solo_chest_1.png@(625,495) & Lotus drops!):
                 import cv2 as _cv2
                 import numpy as _np
-                sub_drop = img[520:675, 420:1060]
-                if sub_drop.size > 0:
-                    dhsv = _cv2.cvtColor(sub_drop, _cv2.COLOR_BGR2HSV)
-                    # Orange/gold/purple glowing relic halo on white snow
-                    drop_mask = (dhsv[:, :, 1] >= 95) & (dhsv[:, :, 2] >= 155)
-                    dys, dxs = _np.where(drop_mask)
-                    if len(dxs) >= 350:
-                        drop_cx = int(dxs.mean()) + 420
-                        drop_cy = int(dys.mean()) + 520
-                        # Check for the dark circular mortar bubble to the upper-left of the relic drop!
-                        bx1 = max(350, drop_cx - 105)
-                        bx2 = max(bx1 + 60, drop_cx - 10)
-                        by1 = max(430, drop_cy - 125)
-                        by2 = max(by1 + 60, drop_cy - 35)
-                        bub_l = img[by1:by2, bx1:bx2]
-                        if bub_l.size > 0:
-                            bhsv = _cv2.cvtColor(bub_l, _cv2.COLOR_BGR2HSV)
-                            dark_ys, dark_xs = _np.where(bhsv[:, :, 2] <= 65)
-                            if len(dark_xs) >= 900:
-                                tap_bx = int(dark_xs.mean()) + bx1
-                                tap_by = int(dark_ys.mean()) + by1
-                                stagnant = 0
-                                chest_taps = 0
-                                lotus_taps = 0
-                                logger.info("[雪落单人] 检测到地面掉落圣物(drop=%d,%d)与精炼气泡，点击精炼(%d,%d)加攻击...", drop_cx, drop_cy, tap_bx, tap_by)
-                                self.nav.tap(tap_bx, tap_by, wait=1.5, check_drift=False)
-                                continue
+                pair = self._solo_ground_actions(img)
+                if pair:
+                    # Pick up first to inspect actual relic quality, or refine
+                    # directly on subsequent sightings of the same drop.
+                    refine_xy, pickup_xy = pair
+                    target = refine_xy if last_ground == "refine" or (isinstance(last_ground, tuple) and abs(last_ground[0][0] - refine_xy[0]) <= 35 and abs(last_ground[0][1] - refine_xy[1]) <= 35) else pickup_xy
+                    last_ground = pair
+                    logger.info("[雪落单人] 地面奖励双气泡核验，%s %s", "精炼" if target == refine_xy else "拾取", target)
+                    self.nav.tap(*target, wait=1.4, check_drift=False)
+                    missed_reward = 0
+                    continue
+                last_ground = None
+                scroll = _snow_ground_scroll(img)
+                if scroll:
+                    logger.info("[雪落单人] 识别地面秘籍卷，前往拾取 %s", scroll)
+                    self.nav.tap(*scroll, wait=1.6, check_drift=False)
+                    missed_reward = 0
+                    continue
+                if missed_reward:
+                    # Sweep floor, not the portal labels; walking makes the
+                    # contextual pickup bubbles appear when near the object.
+                    x = (235, 1040, 580, 850)[(missed_reward - 1) % 4]
+                    self.nav.tap(x, 610, wait=1.9, check_drift=False)
+                    missed_reward += 1
+                    if missed_reward >= 5:
+                        break
+                    continue
+
+                # 6c. Golden treasure chest at center (calibrated: chest=7477 vs empty snow=518!)
+                ch_hsv = _cv2.cvtColor(img[480:575, 550:725], _cv2.COLOR_BGR2HSV)
+                chest_gold = int(_np.count_nonzero((ch_hsv[:, :, 0] >= 10) & (ch_hsv[:, :, 0] <= 35) & (ch_hsv[:, :, 1] >= 45) & (ch_hsv[:, :, 2] >= 80)))
+                if chest_gold >= 3000 and chest_taps < 3:
+                    chest_taps += 1
+                    stagnant = 0
+                    courtyard_walks = 0
+                    logger.info("[雪落单人] 检测到中央金色宝箱(gold=%d, 第%d次)，点击开启(636, 535)...", chest_gold, chest_taps)
+                    self.nav.tap(636, 535, wait=3.2, check_drift=False)
+                    continue
+
 
                 # 6b. Portals visible: inspect ALL portals & detect monster sub-labels directly beneath each portal
                 #     (e.g. '幽冥之魂' + '般若王' in solo_v4_05.png -> has_monster=True, whereas bare '秘籍' is a chest room!).
@@ -1757,17 +1916,6 @@ class SnowRealmDailyTask(SafeEventTask):
                         logger.info("[雪落单人] 改选备选传送门「%s/%s」(%d,%d)...", alt_kw, alt_sub, last_portal_xy[0], last_portal_xy[1])
                         self.nav.tap(last_portal_xy[0], last_portal_xy[1], wait=3.2, check_drift=False)
                         continue
-
-                # 6c. Golden treasure chest at center (calibrated: chest=7477 vs empty snow=518!)
-                ch_hsv = _cv2.cvtColor(img[480:575, 550:725], _cv2.COLOR_BGR2HSV)
-                chest_gold = int(_np.count_nonzero((ch_hsv[:, :, 0] >= 10) & (ch_hsv[:, :, 0] <= 35) & (ch_hsv[:, :, 1] >= 45) & (ch_hsv[:, :, 2] >= 80)))
-                if chest_gold >= 3000 and chest_taps < 3:
-                    chest_taps += 1
-                    stagnant = 0
-                    courtyard_walks = 0
-                    logger.info("[雪落单人] 检测到中央金色宝箱(gold=%d, 第%d次)，点击开启(636, 535)...", chest_gold, chest_taps)
-                    self.nav.tap(636, 535, wait=3.2, check_drift=False)
-                    continue
 
                 # 6c2. Act-start Lotus Vase ('莲花炉' blocking the snow bridge at (920, 465), calibrated: teal=9749/gold=2398 vs 0!)
                 lv_hsv = _cv2.cvtColor(img[310:580, 835:1010], _cv2.COLOR_BGR2HSV)
@@ -1848,8 +1996,8 @@ class SnowRealmDailyTask(SafeEventTask):
                 break
             self.nav.sleep(1.2)
 
-        self._exit_solo_save()
-        return rooms_done, (rooms_done > 0 or relics_got > 0), f"单人模式推进 {rooms_done} 房(清怪房 {combat_rooms_done}, 获圣物/精炼 {relics_got})"
+        saved = self._exit_solo_save() if not self.combat._has_bottom_run_controls(self._capture_raw()) else False
+        return rooms_done, saved and (rooms_done > 0 or relics_got > 0), f"单人模式推进 {rooms_done} 房(清怪房 {combat_rooms_done}, 获圣物/精炼 {relics_got})"
 
     def run(self) -> TaskResult:
         req_slot = self.required_squad_slot()
@@ -1884,6 +2032,8 @@ class SnowRealmDailyTask(SafeEventTask):
         paid_popup = False
         claim_unverified = 0
         ran_any = False
+        pending_multi = False
+        solo_enabled = any(m == "单人" for m, _ in self._modes())
 
         for mode_label, _mode_kw in self._modes():
             if time.time() >= deadline:
@@ -1895,7 +2045,14 @@ class SnowRealmDailyTask(SafeEventTask):
                 if played > 0:
                     ran_any = True
                 details.append(msg)
-                all_settled = all_settled and ok_multi
+                pending_multi = not ok_multi and getattr(self, "_multi_pending", False)
+                if pending_multi:
+                    if solo_enabled and (not daily_progress or any(c < g for _, c, g in daily_progress)):
+                        logger.info("[雪落忍界] 多人队友未结算，安排未完成的单人日常，随后复核多人。")
+                    else:
+                        logger.info("[雪落忍界] 多人队友未结算；无需再开单人，间隔复核多人。")
+                else:
+                    all_settled = all_settled and ok_multi
                 if not self._back_to_snow_home():
                     # If the game returned Home naturally, re-enter the event
                     # once. Never start the solo mode over an unknown battle.
@@ -1907,30 +2064,70 @@ class SnowRealmDailyTask(SafeEventTask):
                             continue
                     details.append("雪落主页尚未核验，停止切换单人，保留待续做")
                     all_settled=False
-                    ran_any=False
-                    break
+                    return TaskResult(self.display_name, "partial", "；".join(details), details=details)
                 continue
 
-            # 单人模式（完整实机适配：宝箱/圣物精炼/清怪/保进度退出）
-            rooms, ok_solo, msg_s = self._run_solo_roguelike_daily(per_mode, deadline, daily_progress)
-            if rooms > 0:
-                ran_any = True
-            details.append(msg_s)
-            all_settled = all_settled and ok_solo
+            if daily_progress and {t for t, _, _ in daily_progress} >= {"圣物", "怪物"} and all(c >= g for _, c, g in daily_progress) and "狂雪" not in str(snow_detail.get("single_mode", "")) and "闯关" not in str(snow_detail.get("single_mode", "")):
+                details.append("单人圣物与怪物已达标，无需进入单人模式")
+                continue
+            # Verify the real daily counter after each solo segment; estimates
+            # of combat rooms / refined relics are only a checkpoint hint.
+            solo_stalled = 0
+            while time.time() < deadline:
+                rooms, ok_solo, msg_s = self._run_solo_roguelike_daily(per_mode, deadline, daily_progress)
+                ran_any = ran_any or rooms > 0
+                details.append(msg_s)
+                if not self._back_to_snow_home():
+                    details.append("单人未安全返回主页，保留现场")
+                    return TaskResult(self.display_name, "partial", "；".join(details), details=details)
+                claimed, fresh_progress = self._claim_event_task_modal()
+                if claimed:
+                    details.append(f"单人任务领奖 {claimed} 项")
+                if "狂雪" in str(snow_detail.get("single_mode", "")) or "闯关" in str(snow_detail.get("single_mode", "")):
+                    all_settled = all_settled and ok_solo
+                    break
+                if fresh_progress and ({t for t, _, _ in fresh_progress} >= {"圣物", "怪物"} or any(t == "每日已领" for t, _, _ in fresh_progress)) and all(c >= g for _, c, g in fresh_progress):
+                    break
+                if not ok_solo or fresh_progress == daily_progress:
+                    solo_stalled += 1
+                else:
+                    solo_stalled = 0
+                daily_progress = fresh_progress
+                if solo_stalled >= 2 or not fresh_progress or not self.auto_combat:
+                    all_settled = False
+                    break
+            else:
+                all_settled = False
+
+        if pending_multi and self._is_snow_entry_home(self._capture_raw()):
+            while time.time() < multi_deadline:
+                self.nav.check_control()
+                played, ok_multi, msg = self._run_multi_boss_daily(per_mode, multi_deadline)
+                details.append(msg)
+                if ok_multi or not getattr(self, "_multi_pending", False):
+                    all_settled = all_settled and ok_multi
+                    break
+                # The previous match can still be running; do not tap every few seconds.
+                self.nav.sleep(45.0)
+            else:
+                all_settled = False
             self._back_to_snow_home()
 
         # 战后再次打开右上角「任务」弹窗领取刚完成的每日任务与成就奖励！
-        if ran_any:
+        if self._is_snow_entry_home(self._capture_raw()):
             post_claimed, post_prog = self._claim_event_task_modal()
             if post_claimed:
                 details.append(f"战后领任务奖 {post_claimed} 项")
             if post_prog:
                 details.append("每日任务:" + "、".join(f"{t}{c}/{g}" for t, c, g in post_prog))
-        elif not details:
-            if daily_progress:
+            if solo_enabled and (not post_prog or any(c < g for _, c, g in post_prog) or getattr(self, "_daily_claimed_verified", set()) != {"圣物", "怪物"}):
+                all_settled = False
+        else:
+            all_settled = False
+            if not details and daily_progress:
                 details.append("已巡检任务弹窗(" + "、".join(f"{t}{c}/{g}" for t, c, g in daily_progress) + ")")
-            else:
-                details.append("已巡检活动任务弹窗（未勾选单人/多人模式）")
+            elif not details:
+                details.append("活动主页未核验，无法确认奖励")
 
         status = "ok" if (all_settled and not paid_popup and not claim_unverified) else "partial"
         return self._finish(status, details)
