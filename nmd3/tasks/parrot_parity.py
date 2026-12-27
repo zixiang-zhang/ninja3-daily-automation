@@ -1075,7 +1075,7 @@ class SnowRealmDailyTask(SafeEventTask):
     def _run_multi_boss_daily(self, max_matches: int, deadline: float) -> Tuple[int, bool, str]:
         """通用多人BOSS日常挑战流程：查伤害进度 -> 已满直接领奖秒退 -> 未满则进队/建房循环打满。"""
         if not self._enter_multi_lobby():
-            return 0, False, "未能进入多人模式大厅"
+            return 0, False, ("队友仍在战斗，等待多人伤害入账" if getattr(self, "_multi_pending", False) else "未能进入多人模式大厅")
 
         # 仅在当前未处于「日常挑战」（即看不到造成伤害进度）时才切左侧页签（OCR定位，不盲点！）
         lob0 = self._capture_raw()
@@ -2044,8 +2044,9 @@ class SnowRealmDailyTask(SafeEventTask):
                 played, ok_multi, msg = self._run_multi_boss_daily(per_mode, multi_deadline)
                 if played > 0:
                     ran_any = True
-                details.append(msg)
                 pending_multi = not ok_multi and getattr(self, "_multi_pending", False)
+                if not pending_multi:
+                    details.append(msg)
                 if pending_multi:
                     if solo_enabled and (not daily_progress or any(c < g for _, c, g in daily_progress)):
                         logger.info("[雪落忍界] 多人队友未结算，安排未完成的单人日常，随后复核多人。")
@@ -2103,13 +2104,14 @@ class SnowRealmDailyTask(SafeEventTask):
             while time.time() < multi_deadline:
                 self.nav.check_control()
                 played, ok_multi, msg = self._run_multi_boss_daily(per_mode, multi_deadline)
-                details.append(msg)
                 if ok_multi or not getattr(self, "_multi_pending", False):
+                    details.append(msg)
                     all_settled = all_settled and ok_multi
                     break
                 # The previous match can still be running; do not tap every few seconds.
                 self.nav.sleep(45.0)
             else:
+                details.append("多人队友尚未完成战斗，伤害及档位奖励待核验")
                 all_settled = False
             self._back_to_snow_home()
 
