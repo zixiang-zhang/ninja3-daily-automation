@@ -1838,16 +1838,16 @@ class Nmd3AssistantGUI(tk.Tk):
             t,
             master_var=v_lim,
             on_master_toggle=_toggle_limited,
-            tooltip="自动领取当前版本限时活动与累充每日免费奖励，并支持按需购买猫太酬宾礼（雪落忍界请前往「悬赏竞技」页配置）。",
+            tooltip="自动领取当前版本限时活动、累充每日免费奖励与猫太酬宾礼免费每周惊喜（雪落忍界请前往「悬赏竞技」页配置）。",
         )
         c4.pack(fill="x", pady=(0, 10))
         g4 = self._make_grid(c4.body, 2, t["surface"])
         self._add_circle(g4, c4, "daily.limited_event_claim", "顶部版本活动领奖", d["limited_event_claim"], 0, 0)
         self._add_circle(g4, c4, "daily.cum_recharge_daily", "累充每日免费奖励", d.get("cum_recharge_daily", True), 0, 1)
-        self._add_circle(g4, c4, "daily.maotai_daily_gift", "猫太酬宾礼 (龙玉购买)", d.get("maotai_daily_gift", False), 1, 0, columnspan=2)
+        self._add_circle(g4, c4, "daily.maotai_daily_gift", "猫太酬宾礼 (免费每周惊喜)", d.get("maotai_daily_gift", False), 1, 0, columnspan=2)
         self._make_note(
             c4.body,
-            "说明：总开关仅联动免费项；猫太酬宾礼需消耗龙玉，按需手动勾选。",
+            "说明：勾选「猫太酬宾礼 (免费每周惊喜)」才会检查领取顶部免费每周惊喜（每周刷新一次），绝不触碰 ¥6 / 龙玉购买。",
         ).pack(fill="x", padx=6, pady=(4, 0))
 
 

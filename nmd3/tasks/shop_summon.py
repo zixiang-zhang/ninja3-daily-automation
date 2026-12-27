@@ -1602,7 +1602,7 @@ class MaotaiGiftTask(BaseTask):
     """
 
     task_id = "maotai_daily_gift"
-    display_name = "限时活动·猫太酬宾礼(按需)"
+    display_name = "限时活动·猫太酬宾礼(免费每周惊喜)"
 
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("daily", {}).get("maotai_daily_gift", False))
@@ -1647,71 +1647,27 @@ class MaotaiGiftTask(BaseTask):
                     return TaskResult(self.display_name, "partial", "点击后未核验打开猫太酬宾礼弹窗，已安全退出")
         self.nav.set_expected_pages({"maotai", "recharge_popup"})
 
-        btn_roi = (860, 475, 1135, 575)
-        btn_txt = self.nav.vision.read_text_concat(pop, roi=btn_roi)
-
-        if "已购买" in btn_txt or "已领取" in btn_txt:
-            self.nav.return_home()
-            return TaskResult(self.display_name, "ok", "猫太酬宾礼今日已购买/已领取")
-
-        # Direct opt-in: checking 猫太酬宾礼 immediately allows spending 龙玉 (still blocks ¥ real-money recharge!)
-        is_longyu = self.nav.vision.has_longyu_icon(pop, btn_roi, check_gold_pixels=False)
-        # 先判龙玉/勾玉再判免费，含付费图标绝不按免费点（2026-12-20审查）
-        is_free = (not is_longyu) and not getattr(self.nav.vision, "has_jade_icon", lambda *a, **k: False)(pop, btn_roi) and (
-            "免费" in btn_txt or ("领取" in btn_txt and "购买" not in btn_txt and not self.nav.vision.has_rmb_symbol(pop, btn_roi))
-        )
-        # WinRT OCR often drops the stylized '¥' icon on '¥ 6 购买' -> '6购买': treat numeric 'N购买' without 龙玉 icon as ¥ RMB!
-        is_rmb = (not is_longyu) and (not is_free) and (
-            any(sym in btn_txt for sym in ("¥", "￥", "元")) or bool(re.search(r"\d+\s*购买", btn_txt))
-        )
-        act_box = (
-            self.nav.vision.find_text(pop, ["免费", "领取", "购买"], roi=btn_roi)
+        # 仅领取顶部免费「每周惊喜」（每周刷新一次，红点核验），绝不触碰右下角 ¥6 / 龙玉购买按钮！
+        wk_box = (
+            self.nav.vision.find_text(pop, ["每周惊喜", "惊喜"], roi=(540, 200, 860, 340))
             if hasattr(self.nav.vision, "find_text")
             else None
         )
-        act_xy = (act_box.cx, act_box.cy) if act_box is not None else (1012, 527)
-
-        if is_free:
-            self.nav.tap(act_xy[0], act_xy[1], wait=1.3)
-            self.nav.dismiss_reward_popups(3)
-            self.nav.return_home()
-            return TaskResult(self.display_name, "ok", "已领取猫太酬宾礼免费奖励")
-
-        if is_longyu:
-            logger.info("[猫太酬宾礼] 按勾选使用龙玉购买每日礼包 (%s)...", btn_txt)
-            self.nav.tap(act_xy[0], act_xy[1], wait=1.3)
-            # Capture raw screen before handle_global_popups so '龙玉充值' is NEVER swallowed before inspection!
-            has_live_adb = getattr(self.nav, "adb", None) is not None
-            confirm = self.nav.adb.screencap() if has_live_adb else self.nav.capture(check_drift=False)
-            c_txt = self.nav.vision.read_text_concat(confirm, roi=(200, 90, 1080, 620))
-            # Note: Do NOT call vision.has_rmb_symbol() here because _has_rmb_price_text() matches bare "龙玉"
-            # which is expected in a normal opted-in "是否消耗 X 龙玉购买" confirmation! Block only RMB / shortage / top-up!
-            has_rmb_or_topup = bool(
-                any(k in c_txt for k in ("¥", "￥", "充值", "首充", "元购", "前往充值"))
-                or re.search(r"\d+\s*元", c_txt)
-            )
-            if any(k in c_txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉", "一大串龙玉", "余额不足", "龙玉不足")) or (
-                self.nav.strict_no_rmb and has_rmb_or_topup
-            ):
-                logger.warning("[猫太酬宾礼] 检测到龙玉不足/充值弹窗，立即取消保护真钱余额！")
+        if wk_box is not None:
+            dot_roi = (wk_box.x2 - 20, max(180, wk_box.y1 - 35), min(920, wk_box.x2 + 55), wk_box.y2 + 25)
+            has_dot = self.nav.vision.has_red_dot_badge(pop, dot_roi, threshold=0.52) if hasattr(self.nav.vision, "has_red_dot_badge") else True
+            wk_roi = (max(0, wk_box.x1 - 40), max(0, wk_box.y1 - 25), min(1280, wk_box.x2 + 40), min(720, wk_box.y2 + 25))
+            if has_dot and self.nav.vision.is_safe_non_jade_roi(pop, wk_roi, strict_no_jade=True):
+                logger.info("[猫太酬宾礼] 检测到免费「每周惊喜」红点 (%d, %d)，点击领取...", wk_box.cx, wk_box.cy)
+                self.nav.tap(wk_box.cx, wk_box.cy, wait=1.3)
+                self.nav.dismiss_reward_popups(3)
                 self.nav.return_home()
-                return TaskResult(self.display_name, "ok", "当前龙玉不足，已自动拦截充值弹窗")
-            self.nav.tap_text(["确定", "确认"], roi=(460, 440, 960, 620), wait=1.4, img=confirm)
-            self.nav.dismiss_reward_popups(3)
-            verified_bought = True
-            if has_live_adb:
-                after_mt = self.nav.capture(check_drift=False)
-                after_btn = self.nav.vision.read_text_concat(after_mt, roi=btn_roi)
-                verified_bought = ("已购买" in after_btn or "已领取" in after_btn) or ("购买" not in after_btn)
+                return TaskResult(self.display_name, "ok", "已领取猫太酬宾礼免费「每周惊喜」")
             self.nav.return_home()
-            if not verified_bought:
-                return TaskResult(self.display_name, "partial", "猫太酬宾礼点击龙玉购买后未核验已购买状态")
-            return TaskResult(self.display_name, "ok", "已使用龙玉购买猫太酬宾礼")
+            return TaskResult(self.display_name, "ok", "猫太酬宾礼本周「每周惊喜」已领取")
 
         self.nav.return_home()
-        if is_rmb:
-            return TaskResult(self.display_name, "ok", "当前无龙玉(显示¥直充)，安全跳过")
-        return TaskResult(self.display_name, "ok", f"猫太酬宾礼未识别到可领/龙玉项({btn_txt[:16]})，安全跳过")
+        return TaskResult(self.display_name, "ok", "猫太酬宾礼未检测到「每周惊喜」按钮，安全跳过")
 
 
 class ShopAllInOneTask(BaseTask):

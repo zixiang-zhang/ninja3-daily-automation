@@ -1367,26 +1367,27 @@ class LimitedEventTask(BaseTask):
             # 2) 「雪原剑客行」等武器秘闻页签主动点开核验4章是否全部领完！
             if not limited_unverified:
                 cur_sb = self.nav.capture()
-                # 先检查当前可视左侧栏里「猫太酬宾礼」是否带红点（每周惊喜免费领）
-                for b_mt in self.nav.vision.ocr(cur_sb, roi=(10, 95, 245, 705)):
-                    if "猫太" in (b_mt.text or ""):
-                        mt_dot_roi = (170, max(85, b_mt.cy - 68), 248, min(710, b_mt.cy + 22))
-                        if self.nav.vision.has_red_dot_badge(cur_sb, mt_dot_roi, threshold=0.55):
-                            logger.info("[限时活动] 检测到「猫太酬宾礼」红点，切换仅检查免费「每周惊喜」(绝不碰¥6购买)...")
-                            self.nav.tap(b_mt.cx, b_mt.cy, wait=1.2)
-                            mt_img = self.nav.capture()
-                            wk_box = self.nav.vision.find_text(mt_img, ["每周惊喜", "惊喜"], roi=(540, 200, 840, 340))
-                            if wk_box is not None and self.nav.vision.has_red_dot_badge(
-                                mt_img, (wk_box.x2 - 20, max(180, wk_box.y1 - 35), min(900, wk_box.x2 + 55), wk_box.y2 + 25), threshold=0.52
-                            ):
-                                wk_roi = (max(0, wk_box.x1 - 40), max(0, wk_box.y1 - 25), min(1280, wk_box.x2 + 40), min(720, wk_box.y2 + 25))
-                                if self.nav.vision.is_safe_non_jade_roi(mt_img, wk_roi, strict_no_jade=True):
-                                    logger.info("[限时活动] 点击猫太酬宾礼免费「每周惊喜」(%d, %d)...", wk_box.cx, wk_box.cy)
-                                    self.nav.tap(wk_box.cx, wk_box.cy, wait=1.2)
-                                    self.nav.dismiss_reward_popups(3)
-                                    claimed_limited += 1
-                                    details.append("猫太每周惊喜免费领x1")
-                        break
+                # 仅当勾选「猫太酬宾礼 (免费每周惊喜)」时检查猫太页签免费「每周惊喜」（绝不碰¥6/龙玉购买）
+                if bool(self.cfg.get("daily", {}).get("maotai_daily_gift", False)):
+                    for b_mt in self.nav.vision.ocr(cur_sb, roi=(10, 95, 245, 705)):
+                        if "猫太" in (b_mt.text or ""):
+                            mt_dot_roi = (170, max(85, b_mt.cy - 68), 248, min(710, b_mt.cy + 22))
+                            if self.nav.vision.has_red_dot_badge(cur_sb, mt_dot_roi, threshold=0.55):
+                                logger.info("[限时活动] 检测到「猫太酬宾礼」红点，切换仅检查免费「每周惊喜」(绝不碰¥6购买)...")
+                                self.nav.tap(b_mt.cx, b_mt.cy, wait=1.2)
+                                mt_img = self.nav.capture()
+                                wk_box = self.nav.vision.find_text(mt_img, ["每周惊喜", "惊喜"], roi=(540, 200, 840, 340))
+                                if wk_box is not None and self.nav.vision.has_red_dot_badge(
+                                    mt_img, (wk_box.x2 - 20, max(180, wk_box.y1 - 35), min(900, wk_box.x2 + 55), wk_box.y2 + 25), threshold=0.52
+                                ):
+                                    wk_roi = (max(0, wk_box.x1 - 40), max(0, wk_box.y1 - 25), min(1280, wk_box.x2 + 40), min(720, wk_box.y2 + 25))
+                                    if self.nav.vision.is_safe_non_jade_roi(mt_img, wk_roi, strict_no_jade=True):
+                                        logger.info("[限时活动] 点击猫太酬宾礼免费「每周惊喜」(%d, %d)...", wk_box.cx, wk_box.cy)
+                                        self.nav.tap(wk_box.cx, wk_box.cy, wait=1.2)
+                                        self.nav.dismiss_reward_popups(3)
+                                        claimed_limited += 1
+                                        details.append("猫太每周惊喜免费领x1")
+                            break
 
                 self.nav.swipe(115, 580, 115, 180, ms=450, wait=0.9)
                 bot_sb = self.nav.capture()
