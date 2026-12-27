@@ -228,6 +228,57 @@ class ClanDailyTask(BaseTask):
         self._safe_back_to_clan_hall(1)
         return msg
 
+    @staticmethod
+    def _boss_firstclear_red_dot(img) -> bool:
+        patch = img[11:35, 1220:1245]
+        if not patch.size:
+            return False
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        red = ((hsv[:,:,0] <= 10) | (hsv[:,:,0] >= 170)) & (hsv[:,:,1] > 160) & (hsv[:,:,2] > 155)
+        return int(red.sum()) >= 65
+
+    def _claim_boss_firstclear_rewards(self, img):
+        """Open the upper-right clan-wide first-clear reward, not the personal tier.
+        Disaster advances the SAME button to Annihilation; repeat until no red dot.
+        Return (verified_claimed_count, verified, fresh_image).
+        """
+        claimed = 0
+        for _ in range(4):
+            title = self.nav.vision.read_text_concat(img, roi=(100,5,400,82)) or ""
+            if "家族首领" not in title:
+                return claimed, False, img
+            top = self.nav.vision.read_text_concat(img, roi=(1128,1,1279,100)) or ""
+            if not self._boss_firstclear_red_dot(img):
+                return claimed, True, img
+            if "首领奖励" not in top or not any(k in top for k in ("灾祸","灭")):
+                return claimed, False, img
+            logger.info("[家族首领] 右上首通宝箱可领取：%s", top)
+            self.nav.tap(1200,43,wait=1.1,check_drift=False)
+            pop = self.nav.capture(check_drift=False)
+            pt = self.nav.vision.read_text_concat(pop,roi=(500,140,790,205)) or ""
+            body = self.nav.vision.read_text_concat(pop,roi=(230,290,1050,351)) or ""
+            btn = self.nav.vision.find_text(pop,"领取奖励",roi=(500,527,788,610))
+            if ("首领奖励" not in pt or not any(k in pt for k in ("灾祸","灭"))
+                or "首次通关" not in body or "所有成员" not in body or btn is None):
+                logger.warning("[家族首领] 首通奖励弹窗未核验，停止操作：%s %s",pt,body)
+                return claimed, False, pop
+            if not self.nav.vision.is_safe_non_jade_roi(pop,(500,527,788,610),strict_no_jade=True):
+                return claimed,False,pop
+            self.nav.tap(btn.cx,btn.cy,wait=1.0,check_drift=False)
+            self.nav.dismiss_reward_popups(3)
+            after = self.nav.capture(check_drift=False)
+            nexttop = self.nav.vision.read_text_concat(after,roi=(1128,1,1279,100)) or ""
+            aftertitle = self.nav.vision.read_text_concat(after,roi=(100,5,400,82)) or ""
+            if "家族首领" not in aftertitle:
+                return claimed,False,after
+            if self._boss_firstclear_red_dot(after) and (nexttop == top or "首领奖励" not in nexttop):
+                logger.warning("[家族首领] 首通宝箱领取后红点未发生可核验变化")
+                return claimed,False,after
+            claimed += 1
+            img = after
+            logger.info("[家族首领] 首通宝箱已领取核验：%s；下一入口%s",top,nexttop or "无")
+        return claimed, not self._boss_firstclear_red_dot(img), img
+
     def _do_clan_boss(self) -> str:
         """家族首领连打循环：进首领页 -> 有「领取奖励」先领奖并自动刷新下一难度(如普通→精英) ->
         继续「创建队伍」拉人开打 -> 打完领奖再打下一阶，直到全部击杀或没人来达到重试上限后安全退出。"""
@@ -248,13 +299,22 @@ class ClanDailyTask(BaseTask):
 
         claimed_cnt = 0
         fought_cnt = 0
+        firstclear_cnt = 0
+        fights_without_claim = 0
         stop_note = ""
-        for _tier_round in range(6):
+        # Each tier takes TWO operations (fight + personal claim), not one.
+        # A six-step cap silently exited immediately after the third tier.
+        for _tier_round in range(20):
             img = _enter_boss_page()
             if img is None:
-                if claimed_cnt or fought_cnt:
-                    break
-                return "未能进入家族首领界面"
+                stop_note = "未能进入家族首领界面（未核验）"
+                break
+
+            n, firstclear_ok, img = self._claim_boss_firstclear_rewards(img)
+            firstclear_cnt += n
+            if not firstclear_ok:
+                stop_note = "家族首通奖励状态未核验"
+                break
 
             mid_txt = self.nav.vision.read_text_concat(img, roi=(150, 480, 860, 680))
 
@@ -264,19 +324,34 @@ class ClanDailyTask(BaseTask):
                 c_roi = (max(0, claim_box.x1 - 50), max(0, claim_box.y1 - 20), min(1280, claim_box.x2 + 50), min(720, claim_box.y2 + 20))
                 if self.nav.vision.is_safe_non_jade_roi(img, c_roi, strict_no_jade=self.nav.strict_no_jade):
                     logger.info("[家族首领] 检测到「%s」，点击领取并检查下一难度首领...", claim_box.text)
-                    self.nav.tap(claim_box.cx, claim_box.cy, wait=1.2)
+                    before_tier = self.nav.vision.read_text_concat(img, roi=(550,205,815,275)) or ""
+                    self.nav.tap(claim_box.cx, claim_box.cy, wait=1.2,check_drift=False)
                     self.nav.dismiss_reward_popups(3)
-                    after = self.nav.capture()
+                    after = self.nav.capture(check_drift=False)
                     still = self.nav.vision.find_text(after, ["领取奖励", "领取"], roi=(150, 450, 860, 700))
                     after_txt = self.nav.vision.read_text_concat(after, roi=(150, 450, 860, 700))
-                    if still is not None and "已领取" not in still.text and "已领取" not in after_txt:
+                    after_title = self.nav.vision.read_text_concat(after,roi=(100,5,400,82)) or ""
+                    after_tier = self.nav.vision.read_text_concat(after,roi=(550,205,815,275)) or ""
+                    tier_changed = bool(before_tier and after_tier and before_tier != after_tier)
+                    if "家族首领" not in after_title or (still is not None and "已领取" not in still.text
+                            and "已领取" not in after_txt and not tier_changed):
                         stop_note = "家族首领奖励点击后未核验领取"
                         break
                     claimed_cnt += 1
+                    fights_without_claim = 0
                     continue
+                stop_note = "家族首领奖励按钮安全性未核验"
+                break
 
-            if any(k in mid_txt for k in ("本周已完成首领击杀", "已击杀", "今日已挑战", "剩余挑战次数:0", "剩余挑战次数：0", "未召唤", "暂无首领")):
-                stop_note = "本周首领已全击杀或无剩余次数"
+            if "本周已完成首领击杀" in mid_txt:
+                stop_note = "本周首领全部击杀并核验领奖"
+                break
+            if any(k in mid_txt for k in ("今日已挑战","剩余挑战次数:0","剩余挑战次数：0","未召唤","暂无首领")):
+                stop_note = "当前无剩余挑战/召唤次数（未核验全部难度）"
+                break
+
+            if fights_without_claim >= 2:
+                stop_note = "连续两场首领结算未出现个人领奖（未核验），停止重复挑战"
                 break
 
             # 2) 「创建队伍」拉人开打：打完后继续循环领奖并打下一难度；若没人来达到重试上限则直接结束进入下一模块！
@@ -294,12 +369,13 @@ class ClanDailyTask(BaseTask):
                 self.nav.set_expected_pages({"clan", "clan_pray", "clan_boss", "clan_prep", "profile"})
                 if outcome == "fought":
                     fought_cnt += 1
+                    fights_without_claim += 1
                     logger.info("[家族首领] 第%d阶首领战斗结束，返回首领页领奖并检查下一难度...", fought_cnt)
                     continue
                 if outcome.startswith("wait_timeout"):
-                    stop_note = f"招募达重试上限({outcome.split(':', 1)[-1]})已退房"
+                    stop_note = f"招募达重试上限({outcome.split(':', 1)[-1]})已退房（未完成）"
                     break
-                stop_note = f"创建队伍后{outcome}"
+                stop_note = f"创建队伍后{outcome}（未核验）"
                 break
 
             # 3) Direct challenge button fallback
@@ -313,6 +389,7 @@ class ClanDailyTask(BaseTask):
                 settled = self.combat.run_until_settled(mode="auto", max_seconds=150, label="家族首领")
                 if settled:
                     fought_cnt += 1
+                    fights_without_claim += 1
                     continue
                 stop_note = "自动战斗未正常结算（未核验）"
                 break
@@ -320,10 +397,12 @@ class ClanDailyTask(BaseTask):
             # 实机：雷龙困难/12只召唤门槛未达时无挑战按钮，并非漏点或所有难度完成。
             gate_txt = self.nav.vision.read_text_concat(img, roi=(560, 350, 862, 450))
             if "可以召唤" in gate_txt and "累计达到" in gate_txt:
-                stop_note = "下一难度尚未达到家族召唤门槛，等待族员推进"
+                stop_note = "下一难度尚未达到家族召唤门槛，等待族员推进（未全部完成）"
             else:
                 stop_note = "无领取/挑战/创建队伍入口（未核验全部难度）"
             break
+        else:
+            stop_note = "首领循环达保护上限（未核验全部难度）"
 
         self._safe_back_to_clan_hall(2)
         parts = []
@@ -331,6 +410,8 @@ class ClanDailyTask(BaseTask):
             parts.append(f"连打首领{fought_cnt}场")
         if claimed_cnt:
             parts.append(f"领取首领奖励{claimed_cnt}次")
+        if firstclear_cnt:
+            parts.append(f"领取家族首通宝箱{firstclear_cnt}次")
         if stop_note:
             parts.append(stop_note)
         return "家族首领：" + "，".join(parts) if parts else "家族首领已检查"

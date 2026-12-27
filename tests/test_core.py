@@ -8260,6 +8260,109 @@ def test_precise_route_tap_uses_ack_and_releases_failed_contact():
         assert releases == [True]
 
 
+def test_weekly_bulk_claim_unlocks_next_tier_and_refuses_stuck_claim():
+    import numpy as np
+    import cv2
+    import time
+    from types import SimpleNamespace
+    from nmd3.tasks.duel_arena import ArenaDailyTask
+    fixture=BASE_DIR/"tests"/"fixtures"
+    ready=np.zeros((720,1280,3),dtype=np.uint8)
+    after=ready.copy()
+    ready[115:458,894:1260]=cv2.imread(str(fixture/"arena_weekly_before.png"))
+    after[115:458,894:1260]=cv2.imread(str(fixture/"arena_weekly_after.png"))
+    state={"img":ready,"stuck":False,"taps":[]}
+    class Vision:
+        def read_text_concat(self,img,roi=None):
+            if roi==(0,0,1275,718): return "周常挑战 经典模式 组别榜"
+            if roi==(1105,120,1254,170): return "一键领取" if img is ready else ""
+            if roi and roi[0]==899:
+                idx=(roi[1]-170)//95
+                if img is ready:
+                    return ["忍术达人 释放4次忍术 4/4","武器大师 8/8","击杀BOSS 2/2"][idx]
+                return ["忍术达人 10/10","武器大师 释放24次武器技能 19/24","击杀BOSS 6/6"][idx]
+            return ""
+        def find_text(self,*a,**k): raise AssertionError("不要点击奖励图标，必须用顶部一键领取")
+    def tap(x,y,**kw):
+        state["taps"].append((x,y))
+        if not state["stuck"]:state["img"]=after
+    nav=SimpleNamespace(vision=Vision(),capture=lambda:state["img"],tap=tap,
+                        sleep=lambda *_:None,dismiss_reward_popups=lambda *_:1)
+    task=ArenaDailyTask(nav,{})
+    assert task.inspect_weekly_challenges(ready,nav.vision)==(0,[215,310,405],[])
+    n,done,inc=task._claim_weekly_panel_rewards(ready)
+    assert n==1 and done==2 and "19/24" in inc[0] and state["taps"]==[(1180,146)]
+    state.update(img=ready,stuck=True,taps=[])
+    n,done,inc=task._claim_weekly_panel_rewards(ready)
+    assert n==0 and any("未核验" in t for t in inc) and len(state["taps"])==1
+    nav._task_deadline=time.time()+100
+    assert task._run_one_arena_match({},"经典模式","测试")=="budget"
+
+
+def test_clan_firstclear_two_chests_and_all_four_tiers():
+    import numpy as np
+    from types import SimpleNamespace
+    from nmd3.tasks.clan import ClanDailyTask
+    blank=np.zeros((720,1280,3),dtype=np.uint8)
+    red=blank.copy();red[13:31,1222:1242]=(0,0,255)
+    state={"tier":0,"popup":False,"claim_taps":[]}
+    def chest_image():
+        return red if state["tier"]<2 and not state["popup"] else blank
+    class ChestVision:
+        def read_text_concat(self,img,roi=None):
+            name=("灾祸","湮灭","")[state["tier"]]
+            if roi==(100,5,400,82):return "家族首领"
+            if roi==(1128,1,1279,100):return name+"首领奖励" if name else ""
+            if roi==(500,140,790,205):return name+"首领奖励"
+            if roi==(230,290,1050,351):return "本周首次通关BOSS，所有成员可以领取奖励"
+            return ""
+        def find_text(self,*a,**k):
+            return SimpleNamespace(cx=640,cy=570,text="领取奖励") if state["popup"] else None
+        def is_safe_non_jade_roi(self,*a,**k):return True
+    def chest_tap(x,y,**k):
+        state["claim_taps"].append((x,y))
+        if (x,y)==(1200,43):state["popup"]=True
+        elif (x,y)==(640,570):
+            state["popup"]=False;state["tier"]+=1
+        else:raise AssertionError((x,y))
+    nav=SimpleNamespace(vision=ChestVision(),capture=lambda **k:chest_image(),
+                        tap=chest_tap,dismiss_reward_popups=lambda *_:1)
+    task=ClanDailyTask(nav,{})
+    n,ok,img=task._claim_boss_firstclear_rewards(red)
+    assert n==2 and ok and state["claim_taps"]==[(1200,43),(640,570)]*2
+    # Four actual difficulties require four fight/claim pairs; old six-step loop failed.
+    st={"tier":0,"fought":False,"fight_count":0,"claims":0}
+    class TierVision:
+        def read_text_concat(self,img,roi=None):
+            if roi==(100,5,400,82) or roi==(60,10,520,125):return "家族首领"
+            if roi==(550,205,815,275):return ["普通","困难","灾祸","湮灭","完成"][st["tier"]]
+            if roi==(150,480,860,680):
+                return "本周已完成首领击杀" if st["tier"]>=4 else ("领取奖励" if st["fought"] else "创建队伍")
+            return ""
+        def find_text(self,img,kws,roi=None):
+            if st["tier"]>=4:return None
+            key="领取奖励" if st["fought"] else "创建队伍"
+            if key in kws:return SimpleNamespace(text=key,cx=600,cy=595,x1=520,x2=680,y1=570,y2=618)
+            return None
+        def is_safe_non_jade_roi(self,*a,**k):return True
+        def has_jade_icon(self,*a,**k):return False
+        def find_all_text(self,*a,**k):return []
+    def tier_tap(x,y,**kw):
+        if st["fought"]:st.update(tier=st["tier"]+1,fought=False,claims=st["claims"]+1)
+    nav=SimpleNamespace(vision=TierVision(),capture=lambda **kw:blank,tap=tier_tap,
+        strict_no_jade=True,clear_expected_pages=lambda:None,set_expected_pages=lambda *_:None,
+        dismiss_reward_popups=lambda *_:1)
+    task=ClanDailyTask(nav,{})
+    task._dismiss_stray_profile=lambda _:False
+    task._safe_back_to_clan_hall=lambda *_:None
+    def fight():
+        st.update(fought=True,fight_count=st["fight_count"]+1)
+        return "fought"
+    task._handle_clan_boss_room=fight
+    msg=task._do_clan_boss()
+    assert st["fight_count"]==4 and st["claims"]==4 and "全部击杀" in msg,msg
+
+
 if __name__ == "__main__":
     import inspect as _inspect
     import tempfile as _tempfile

@@ -947,72 +947,99 @@ class ArenaDailyTask(BaseTask):
         return f"猫猫抽奖共{done}次，竞技币未抽完/余额未核验(剩余{coins if coins >= 0 else '读不到'})(未核验){chest_msg}"
 
     @classmethod
+    def _weekly_bulk_claim_available(cls, img, vision) -> bool:
+        # Real one-click button is above the rows, not inside reward icons.
+        patch = img[132:162, 1125:1225]
+        if not patch.size:
+            return False
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        if float(((hsv[:,:,0]>=12)&(hsv[:,:,0]<=43)&(hsv[:,:,1]>=110)&(hsv[:,:,2]>=200)).mean()) <= .48:
+            return False
+        txt = vision.read_text_concat(img, roi=(1105,120,1254,170)) or ""
+        if "键领取" in txt.replace(" ", ""):
+            return True
+        match = getattr(vision,"match_template",None)
+        return bool(match and match(img,"arena_weekly_bulk_claim",roi=(1105,120,1254,170),threshold=.83))
+
+    @classmethod
     def inspect_weekly_challenges(cls, img: np.ndarray, vision) -> Tuple[int, List[int], List[str]]:
-        """Inspect the 3 right-side 周常挑战 rows on the Arena main screen.
-        Calibrated on exp_hub2_arena_inner.png: red '已完成' stamp has ~2,770..2,803 red pixels (>= 900 threshold).
-        Returns (completed_count, claimable_row_ys, incomplete_titles).
-        """
+        """Terminal red stamps are distinct from full but unclaimed tier progress."""
         completed = 0
         claimable_ys: List[int] = []
         incomplete: List[str] = []
-
-        for idx, (y1, y2) in enumerate(cls.WEEKLY_ROW_BANDS):
-            patch = img[y1:y2, 1115:1255]
+        for idx,(y1,y2) in enumerate(cls.WEEKLY_ROW_BANDS):
+            patch = img[y1:y2,1115:1255]
             red_px = 0
-            if patch.size > 0:
-                hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-                red_px = int(
-                    (
-                        ((hsv[:, :, 0] <= 10) | (hsv[:, :, 0] >= 170))
-                        & (hsv[:, :, 1] >= 120)
-                        & (hsv[:, :, 2] >= 130)
-                    ).sum()
-                )
-            # Fast <0.2ms pixel path: red '已完成' stamp skips both ROI OCR calls!
-            if red_px >= 900:
-                completed += 1
+            if patch.size:
+                hsv=cv2.cvtColor(patch,cv2.COLOR_BGR2HSV)
+                red_px=int((((hsv[:,:,0]<=10)|(hsv[:,:,0]>=170))&(hsv[:,:,1]>=120)&(hsv[:,:,2]>=130)).sum())
+            if red_px>=900:
+                completed+=1
                 continue
-            right_txt = vision.read_text_concat(img, roi=(1115, y1, 1260, y2))
-            # "未完成" / "完成0/3" contain 完成 but are NOT completed.
-            if "未完成" in right_txt or re.search(r"完成\s*\d+\s*/", right_txt):
-                left_txt = vision.read_text_concat(img, roi=(895, y1, 1135, y2))
-                incomplete.append(left_txt[:22] if left_txt else f"周常{idx + 1}")
-            elif "已领取" in right_txt or "已完成" in right_txt:
-                completed += 1
-            elif any(k in right_txt for k in ("领取", "可领")):
-                claimable_ys.append((y1 + y2) // 2)
+            right=vision.read_text_concat(img,roi=(1140,y1,1260,y2)) or ""
+            if ("已领取" in right or "已完成" in right) and "未完成" not in right:
+                completed+=1
+                continue
+            left=vision.read_text_concat(img,roi=(899,y1,1135,y2)) or ""
+            ratios=re.findall(r"(\d+)\s*[/／]\s*(\d+)",left)
+            ratio=next(((int(a),int(b)) for a,b in reversed(ratios) if int(b)>0),None)
+            bar=img[y2-16:y2-9,912:1128]
+            fill=0.
+            if bar.size:
+                hsv=cv2.cvtColor(bar,cv2.COLOR_BGR2HSV)
+                gold=((hsv[:,:,0]>=12)&(hsv[:,:,0]<=43)&(hsv[:,:,1]>=100)&(hsv[:,:,2]>=160))
+                fill=float((gold.mean(axis=0)>.45).mean())
+            if (ratio and ratio[0]>=ratio[1]) or fill>=.94 or (
+                    any(k in right for k in ("领取","可领")) and "未完成" not in right):
+                claimable_ys.append((y1+y2)//2)
+                continue
+            title=left[:36] or f"周常{idx+1}"
+            if ratio is not None:
+                title+=f" [{ratio[0]}/{ratio[1]}]"
+            elif fill>=.02 or "未完成" in right or "未完成" in left:
+                title+=f" [进度条{int(fill*100)}%]"
             else:
-                left_txt = vision.read_text_concat(img, roi=(895, y1, 1135, y2))
-                incomplete.append(left_txt[:22] if left_txt else f"周常{idx + 1}")
-        return completed, claimable_ys, incomplete
+                title+="（进度未核验）"
+            incomplete.append(title)
+        return completed,claimable_ys,incomplete
 
-    def _claim_weekly_panel_rewards(self, initial_img=None) -> Tuple[int, int, List[str]]:
-        """Claim all ready 周常挑战 rewards on the right panel & return (claimed_now, done_total, incomplete_list)."""
-        claimed = 0
-        done_cnt = 0
-        incomplete: List[str] = []
-        for i in range(4):
-            cur = initial_img if (i == 0 and initial_img is not None) else self.nav.capture()
-            done_cnt, claimable_ys, incomplete = self.inspect_weekly_challenges(cur, self.nav.vision)
-            if claimable_ys:
-                self.nav.tap(1188, claimable_ys[0], wait=1.0)
-                self.nav.dismiss_reward_popups(2)
-                claimed += 1
-                continue
-            if done_cnt >= 3:
-                break
-            boxes = self.nav.vision.find_all_text(cur, ["领取"], roi=(1100, 165, 1270, 465))
-            box = next(
-                (b for b in boxes if not any(bad in b.text for bad in ("已领取", "己领取", "已完成", "前往"))),
-                None,
-            )
-            if box:
-                self.nav.tap(box.cx, box.cy, wait=1.0)
-                self.nav.dismiss_reward_popups(2)
-                claimed += 1
-                continue
-            break
-        return claimed, done_cnt, incomplete
+    def _claim_weekly_panel_rewards(self, initial_img=None) -> Tuple[int,int,List[str]]:
+        """Claim bulk reward first; verify newly unlocked tiers before running."""
+        claimed=0
+        cur=initial_img if initial_img is not None else self.nav.capture()
+        for _ in range(7):
+            if not self.is_verified_arena_lobby(cur,self.nav.vision):
+                self.nav.sleep(.5)
+                cur=self.nav.capture()
+                if not self.is_verified_arena_lobby(cur,self.nav.vision):
+                    return claimed,0,["竞技场周常大厅未核验"]
+            done,pending,incomplete=self.inspect_weekly_challenges(cur,self.nav.vision)
+            bulk=self._weekly_bulk_claim_available(cur,self.nav.vision)
+            if bulk:
+                logger.info("[竞技场周常] 顶部一键领取可用，优先领奖并复查下一档。")
+                self.nav.tap(1180,146,wait=1.0,check_drift=False)
+            elif pending:
+                box=self.nav.vision.find_text(cur,"领取",roi=(1140,170,1260,450))
+                if box is None or any(k in box.text for k in ("已领取","未领取","已完成","前往")):
+                    return claimed,done,incomplete+["存在满档奖励但领取入口未核验"]
+                self.nav.tap(box.cx,box.cy,wait=1.0,check_drift=False)
+            else:
+                return claimed,done,incomplete
+            self.nav.dismiss_reward_popups(3)
+            after=self.nav.capture()
+            if not self.is_verified_arena_lobby(after,self.nav.vision):
+                return claimed,done,["领奖后大厅未核验"]
+            nd,npending,ni=self.inspect_weekly_challenges(after,self.nav.vision)
+            nb=self._weekly_bulk_claim_available(after,self.nav.vision)
+            if (nd,npending,ni,nb)==(done,pending,incomplete,bulk):
+                return claimed,nd,ni+["一键领取后无状态进展（未核验）"]
+            claimed+=1
+            logger.info("[竞技场周常] 领取核验：终档 %d/3，待领%d项，未满=%s",nd,len(npending),ni)
+            cur=after
+        done,pending,incomplete=self.inspect_weekly_challenges(cur,self.nav.vision)
+        if pending or self._weekly_bulk_claim_available(cur,self.nav.vision):
+            return claimed,done,incomplete+["领奖循环达保护上限（未核验）"]
+        return claimed,done,incomplete
 
     @staticmethod
     def _is_prep_item_checked(img: np.ndarray, row_y1: int, row_y2: int) -> bool:
@@ -1200,7 +1227,11 @@ class ArenaDailyTask(BaseTask):
     def _run_one_arena_match(
         self, a_cfg: dict, difficulty: str, run_label: str, priority_ult: bool = False
     ) -> str:
-        """Instance wrapper delegating to reusable run_single_arena_match."""
+        """Do not start another expensive run if the watchdog cannot leave time for a safe settlement."""
+        deadline = getattr(self.nav, "_task_deadline", None)
+        if deadline is not None and deadline - time.time() < 990:
+            logger.warning("[竞技场周常] 剩余看门狗预算不足一局(900s+90s安全收尾)，在大厅暂退保留下次续做。")
+            return "budget"
         return self.run_single_arena_match(
             self.nav,
             self.combat,
@@ -1359,7 +1390,10 @@ class ArenaDailyTask(BaseTask):
             weekly_checked = True
             if wc_claimed:
                 details.append(f"周常领奖x{wc_claimed}")
-            if weekly_done_now >= 3:
+            if any("未核验" in t for t in weekly_incomplete) and not a_cfg.get("run_until_weekly_done",True):
+                has_unverified = True
+                details.append("周常领奖/进度未核验")
+            if weekly_done_now >= 3 and not any("未核验" in t for t in weekly_incomplete):
                 logger.info("[竞技场一站式] ② 每周挑战(周常)扫描：3/3 已全部完成%s！", f"（顺手领奖x{wc_claimed}）" if wc_claimed else "")
             else:
                 logger.info(
@@ -1429,6 +1463,9 @@ class ArenaDailyTask(BaseTask):
                     elif res_fg == "no_ticket":
                         rice_ball_shortage = True
                         stopped_reason = "饭团不足暂退，先做其他任务待饭团恢复再来续跑"
+                    elif res_fg == "budget":
+                        fatal_stop = True
+                        stopped_reason = "剩余时间不足一局，暂退等待下次续做"
                     elif res_fg == "jade_blocked":
                         fatal_stop = True
                         stopped_reason = "检测到勾玉拦截停止"
@@ -1442,20 +1479,32 @@ class ArenaDailyTask(BaseTask):
             if run_until_weekly and not rice_ball_shortage and not fatal_stop:
                 safety_fuse = 50  # Internal anti-hang circuit breaker only; normal flow runs until 3/3 or rice=0!
                 weekly_runs_done = 0
-                if not weekly_checked:
-                    wc_pre, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
-                    weekly_checked = True
-                    if wc_pre:
-                        details.append(f"周常领奖x{wc_pre}")
-                if weekly_done_now >= 3:
+                wc_pre, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
+                weekly_checked = True
+                if wc_pre:
+                    details.append(f"周常领奖x{wc_pre}")
+                if weekly_done_now >= 3 and not any("未核验" in t for t in weekly_incomplete):
                     logger.info("[竞技场一站式] ⑤ 自动跑图：本周周常已满 3/3，直接跳过不消耗饭团！")
                 else:
                     logger.info("[竞技场一站式] ⑤ 自动跑图：周常未满 (%d/3)，持续跑图直至跑满 3/3（饭团不足自动暂退稍后续跑）...", weekly_done_now)
+                    last_progress = None
+                    stagnant_rounds = 0
                     for r in range(safety_fuse):
                         wc_c, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
                         if wc_c:
                             details.append(f"周常领奖x{wc_c}")
-                        if weekly_done_now >= 3:
+                        if weekly_done_now >= 3 and not any("未核验" in t for t in weekly_incomplete):
+                            break
+                        if any("未核验" in t for t in weekly_incomplete) or not weekly_incomplete:
+                            fatal_stop = True
+                            stopped_reason = "周常领奖/进度未核验，禁止继续盲跑"
+                            break
+                        progress = (weekly_done_now, tuple(re.sub(r"\s+", "", t) for t in weekly_incomplete))
+                        stagnant_rounds = stagnant_rounds + 1 if progress == last_progress and not wc_c else 0
+                        last_progress = progress
+                        if stagnant_rounds >= 2:
+                            fatal_stop = True
+                            stopped_reason = "周常连续两局无进展（未核验），停止重复跑图"
                             break
                         priority_ult = any("忍术" in t or "大招" in t for t in weekly_incomplete)
                         logger.info(
@@ -1475,6 +1524,10 @@ class ArenaDailyTask(BaseTask):
                             rice_ball_shortage = True
                             stopped_reason = "饭团不足暂退，先做其他任务待饭团恢复再来续跑"
                             break
+                        elif res_run == "budget":
+                            fatal_stop = True
+                            stopped_reason = "剩余时间不足一局，暂退等待下次续做"
+                            break
                         elif res_run == "jade_blocked":
                             fatal_stop = True
                             stopped_reason = "检测到勾玉拦截停止"
@@ -1488,11 +1541,11 @@ class ArenaDailyTask(BaseTask):
                             stopped_reason = "未能进入备战界面"
                             break
 
-                    if weekly_runs_done > 0 and self.nav.detect_page(self.nav.capture(check_drift=False)) != "home":
+                    if weekly_runs_done > 0 and not fatal_stop and self.nav.detect_page(self.nav.capture(check_drift=False)) != "home":
                         wc_c2, weekly_done_now, weekly_incomplete = self._claim_weekly_panel_rewards()
                         if wc_c2:
                             details.append(f"周常领奖x{wc_c2}")
-                if weekly_done_now >= 3:
+                if weekly_done_now >= 3 and not any("未核验" in t for t in weekly_incomplete):
                     if weekly_runs_done > 0:
                         details.append(f"清周常跑图x{weekly_runs_done}，周常挑战已全完成并领奖(3/3)")
                     else:
