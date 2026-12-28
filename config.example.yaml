@@ -466,7 +466,7 @@ parrot:
     jump_interval_4: 0
     relay_second: 无
     wudao_dahui: false
-    wudao_points: true
+    wudao_points: false
     wudao_guess: true
     wudao_claim_rewards: true
     wudao_guess_screenshot: false

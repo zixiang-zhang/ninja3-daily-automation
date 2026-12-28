@@ -436,6 +436,7 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
         ("parity.abyss_card_timing.delay_seconds", "延迟秒数"),
     ] + _ABYSS_CARD_OPTIONS,
     "wudao_dahui": [
+        ("parrot.duel.wudao_points", "积分赛真人匹配（按礼包进度）"),
         ("parrot.duel.wudao_claim_rewards", "领武道奖励"),
     ],
 }

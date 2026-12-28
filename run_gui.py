@@ -3244,15 +3244,15 @@ class Nmd3AssistantGUI(tk.Tk):
             spin_row(c, "单局最长秒数:", "parity.juesheng_xialu.max_run_seconds", js.get("max_run_seconds", 180), 30, 600)
             note(c, "每日 10:00-14:00、18:00-22:00 开放，练度偏低的账号建议手动完成。")
 
-            c = card("武道大会", "决斗场「忍界第一武道大会」：已支持免费奖励巡检，积分赛与竞猜功能暂未实现。", status_badge="部分实现")
+            c = card("武道大会", "决斗场「忍界第一武道大会」：已支持积分赛与免费礼包核验；淘汰赛竞猜待实测。", status_badge="部分实现")
             checks(c, [
-                ("parrot.duel.wudao_dahui", "武道大会免费奖励巡检", du.get("wudao_dahui", False)),
-                ("parrot.duel.wudao_points", "武道会积分赛", du.get("wudao_points", True), "未实现"),
+                ("parrot.duel.wudao_dahui", "武道大会（积分赛与领奖）", du.get("wudao_dahui", False)),
+                ("parrot.duel.wudao_points", "武道会积分赛", du.get("wudao_points", False), "真人积分变动；按礼包停止"),
                 ("parrot.duel.wudao_guess", "武道会竞猜", du.get("wudao_guess", True), "未实现"),
-                ("parrot.duel.wudao_claim_rewards", "领取参赛奖励和头像", du.get("wudao_claim_rewards", True), "未实现"),
+                ("parrot.duel.wudao_claim_rewards", "领取参赛奖励和头像", du.get("wudao_claim_rewards", True), "积分赛已实测；淘汰赛待核验"),
                 ("parrot.duel.wudao_guess_screenshot", "竞猜奖励截图", du.get("wudao_guess_screenshot", False), "未实现"),
             ], cols=2)
-            note(c, "注：武道大会可能切换出战忍者，赛后请检查恢复常用小队与装备。")
+            note(c, "注：积分赛须独立勾选，可能改变真人积分及出战忍者；赛后检查小队与装备。")
 
         if "clan_abyss" in sections:
             cl = sub("clan")

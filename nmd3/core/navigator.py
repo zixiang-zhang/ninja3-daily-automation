@@ -493,6 +493,9 @@ class GameNavigator:
         # Real 武道大会 top title: champion/group artwork can imitate combat discs.
         if self.vision.match_template(img,"wudao_title",roi=(95,0,660,135),threshold=.87) is not None:
             return "wudao"
+        # Wudao's separate group lobby/detail title differs from its overview.
+        if self.vision.match_template(img,"wudao_detail_title",roi=(95,0,440,115),threshold=.85) is not None:
+            return "wudao_detail"
         # Verified card overlay has six slots and a uniquely worded equip button.
         if self.vision.match_template(img,"abyss_card_equip_btn",roi=(1030,320,1265,413),threshold=.88) is not None:
             text=self.vision.read_text_concat(img,roi=(160,400,1150,450)) or ""
@@ -2335,7 +2338,7 @@ class GameNavigator:
             page = self.detect_page(img)
             if page == "home":
                 return True
-            if page == "wudao":
+            if page in ("wudao", "wudao_detail"):
                 self.tap(55,53,wait=1.6,check_drift=False)
                 continue
             if page == "abyss_cards":

@@ -2576,76 +2576,265 @@ class SnowRealmDailyTask(SafeEventTask):
 
 
 class WudaoDahuiTask(SafeEventTask):
-    """武道大会巡检（鹦鹉决斗项，原禁止勾选）。
+    """武道大会：按实际组别、积分赛阶段与三项奖励核验；绝不付费。
 
-    2026-12-21 实机：决斗场横滑第2页有「忍界第一武道大会」卡（竞技场/3v3/赛事/
-    天元赛/武道大会/单人训练），内页仅天枢/天璇/天玑/天权四组冠军展示，
-    无报名/战斗按钮（休赛期）。防御式实现：进页验证后只扫免费领取，
-    报名/参赛/匹配一律禁用；开关 parrot.duel.wudao_dahui（默认关）。
+    2026-12-28 天枢乙组实机：积分赛主页、匹配成功、禁卡、决策、
+    跑图/商店/Boss 均与 3V3 战场结构相同；确认分组弹窗为用户提供的
+    口述（首组已确认），下一组开放时仍需核验实际弹窗。
     """
 
     task_id = "wudao_dahui"
-    display_name = "武道大会(巡检领奖/不报名不匹配)"
+    display_name = "武道大会"
     parity_key = "wudao_dahui"
     entry_keywords = ("武道大会",)
     verify_keywords = ("武道大会", "忍界第一")
     hubs = ("duel",)
     hub_key = "duel"
     extra_forbidden = ("报名", "参赛", "开始匹配", "切磋")
+    unverified = False
+    GROUPS = (("天枢",30,304),("天璇",320,601),("天玑",613,895),("天权",910,1185))
+    GIFTS = (("获胜",1,600,(570,468,885,519)),
+             ("参加",1,712,(685,468,996,519)),
+             ("参加",3,824,(797,468,1110,519)))
 
-    unverified = False  # 2026-12-28 real four-group title and exit verified.
+    def _duel_cfg(self):
+        return (self.cfg.get("parrot", {}) or {}).get("duel", {}) or {}
 
-    def _verify_page(self):
-        # Don't match the duel card itself or generic combat.
-        return self.nav.detect_page(self._capture_raw())=="wudao"
-
-    def _group_states(self,img):
-        states=[]
-        for name,x1,x2 in (("天枢",30,304),("天璇",320,601),("天玑",613,895),("天权",910,1185)):
-            text=(self.nav.vision.read_text_concat(img,roi=(x1,410,x2,520)) or "").replace(" ","")
-            if "后开始入" in text:status="countdown"
-            elif "开放时间" in text:status="future"
-            elif any(k in text for k in ("已结束","已结算","冠军")):status="settled"
-            elif any(k in text for k in ("入场","报名","参赛","领取")):status="active"
-            else:status="unknown"
-            states.append((name,status,text))
-        return states
-
-    def _finish(self,status,details):
-        frame=self._capture_raw()
-        if self.nav.detect_page(frame)=="wudao":
-            self._last_wudao_states=self._group_states(frame)
-            details.append("四组状态:"+"、".join(f"{name}:{txt or '未识别'}" for name,_,txt in self._last_wudao_states))
-        return super()._finish(status,details)
-
-    def run(self):
-        self._last_wudao_states=[]
-        result=super().run()
-        if result.status=="ok" and "暂无可领免费奖励" in result.summary:
-            states=self._last_wudao_states
-            known=bool(states and all(state in ("countdown","future","settled","active") for _,state,_ in states))
-            result.status="skipped" if known else "partial"
-            opened=any(state=="active" for _,state,_ in states)
-            if known and opened:result.summary += "；已核验有组别开放入场，未报名/参赛且暂无免费可领项，不标全天完成"
-            elif known:result.summary += "；目前无可领项，不标为全天完成"
-            else:result.summary += "；组别开放/领奖状态仍需核验，不标已完成"
-        return result
+    def is_enabled(self):
+        return bool(self._duel_cfg().get("wudao_dahui", False))
 
     @property
-    def auto_combat(self) -> bool:
-        return False  # 武道大会只巡检领奖，禁用自动战斗（不报名不匹配）
+    def auto_combat(self):
+        return bool(self._duel_cfg().get("wudao_points", False))
 
-    def is_enabled(self) -> bool:
-        # 只认鹦鹉 GUI 键 parrot.duel.wudao_dahui（删双开关源）。
-        duel = (self.cfg.get("parrot", {}) or {}).get("duel", {}) or {}
-        return bool(duel.get("wudao_dahui", False))
+    def _claim_allowed(self):
+        return bool(self._duel_cfg().get("wudao_claim_rewards", True)), ""
 
-    def _claim_allowed(self) -> Tuple[bool, str]:
-        duel = (self.cfg.get("parrot", {}) or {}).get("duel", {}) or {}
-        if bool(duel.get("wudao_claim_rewards", True)):
-            return True, ""
-        return False, "武道大会领取细项（领取参赛奖励和头像）未勾选，跳过领取扫描"
+    def _verify_page(self):
+        return self.nav.detect_page(self._capture_raw())=="wudao"
 
+    @staticmethod
+    def group_state(text):
+        text=(text or "").replace(" ","")
+        if "后开始入" in text or "后开启" in text: return "countdown"
+        if "开放时间" in text: return "future"
+        if any(k in text for k in ("已结束","已结算","冠军")):return "settled"
+        if any(k in text for k in ("淘汰赛","竞猜")):return "knockout"
+        if any(k in text for k in ("积分赛","入场","报名","参赛","领取")):return "active"
+        return "unknown"
+
+    def _group_states(self,img):
+        return [(name,self.group_state(t),t) for name,x1,x2 in self.GROUPS
+                for t in [(self.nav.vision.read_text_concat(img,roi=(x1,410,x2,520)) or "").replace(" ","")]]
+
+    @staticmethod
+    def is_group_confirmation(text):
+        # A matching-looking event rules page is not confirmation; a fee prompt
+        # or selectable payment is never authorized by the grouping option.
+        t=(text or "").replace(" ","")
+        return (("甲组" in t or "乙组" in t)
+                and any(k in t for k in ("分组","组别","所属组","划分","进入甲组","进入乙组"))
+                and any(k in t for k in ("确认","确定"))
+                and not any(k in t for k in FORBIDDEN_WORDS+("赛事流程","积分赛规则","淘汰赛规则","确认购买","请选择分组")))
+
+    @staticmethod
+    def parse_gift_progress(text,kind,goal):
+        t=(text or "").replace(" ","")
+        if "积分赛" not in t or kind not in t:return None
+        m=re.search(r"(\d+)\s*[/／]\s*(\d+)",t)
+        if not m or int(m[2])!=goal:return None
+        number=int(m[1])
+        if not 0<=number<=goal:return None
+        return number,goal
+
+    def _confirm_group(self,img):
+        center=self.nav.vision.read_text_concat(img,roi=(170,115,1110,690)) or ""
+        if not self.is_group_confirmation(center):return False
+        boxes=self.nav.vision.find_all_text(img,["确认","确定"],roi=(280,380,1000,685))
+        confirm=next((b for b in boxes if b.text.strip() in ("确认","确定","确认分组","确认组别")),None)
+        if confirm is None or not self._button_is_safe(img,confirm):return False
+        self.nav.tap(confirm.cx,confirm.cy,wait=1.2,check_drift=False)
+        logger.info("[武道大会] 确认用户所属甲/乙组弹窗（非自主更换分组）")
+        return True
+
+    def _detail(self,img):
+        if self.nav.detect_page(img)!="wudao_detail":return False
+        group=self.nav.vision.read_text_concat(img,roi=(424,25,570,88)) or ""
+        flow=self.nav.vision.read_text_concat(img,roi=(1150,65,1278,114)) or ""
+        return ("甲组" in group or "乙组" in group) and "赛事流程" in flow
+
+    def _enter_group(self,index):
+        frame=self._capture_raw()
+        if self.nav.detect_page(frame)!="wudao":return None
+        state=self._group_states(frame)[index][1]
+        if state not in ("active","settled","knockout"):return None
+        _,x1,x2=self.GROUPS[index]
+        self.nav.tap((x1+x2)//2,350,wait=1.2,check_drift=False)
+        deadline=time.monotonic()+8
+        confirmed=False
+        while time.monotonic()<deadline:
+            frame=self._capture_raw()
+            if not confirmed and self._confirm_group(frame):
+                confirmed=True
+                continue
+            if self._detail(frame):return frame
+            self.nav.sleep(.35)
+        return None
+
+    def _match_button(self,frame):
+        if not self._detail(frame):return None
+        button=self.nav.vision.find_text(frame,"寻找对手",roi=(975,630,1268,715))
+        if button is None or not self._button_is_safe(frame,button):return None
+        return button
+
+    def _gift_visual_state(self,frame,x):
+        roi=(x-55,617,x+55,719)
+        detect=lambda key,threshold: self.nav.vision.match_template(frame,key,roi=roi,threshold=threshold) is not None
+        if detect("wudao_gift_claimed",.91):return "claimed"
+        if detect("wudao_gift_ready",.91):return "ready"
+        if detect("wudao_gift_unclaimed",.88):return "unclaimed"
+        return "unknown"
+
+    def _read_gifts(self,allow_claim=True):
+        """Only three observed free reward slots; a small dark icon verified
+        as claimed is not tapped again. A glow is only a candidate to claim;
+        accept success after actual obtained dialog AND claimed icon."""
+        rewards=[]
+        for kind,goal,x,roi in self.GIFTS:
+            frame=self._capture_raw()
+            if not self._detail(frame):return None
+            visual=self._gift_visual_state(frame,x)
+            if visual=="claimed":
+                rewards.append((kind,goal,goal,True));continue
+            if visual=="ready" and not allow_claim:
+                rewards.append((kind,goal,goal,False));continue
+            if visual=="unknown" or not allow_claim:
+                rewards.append((kind,goal,None,False));continue
+            self.nav.tap(x,663,wait=.65,check_drift=False)
+            after=self._capture_raw()
+            heading=self.nav.vision.read_text_concat(after,roi=(500,75,785,150)) or ""
+            if "恭喜获得" in heading and allow_claim:
+                done=self.nav.vision.find_text(after,"确定",roi=(515,605,765,690))
+                if done is None or not self._button_is_safe(after,done):
+                    return None
+                self.nav.tap(done.cx,done.cy,wait=.75,check_drift=False)
+                claimed_frame=self._capture_raw()
+                if self._detail(claimed_frame) and self._gift_visual_state(claimed_frame,x)=="claimed":
+                    logger.info("[武道大会] 免费礼包%s%d已核验领取",kind,goal)
+                    rewards.append((kind,goal,goal,True));continue
+                rewards.append((kind,goal,None,False));continue
+            text=self.nav.vision.read_text_concat(after,roi=roi) or ""
+            progress=self.parse_gift_progress(text,kind,goal)
+            if progress is not None:
+                self.nav.tap(485,550,wait=.25,check_drift=False)
+                rewards.append((kind,goal,progress[0],False));continue
+            # Unexpected/paid popups must not be confirmed nor interpreted
+            # as completed. Leave it for safe exit/inspection.
+            rewards.append((kind,goal,None,False))
+            if not self._detail(after):return None
+        return rewards
+
+    def _play_points_match(self,frame):
+        button=self._match_button(frame)
+        if button is None:return False
+        self.nav.tap(button.cx,button.cy,wait=.4,check_drift=False)
+        self.nav.clear_expected_pages()
+        last_state=time.monotonic();prev=""
+        # Match progress is bounded only by lack of actual stage transition.
+        prep_clicked=False
+        saw_prepare=False
+        queue_started=time.monotonic()
+        while time.monotonic()-last_state<100:
+            self.nav.check_control()
+            frame=self._capture_raw()
+            if (prep_clicked or saw_prepare) and self.combat.is_3v3_route_start_hud(frame):
+                self.combat.run_3v3_until_settled(
+                    max_seconds=600,label="武道大会积分赛",allow_relay=False,auto_like=False,
+                    initial_frame=frame,initial_t0=time.perf_counter())
+                # The reused 3V3 settlement cleaner may return False only
+                # because Wudao has a different lobby. Require its real lobby;
+                # caller separately verifies reward counters progressed.
+                after=self._capture_raw()
+                return self._detail(after) and self._match_button(after) is not None
+            top=self.nav.vision.read_text_concat(frame,roi=(0,0,1280,115)) or ""
+            if any(k in top for k in ("购买","充值","消耗勾玉","龙玉")):return False
+            if "禁卡时间" in top:
+                state="ban"
+                saw_prepare=True
+            elif "决策时间" in top:
+                state="prep"
+                saw_prepare=True
+                done=self.nav.vision.find_text(frame,"完成",roi=(975,625,1268,715))
+                if not prep_clicked and done and self._button_is_safe(frame,done):
+                    self.nav.tap(done.cx,done.cy,wait=.45,check_drift=False)
+                    prep_clicked=True
+            elif self._detail(frame):
+                state="queue"
+                # Once back to a free searchable lobby, this match did not enter.
+                if self._match_button(frame) and time.monotonic()-queue_started>8:return False
+            else:
+                state="loading"
+            if state!=prev:
+                prev=state;last_state=time.monotonic()
+            self.nav.sleep(.45)
+        return False
+
+    def run(self):
+        state,details=self._enter_event()
+        if state!="entered":
+            return super()._finish("error" if state=="hub_error" else "partial",
+                                    details+["武道大会总览未核验"])
+        states=self._group_states(self._capture_raw())
+        details.append("四组状态:"+"、".join(f"{n}:{t or '未识别'}" for n,_,t in states))
+        incomplete=any(s=="unknown" for _,s,_ in states)
+        allow_claim,_=self._claim_allowed()
+        # A past group's unavailable knockout/settled screen must never
+        # block the currently open points group.
+        order=sorted(range(len(states)),key=lambda i: states[i][1]!="active")
+        for index in order:
+            name,state,_=states[index]
+            if state in ("future","countdown"):continue
+            if state=="unknown":continue
+            frame=self._enter_group(index)
+            if frame is None:
+                incomplete=True;details.append(f"{name}组详情未核验")
+                if self.nav.detect_page(self._capture_raw())=="wudao":continue
+                break
+            if state=="active":
+                if allow_claim:
+                    gifts=self._read_gifts(allow_claim)
+                    if gifts is None:incomplete=True;break
+                    details.append(f"{name}组礼包:"+"、".join(f"{k}{g}={c if c is not None else '未知'}/{g}"+("(已领取)" if claimed else "") for k,g,c,claimed in gifts))
+                else:
+                    gifts=self._read_gifts(False) if self.auto_combat else None
+                    if self.auto_combat:details.append(f"{name}组未启用领奖，无法安全读取礼盒进度，不自动匹配")
+                # The reward counter is the authoritative match budget. Stop
+                # with unknown/unchanged evidence rather than repeatedly matching.
+                while self.auto_combat and gifts is not None and all(c is not None for _,_,c,_ in gifts) and any(c<g for _,g,c,_ in gifts):
+                    before=gifts
+                    if not self._play_points_match(self._capture_raw()):
+                        incomplete=True;details.append(f"{name}组对局未核验结算，停止续打")
+                        break
+                    gifts=self._read_gifts(allow_claim)
+                    if gifts is None or not any(c is not None and old is not None and c>old for (_,_,c,_),(_,_,old,_) in zip(gifts,before)):
+                        incomplete=True;details.append(f"{name}组战后奖励进度未变化/未核验，停止续打")
+                        break
+                    details.append(f"{name}组战后进度:"+"、".join(f"{k}{g}={c}/{g}" for k,g,c,_ in gifts))
+                if gifts is not None and any(c is None or c<g or (allow_claim and not claimed) for _,g,c,claimed in gifts):
+                    incomplete=True
+            else:
+                # These detail pages are not open in the 2026-12-28 live
+                # sample. Never guess or silently mark them claimed.
+                incomplete=True
+                details.append(f"{name}组{state}阶段奖励/竞猜尚未核验")
+            frame=self._capture_raw()
+            if self.nav.detect_page(frame)=="wudao_detail":
+                self.nav.tap(55,53,wait=1.0,check_drift=False)
+            if self.nav.detect_page(self._capture_raw())!="wudao":break
+        # Multiple tournament phases can open on the same day; even a
+        # completely scanned phase is not equivalent to all-day completion.
+        return super()._finish("partial" if incomplete else "skipped",
+                                details+["按实际阶段复核；不标全天完成"])
 
 class ClanLeagueTask(SafeEventTask):
     """家族联赛巡检（鹦鹉家族项，原禁止勾选）。

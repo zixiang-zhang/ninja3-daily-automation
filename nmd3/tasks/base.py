@@ -2435,6 +2435,13 @@ class CombatAdapter:
             boxes = self.nav.vision.ocr(img)
             flat = "".join(b.text for b in boxes)
 
+            # Wudao 1V1 reuses the same battle/settlement screens but returns
+            # to its own group lobby; the caller rechecks actual gift progress.
+            if ("武道大会" in label and self.nav.detect_page(img)=="wudao_detail"
+                    and ("甲组" in flat or "乙组" in flat) and "赛事流程" in flat):
+                logger.info("[%s] ✓ 已安全回到武道大会组别大厅，等待奖励进度复核。", label)
+                return True
+
             # Done once back on 3V3 main screen (返回队伍 / 匹配模式 / 排位模式) or Match Lobby!
             if any(k in flat for k in ("3V3决斗场", "返回队伍", "匹配模式", "排位模式", "单人匹配", "难度选择")):
                 logger.info("[%s] ✓ 3V3结算已全部清理，安全回到3V3界面！", label)
