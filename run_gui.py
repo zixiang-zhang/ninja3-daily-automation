@@ -416,10 +416,18 @@ class Nmd3AssistantGUI(tk.Tk):
                                 self._route_phase_markers.append(RouteCheckpoint(frame_time-combat_started_at,"phase:"+phase))
                             if marker in ("relay","unsafe") and not self._route_end_marker:
                                 self._route_record_error="录制中出现接力/支付风险，保留草稿，不自动启用"
-                            target=marker=="complete" if full else marker in ("shop","boss")
+                            target=marker=="shop"
                             if target and not self._route_end_marker:
                                 self._route_end_marker=marker
                                 self._route_end_marker_t=frame_time-combat_started_at
+                                recorder.mark_end(frame_time)
+                                self._route_log("已到目标商店，跑图操作已封存；点击停止并保存，商店内操作不会录入路线。")
+                                return
+                            if marker=="boss" and not self._route_end_marker:
+                                self._route_record_error="未核验商店便进入Boss，保留草稿"
+                                recorder.mark_end(frame_time)
+                                self._route_log("未核验商店便进入Boss；跑图输入已封存，仍可手动停止并保存。")
+                                return
                             if marker and marker!=last_marker:
                                 self._route_log(f"录制地标：{marker}（{frame_time-combat_started_at:.2f}s）；仍在录制，请手动停止保存")
                             last_marker=marker
@@ -631,7 +639,7 @@ class Nmd3AssistantGUI(tk.Tk):
             if r.is_template:
                 continue
             state={"draft":"待验证","verified":"已验证"}.get(r.validation_state,"旧版")
-            if r.comparison:state+=f" {r.comparison.get('percent',0):.1f}%"
+            if r.comparison.get("total"):state+=f" {r.comparison.get('percent',0):.1f}%"
             label = f"{r.difficulty}-{r.map_name}-{segment_label(r.segment)}-{r.name} ({r.action_count}操作) [{state}]"
             names.append(label)
             self._route_verify_files[label] = path
@@ -653,8 +661,10 @@ class Nmd3AssistantGUI(tk.Tk):
             self._route_comparison_label.config(text="画面对齐率：尚未验证或缺少对比录像",fg="#999999")
             return
         bad=result.get("first_mismatch");end="实际终点通过" if result.get("endpoint_ok") else "终点未通过"
-        percent=result.get("percent",0);passed=bool(result.get("green"))
-        self._route_comparison_label.config(text=f"{'✓' if passed else '✗'} 有效画面对齐率 {percent:.1f}% ({result.get('matched',0)}/{result.get('total',0)}) | {end} | 最早偏差：{bad if bad is not None else '无'}秒 | 通过标准≥95%",fg="#16804a" if passed else "#d33c3c")
+        percent=result.get("percent",0);passed=bool(result.get("endpoint_ok"))
+        if not result.get("total"):
+            self._route_comparison_label.config(text=f"{'✓' if passed else '✗'} {end}（无画面对比，终点为准）",fg="#16804a" if passed else "#d33c3c");return
+        self._route_comparison_label.config(text=f"{'✓' if passed else '✗'} 有效画面对齐率 {percent:.1f}% ({result.get('matched',0)}/{result.get('total',0)}) | {end} | 最早偏差：{bad if bad is not None else '无'}秒 | 以真实终点为准",fg="#16804a" if passed else "#d33c3c")
 
     def _route_verify_replay(self) -> None:
         """Thin GUI wrapper: logic lives in nmd3.core.route_verify."""
@@ -687,7 +697,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 outcome=verify_route(route,self.cfg,BASE_DIR,self._route_log,
                     lambda im:self.after(0,lambda i=im:self._update_preview(i)),
                     stop_event=stop_event,video_result=video_result)
-                endpoint_ok=outcome in (("complete",) if route.segment=="full" else ("shop","boss")) and not stop_event.is_set() and not route.capture_error
+                endpoint_ok=route.segment in ("first","second") and outcome=="shop" and not stop_event.is_set() and not route.capture_error
                 comparison=None
                 if video_result:
                     from nmd3.core.route_sync import compare_route_videos
@@ -701,14 +711,15 @@ class Nmd3AssistantGUI(tk.Tk):
                     route.comparison=comparison
                     pct=comparison["percent"];bad=comparison["first_mismatch"];count=comparison["matched"];total=comparison["total"]
                     self._route_log(f"有效画面对齐率 {pct:.1f}%（{count}/{total}）；首个未对齐时间点：{bad if bad is not None else '无'}秒。")
-                if endpoint_ok and comparison and comparison.get("green"):
+                if endpoint_ok:
                     route.validation_state="verified";route.end_marker=outcome
-                    self._route_log("实际到达目标且画面对齐率达标，允许真人匹配使用。")
+                    if not comparison:route.comparison={"endpoint_ok":True,"green":False,"percent":0.,"matched":0,"total":0,"first_mismatch":None}
+                    self._route_log("实际到达记录目标，允许真人匹配使用；画面对齐率仅供参考。")
                 else:
                     if not stop_event.is_set():
                         route.validation_state="draft"
                         if not comparison:route.comparison={"green":False,"percent":0.,"matched":0,"total":0,"first_mismatch":None,"endpoint_ok":endpoint_ok}
-                    self._route_log("未达到实际终点及95%画面对齐双重标准；未通过的路线保留草稿。")
+                    self._route_log("未到达录制目标或发生中断/死亡，保留草稿。")
                 route.save(path)
             except Exception as exc:
                 self._route_log(f"验证/对比失败：{exc}")
@@ -2475,7 +2486,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_style_var = tk.StringVar(value="无伤跑法")
         _labeled(rr2, "录制风格:", self._make_combo(rr2, self._route_style_var, ["无伤跑法", "一速跑法", "金币跑法", "自定义"], width=10))
         self._route_segment_var = tk.StringVar(value="前半段")
-        _labeled(rr2, "段落:", self._make_combo(rr2, self._route_segment_var, ["前半段", "后半段", "全程"], width=6))
+        _labeled(rr2, "段落:", self._make_combo(rr2, self._route_segment_var, ["前半段", "后半段"], width=6))
 
         rr2b = tk.Frame(c_route.body, bg=t["surface"]); rr2b.pack(fill="x", pady=(2, 2))
         self._route_name_var = tk.StringVar(value="我的跑法")
@@ -2498,27 +2509,28 @@ class Nmd3AssistantGUI(tk.Tk):
             if self._route_map_var.get() not in maps and maps:
                 self._route_map_var.set(maps[0])
             saved = self.cfg.get("duel", {}).get("route_map_segments", {}) or {}
-            tk.Label(self._route_map_rows, text=f"⑤ 真人匹配跑法设置（{diff}）：每张图可选全程，或分别选前/后半段。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(anchor="w", padx=8)
+            tk.Label(self._route_map_rows, text=f"⑤ 真人匹配跑法设置（{diff}）：前半段：开局→商店1；后半段：Boss1结束→商店2。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(anchor="w", padx=8)
             from nmd3.core.route import Route as _Route, list_routes as _list_routes, SEGMENT_LABELS
             saved_routes = {}
             for _p in _list_routes("3v3", BASE_DIR):
                 try:_r = _Route.load(_p)
                 except Exception:continue
-                if not _r.is_template and _r.validation_state == "verified" and not _r.capture_error and _r.comparison.get("green") and _r.difficulty == diff:
-                    if _r.segment=="full" and _r.end_marker!="complete":continue
+                if not _r.is_template and _r.validation_state == "verified" and not _r.capture_error and _r.comparison.get("endpoint_ok") and _r.difficulty == diff:
+                    if _r.segment not in ("first","second") or _r.end_marker!="shop":continue
                     saved_routes.setdefault((_r.map_name,_r.segment), []).append(_r.name)
             for map_name in maps:
                 map_key=f"{diff}-{map_name}"
                 row = tk.Frame(self._route_map_rows, bg=t["surface"]); row.pack(fill="x", pady=1)
                 tk.Label(row,text=map_name,bg=t["surface"],fg=t["text_sub"],width=8,anchor="w").pack(side="left")
                 for seg,label in SEGMENT_LABELS.items():
+                    if seg not in ("first","second"):continue
                     key=f"duel.route_map_segments.{map_key}.{seg}"
                     cur=str((saved.get(map_key,{}) or {}).get(seg,"自动选择"))
                     options=["自动选择","不使用"]+saved_routes.get((map_name,seg),[])
                     var=self._get_str_var(key,cur)
                     if var.get() not in options:var.set("自动选择")
                     _labeled(row,label+":",self._make_combo(row,var,options,width=9))
-            tk.Label(self._route_map_rows,text="全程优先；不使用全程时分段执行。自动选择仅使用训练验证通过的同图同难度跑法；没有就交回原有战斗逻辑。",bg=t["surface"],fg=t["text_sub"],wraplength=640,justify="left",font=(FONT_FAMILY,9)).pack(anchor="w",padx=8)
+            tk.Label(self._route_map_rows,text="两段独立运行；商店和Boss由原有逻辑处理。仅选用真实到达对应商店的同图同难度路线。",bg=t["surface"],fg=t["text_sub"],wraplength=640,justify="left",font=(FONT_FAMILY,9)).pack(anchor="w",padx=8)
 
         self._route_rebuild_map_rows=_rebuild_map_rows
         _rebuild_map_rows()

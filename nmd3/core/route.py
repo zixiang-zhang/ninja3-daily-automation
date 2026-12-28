@@ -359,8 +359,10 @@ class RouteRecorder:
         self._host_pointer.check_running()
 
     def mark_end(self, ended_at=None):
-        self._end_at = time.monotonic() if ended_at is None else ended_at
-        self._host_pointer.mark_end(self._end_at)
+        ended=time.monotonic() if ended_at is None else ended_at
+        if self._end_at is None or ended<self._end_at:
+            self._end_at=ended
+            self._host_pointer.mark_end(self._end_at)
 
     def stop(self) -> List[RouteTouchFrame]:
         if self._end_at is None: self.mark_end()
@@ -837,9 +839,9 @@ def resolve_route(mode: str, map_name: str, style: str = "",
 def eligible_match_route(route, difficulty, map_name, segment):
     return bool(difficulty and map_name and not route.is_template and not route.capture_error
         and route.validation_state=="verified" and not route.legacy_menu_preamble()
-        and bool(route.comparison.get("green"))
+        and bool(route.comparison.get("endpoint_ok"))
         and route.difficulty==difficulty and route.map_name==map_name and route.segment==segment
-        and (segment!="full" or (route.end_marker=="complete" and route.visual_trace and route.checkpoints)))
+        and segment in ("first","second") and route.end_marker=="shop")
 
 def select_match_route(difficulty, map_name, segment, choice="自动选择", root=None, context_text=None):
     """Exact selection. A missing/disabled named route never falls back to another map."""

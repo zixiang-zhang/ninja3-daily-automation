@@ -116,7 +116,7 @@ class VisualClock:
         self.legacy_video=legacy_video
         self._timer_group=None;self._timer_delta=None;self._timer_streak=0
         self._timer_baseline=None;self._timer_history=[]
-        self._bad_since=None;self._ever_match=False
+        self._bad_since=None;self._ever_match=False;self._warned_drift=False
         self.last_match=None;self.max_offset=.75
         self.last_good=None;self.last_score=0.;self.last_observation=None
     def observe(self,elapsed,img):
@@ -138,9 +138,12 @@ class VisualClock:
             self._candidate=None;self._streak=0
             if self._ever_match and score<.31:
                 if self._bad_since is None:self._bad_since=elapsed
-                # Repeated failure AFTER confident matching can mean player fell onto
-                # another layer. Do not invent jumps or continue a divergent macro.
-                if elapsed-self._bad_since>2.0:return "visual_drift"
+                # Different animation, camera or lane is not proof of failure.
+                # Freeze speculative landmark correction; the actual game endpoint
+                # and relay/death guards decide success/failure.
+                if elapsed-self._bad_since>2.0 and not self._warned_drift:
+                    log.warning("[跑法] %.2fs画面持续不一致；保留原动作时间轴，继续核验真实终点",elapsed)
+                    self._warned_drift=True
             else:self._bad_since=None
             if timer_delta is not None:self._adjust(timer_delta,elapsed,"game timer")
             return None
@@ -155,7 +158,8 @@ class VisualClock:
         if timer_delta is not None and abs(delta-timer_delta)>.28:
             return None
         if abs(delta)>self.max_offset:
-            return "visual_drift"
+            if not self._warned_drift:log.warning("[跑法] 地标时间差超过可信范围，保留现有时间轴继续跑图");self._warned_drift=True
+            return None
         self._adjust(delta,elapsed,"landmark")
         return None
     def _adjust(self,delta,elapsed,source):

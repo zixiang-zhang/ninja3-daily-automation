@@ -9,15 +9,20 @@ class RouteSyncTests(unittest.TestCase):
     def test_segment_choice_exact_verified(self):
         with tempfile.TemporaryDirectory() as t:
             root=Path(t);folder=root/"routes"
-            def put(name,segment,validation="verified",marker="",map_name="炎之窟"):
-                r=Route(name=name,difficulty="困难",map_name=map_name,segment=segment,validation_state=validation,comparison={"green":True},end_marker=marker,visual_trace="routes/recordings/a.npz",checkpoints=[RouteCheckpoint(0,"phase:run")])
+            def put(name,segment,validation="verified",marker="shop",map_name="炎之窟"):
+                r=Route(name=name,difficulty="困难",map_name=map_name,segment=segment,validation_state=validation,comparison={"green":False,"endpoint_ok":True},end_marker=marker,visual_trace="routes/recordings/a.npz",checkpoints=[RouteCheckpoint(0,"phase:run")])
                 r.save(folder/(name+".json"))
-            put("前","first");put("后","second");put("全","full",marker="complete");put("未验证","full","draft","complete");put("错误地图","full",marker="complete",map_name="鸦之巢")
-            self.assertEqual(select_match_route("困难","炎之窟","full",root=root).name,"全")
+            put("前","first");put("后","second");put("误入首领","first",marker="boss");put("全","full",marker="complete");put("未验证","full","draft","complete");put("错误地图","full",marker="complete",map_name="鸦之巢")
+            self.assertIsNone(select_match_route("困难","炎之窟","full",root=root))
             self.assertEqual(select_match_route("困难","炎之窟","first",root=root).name,"前")
             self.assertIsNone(select_match_route("困难","炎之窟","second","不使用",root))
             self.assertIsNone(select_match_route("困难","炎之窟","first","全",root))
+            self.assertIsNone(select_match_route("困难","炎之窟","first","误入首领",root))
             self.assertEqual(segment_from_label(segment_label("full")),"full")
+    def test_shop_cutoff_is_earliest_and_manual_stop_does_not_extend(self):
+        from nmd3.core.route import RouteRecorder
+        rec=RouteRecorder("dummy","dummy")
+        rec.mark_end(10.0);rec.mark_end(15.0);self.assertEqual(rec._end_at,10.0)
     def test_ocr_effect_alias(self):
         self.assertEqual(normalize_effects("丰浪逐邪"),"掣浪逐邪")
         self.assertEqual(normalize_effects("浪逐邪"),"掣浪逐邪")
@@ -25,7 +30,7 @@ class RouteSyncTests(unittest.TestCase):
     def test_actual_match_context_filter(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
-            r=Route(name="r",map_name="炎之窟",difficulty="困难",validation_state="verified",comparison={"green":True},battle_effect="盾墙",season_effect="掣浪逐邪")
+            r=Route(name="r",map_name="炎之窟",difficulty="困难",validation_state="verified",comparison={"green":False,"endpoint_ok":True},end_marker="shop",battle_effect="盾墙",season_effect="掣浪逐邪")
             r.save(root/"routes"/"r.json")
             self.assertIsNone(select_match_route("困难","炎之窟","first",root=root,context_text="禁锢 唤潮"))
             self.assertIsNotNone(select_match_route("困难","炎之窟","first",root=root,context_text="盾墙 掣浪逐邪"))
@@ -49,6 +54,13 @@ class RouteSyncTests(unittest.TestCase):
         amb=VisualClock(times,np.repeat(sigs[:1],len(times),axis=0))
         for t in (1.,1.2,1.4):amb.observe(t,ims[0])
         self.assertEqual(amb.offset,0.)
+    def test_visual_drift_is_advisory(self):
+        rng=np.random.default_rng(42)
+        im=cv2.cvtColor(rng.integers(0,256,(720,1280),dtype=np.uint8),cv2.COLOR_GRAY2BGR)
+        sig=scene_signature(im);clock=VisualClock(np.arange(0,10,.1),np.tile(-sig,(100,1)))
+        clock._ever_match=True
+        self.assertIsNone(clock.observe(1.,im));self.assertIsNone(clock.observe(4.,im))
+        self.assertTrue(clock._warned_drift)
     def test_comparison_missing_or_wrong_endpoint_never_green(self):
         sig=np.ones(3,dtype=np.float32)/np.sqrt(3)
         seq=[(i*.1,sig,sig,sig) for i in range(100)]
@@ -56,7 +68,7 @@ class RouteSyncTests(unittest.TestCase):
         self.assertTrue(result["green"]);self.assertEqual(result["percent"],100)
         self.assertFalse(compare_samples(seq,seq[:40],9.5,True)["green"])
         self.assertFalse(compare_samples(seq,seq,9.5,False)["green"])
-    def test_gui_verify_entry_saves_result_and_gates_green(self):
+    def test_gui_verify_entry_gates_real_endpoint_not_visual_score(self):
         from unittest.mock import patch
         from types import SimpleNamespace
         from run_gui import Nmd3AssistantGUI
@@ -78,9 +90,9 @@ class RouteSyncTests(unittest.TestCase):
                 def verify(*a,video_result=None,**kw):
                     self.assertIsNotNone(video_result)
                     video_result.update(video="routes/recordings/verify.mp4",offset=.1)
-                    return "shop"
-                result={"green":passed,"percent":100. if passed else 72.,"matched":10 if passed else 7,
-                        "total":10,"first_mismatch":None if passed else .5,"endpoint_ok":True}
+                    return "shop" if passed else "relay"
+                result={"green":False,"percent":72. if passed else 20.,"matched":7 if passed else 2,
+                        "total":10,"first_mismatch":.5,"endpoint_ok":passed}
                 with patch("threading.Thread",ImmediateThread),patch("nmd3.core.route_verify.verify_route",verify),patch("nmd3.core.route_sync.compare_route_videos",return_value=result):
                     Nmd3AssistantGUI._route_verify_replay(gui)
                 saved=Route.load(path)

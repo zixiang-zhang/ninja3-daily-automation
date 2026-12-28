@@ -2482,7 +2482,7 @@ class CombatAdapter:
         on_segment_start: Optional[Any] = None,
         allow_relay: bool = False,
         auto_like: bool = False,
-        initial_frame=None, initial_t0=None,
+        initial_frame=None, initial_t0=None, custom_second_route=False,
     ) -> bool:
         """Run one complete 3V3 casual match from combat HUD start through BOTH stages (Segment 1 -> Shop 1
         -> Boss 1 -> Floating Card Blessing(s) -> Segment 2 -> Shop 2 -> Boss 2) to clean 4-screen settlement.
@@ -2600,7 +2600,8 @@ class CombatAdapter:
             #     Runs ONLY during the flat safe post-Boss-1 corridor BEFORE Segment 2 route starts
             #     (or first 6s of Segment 2 when no user Segment-2 route is loaded — NEVER interferes with routes!).
             blessing_window = (
-                (not in_boss)
+                (not custom_second_route or (seg2_dispatched and not seg2_has_route))
+                and (not in_boss)
                 and boss_count_seen == 1
                 and (
                     post_boss1_blessing_active
@@ -2631,7 +2632,7 @@ class CombatAdapter:
                 # Dispatch Segment 2 route hook right when Segment 2 begins (top-left Ult orb back on
                 # '速度提升', or after 4.2s flat corridor timeout — and never while a blessing card is mid-catch!)
                 if seg1_dispatched and boss_count_seen >= 1 and not in_boss and not seg2_dispatched:
-                    seg2_ready = runner_tl_ult or (boss1_end_ts > 0.0 and (now - boss1_end_ts) >= 4.2)
+                    seg2_ready = (self.is_3v3_route_start_hud(img) and not boss_visual) if custom_second_route else (runner_tl_ult or (boss1_end_ts > 0.0 and (now - boss1_end_ts) >= 4.2))
                     if seg2_ready and not floating_cards:
                         post_boss1_blessing_active = False
                         seg2_dispatched = True
@@ -2679,6 +2680,11 @@ class CombatAdapter:
                     and ("速度提升" in top_mid_txt)
                 ):
                     boss_count_seen = max(1, boss_count_seen)
+                    if custom_second_route and not self.is_3v3_route_start_hud(img):
+                        # Recognized transition, but route zero is first actual runner HUD.
+                        boss1_end_ts=now
+                        post_boss1_blessing_active=True
+                        continue
                     post_boss1_blessing_active = False
                     seg2_dispatched = True
                     logger.info("[%s] 检测到「速度提升」（即使Boss 1已由队友秒杀），立刻切换阶段二（后半段跑图）！", label)

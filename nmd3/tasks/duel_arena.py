@@ -2293,7 +2293,7 @@ class Mode3v3Task(BaseTask):
                     return ""
                 no_hud_streak[0]+=1
                 return "no_hud" if no_hud_streak[0]>=5 else ""
-            if route.stop_on_boss and self.combat.is_3v3_boss_battle(frame):
+            if self.combat.is_3v3_boss_battle(frame):
                 # Secondary tight-ROI OCR verification so pitch-black/lava maps NEVER falsely abort a route!
                 if self.combat.is_3v3_boss_battle(frame, vision=self.nav.vision):
                     return "boss"
@@ -2389,7 +2389,7 @@ class Mode3v3Task(BaseTask):
             if not all(key[:2]) or key==prepared_key:return
             from nmd3.core.route_sync import load_route_trace
             prepared_routes={}
-            for seg in ("full","first","second"):
+            for seg in ("first","second"):
                 route=self._resolve_route_for_segment(*key[:2],seg,context_text=key[2])
                 sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if route else None
                 prepared_routes[seg]=(route,sync)
@@ -2559,14 +2559,9 @@ class Mode3v3Task(BaseTask):
         final_diff = match_difficulty or active_difficulty
         allow_relay = bool(m3.get("relay_enabled", False))
         auto_like = bool(m3.get("auto_like_teammates", False))
-        full_used=False
         def play_selected(seg,t0):
-            nonlocal full_used
             if prepared_key is None or prepared_key[:2]!=(final_diff,match_map_name):return False
-            if seg=="first" and prepared_routes.get("full",(None,None))[0] is not None:
-                full_used=self._play_route_segment(final_diff,match_map_name,"full",t0,prepared_routes["full"])
-                return full_used
-            if full_used:return False
+            if seg not in ("first","second"):return False
             return self._play_route_segment(final_diff,match_map_name,seg,t0,prepared_routes.get(seg,(None,None)))
         return self.combat.run_3v3_until_settled(
             max_seconds=360,
@@ -2574,6 +2569,7 @@ class Mode3v3Task(BaseTask):
             save_settlement=True,
             on_segment_start=play_selected,
             initial_frame=initial_frame, initial_t0=initial_t0,
+            custom_second_route=bool(prepared_key and prepared_key[:2]==(final_diff,match_map_name) and prepared_routes.get("second",(None,None))[0]),
             allow_relay=allow_relay,
             auto_like=auto_like,
         )

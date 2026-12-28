@@ -239,6 +239,9 @@ def select_training_effect(adb,vision,which,name,pause_wait,log):
 
 
 def verify_route(route, cfg, base_dir, log, on_frame, stop_event=None, video_result=None):
+    if route.segment not in ("first","second"):
+        log("现仅验证两段纯跑图，请分别录制开局至商店1和Boss1结束至商店2。")
+        return "unsupported_segment"
     """Run synchronously; the GUI owns the worker thread and its button state."""
     if not str(getattr(route, "difficulty", "") or "").strip() or not str(
         getattr(route, "map_name", "") or ""
@@ -625,7 +628,7 @@ def _run_verify_steps(
                 shift=estimate_start_landmark(reference,img)
                 if shift is not None:
                     log(f"开局地标核验：横向偏移 {shift:.0f}px")
-                    if abs(shift)>120:return "start_mismatch"
+                    if abs(shift)>120:log("开局画面差异较大，地图和效果已核验；继续验证真实目标。")
         if replay_trace is not None:replay_trace.add(cap_time-t0,frame)
         on_frame(frame)
         marker=observed_marker(frame,CombatAdapter,vision,full=full)
@@ -654,11 +657,13 @@ def _run_verify_steps(
             if observed:reason=observed;break
             pause_wait(.15)
     elapsed=time.monotonic()-t0
-    if reason in (("complete",) if full else ("boss","shop")):
+    if reason=="shop" and route.segment in ("first","second"):
         expected=getattr(route,"end_marker","");expected_t=getattr(route,"end_marker_t",0)
-        if expected not in ("",reason) or (expected_t>0 and abs(elapsed-expected_t)>max(4,expected_t*.12)):
-            log(f"达到{reason}但与原录制终点/时间不一致，验证不通过。实测{elapsed:.1f}s，录制{expected_t:.1f}s。")
+        if expected not in ("","shop"):
+            log(f"达到{reason}但与原录制终点{expected}不符，验证不通过。")
             return "mismatch"
+        if expected_t>0 and abs(elapsed-expected_t)>max(4,expected_t*.12):
+            log(f"实际终点一致，耗时差异仅供参考：实测{elapsed:.1f}s，原录制{expected_t:.1f}s。")
         log(f"实际抵达{reason}，用时{elapsed:.1f}s，训练验证通过。")
         return reason
     log(f"训练回放结束：{reason}。未核验终点，不能判定为成功。")

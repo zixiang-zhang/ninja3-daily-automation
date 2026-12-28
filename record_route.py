@@ -31,7 +31,7 @@ def main() -> None:
     ap.add_argument("--weapon", default="", help="录制用的武器")
     ap.add_argument("--difficulty", default="", help="3V3难度，例如困难")
     ap.add_argument("--map-name", default="", help="3V3地图，例如炎之窟")
-    ap.add_argument("--segment", default="first", choices=["first","second","full"])
+    ap.add_argument("--segment", default="first", choices=["first","second"])
     args = ap.parse_args()
     if args.mode=="3v3":
         if not args.difficulty or not args.map_name:ap.error("3V3请填写 --difficulty 和 --map-name，或使用GUI录制。")
@@ -120,8 +120,10 @@ def record_training(args):
                     if stage and stage!=phase:
                         phase=stage;checkpoints.append(RouteCheckpoint(t-start,"phase:"+phase))
                     if current in ("relay","unsafe") and not marker:error="录制出现接力或支付风险"
-                    if not marker and (current=="complete" if args.segment=="full" else current in ("shop","boss")):
-                        marker=current;target_time=t-start
+                    if not marker and current=="shop":
+                        marker=current;target_time=t-start;rec.mark_end(t)
+                        print("已到商店，跑图操作已封存。按Ctrl+C保存。",flush=True)
+                    if current=="boss" and not marker:error="未核验商店便进入Boss";rec.mark_end(t)
                     if current and current!=last_marker:print(f"地标 {current}，持续录制，请按 Ctrl+C 保存。",flush=True)
                     last_marker=current
                 time.sleep(.02)
