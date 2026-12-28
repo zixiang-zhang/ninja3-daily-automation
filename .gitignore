@@ -4,6 +4,8 @@ presets/
 logs/
 assets/quiz_learned.json
 routes/recordings/
+routes/deleted/
+/routes/*.json
 
 # Python caches & virtual environments
 __pycache__/

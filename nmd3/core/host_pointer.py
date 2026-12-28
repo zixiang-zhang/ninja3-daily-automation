@@ -83,7 +83,7 @@ def canvas_rect(u, root, render):
     return rect
 
 class HostPointerRecorder:
-    def __init__(self, adb_path, serial, clock=time.monotonic):
+    def __init__(self, adb_path, serial, clock=time.perf_counter):
         self.adb_path,self.serial,self.clock=adb_path,serial,clock
         self._thread=None; self._stop=threading.Event(); self._lock=threading.Lock()
         self._events=[]; self._t0=None; self._end=None; self._error=None

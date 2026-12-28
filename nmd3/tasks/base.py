@@ -2523,11 +2523,11 @@ class CombatAdapter:
             self.nav.check_control()
             if initial_frame is not None:
                 img=initial_frame;initial_frame=None
-                cap_t0=cap_t1=initial_t0 if initial_t0 is not None else time.monotonic()
+                cap_t0=cap_t1=initial_t0 if initial_t0 is not None else time.perf_counter()
             else:
-                cap_t0 = time.monotonic()
+                cap_t0 = time.perf_counter()
                 img = getattr(self.nav.adb,"screencap_route",self.nav.adb.screencap_fast)()
-                cap_t1 = time.monotonic()
+                cap_t1 = time.perf_counter()
             now = time.time()
 
             # 1. Fast visual checks (<1ms): HUD controls + monochrome Ult + runner Ult + strict 3V3 Boss detector

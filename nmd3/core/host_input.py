@@ -49,8 +49,8 @@ class HostKeyboardRecorder:
         self,
         key_states: Optional[Callable[[], Dict[int, bool]]] = None,
         is_focused: Optional[Callable[[], bool]] = None,
-        clock: Callable[[], float] = time.monotonic,
-        interval: float = 0.005,
+        clock: Callable[[], float] = time.perf_counter,
+        interval: float = 0.002,
     ):
         self._key_states = key_states or self._read_key_states
         self._is_focused = is_focused or is_ldplayer_foreground

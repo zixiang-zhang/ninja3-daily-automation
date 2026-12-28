@@ -2445,7 +2445,7 @@ def test_route_verify_navigation_and_replay_actions():
     aligned_recorder.mark_start(123.5)
     assert aligned_recorder._t0 == 123.5
     from unittest.mock import patch
-    with patch("nmd3.core.route.time.monotonic", return_value=123.75):
+    with patch("nmd3.core.route.time.perf_counter", return_value=123.75):
         aligned_recorder._consume_getevent_line(
             "[ 123.000] /dev/input/event2: EV_ABS ABS_MT_TRACKING_ID 00000001"
         )
@@ -2659,7 +2659,7 @@ def test_route_verify_navigation_and_replay_actions():
         poll_sec=0.001,
     )
     import time
-    assert touch_player.play(t0=time.monotonic() - 1) == "finished"
+    assert touch_player.play(t0=time.perf_counter() - 1) == "finished"
     assert sent_frames == recorded_route.touch_frames
     assert released == [True]
 

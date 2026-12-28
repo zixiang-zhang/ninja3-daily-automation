@@ -9,8 +9,8 @@ class RouteSyncTests(unittest.TestCase):
     def test_segment_choice_exact_verified(self):
         with tempfile.TemporaryDirectory() as t:
             root=Path(t);folder=root/"routes"
-            def put(name,segment,validation="verified",marker="shop",map_name="炎之窟"):
-                r=Route(name=name,difficulty="困难",map_name=map_name,segment=segment,validation_state=validation,comparison={"green":False,"endpoint_ok":True},end_marker=marker,visual_trace="routes/recordings/a.npz",checkpoints=[RouteCheckpoint(0,"phase:run")])
+            def put(name,segment,validation="verified",marker="shop",map_name="炎之窟",owner="default"):
+                r=Route(name=name,difficulty="困难",map_name=map_name,segment=segment,owner=owner,validation_state=validation,comparison={"green":False,"endpoint_ok":True},end_marker=marker,visual_trace="routes/recordings/a.npz",checkpoints=[RouteCheckpoint(0,"phase:run")])
                 r.save(folder/(name+".json"))
             put("前","first");put("后","second");put("误入首领","first",marker="boss");put("全","full",marker="complete");put("未验证","full","draft","complete");put("错误地图","full",marker="complete",map_name="鸦之巢")
             self.assertIsNone(select_match_route("困难","炎之窟","full",root=root))
@@ -32,8 +32,8 @@ class RouteSyncTests(unittest.TestCase):
             root=Path(td)
             r=Route(name="r",map_name="炎之窟",difficulty="困难",validation_state="verified",comparison={"green":False,"endpoint_ok":True},end_marker="shop",battle_effect="盾墙",season_effect="掣浪逐邪")
             r.save(root/"routes"/"r.json")
-            self.assertIsNone(select_match_route("困难","炎之窟","first",root=root,context_text="禁锢 唤潮"))
-            self.assertIsNotNone(select_match_route("困难","炎之窟","first",root=root,context_text="盾墙 掣浪逐邪"))
+            self.assertIsNone(select_match_route("困难","炎之窟","first","r",root=root,context_text="禁锢 唤潮"))
+            self.assertIsNotNone(select_match_route("困难","炎之窟","first","r",root=root,context_text="盾墙 掣浪逐邪"))
     def test_full_guard_no_shop_click_on_other_page(self):
         r=Route(name="r",segment="full",checkpoints=[RouteCheckpoint(0,"phase:run"),RouteCheckpoint(4,"phase:shop"),RouteCheckpoint(8,"phase:boss")])
         g=FullRouteGuard(r)
@@ -86,7 +86,7 @@ class RouteSyncTests(unittest.TestCase):
                     _route_verify_var=SimpleNamespace(get=lambda:"r"),_route_verify_files={"r":path},
                     _route_verify_btn=Button(),_route_verify_stop_btn=Button(),cfg={},
                     _route_log=messages.append,after=lambda delay,f:f(),_route_verify_finished=lambda:None,
-                    _update_preview=lambda im:None)
+                    _update_preview=lambda im:None,_route_show_comparison=lambda:None)
                 def verify(*a,video_result=None,**kw):
                     self.assertIsNotNone(video_result)
                     video_result.update(video="routes/recordings/verify.mp4",offset=.1)

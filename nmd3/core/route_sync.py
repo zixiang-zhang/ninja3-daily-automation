@@ -44,9 +44,63 @@ def timer_signature(img):
     norm=float(np.linalg.norm(f))
     return f/norm if norm>.1 else None
 
+def progress_position(img):
+    """Detect the single training runner's white triangular progress marker."""
+    if img is None or img.shape[:2]!=(720,1280):return None
+    hsv=cv2.cvtColor(img[44:60,340:830],cv2.COLOR_BGR2HSV)
+    mask=((hsv[:,:,2]>220)&(hsv[:,:,1]<55)).astype(np.uint8)*255
+    _,_,stats,_=cv2.connectedComponentsWithStats(mask,8)
+    found=[]
+    for x,y,w,h,area in stats[1:]:
+        if 13<=w<=23 and 11<=h<=16 and 85<=area<=190:
+            sub=mask[y:y+h,x:x+w];n=max(1,h//3)
+            top=float((sub[:n]>0).sum());bottom=float((sub[-n:]>0).sum())
+            if top>=2.5*max(1,bottom):found.append(float(340+x+w/2))
+    return found[0] if len(found)==1 else None
+
+
+class ProgressGuard:
+    """Only stop substantial, sustained progress drift or genuine stalled progress.
+
+    Never moves a scheduled input. Minor camera/animation differences are ignored.
+    """
+    def __init__(self,times,positions):
+        self.times=np.asarray(times,dtype=float);self.positions=np.asarray(positions,dtype=float)
+        self.bad_since=None;self.still_since=None;self.last_pos=None
+    def observe(self,elapsed,img):
+        if elapsed<2.5 or elapsed>self.times[-1]:return ""
+        x=progress_position(img)
+        if x is None:self.bad_since=None;return ""
+        expected=float(np.interp(elapsed,self.times,self.positions))
+        if abs(x-expected)>80:
+            if self.bad_since is None:self.bad_since=elapsed
+            if elapsed-self.bad_since>=1.2:return "progress_mismatch"
+        else:self.bad_since=None
+        if self.last_pos is None or abs(x-self.last_pos)>1:
+            self.last_pos=x;self.still_since=elapsed
+        elif self.still_since is not None and elapsed-self.still_since>=1.7:
+            prior=float(np.interp(self.still_since,self.times,self.positions))
+            if expected-prior>24:return "game_progress_stalled"
+        return ""
+
+
+def load_progress_guard(route,root):
+    path=_trace_path(root,getattr(route,"visual_trace",""))
+    if not path:return None
+    try:
+        with np.load(path,allow_pickle=False) as d:
+            if "progress" not in d:return None
+            ts=d["t"];xs=d["progress"]
+            if np.shape(ts)!=np.shape(xs):return None
+            good=np.isfinite(xs)&(xs>=0)
+            if good.sum()<12 or good.mean()<.6:return None
+            return ProgressGuard(ts[good],xs[good])
+    except (OSError,KeyError,ValueError):return None
+
+
 class RouteTrace:
     def __init__(self):
-        self.times=[];self.frames=[];self.timers=[];self.poses=[];self._lock=threading.Lock()
+        self.times=[];self.frames=[];self.timers=[];self.poses=[];self.progress=[];self._lock=threading.Lock()
     def add(self,t,img):
         if t<0 or (self.times and t-self.times[-1]<SAMPLE_PERIOD):return
         sig=scene_signature(img)
@@ -54,13 +108,13 @@ class RouteTrace:
             timer=timer_signature(img)
             with self._lock:
                 self.times.append(float(t));self.frames.append(sig)
-                self.timers.append(timer if timer is not None else np.zeros(864,dtype=np.float32));self.poses.append(pose_signature(img))
+                self.timers.append(timer if timer is not None else np.zeros(864,dtype=np.float32));self.poses.append(pose_signature(img));pos=progress_position(img);self.progress.append(pos if pos is not None else -1.)
     def save(self,path):
         with self._lock:
             if len(self.times)<5:return False
-            t=np.array(self.times);frames=np.array(self.frames,dtype=np.float16);timers=np.array(self.timers,dtype=np.float16);poses=np.array(self.poses,dtype=np.float16)
+            t=np.array(self.times);frames=np.array(self.frames,dtype=np.float16);timers=np.array(self.timers,dtype=np.float16);poses=np.array(self.poses,dtype=np.float16);progress=np.array(self.progress,dtype=np.float32)
         path.parent.mkdir(parents=True,exist_ok=True)
-        np.savez_compressed(path,t=t,frames=frames,timers=timers,poses=poses)
+        np.savez_compressed(path,t=t,frames=frames,timers=timers,poses=poses,progress=progress)
         return True
 
 def _recording_path(root,value):
@@ -71,8 +125,50 @@ def _recording_path(root,value):
     except ValueError:return None
     return path if path.is_file() else None
 
+def _trace_path(root,value):
+    p=_recording_path(root,value)
+    if p:return p
+    if not value:return None
+    base=Path(root).resolve()
+    folder=(base/"routes"/"defaults"/"assets").resolve()
+    path=(base/Path(value)).resolve()
+    try:path.relative_to(folder)
+    except ValueError:return None
+    return path if path.suffix==".npz" and path.is_file() else None
+
+
+def export_default_trace(route,root,stem):
+    """Copy only anonymous numeric terrain/timer/pose features; no source video."""
+    if not route.visual_trace:return ""
+    base=Path(root or Path(__file__).resolve().parents[2]).resolve()
+    src=_trace_path(base,route.visual_trace)
+    if not src:return ""
+    try:
+        with np.load(src,allow_pickle=False) as d:
+            t=np.asarray(d["t"],dtype=float);f=np.asarray(d["frames"],dtype=np.float16)
+            if t.ndim!=1 or not 5<=len(t)<=10000 or f.shape!=(len(t),9216) or not np.isfinite(t).all() or not np.isfinite(f).all() or not np.all(np.diff(t)>0):return ""
+            arrays={"t":t,"frames":f}
+            for key,width in (("timers",864),("poses",1344)):
+                if key in d:
+                    arr=np.asarray(d[key],dtype=np.float16)
+                    if arr.shape==(len(t),width) and np.isfinite(arr).all():arrays[key]=arr
+            if "progress" in d:
+                q=np.asarray(d["progress"],dtype=np.float32)
+                if q.shape==t.shape and np.isfinite(q).all():arrays["progress"]=q
+        folder=base/"routes"/"defaults"/"assets"
+        folder.mkdir(parents=True,exist_ok=True)
+        if folder.resolve().parent.parent!= (base/"routes").resolve():return ""
+        import hashlib,uuid
+        digest=hashlib.sha256(t.tobytes()+f.tobytes()).hexdigest()[:12]
+        path=folder/(stem+"_"+digest+".npz")
+        tmp=folder/(stem+"_"+uuid.uuid4().hex[:8]+".tmp.npz")
+        if not path.is_file():np.savez_compressed(tmp,**arrays);tmp.replace(path)
+        return path.relative_to(base).as_posix()
+    except (OSError,ValueError,KeyError):return ""
+
+
 def load_route_trace(route,root):
-    path=_recording_path(root,getattr(route,"visual_trace",""))
+    path=_trace_path(root,getattr(route,"visual_trace",""))
     if path:
         try:
             with np.load(path,allow_pickle=False) as data:
@@ -210,6 +306,7 @@ def observed_marker(frame,combat,vision,full=False):
     if "卡片商店" in txt or "抵达商店" in txt:return "shop"
     # A failed run or training-menu return is not a successful full route.
     if any(k in txt for k in ("选择忍者接力","训练失败","战斗失败")):return "relay"
+    if any(k in txt for k in ("网络异常","重新连接","连接断开")):return "interrupted"
     if any(k in txt for k in ("训练胜利","战斗胜利","通关成功","训练完成","胜利")):return "complete"
     if any(k in txt for k in ("关卡选择","重新开始","训练结束","单人训练","退出训练")):return "interrupted"
     if full:
@@ -313,7 +410,7 @@ def trace_samples(path):
     except (ValueError,OSError,KeyError):return []
 
 def compare_route_videos(route,replay_path,replay_offset,root,endpoint_ok=False,replay_trace=""):
-    direct=trace_samples(_recording_path(root,route.visual_trace))
+    direct=trace_samples(_trace_path(root,route.visual_trace))
     direct_replay=trace_samples(_recording_path(root,replay_trace))
     if direct and direct_replay:
         result=compare_samples(direct,direct_replay,route.end_marker_t or route.duration,endpoint_ok)

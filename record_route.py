@@ -47,7 +47,7 @@ def main() -> None:
     try:
         input("进对局后，战斗画面出现时按 Enter 开始同步录制...")
         video = RouteVideoRecorder(adb, args.serial)
-        recording_started_at = time.monotonic()
+        recording_started_at = time.perf_counter()
         rec.mark_start(recording_started_at)
         video.start()
         video.mark_alignment(recording_started_at)
@@ -97,7 +97,7 @@ def record_training(args):
         print("录制待命：请进入选定地图的单人训练配置页，保持雷电游戏窗口前台。",flush=True)
         try:
             while True:
-                rec.check_running();a=time.monotonic();img=client.screencap_route();t=(a+time.monotonic())/2
+                rec.check_running();a=time.perf_counter();img=client.screencap_route();t=(a+time.perf_counter())/2
                 if start is None:
                     if CombatAdapter.is_3v3_route_start_hud(img):
                         if not ready:raise RuntimeError("未核验单人训练地图/难度/阶段，拒绝录制。")
@@ -130,7 +130,7 @@ def record_training(args):
         except RuntimeError as exc:
             error=str(exc);print("采集中断，保存草稿：",error)
         except KeyboardInterrupt:
-            if start is not None: end=time.monotonic();rec.mark_end(end)
+            if start is not None: end=time.perf_counter();rec.mark_end(end)
         finally:
             rec.mark_end(end);frames=rec.stop()
             if video.process is not None:

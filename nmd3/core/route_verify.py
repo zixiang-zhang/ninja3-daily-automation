@@ -322,7 +322,7 @@ def _verify_route(route, cfg, base_dir, log, on_frame, stop_event, subprocess, s
     try:
         return _run_verify_steps(
             route, adb_client, adb, serial, hide, vision, nav, CombatAdapter,
-            stop_event, pause_wait, log, on_frame, subprocess, time, cv2, np, record_replay, trace,
+            stop_event, pause_wait, log, on_frame, subprocess, time, cv2, np, record_replay, trace, video_result,
         )
     finally:
         if video_thread:video_thread.join(timeout=5)
@@ -341,19 +341,30 @@ def _verify_route(route, cfg, base_dir, log, on_frame, stop_event, subprocess, s
             try:
                 if trace.save(path):video_result["trace"]=path.relative_to(base_path).as_posix()
             except Exception as exc:log(f"验证地标保存失败：{exc}")
+        if video_result is not None and "_input_rows" in video_result:
+            import json,uuid
+            timing_path=base_path/"routes"/"recordings"/f"verify_inputs_{uuid.uuid4().hex[:8]}.json"
+            rows=video_result.pop("_input_rows");holds=video_result.pop("_holds",[])
+            try:
+                timing_path.parent.mkdir(parents=True,exist_ok=True)
+                timing_path.write_text(json.dumps({"summary":video_result.get("input_timing",{}),"frames":rows,"holds":holds},ensure_ascii=False,indent=2),encoding="utf8")
+                video_result["input_timing_path"]=timing_path.relative_to(base_path).as_posix()
+            except (OSError,ValueError) as exc:log(f"操作时序保存失败：{exc}")
         adb_client.close_shell()
 
 
 def _run_verify_steps(
     route, adb_client, adb, serial, hide, vision, nav, CombatAdapter,
-    stop_event, pause_wait, log, on_frame, subprocess, time, cv2, np, record_replay=None, replay_trace=None,
+    stop_event, pause_wait, log, on_frame, subprocess, time, cv2, np, record_replay=None, replay_trace=None, verification_metrics=None,
 ) -> None:
     if not _ensure_game_foreground(adb_client, stop_event, pause_wait, log):
         return
     from nmd3.core.host_pointer import HOST_POINTER_EVENT
-    from nmd3.core.route_sync import load_route_trace, observed_marker, FullRouteGuard
-    sync=load_route_trace(route,Path(__file__).resolve().parents[2])
-    if sync:log("已载入连续画面地标，回放时进行可信时间校准。")
+    from nmd3.core.route_sync import load_route_trace, observed_marker, FullRouteGuard, load_progress_guard
+    sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if getattr(route,"clock_mode","absolute")=="adaptive" else None
+    if sync:log("采用明确指定的地标辅助校准。")
+    else:log("使用录制的原始绝对时间轴，画面不改动操作时序。")
+    progress_guard=load_progress_guard(route,Path(__file__).resolve().parents[2])
     full=route.segment=="full"
     guard=FullRouteGuard(route) if full and route.checkpoints else None
     reference=None
@@ -387,7 +398,7 @@ def _run_verify_steps(
         if stop_event is not None and stop_event.is_set():
             log("验证已按请求停止。")
             return
-        capture_started_at = time.monotonic()
+        capture_started_at = time.perf_counter()
         try:
             if hasattr(adb_client,"screencap_fast"):
                 img=adb_client.screencap_route(prefer_host=route.clock_source=="host") if step==7 and hasattr(adb_client,"screencap_route") else adb_client.screencap_fast()
@@ -411,7 +422,7 @@ def _run_verify_steps(
                 log("检测到横向页面未移动，按到达滑动边界处理，不再继续拖动。")
             last_swipe_frame = None
 
-        captured_at=(capture_started_at+time.monotonic())/2
+        captured_at=(capture_started_at+time.perf_counter())/2
         on_frame(img)
         # Check the final screen before OCR so the replay clock starts at the
         # first observed combat HUD, not after text recognition and logging.
@@ -612,22 +623,24 @@ def _run_verify_steps(
         )
     else:
         log(f"检测到单人训练战斗，开始回放旧版跑法「{route.name}」{len(timeline)} 个点按/滑动")
-    t0 = combat_started_at if combat_started_at is not None else time.monotonic()
+    t0 = combat_started_at if combat_started_at is not None else time.perf_counter()
     if replay_trace is not None:replay_trace.add(0.,img)
     if record_replay:record_replay(t0)
     from nmd3.core.route import RoutePlayer
     missing=[0]
+    running_inputs=[True]
     first=[True]
     def stop_check():
         if stop_event is not None and stop_event.is_set():return "stopped"
-        a=time.monotonic();frame=adb_client.screencap_route();cap_time=(a+time.monotonic())/2
+        a=time.perf_counter();frame=adb_client.screencap_route();cap_time=(a+time.perf_counter())/2
         if first[0]:
             first[0]=False
             if reference is not None:
                 shift=estimate_start_landmark(reference,img)
                 if shift is not None:
                     log(f"开局地标核验：横向偏移 {shift:.0f}px")
-                    if abs(shift)>120:log("开局画面差异较大，地图和效果已核验；继续验证真实目标。")
+                    if abs(shift)>180:
+                        log("开局地标显著错位，拒绝错拍回放。");return "start_mismatch"
         if replay_trace is not None:replay_trace.add(cap_time-t0,frame)
         on_frame(frame)
         marker=observed_marker(frame,CombatAdapter,vision,full=full)
@@ -635,27 +648,40 @@ def _run_verify_steps(
         if marker=="complete":return marker
         if guard:guard.observe(cap_time-t0,marker if marker in ("boss","shop") else ("run" if CombatAdapter._has_bottom_run_controls(frame) else ""))
         if not full and marker in ("shop","boss"):return marker
+        if progress_guard and CombatAdapter._has_bottom_run_controls(frame) and marker not in ("shop","boss"):
+            bad=progress_guard.observe(cap_time-t0,frame)
+            if bad:log(f"实际游戏进度严重偏离：{bad}，停止盲目回放。");return bad
         if sync and CombatAdapter._has_bottom_run_controls(frame) and marker!="boss":
             state=sync.observe(cap_time-t0,frame)
             if state:return state
         if marker in ("shop","boss") or CombatAdapter._looks_like_active_combat_hud(frame):
             missing[0]=0;return ""
         missing[0]+=1
-        if missing[0]>=12:return "hud_unverified"
+        if running_inputs[0] and missing[0]>=12:return "hud_unverified"
         return ""
     player=RoutePlayer(playback_route,
         tap=lambda x,y:adb_client.tap(x,y,jitter=0,delay_after=0),
         swipe=lambda x,y,x2,y2,ms:adb_client.swipe(x,y,x2,y2,duration_ms=max(80,ms),delay_after=0,humanize=False),
         should_stop=stop_check,touch_frame=adb_client.inject_touch_frame,
         release_touches=adb_client.release_route_touches, stop_check_interval=.12, visual_sync=sync, input_guard=guard.allow if guard else None)
-    reason=player.play(t0=t0)
+    try:reason=player.play(t0=t0)
+    finally:
+        if verification_metrics is not None:
+            metrics=dict(player.input_timing);metrics.pop("hold_details",None)
+            verification_metrics["input_timing"]=metrics
+            verification_metrics["_input_rows"]=player.input_timing_rows
+            verification_metrics["_holds"]=player.input_timing.get("hold_details",[])
     if reason=="finished":
-        deadline=time.monotonic()+max(8,min(45,getattr(route,"end_marker_t",0)-route.duration+8))
-        while time.monotonic()<deadline:
+        running_inputs[0]=False
+        deadline=time.perf_counter()+max(8,min(45,getattr(route,"end_marker_t",0)-route.duration+8))
+        while time.perf_counter()<deadline:
             observed=stop_check()
             if observed:reason=observed;break
             pause_wait(.15)
-    elapsed=time.monotonic()-t0
+    elapsed=time.perf_counter()-t0
+    if verification_metrics is not None:
+        verification_metrics["input_timing"]["endpoint_elapsed_s"]=round(elapsed,3)
+        if reason=="shop" and route.end_marker_t>0:verification_metrics["input_timing"]["endpoint_error_ms"]=round(abs(elapsed-route.end_marker_t)*1000,1)
     if reason=="shop" and route.segment in ("first","second"):
         expected=getattr(route,"end_marker","");expected_t=getattr(route,"end_marker_t",0)
         if expected not in ("","shop"):

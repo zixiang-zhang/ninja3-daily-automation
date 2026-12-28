@@ -21,7 +21,7 @@ import subprocess
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -113,9 +113,13 @@ class Route:
     season_effect: str = ""
     battle_effect: str = ""
     clock_source: str = "adb"
+    clock_mode: str = "absolute"  # preserve recorded input timestamps; visual correction is opt-in
+    last_input_timing: dict = field(default_factory=dict)
+    last_verification_input_timing: str = ""
     host_key_curves: dict = field(default_factory=dict)
     last_verification_video: str = ""
     last_verification_trace: str = ""
+    verification_artifacts: List[str] = field(default_factory=list)  # pending cleanup of older locked files
     last_verification_offset: float = 0.0
     last_verification_result: str = ""
     comparison: dict = field(default_factory=dict)
@@ -232,20 +236,192 @@ def route_output_path(
     raise RuntimeError("跑法目录中同名文件过多，无法为新跑法分配安全文件名。")
 
 
+AUTHOR_DEFAULT_CHOICE = "作者默认跑法"
+DEFAULT_CHOICES = ("", "自动选择", "默认跑法", AUTHOR_DEFAULT_CHOICE)
+
+
 def list_routes(mode: Optional[str] = None, root: Optional[Path] = None) -> List[Path]:
-    d = routes_dir(root)
-    if not d.exists():
-        return []
-    out = []
-    for p in sorted(d.glob("*.json")):
+    d=routes_dir(root)
+    if not d.exists():return []
+    out=[]
+    for p in sorted([*d.glob("*.json"),*(d/"defaults").glob("*.json")]):
         if mode:
             try:
-                if Route.load(p).mode != mode:
-                    continue
-            except Exception:
-                continue
+                if Route.load(p).mode!=mode:continue
+            except Exception:continue
         out.append(p)
     return out
+
+
+def route_video_path(route, root=None, verification=False):
+    value=route.last_verification_video if verification else route.recording_video
+    if not value:return None
+    base=Path(root or Path(__file__).resolve().parents[2]).resolve()
+    folder=(base/"routes"/"recordings").resolve()
+    target=(base/Path(value)).resolve()
+    try:target.relative_to(folder)
+    except ValueError:return None
+    try:return target if target.is_file() and target.stat().st_size>0 else None
+    except OSError:return None
+
+
+def route_input_timing_path(route,root=None):
+    value=getattr(route,"last_verification_input_timing","")
+    if not value:return None
+    base=Path(root or Path(__file__).resolve().parents[2]).resolve()
+    folder=(base/"routes"/"recordings").resolve();path=(base/Path(value)).resolve()
+    try:path.relative_to(folder)
+    except ValueError:return None
+    return path if path.suffix==".json" and path.is_file() else None
+
+
+MEDIA_FIELDS=("recording_video","start_frame","setup_frame","visual_trace",
+              "last_verification_video","last_verification_trace","last_verification_input_timing")
+VERIFICATION_FIELDS=("last_verification_video","last_verification_trace","last_verification_input_timing")
+
+
+def _media_path(value,root=None):
+    if not isinstance(value,(str,Path)) or not str(value):return None
+    base=Path(root or Path(__file__).resolve().parents[2]).resolve()
+    folder=base/"routes"/"recordings"
+    if folder.is_symlink() or folder.resolve()!=folder:return None
+    raw=base/Path(value)
+    try:
+        path=raw.resolve()
+        path.relative_to(folder)
+        if raw.is_symlink() or raw.absolute()!=path or path.suffix.lower() not in (".mp4",".jpg",".jpeg",".png",".npz",".json"):return None
+        return path
+    except (ValueError,OSError,RuntimeError):return None
+
+
+def route_artifact_paths(route,root=None,verification_only=False):
+    fields=VERIFICATION_FIELDS if verification_only else MEDIA_FIELDS
+    values=[getattr(route,k,"") for k in fields]+list(getattr(route,"verification_artifacts",[]) or [])
+    return {p for v in values if (p:=_media_path(v,root)) is not None}
+
+
+def purge_recording_artifacts(paths,root=None,ignore_route=None):
+    """Delete explicit media only, never files used by any active route."""
+    candidates={p for v in paths if (p:=_media_path(v,root)) is not None}
+    protected=set()
+    for p in list_routes(root=root):
+        if ignore_route is not None and p.resolve()==Path(ignore_route).resolve():continue
+        # Fail closed if a route cannot be parsed: its references may be unknown.
+        protected.update(route_artifact_paths(Route.load(p),root))
+    result={"removed":[],"shared":[],"failed":[],"bytes":0}
+    for p in sorted(candidates):
+        if p in protected:
+            result["shared"].append(str(p));continue
+        try:
+            if p.is_file():
+                size=p.stat().st_size;p.unlink();result["removed"].append(str(p));result["bytes"]+=size
+        except OSError:result["failed"].append(str(p))
+    return result
+
+
+def delete_route_with_media(path,root=None):
+    directory,source,route=_checked_personal_route(path,root)
+    media=route_artifact_paths(route,root)
+    # Read active routes before archiving so malformed metadata cannot cause data loss.
+    for p in list_routes(root=root):Route.load(p)
+    dest=archive_route_file(source,root)
+    result=purge_recording_artifacts(media,root)
+    return dest,result
+
+
+def save_verification_and_cleanup(route,path,previous_media,root=None):
+    """Persist new metadata before removing superseded video/trace/timing files."""
+    current={p for k in MEDIA_FIELDS if (p:=_media_path(getattr(route,k,""),root)) is not None}
+    stale=set(previous_media)-current
+    # Keep stale references on disk until deletion succeeds, including when a file is locked.
+    route.verification_artifacts=sorted(str(p) for p in stale)
+    route.save(path)
+    result=purge_recording_artifacts(stale,root,ignore_route=path)
+    route.verification_artifacts=result["failed"]
+    route.save(path)
+    return result
+
+
+def _checked_personal_route(path,root=None):
+    directory=routes_dir(root).resolve()
+    source=Path(path)
+    if source.is_symlink():raise ValueError("拒绝操作链接文件")
+    source=source.resolve()
+    if source.parent!=directory or source.suffix.lower()!=".json":
+        raise ValueError("只允许操作 routes 目录中的个人跑法")
+    route=Route.load(source)
+    if route.mode!="3v3" or route.is_template or route.owner=="default":
+        raise ValueError("不能删除或覆盖内置默认/模板跑法")
+    return directory,source,route
+
+
+def archive_route_file(path,root=None):
+    """Remove only selected user route from active list; preserve files and videos."""
+    directory,source,_=_checked_personal_route(path,root)
+    trash=directory/"deleted"
+    trash.mkdir(exist_ok=True)
+    if trash.is_symlink() or trash.resolve()!=directory/"deleted":
+        raise ValueError("删除归档目录不在跑法目录中")
+    folder=trash/(f"{time.time_ns()}_{uuid.uuid4().hex[:8]}")
+    folder.mkdir()
+    dest=folder/source.name
+    source.rename(dest)
+    return dest
+
+
+def list_archived_routes(root=None):
+    directory=routes_dir(root).resolve();trash=directory/"deleted"
+    if not trash.is_dir() or trash.is_symlink() or trash.resolve()!=directory/"deleted":return []
+    return sorted((p for p in trash.glob("*/*.json") if not p.is_symlink() and p.resolve().parent.parent==trash.resolve()),key=lambda p:p.parent.name,reverse=True)
+
+
+def restore_archived_route(path,root=None):
+    directory=routes_dir(root).resolve()
+    src=Path(path)
+    if src.is_symlink():raise ValueError("拒绝恢复链接文件")
+    src=src.resolve()
+    if src not in [p.resolve() for p in list_archived_routes(root)]:raise ValueError("无效的已删除跑法")
+    dest=directory/src.name
+    if dest.exists():raise FileExistsError("原文件名已被使用；为避免覆盖，请先重命名或删除当前同名跑法")
+    src.rename(dest)
+    return dest
+
+
+def default_route_path(route, root=None):
+    """One author default per difficulty, map and segment."""
+    directory=routes_dir(root).resolve()
+    folder=directory/"defaults"
+    def safe(value):
+        bad=set('<>:"/|?*')|{chr(92)}
+        return "".join("_" if ord(c)<32 or c in bad else c for c in str(value)).strip(" .") or "未命名"
+    return folder/f"3v3_default_{safe(route.difficulty)}_{safe(route.map_name)}_{route.segment}.json"
+
+
+def promote_default_route(path,root=None,replace_existing=False):
+    """Create a portable, validated author copy; never publish personal MP4s."""
+    directory,source,route=_checked_personal_route(path,root)
+    if not eligible_match_route(route,route.difficulty,route.map_name,route.segment):
+        raise ValueError("必须先通过对应商店终点验证，才能设为作者默认跑法")
+    dest=default_route_path(route,root)
+    if dest.exists() and not replace_existing:raise FileExistsError("该地图这一段已有作者默认跑法")
+    dest.parent.mkdir(exist_ok=True)
+    if dest.parent.is_symlink() or dest.parent.resolve()!=directory/"defaults":raise ValueError("默认跑法目录不安全")
+    from nmd3.core.background_route import compile_background_route
+    portable=compile_background_route(route,route.host_key_curves)
+    from nmd3.core.route_sync import export_default_trace
+    trace_path=export_default_trace(route,root,dest.stem)
+    author=replace(portable,owner="default",
+        name=f"作者默认-{route.difficulty}-{route.map_name}-{segment_label(route.segment)}",
+        description="",ninja="",weapon="",recording_video="",start_frame="",setup_frame="",
+        last_verification_video="",last_verification_trace="",last_verification_input_timing="",verification_artifacts=[],last_verification_offset=0.,
+        visual_trace=trace_path,host_key_curves={},video_alignment_offset=0.)
+    temp=dest.with_name(dest.stem+"."+uuid.uuid4().hex[:8]+".tmp")
+    # Atomic replace after explicit confirmation; never change the source recording.
+    author.save(temp)
+    temp.replace(dest)
+    return dest
+
+
 
 
 def make_template(style: str, mode: str = "3v3") -> Route:
@@ -312,7 +488,7 @@ class RouteRecorder:
         self._end_at = None
 
     def mark_start(self, started_at: Optional[float] = None) -> None:
-        timeline_start = started_at if started_at is not None else time.monotonic()
+        timeline_start = started_at if started_at is not None else time.perf_counter()
         with self._state_lock:
             self._frame_events.clear()
             self._active_slots.clear()
@@ -364,7 +540,7 @@ class RouteRecorder:
         self._host_pointer.check_running()
 
     def mark_end(self, ended_at=None):
-        ended=time.monotonic() if ended_at is None else ended_at
+        ended=time.perf_counter() if ended_at is None else ended_at
         if self._end_at is None or ended<self._end_at:
             self._end_at=ended
             self._host_pointer.mark_end(self._end_at)
@@ -445,7 +621,7 @@ class RouteRecorder:
                 ):
                     self.touch_frames.append(
                         RouteTouchFrame(
-                            t=max(0.0, round(time.monotonic() - self._t0, 3)),
+                            t=max(0.0, round(time.perf_counter() - self._t0, 3)),
                             events=list(self._frame_events) + [event],
                         )
                     )
@@ -475,7 +651,7 @@ class RouteRecorder:
                 events.append((0, 0, 0))
                 self.touch_frames.append(
                     RouteTouchFrame(
-                        t=max(0.0, (self._end_at if self._end_at is not None else time.monotonic()) - self._t0),
+                        t=max(0.0, (self._end_at if self._end_at is not None else time.perf_counter()) - self._t0),
                         events=events,
                     )
                 )
@@ -519,15 +695,15 @@ class RouteVideoRecorder:
             stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
+        deadline = time.perf_counter() + 3.0
+        while time.perf_counter() < deadline:
             if self.process.poll() is not None:
                 raise RuntimeError("模拟器录屏启动失败，请检查 screenrecord 是否可用。")
             pids = self._screenrecord_pids()
             new_pids = pids - existing
             if new_pids:
                 self.remote_pid = sorted(new_pids)[0]
-                self.started_at = time.monotonic()
+                self.started_at = time.perf_counter()
                 return
             time.sleep(0.1)
         pids = self._screenrecord_pids() - existing
@@ -579,6 +755,38 @@ class RouteVideoRecorder:
 
 # ------------------------------------------------------------------ player
 
+def summarize_input_timing(rows,expected_count,tolerance_ms=20.):
+    """Compare ORIGINAL expected timestamps to actual host dispatch timestamps.
+
+    The transport sends Android contacts on the local ADB stream. This measures
+    host dispatch/queue completion, not rendered animation or server latency.
+    """
+    errors=[abs((r["sent"]-r["expected"])*1000) for r in rows]
+    holds=[];active={};slot=0
+    for row in rows:
+        for typ,code,value in row.get("events",[]):
+            if typ==3 and code==47:slot=value
+            elif typ==3 and code==57:
+                if value>=0:active[slot]=(row["expected"],row["sent"])
+                elif slot in active:
+                    exp,actual=active.pop(slot)
+                    expected_ms=(row["expected"]-exp)*1000
+                    actual_ms=(row["sent"]-actual)*1000
+                    holds.append({"expected_ms":round(expected_ms,2),"sent_ms":round(actual_ms,2),"error_ms":round(actual_ms-expected_ms,2)})
+    matched=sum(e<=tolerance_ms for e in errors)
+    ordered=sorted(errors)
+    return {
+        "aligned_percent":round(100*matched/expected_count,1) if expected_count else None,
+        "aligned":matched,"sent":len(rows),"expected":expected_count,"tolerance_ms":tolerance_ms,
+        "mean_abs_error_ms":round(sum(errors)/len(errors),2) if errors else None,
+        "p95_abs_error_ms":round(ordered[min(len(ordered)-1,max(0,int(.95*len(ordered)+.999)-1))],2) if errors else None,
+        "max_abs_error_ms":round(max(errors),2) if errors else None,
+        "hold_count":len(holds),"hold_mean_abs_error_ms":round(sum(abs(h["error_ms"]) for h in holds)/len(holds),2) if holds else None,
+        "hold_max_abs_error_ms":round(max(abs(h["error_ms"]) for h in holds),2) if holds else None,
+        "hold_details":holds,
+    }
+
+
 class RoutePlayer:
     """Replay a route timeline with drift correction and clean handoff.
 
@@ -615,6 +823,8 @@ class RoutePlayer:
         self.stop_check_interval = max(0.1, float(stop_check_interval))
         self.visual_sync = visual_sync
         self.input_guard = input_guard
+        self.input_timing={}
+        self.input_timing_rows=[]
 
     def play(self, t0: Optional[float] = None) -> str:
         with precise_windows_timer():
@@ -629,7 +839,7 @@ class RoutePlayer:
         """
         if self.route.touch_frames and self.touch_frame is None:
             raise RuntimeError("此跑法包含触控或键盘轨迹，但当前回放设备未提供输入注入器。")
-        start = t0 if t0 is not None else time.monotonic()
+        start = t0 if t0 is not None else time.perf_counter()
         offset = 0.0  # accumulated drift correction
         timeline = (
             [(frame.t, frame) for frame in sorted(self.route.touch_frames, key=lambda f: f.t)]
@@ -672,6 +882,7 @@ class RoutePlayer:
         from nmd3.core.host_pointer import HOST_POINTER_EVENT
         native=bool(getattr(self.route,"_background_precise",False)) or any(e[0]==HOST_POINTER_EVENT for f in self.route.touch_frames for e in f.events)
         dispatch_errors=[]
+        self.input_timing_rows=[]
         last_dispatch=None
         try:
             while ai < len(timeline):
@@ -681,13 +892,13 @@ class RoutePlayer:
                     if stop_reason_box[0]:
                         logger.info("[跑法] 回放交接：%s。", stop_reason_box[0])
                         return stop_reason_box[0]
-                elif time.monotonic() >= next_stop_check:
+                elif time.perf_counter() >= next_stop_check:
                     reason = self.should_stop()
-                    next_stop_check = time.monotonic() + 0.25
+                    next_stop_check = time.perf_counter() + 0.25
                     if reason:
                         logger.info("[跑法] 回放交接：%s。", reason)
                         return reason
-                now = time.monotonic() - start + offset + (self.visual_sync.offset if self.visual_sync else 0.0)
+                now = time.perf_counter() - start + offset + (self.visual_sync.offset if self.visual_sync else 0.0)
                 while ci < len(checkpoints) and checkpoints[ci].t <= now:
                     cp = checkpoints[ci]
                     ci += 1
@@ -711,7 +922,7 @@ class RoutePlayer:
                 if remaining <= 0.002:
                     # Reliable absolute deadlines; never collapse adjacent distinct inputs
                     # after a stall. Preserve a tiny gap between independent events.
-                    stamp=time.monotonic()
+                    stamp=time.perf_counter()
                     if last_dispatch is not None and stamp-last_dispatch < .002 and event_time > timeline[ai-1][0]+.002:
                         time.sleep(.001);continue
                     if native and remaining < -.15:
@@ -723,18 +934,22 @@ class RoutePlayer:
                     dispatch_errors.append(max(0.,-remaining))
                     last_dispatch=stamp
                     ai += 1
+                    dispatch_at=time.perf_counter()-start
                     if self.route.touch_frames:
                         self.touch_frame(event)
                     elif event.kind == "swipe":
                         self.swipe(event.x, event.y, event.x2, event.y2, event.dur_ms)
                     else:
                         self.tap(event.x, event.y)
+                    self.input_timing_rows.append({"expected":event_time,"sent":dispatch_at,"queued":time.perf_counter()-start,"events":list(event.events) if self.route.touch_frames else []})
                     continue
                 time.sleep(min(self.poll_sec, max(0.001, remaining * 0.6)))
             logger.info("[跑法] 「%s」回放完成，交接后续阶段。", self.route.name)
             return "finished"
         finally:
             watcher_done.set()
+            self.input_timing=summarize_input_timing(self.input_timing_rows,len(timeline))
+            if self.input_timing_rows:logger.info("[跑法] 原始时间轴误差≤20ms：%s%%；按住时差max=%sms",self.input_timing["aligned_percent"],self.input_timing["hold_max_abs_error_ms"])
             if self.route.touch_frames and self.release_touches is not None:
                 try:
                     self.release_touches()
@@ -848,18 +1063,25 @@ def eligible_match_route(route, difficulty, map_name, segment):
         and route.difficulty==difficulty and route.map_name==map_name and route.segment==segment
         and segment in ("first","second") and route.end_marker=="shop")
 
-def select_match_route(difficulty, map_name, segment, choice="自动选择", root=None, context_text=None):
-    """Exact selection. A missing/disabled named route never falls back to another map."""
+def select_match_route(difficulty, map_name, segment, choice=AUTHOR_DEFAULT_CHOICE, root=None, context_text=None):
+    """Automatic means author default only; personal recordings require explicit choice."""
     if choice=="不使用":return None
+    automatic=choice in DEFAULT_CHOICES
     found=[]
     for path in list_routes("3v3",root):
         try:r=Route.load(path)
         except Exception:continue
         if not eligible_match_route(r,difficulty,map_name,segment):continue
-        if context_text is not None and any(effect and effect not in context_text for effect in (r.battle_effect,r.season_effect)):continue
-        if choice not in ("","自动选择","默认跑法") and choice not in (r.name,path.name):continue
-        found.append(r)
-    return max(found,key=lambda r:(r.owner=="custom",r.recorded_at),default=None)
+        if automatic and r.owner!="default":continue
+        if not automatic and choice not in (r.name,path.name):continue
+        exact=context_text is None or all(not e or e in context_text for e in (r.battle_effect,r.season_effect))
+        if not automatic and r.owner!="default" and not exact:continue
+        found.append((exact,r))
+    if not found:return None
+    exact,route=max(found,key=lambda x:(x[0],x[1].recorded_at))
+    if automatic and not exact:
+        logger.info("[作者默认跑法] 本局效果与录制效果不同，按作者设置仍使用相同地图/难度/段落的默认路线。")
+    return route
 
 
 # ---------- Clean External Route Provider Hook (用户跑法接入标准接口) ----------

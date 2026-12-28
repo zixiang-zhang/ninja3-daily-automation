@@ -715,9 +715,9 @@ class RankPrestigeTask(BaseTask):
         deadline = _time.time() + 30
         combat_started_at = None
         while _time.time() < deadline:
-            capture_started_at = _time.monotonic()
+            capture_started_at = _time.perf_counter()
             img = self.nav.adb.screencap_fast()
-            capture_finished_at = _time.monotonic()
+            capture_finished_at = _time.perf_counter()
             if self.combat._looks_like_active_combat_hud(img):
                 combat_started_at = (capture_started_at + capture_finished_at) / 2
                 break

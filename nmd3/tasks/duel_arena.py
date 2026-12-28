@@ -2227,21 +2227,21 @@ class Mode3v3Task(BaseTask):
         if "高配" not in self._device_profile():
             logger.info("[3V3跑法] 跑图设备=%s（非高配），跳过跑法回放。", self._device_profile())
             return None
-        from nmd3.core.route import Route, get_3v3_route_provider, eligible_match_route, select_match_route
+        from nmd3.core.route import Route, get_3v3_route_provider, eligible_match_route, select_match_route, AUTHOR_DEFAULT_CHOICE, DEFAULT_CHOICES
         seg=str(segment or "first").strip().lower()
         duel=self.cfg.get("duel",{})
         route_cfg=str(duel.get("route_3v3","") or "").strip()
         if route_cfg=="不使用跑法":return None
         choices=(duel.get("route_map_segments",{}) or {}).get(f"{difficulty}-{map_name}",{}) or {}
-        choice=choices.get(seg,"自动选择")
+        choice=choices.get(seg,AUTHOR_DEFAULT_CHOICE)
         if choice=="不使用":return None
-        if route_cfg not in ("","自动识别地图"):
+        if route_cfg not in ("","自动识别地图",*DEFAULT_CHOICES):
             choice=route_cfg
         elif seg not in choices:
             legacy=(duel.get("route_map_styles",{}) or {}).get(f"{difficulty}-{map_name}","默认跑法")
             if legacy not in ("默认跑法","无伤","一速","金币","自定义"):choice=legacy
         provider=get_3v3_route_provider()
-        if provider is not None and choice=="自动选择":
+        if provider is not None and choice=="自定义接口":
             try:
                 provided=provider(difficulty,map_name,seg)
                 if isinstance(provided,(str,Path)):provided=Route.load(Path(provided))
@@ -2254,12 +2254,12 @@ class Mode3v3Task(BaseTask):
         Returns True if a real route was loaded and executed, False if no route was available.
         Stops immediately on: true Boss, 卡片商店, 选择忍者接力/跳过/观战 (death!), or settlement!
         """
-        from nmd3.core.route_sync import load_route_trace, observed_marker, FullRouteGuard
+        from nmd3.core.route_sync import load_route_trace, observed_marker, FullRouteGuard, load_progress_guard
         if prepared is not None:
             route,sync=prepared
         else:
             route=self._resolve_route_for_segment(difficulty,map_name,segment)
-            sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if route else None
+            sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if route and getattr(route,"clock_mode","absolute")=="adaptive" else None
         if route is None:
             return False
         if getattr(route,"legacy_menu_preamble",lambda:False)():
@@ -2273,13 +2273,17 @@ class Mode3v3Task(BaseTask):
             except Exception as exc:logger.warning("[3V3跑法] 后台触控失败，不抢鼠标：%s",exc);return False
 
         no_hud_streak = [0]
+        progress_guard=load_progress_guard(route,Path(__file__).resolve().parents[2])
         full=route.segment=="full"
         guard=FullRouteGuard(route) if full else None
 
         def should_stop() -> str:
             self.nav.check_control()
-            a=time.monotonic();frame = self.nav.adb.screencap_route();elapsed=(a+time.monotonic())/2-t0
+            a=time.perf_counter();frame = self.nav.adb.screencap_route();elapsed=(a+time.perf_counter())/2-t0
             if self.combat.looks_like_relay_overlay(frame):return "relay"
+            if progress_guard and self.combat._has_bottom_run_controls(frame) and not self.combat.is_3v3_boss_battle(frame):
+                bad=progress_guard.observe(elapsed,frame)
+                if bad:return bad
             if sync and self.combat._has_bottom_run_controls(frame) and not self.combat.is_3v3_boss_battle(frame):
                 outcome=sync.observe(elapsed,frame)
                 if outcome:return outcome
@@ -2390,7 +2394,7 @@ class Mode3v3Task(BaseTask):
             prepared_routes={}
             for seg in ("first","second"):
                 route=self._resolve_route_for_segment(*key[:2],seg,context_text=key[2])
-                sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if route else None
+                sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if route and getattr(route,"clock_mode","absolute")=="adaptive" else None
                 if route:
                     try:route=self.nav.adb.prepare_background_route(route)
                     except Exception as exc:logger.warning("[3V3跑法] 后台触控无法预备：%s",exc);route=None;sync=None
@@ -2400,7 +2404,7 @@ class Mode3v3Task(BaseTask):
 
         while (time.time() - queue_start) < queue_timeout_sec:
             self.nav.check_control()
-            cap_a=time.monotonic();frame = self.nav.adb.screencap_route() if prep_done_clicked else self.nav.adb.screencap_fast();cap_b=time.monotonic()
+            cap_a=time.perf_counter();frame = self.nav.adb.screencap_route() if prep_done_clicked else self.nav.adb.screencap_fast();cap_b=time.perf_counter()
 
             # Fast-path: did TRUE 3V3 combat HUD appear after loading bar?
             # STRICT: must have bottom Flip+Jump controls AND zero non-combat text!
@@ -2420,9 +2424,9 @@ class Mode3v3Task(BaseTask):
                     initial_frame=frame;initial_t0=(cap_a+cap_b)/2
                     break
 
-            if prep_done_clicked and time.monotonic()-last_loading_ocr<.7:
+            if prep_done_clicked and time.perf_counter()-last_loading_ocr<.7:
                 self.nav.sleep(.025);continue
-            last_loading_ocr=time.monotonic()
+            last_loading_ocr=time.perf_counter()
             boxes = self.nav.vision.ocr(frame)
             flat = "".join(b.text for b in boxes)
 
