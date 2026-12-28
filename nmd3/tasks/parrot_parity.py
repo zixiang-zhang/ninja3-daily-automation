@@ -2693,46 +2693,250 @@ class WudaoDahuiTask(SafeEventTask):
         if detect("wudao_gift_claimed",.91):return "claimed"
         if detect("wudao_gift_ready",.91):return "ready"
         if detect("wudao_gift_unclaimed",.88):return "unclaimed"
+        # The glowing background can animate out of both full-box templates.
+        # The body crop is identical in the actual ready/unclaimed boxes and
+        # does NOT match the smaller dark claimed box.
+        if detect("wudao_gift_body",.88):return "visible"
+        # Live third reward rotates while glowing, sometimes matching none
+        # of the stationary templates. The fixed free gift-slot body retains
+        # bright warm gold/cream pixels; claimed icon is ~105 V, zero bright
+        # warm pixels versus ~200 V and >75% warm pixels on actual gifts.
+        try:
+            import cv2
+            hsv=cv2.cvtColor(frame[647:705,x-29:x+29],cv2.COLOR_BGR2HSV)
+            hue,sat,val=hsv[:,:,0],hsv[:,:,1],hsv[:,:,2]
+            if (float(val.mean())>170 and float((val>200).mean())>.45
+                    and float(((hue<34)&(sat>30)&(val>155)).mean())>.55):
+                return "visible"
+        except (AttributeError,TypeError,ValueError):pass
         return "unknown"
 
+    @staticmethod
+    def _gift_tooltip_visible(frame,roi):
+        # White tooltip panel behind black text. Only used to dismiss a
+        # positively observed gift tooltip whose OCR was temporarily poor.
+        try:
+            x1,y1,x2,y2=roi
+            area=frame[y1+4:y2-4,x1+18:x2-18]
+            return float((area.min(axis=2)>225).mean())>.43
+        except (AttributeError,TypeError,ValueError):return False
+
+    @staticmethod
+    def _gift_summary(rewards):
+        return "、".join(f"{k}{g}={c if c is not None else '未知'}/{g}"+("(已领取)" if claimed else "") for k,g,c,claimed in rewards)
+
+    @staticmethod
+    def _gifts_complete(rewards):
+        return bool(rewards and len(rewards)==3 and all(c==g and claimed for _,g,c,claimed in rewards))
+
+    @staticmethod
+    def _gifts_pending(rewards):
+        return bool(rewards and any(c is not None and c<g for _,g,c,_ in rewards))
+
+    @staticmethod
+    def _gift_progress_changed(before,after):
+        return bool(before and after and any(
+            (c is not None and old is not None and c>old) or (claimed and not was_claimed)
+            for (_,_,c,claimed),(_,_,old,was_claimed) in zip(after,before)))
+
+    @staticmethod
+    def _merge_gift_observations(previous,current):
+        # Same group, before another match: a later OCR miss must not erase
+        # independently verified evidence from an earlier retry.
+        if previous is None:return current
+        if current is None:return previous
+        return [(k,g,max(v for v in (old,c) if v is not None) if old is not None or c is not None else None,
+                 was_claimed or claimed)
+                for (k,g,old,was_claimed),(_,_,c,claimed) in zip(previous,current)]
+
+    @staticmethod
+    def _retain_verified_after_match(before,after,score_decreased):
+        # Same tournament group: a previously claimed gift cannot become
+        # unclaimed after another match. A score-confirmed loss also cannot
+        # satisfy a previously verified missing win. Never infer a win or
+        # new participation progress from a tap or from OCR failure.
+        if before is None:return after
+        current=after or [(k,g,None,False) for k,g,_,_ in before]
+        merged=[]
+        for (k,g,old,claimed),(nk,ng,c,new_claimed) in zip(before,current):
+            if claimed:merged.append((k,g,g,True))
+            elif c is None and k=="获胜" and old is not None and old<g and score_decreased:
+                merged.append((k,g,old,False))
+            else:merged.append((nk,ng,c,new_claimed))
+        return merged
+
+    def _wait_points_detail(self,seconds=4):
+        deadline=time.monotonic()+seconds
+        while time.monotonic()<deadline:
+            self.nav.check_control()
+            frame=self._capture_raw()
+            if self._detail(frame):return frame
+            self.nav.sleep(.30)
+        return None
+
     def _read_gifts(self,allow_claim=True):
-        """Only three observed free reward slots; a small dark icon verified
-        as claimed is not tapped again. A glow is only a candidate to claim;
-        accept success after actual obtained dialog AND claimed icon."""
+        """Read the three real free gifts. Retry animation/tooltip OCR;
+        never treat a click or a failed image match as a claimed reward."""
         rewards=[]
         for kind,goal,x,roi in self.GIFTS:
-            frame=self._capture_raw()
-            if not self._detail(frame):return None
-            visual=self._gift_visual_state(frame,x)
-            if visual=="claimed":
-                rewards.append((kind,goal,goal,True));continue
-            if visual=="ready" and not allow_claim:
-                rewards.append((kind,goal,goal,False));continue
-            if visual=="unknown" or not allow_claim:
-                rewards.append((kind,goal,None,False));continue
-            self.nav.tap(x,663,wait=.65,check_drift=False)
-            after=self._capture_raw()
-            heading=self.nav.vision.read_text_concat(after,roi=(500,75,785,150)) or ""
-            if "恭喜获得" in heading and allow_claim:
-                done=self.nav.vision.find_text(after,"确定",roi=(515,605,765,690))
-                if done is None or not self._button_is_safe(after,done):
+            result=(kind,goal,None,False)
+            # The bounded attempts are for one unstable OCR read, not a
+            # match budget. A failed scan also triggers lobby re-entry.
+            for _ in range(3):
+                self.nav.check_control()
+                frame=self._wait_points_detail()
+                if frame is None:return None
+                visual=self._gift_visual_state(frame,x)
+                if visual=="claimed":
+                    result=(kind,goal,goal,True);break
+                if not allow_claim:
+                    if visual=="ready":result=(kind,goal,goal,False)
+                    break
+                if visual=="unknown":
+                    self.nav.sleep(.30);continue
+
+                self.nav.tap(x,663,wait=.65,check_drift=False)
+                deadline=time.monotonic()+3
+                while time.monotonic()<deadline:
+                    self.nav.check_control()
+                    after=self._capture_raw()
+                    heading=self.nav.vision.read_text_concat(after,roi=(500,75,785,150)) or ""
+                    if "恭喜获得" in heading:
+                        done=self.nav.vision.find_text(after,"确定",roi=(515,605,765,690))
+                        if done is None or not self._button_is_safe(after,done):
+                            self.nav.sleep(.25);continue
+                        self.nav.tap(done.cx,done.cy,wait=.75,check_drift=False)
+                        # Actual obtained dialog PLUS claimed visual or game
+                        # toast are the only accepted reward success.
+                        claim_deadline=time.monotonic()+4
+                        while time.monotonic()<claim_deadline:
+                            claimed_frame=self._capture_raw()
+                            if self._detail(claimed_frame) and self._gift_visual_state(claimed_frame,x)=="claimed":
+                                result=(kind,goal,goal,True)
+                                logger.info("[武道大会] 免费礼包%s%d已核验领取",kind,goal)
+                                self.note_progress(f"武道大会礼包{kind}{goal}",True)
+                                break
+                            self.nav.sleep(.30)
+                        break
+                    toast=self.nav.vision.read_text_concat(after,roi=(485,225,805,292)) or ""
+                    if "奖励已领取" in toast:
+                        result=(kind,goal,goal,True)
+                        self.note_progress(f"武道大会礼包{kind}{goal}",True)
+                        break
+                    text=self.nav.vision.read_text_concat(after,roi=roi) or ""
+                    progress=self.parse_gift_progress(text,kind,goal)
+                    if progress is not None:
+                        self.nav.tap(485,550,wait=.25,check_drift=False)
+                        result=(kind,goal,progress[0],False);break
+                    # Broaden the tooltip text zone if OCR clips its header;
+                    # semantic progress parser still requires exact kind/goal.
+                    if self._gift_tooltip_visible(after,roi):
+                        wide=self.nav.vision.read_text_concat(after,roi=(roi[0]-12,455,min(1278,roi[2]+10),535)) or ""
+                        progress=self.parse_gift_progress(wide,kind,goal)
+                        if progress is not None:
+                            self.nav.tap(485,550,wait=.25,check_drift=False)
+                            result=(kind,goal,progress[0],False);break
+                    self.nav.sleep(.25)
+                if result[2] is not None:break
+                # If a verified gift tooltip is still visible, dismiss it
+                # before retrying. Never dismiss an unknown paid popup this way.
+                after=self._capture_raw()
+                if self._gift_tooltip_visible(after,roi):
+                    self.nav.tap(485,550,wait=.25,check_drift=False)
+                elif not self._detail(after):
                     return None
-                self.nav.tap(done.cx,done.cy,wait=.75,check_drift=False)
-                claimed_frame=self._capture_raw()
-                if self._detail(claimed_frame) and self._gift_visual_state(claimed_frame,x)=="claimed":
-                    logger.info("[武道大会] 免费礼包%s%d已核验领取",kind,goal)
-                    rewards.append((kind,goal,goal,True));continue
-                rewards.append((kind,goal,None,False));continue
-            text=self.nav.vision.read_text_concat(after,roi=roi) or ""
-            progress=self.parse_gift_progress(text,kind,goal)
-            if progress is not None:
-                self.nav.tap(485,550,wait=.25,check_drift=False)
-                rewards.append((kind,goal,progress[0],False));continue
-            # Unexpected/paid popups must not be confirmed nor interpreted
-            # as completed. Leave it for safe exit/inspection.
-            rewards.append((kind,goal,None,False))
-            if not self._detail(after):return None
+                self.nav.sleep(.30)
+            rewards.append(result)
         return rewards
+
+    def _reopen_points_detail(self,index):
+        frame=self._capture_raw()
+        page=self.nav.detect_page(frame)
+        if page=="wudao_detail" and self._detail(frame):
+            # No generic modal confirmation; only the verified lobby back arrow.
+            self.nav.tap(55,53,wait=1.2,check_drift=False)
+        elif page!="wudao":
+            return None
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline:
+            self.nav.check_control()
+            if self.nav.detect_page(self._capture_raw())=="wudao":
+                return self._enter_group(index)
+            self.nav.sleep(.35)
+        return None
+
+    def _read_gifts_with_recovery(self,index,allow_claim):
+        merged=None
+        for attempt in range(3):
+            self.nav.check_control()
+            current=self._read_gifts(allow_claim)
+            merged=self._merge_gift_observations(merged,current)
+            if merged is not None and all(c is not None and (c<g or claimed or not allow_claim) for _,g,c,claimed in merged):
+                return merged
+            if not allow_claim:return merged
+            if attempt<2:
+                logger.info("[武道大会] 礼包部分未识别，重新进入同组详情复核（第%d次）",attempt+1)
+                if self._reopen_points_detail(index) is None:break
+        return merged
+
+    def _points_score(self,frame):
+        if not self._detail(frame):return None
+        text=(self.nav.vision.read_text_concat(frame,roi=(365,632,500,710)) or "").replace(" ","")
+        m=re.fullmatch(r"(\d{1,6})积分",text)
+        return int(m[1]) if m else None
+
+    def _run_points_group(self,index,name,allow_claim,details):
+        gifts=self._read_gifts_with_recovery(index,allow_claim) if allow_claim or self.auto_combat else None
+        if gifts is not None:details.append(f"{name}组礼包:"+self._gift_summary(gifts))
+        if not allow_claim:
+            if self.auto_combat:details.append(f"{name}组未启用领奖，无法安全读取礼盒进度，不自动匹配")
+            return not self.auto_combat
+        # No fixed match-count limit: after participation is complete, a
+        # genuine loss still changes the score/settles and may be retried
+        # for the required win. Only actual unverified progress or closure
+        # can stop. Do not play another match if all rewards are claimed.
+        verified_matches=0
+        while self.auto_combat and not self._gifts_complete(gifts):
+            self.nav.check_control()
+            if not self._gifts_pending(gifts):
+                details.append(f"{name}组没有核验到尚未完成的对局目标，停止重复匹配并等待复核")
+                break
+            frame=self._capture_raw()
+            if self._match_button(frame) is None:
+                recovered=self._reopen_points_detail(index)
+                if recovered is None or self._match_button(recovered) is None:
+                    details.append(f"{name}组积分赛未开放/寻找对手仍不可用")
+                    break
+                frame=recovered
+            before_score=self._points_score(frame)
+            before=gifts
+            settled=self._play_points_match(frame)
+            after_frame=self._capture_raw()
+            if not self._detail(after_frame):
+                after_frame=self._reopen_points_detail(index)
+            if after_frame is None or not self._detail(after_frame):
+                details.append(f"{name}组对局后大厅未核验（断线/赛事关闭），安全退出")
+                break
+            after_score=self._points_score(after_frame)
+            gifts=self._read_gifts_with_recovery(index,allow_claim)
+            score_changed=(before_score is not None and after_score is not None and before_score!=after_score)
+            gifts=self._retain_verified_after_match(before,gifts,score_changed and after_score<before_score)
+            progress=self._gift_progress_changed(before,gifts)
+            details.append(f"{name}组战后进度:"+self._gift_summary(gifts or [])+
+                           f"；积分{before_score if before_score is not None else '未知'}→{after_score if after_score is not None else '未知'}")
+            if settled or score_changed or progress:
+                verified_matches+=1
+                self.note_progress(f"武道大会{name}组真实结算",verified_matches)
+                if score_changed:self.note_progress(f"武道大会{name}组积分",after_score)
+                if progress:self.note_progress(f"武道大会{name}组礼包状态",tuple(gifts or ()))
+            if self._gifts_complete(gifts):return True
+            if not (settled or score_changed or progress):
+                # Match did not reach any independently verified completed
+                # settlement, score movement or reward progress.
+                details.append(f"{name}组未核验到真实对局结算/积分/奖励进展，停止盲目续打")
+                break
+            logger.info("[武道大会] %s组已核验真实对局进展（结算=%s、积分变化=%s、礼包变化=%s），仍有待完成奖励，继续",name,settled,score_changed,progress)
+        return self._gifts_complete(gifts)
 
     def _play_points_match(self,frame):
         button=self._match_button(frame)
@@ -2740,6 +2944,8 @@ class WudaoDahuiTask(SafeEventTask):
         self.nav.tap(button.cx,button.cy,wait=.4,check_drift=False)
         self.nav.clear_expected_pages()
         last_state=time.monotonic();prev=""
+        prev_countdown=None
+        prev_loading=None
         # Match progress is bounded only by lack of actual stage transition.
         prep_clicked=False
         saw_prepare=False
@@ -2748,14 +2954,19 @@ class WudaoDahuiTask(SafeEventTask):
             self.nav.check_control()
             frame=self._capture_raw()
             if (prep_clicked or saw_prepare) and self.combat.is_3v3_route_start_hud(frame):
-                self.combat.run_3v3_until_settled(
+                settled=self.combat.run_3v3_until_settled(
                     max_seconds=600,label="武道大会积分赛",allow_relay=False,auto_like=False,
                     initial_frame=frame,initial_t0=time.perf_counter())
                 # The reused 3V3 settlement cleaner may return False only
                 # because Wudao has a different lobby. Require its real lobby;
                 # caller separately verifies reward counters progressed.
-                after=self._capture_raw()
-                return self._detail(after) and self._match_button(after) is not None
+                deadline=time.monotonic()+8
+                while time.monotonic()<deadline:
+                    self.nav.check_control()
+                    after=self._capture_raw()
+                    if self._detail(after):return bool(settled)
+                    self.nav.sleep(.35)
+                return False
             top=self.nav.vision.read_text_concat(frame,roi=(0,0,1280,115)) or ""
             if any(k in top for k in ("购买","充值","消耗勾玉","龙玉")):return False
             if "禁卡时间" in top:
@@ -2776,6 +2987,19 @@ class WudaoDahuiTask(SafeEventTask):
                 state="loading"
             if state!=prev:
                 prev=state;last_state=time.monotonic()
+                prev_countdown=None;prev_loading=None
+            if state in ("ban","prep"):
+                timer_text=self.nav.vision.read_text_concat(frame,roi=(575,0,710,78)) or ""
+                timer=re.search(r"(\d{1,3})",timer_text)
+                if timer:
+                    value=int(timer[1])
+                    if prev_countdown is None or value<prev_countdown:
+                        prev_countdown=value;last_state=time.monotonic()
+            elif state=="loading":
+                loading=self.nav.vision.read_text_concat(frame,roi=(360,500,930,630)) or ""
+                values=tuple(int(n) for n in re.findall(r"(\d{1,3})\s*%",loading))
+                if values and all(0<=n<=100 for n in values) and (prev_loading is None or (len(values)==len(prev_loading) and sum(values)>sum(prev_loading))):
+                    prev_loading=values;last_state=time.monotonic()
             self.nav.sleep(.45)
         return False
 
@@ -2801,27 +3025,7 @@ class WudaoDahuiTask(SafeEventTask):
                 if self.nav.detect_page(self._capture_raw())=="wudao":continue
                 break
             if state=="active":
-                if allow_claim:
-                    gifts=self._read_gifts(allow_claim)
-                    if gifts is None:incomplete=True;break
-                    details.append(f"{name}组礼包:"+"、".join(f"{k}{g}={c if c is not None else '未知'}/{g}"+("(已领取)" if claimed else "") for k,g,c,claimed in gifts))
-                else:
-                    gifts=self._read_gifts(False) if self.auto_combat else None
-                    if self.auto_combat:details.append(f"{name}组未启用领奖，无法安全读取礼盒进度，不自动匹配")
-                # The reward counter is the authoritative match budget. Stop
-                # with unknown/unchanged evidence rather than repeatedly matching.
-                while self.auto_combat and gifts is not None and all(c is not None for _,_,c,_ in gifts) and any(c<g for _,g,c,_ in gifts):
-                    before=gifts
-                    if not self._play_points_match(self._capture_raw()):
-                        incomplete=True;details.append(f"{name}组对局未核验结算，停止续打")
-                        break
-                    gifts=self._read_gifts(allow_claim)
-                    if gifts is None or not any(c is not None and old is not None and c>old for (_,_,c,_),(_,_,old,_) in zip(gifts,before)):
-                        incomplete=True;details.append(f"{name}组战后奖励进度未变化/未核验，停止续打")
-                        break
-                    details.append(f"{name}组战后进度:"+"、".join(f"{k}{g}={c}/{g}" for k,g,c,_ in gifts))
-                if gifts is not None and any(c is None or c<g or (allow_claim and not claimed) for _,g,c,claimed in gifts):
-                    incomplete=True
+                if not self._run_points_group(index,name,allow_claim,details):incomplete=True
             else:
                 # These detail pages are not open in the 2026-12-28 live
                 # sample. Never guess or silently mark them claimed.
