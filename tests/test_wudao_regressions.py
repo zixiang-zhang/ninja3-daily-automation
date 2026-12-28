@@ -228,6 +228,48 @@ class WudaoTests(unittest.TestCase):
         self.assertEqual([(c.args[0],c.args[1]) for c in nav.tap.call_args_list],[(180,525),(922,570)])
         vision.is_safe_non_jade_roi.assert_called_once()
 
+    def test_confirmed_match_late_loading_enters_real_hud_after_100_seconds(self):
+        from unittest.mock import patch
+        clock=[0.]
+        def sleep(_):clock[0]+=40.
+        def read(frame,roi):
+            if frame=="ban" and roi in ((0,0,1280,115),(575,0,710,78)):
+                return "20 禁卡时间"
+            return ""
+        vision=SimpleNamespace(read_text_concat=read)
+        nav=SimpleNamespace(tap=Mock(),clear_expected_pages=Mock(),check_control=Mock(),
+                            sleep=sleep,vision=vision,adb=SimpleNamespace())
+        task=WudaoDahuiTask(nav,{})
+        task._match_button=Mock(return_value=SimpleNamespace(cx=1140,cy=670))
+        task._capture_raw=Mock(side_effect=["ban","loading","loading","loading","loading","hud","lobby"])
+        task._detail=Mock(side_effect=lambda frame:frame=="lobby")
+        task.combat=SimpleNamespace(is_3v3_route_start_hud=Mock(side_effect=lambda f:f=="hud"),
+                                    run_3v3_until_settled=Mock(return_value=True))
+        with patch("nmd3.tasks.duel_arena.Mode3v3Task") as ctor,patch("nmd3.tasks.parrot_parity.time.monotonic",side_effect=lambda:clock[0]):
+            ctor.return_value._ban_cards_in_prep.return_value=[]
+            self.assertTrue(task._play_points_match("lobby"))
+        self.assertGreaterEqual(clock[0],160)
+        task.combat.run_3v3_until_settled.assert_called_once()
+        nav.tap.assert_called_once()
+
+    def test_explicit_network_failure_stops_confirmed_match(self):
+        from unittest.mock import patch
+        vision=SimpleNamespace(read_text_concat=Mock(side_effect=lambda f,roi:
+            "20 禁卡时间" if f=="ban" and roi in ((0,0,1280,115),(575,0,710,78)) else
+            "连接断开" if f=="error" and roi==(360,220,940,540) else ""))
+        nav=SimpleNamespace(tap=Mock(),clear_expected_pages=Mock(),check_control=Mock(),
+                            sleep=Mock(),vision=vision,adb=SimpleNamespace())
+        task=WudaoDahuiTask(nav,{})
+        task._match_button=Mock(return_value=SimpleNamespace(cx=1140,cy=670))
+        task._capture_raw=Mock(side_effect=["ban","error"])
+        task.combat=SimpleNamespace(is_3v3_route_start_hud=Mock(return_value=False),
+                                    run_3v3_until_settled=Mock())
+        with patch("nmd3.tasks.duel_arena.Mode3v3Task") as ctor:
+            ctor.return_value._ban_cards_in_prep.return_value=[]
+            self.assertFalse(task._play_points_match("lobby"))
+        task.combat.run_3v3_until_settled.assert_not_called()
+        nav.tap.assert_called_once()
+
     def test_wudao_detail_detected_and_settlement_stops(self):
         nav=object.__new__(GameNavigator)
         nav.vision=VisionEngine(ROOT/'assets/templates');nav.cfg={};nav.safety={}

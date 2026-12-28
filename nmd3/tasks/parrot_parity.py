@@ -2949,8 +2949,10 @@ class WudaoDahuiTask(SafeEventTask):
         pvp=Mode3v3Task(self.nav,self.cfg)
         route_key=None
         prepared_routes={}
-        last_state=time.monotonic();prev=""
-        prev_countdown=None
+        last_state=time.monotonic()
+        match_confirmed=False
+        highest_stage=-1
+        countdowns={}
         prev_loading=None
         # Match progress is bounded only by lack of actual stage transition.
         prep_clicked=False
@@ -2960,13 +2962,17 @@ class WudaoDahuiTask(SafeEventTask):
         prep_card_tries=0
         want_card_group=pvp.parse_card_group((self.cfg.get("duel",{}).get("mode_3v3",{}) or {}).get("card_group","卡组4"))
         queue_started=time.monotonic()
-        while time.monotonic()-last_state<100:
+        # 100s is only for an unconfirmed queue. Once actually matched,
+        # a normal countdown/late VS loading can exceed it (live 12/28
+        # matched and entered HUD shortly after the original timeout).
+        # Use a longer no-progress watchdog, not a total match duration.
+        while time.monotonic()-last_state<(240 if match_confirmed else 100):
             self.nav.check_control()
             cap_a=time.perf_counter()
             frame=(self.nav.adb.screencap_route() if prep_clicked and hasattr(self.nav.adb,"screencap_route")
                    else self._capture_raw())
             cap_b=time.perf_counter()
-            if (prep_clicked or saw_prepare) and self.combat.is_3v3_route_start_hud(frame):
+            if (match_confirmed or prep_clicked or saw_prepare) and self.combat.is_3v3_route_start_hud(frame):
                 def play_selected(seg,t0):
                     if route_key is None or seg not in ("first","second"):return False
                     # Preflight only; never re-resolve a route without the
@@ -2990,8 +2996,16 @@ class WudaoDahuiTask(SafeEventTask):
                 return False
             top=self.nav.vision.read_text_concat(frame,roi=(0,0,1280,115)) or ""
             if any(k in top for k in ("购买","充值","消耗勾玉","龙玉")):return False
+            center=self.nav.vision.read_text_concat(frame,roi=(360,220,940,540)) or ""
+            if any(k in center for k in ("匹配取消","匹配失败","对局取消","对局已取消","网络异常","连接断开","重新连接","连接失败")):
+                logger.warning("[武道大会] 匹配/加载已明确取消或断线，停止等待，不盲点")
+                return False
+            if "匹配成功" in center and not match_confirmed:
+                match_confirmed=True;last_state=time.monotonic()
             if "禁卡时间" in top:
                 state="ban"
+                if not match_confirmed:last_state=time.monotonic()
+                match_confirmed=True
                 saw_prepare=True
                 if not ban_checked:
                     banned=pvp._ban_cards_in_prep(frame)
@@ -2999,7 +3013,13 @@ class WudaoDahuiTask(SafeEventTask):
                     ban_checked=True
             elif "决策时间" in top:
                 state="prep"
+                if not match_confirmed:last_state=time.monotonic()
+                match_confirmed=True
                 saw_prepare=True
+                # The selector may legitimately consume several seconds;
+                # mark this verified stage before the early continue below.
+                if highest_stage<2:
+                    highest_stage=2;last_state=time.monotonic()
                 key=pvp._read_pvp_prep_context(frame)
                 if key[0] and key[1] and key!=route_key:
                     route_key=key
@@ -3032,23 +3052,26 @@ class WudaoDahuiTask(SafeEventTask):
                 # Once back to a free searchable lobby, this match did not enter.
                 if self._match_button(frame) and time.monotonic()-queue_started>8:return False
             else:
-                state="loading"
-            if state!=prev:
-                prev=state;last_state=time.monotonic()
-                prev_countdown=None;prev_loading=None
+                state="loading" if match_confirmed else "unknown"
+            stage_rank={"queue":0,"ban":1,"prep":2,"loading":3}.get(state,-1)
+            if stage_rank>highest_stage:
+                highest_stage=stage_rank;last_state=time.monotonic()
             if state in ("ban","prep"):
                 timer_text=self.nav.vision.read_text_concat(frame,roi=(575,0,710,78)) or ""
                 timer=re.search(r"(\d{1,3})",timer_text)
                 if timer:
                     value=int(timer[1])
-                    if prev_countdown is None or value<prev_countdown:
-                        prev_countdown=value;last_state=time.monotonic()
+                    previous=countdowns.get(state)
+                    if previous is None or value<previous:
+                        countdowns[state]=value;last_state=time.monotonic()
             elif state=="loading":
                 loading=self.nav.vision.read_text_concat(frame,roi=(360,500,930,630)) or ""
                 values=tuple(int(n) for n in re.findall(r"(\d{1,3})\s*%",loading))
                 if values and all(0<=n<=100 for n in values) and (prev_loading is None or (len(values)==len(prev_loading) and sum(values)>sum(prev_loading))):
                     prev_loading=values;last_state=time.monotonic()
             self.nav.sleep(.45)
+        logger.warning("[武道大会] %s阶段连续无已核验进展超过%ds，安全停止等待",
+                       "已确认匹配" if match_confirmed else "未确认匹配",240 if match_confirmed else 100)
         return False
 
     def run(self):
