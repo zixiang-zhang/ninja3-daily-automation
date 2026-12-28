@@ -105,6 +105,79 @@ class SnowStrategy(unittest.TestCase):
         unsafe=SnowRealmDailyTask._relic_effect_score('拾取飞镖球时视为拾取2枚。受到的伤害提升100%',0,.4)
         self.assertGreater(safe,unsafe)
 
+    @staticmethod
+    def _snow_hp_frames():
+        import cv2
+        from pathlib import Path
+        strip = cv2.imread(str(Path(__file__).parent / "fixtures" / "snow_multi_boss_hud.png"))
+        frames = []
+        for y in range(0, strip.shape[0], 100):
+            frame = np.zeros((720,1280,3), np.uint8)
+            frame[:100,360:880] = strip[y:y+100]
+            frames.append(frame)
+        return frames
+
+    def test_snow_multi_real_boss_portrait_and_hp_layers(self):
+        expected = [(1,12),(2,14),(2,5),(2,2),(2,1),(3,23),(3,25),(None,None),(3,30)]
+        self.assertEqual([CombatAdapter.snow_multi_boss_health(f) for f in self._snow_hp_frames()],expected)
+        bad = self._snow_hp_frames()[1].copy()
+        bad[64:80,823:865] = 0
+        self.assertEqual(CombatAdapter.snow_multi_boss_health(bad),(2,None))
+
+    def test_snow_multi_ult_policy_holds_elite_tail_and_releases_final(self):
+        frames = self._snow_hp_frames(); state={}; c=CombatAdapter
+        self.assertTrue(c.snow_multi_ult_decision(frames[0],state,100,True)[0])
+        self.assertTrue(c.snow_multi_ult_decision(frames[1],state,110,True)[0])
+        self.assertFalse(c.snow_multi_ult_decision(frames[2],state,115,True)[0])
+        self.assertFalse(c.snow_multi_ult_decision(frames[3],state,116,True)[0])
+        self.assertFalse(c.snow_multi_ult_decision(frames[7],state,119,False)[0])
+        self.assertTrue(c.snow_multi_ult_decision(frames[5],state,122,True)[0])
+        self.assertTrue(c.snow_multi_ult_decision(frames[8],state,126,True)[0])
+        self.assertFalse(c.snow_multi_ult_decision(frames[1],state,127,True)[0])
+        # A missed opening can still cast while healthy, not if rapidly dying.
+        with patch.object(c,"snow_multi_boss_health",side_effect=[(2,14),(2,8)]):
+            state={}
+            self.assertTrue(c.snow_multi_ult_decision(frames[1],state,100,True)[0])
+            self.assertFalse(c.snow_multi_ult_decision(frames[1],state,103,True)[0])
+
+    def test_snow_multi_burst_confirm_then_save_energy_and_keep_weapons(self):
+        from contextlib import ExitStack
+        frames=self._snow_hp_frames(); taps=[]; state={}; slots={}
+        adb=SimpleNamespace(tap=lambda x,y,**kw:taps.append((x,y)),tap_burst=lambda pts,**kw:taps.extend(pts))
+        c=CombatAdapter(SimpleNamespace(adb=adb))
+        with ExitStack() as stack:
+            for name,value in [("seasonal_ult_ready_xy",(74,376)),("is_upside_down_hud",False),
+                               ("seasonal_barrage_bands",(0,0)),("seasonal_direct_hit_px",0),
+                               ("is_seasonal_swords_ready",True),("is_seasonal_recall_ready",False),
+                               ("is_flip_down_arrow_icon",True)]:
+                stack.enter_context(patch.object(c,name,return_value=value))
+            mono=stack.enter_context(patch.object(c,"is_ult_monochrome_active",return_value=False))
+            subs=stack.enter_context(patch.object(c,"detect_ult_sub_orbs",return_value=[]))
+            stack.enter_context(patch.object(c,"is_skill_slot_ready",side_effect=lambda img,x,y:x==380))
+            clock=stack.enter_context(patch("nmd3.tasks.base.time.time",return_value=100.0))
+            def tick(i,when,burst=0):
+                clock.return_value=when;taps.clear()
+                c._perform_auto_combat_tick(frames[i],1,"雪落多人第1局",True,40,burst,slots,seasonal_event_combat=True,mvp_state=state)
+                return list(taps)
+            # At second-boss entry, open; only confirmed animation consumes our policy's burst allowance.
+            self.assertIn((74,376),tick(1,100))
+            self.assertNotIn(2,state.get("snow_ult_used_stages",set()))
+            mono.return_value=True;subs.return_value=[(185,250),(205,405)]
+            self.assertIn((205,405),tick(1,102))
+            self.assertIn(2,state["snow_ult_used_stages"])
+            mono.return_value=False;subs.return_value=[]
+            held=tick(1,116)
+            self.assertNotIn((74,376),held);self.assertIn(c.EVENT_SWORDS_XY,held);self.assertIn((376,619),held)
+            # A teammate's grey animation and apparent sub-orbs cannot bypass the hold.
+            mono.return_value=True;subs.return_value=[(185,250),(205,405)]
+            held=tick(2,118)
+            self.assertNotIn((74,376),held);self.assertNotIn((205,405),held)
+            mono.return_value=False;subs.return_value=[]
+            self.assertIn((74,376),tick(5,120))
+            # No earlier ult spent at low health even if the orb was fully charged.
+            state.clear();slots.clear()
+            self.assertNotIn((74,376),tick(3,130))
+
     def test_multi_counts_survive_lobby_reentry_and_preserve_match_limit(self):
         import time
         nav=SimpleNamespace(check_control=lambda:None,vision=SimpleNamespace(read_text_concat=lambda *a,**k:'造成伤害454万'))

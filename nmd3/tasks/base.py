@@ -403,6 +403,100 @@ class CombatAdapter:
                 scored.append((vivid+white_core,(x,y)))
         return max(scored)[1] if scored else None
 
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _snow_multi_boss_templates():
+        root = Path(__file__).resolve().parents[2] / "assets" / "templates"
+        portraits = cv2.imread(str(root / "snow_multi_boss_portraits.png"), cv2.IMREAD_GRAYSCALE)
+        digits = cv2.imread(str(root / "snow_multi_hp_digits.png"), cv2.IMREAD_GRAYSCALE)
+        prefix = cv2.imread(str(root / "snow_multi_hp_prefix.png"), cv2.IMREAD_GRAYSCALE)
+        if portraits is None or digits is None or prefix is None:
+            return (), (), None
+        return tuple(np.hsplit(portraits, 3)), tuple(t > 127 for t in np.hsplit(digits, 10)), prefix > 127
+
+    @classmethod
+    def snow_multi_boss_health(cls, img: np.ndarray):
+        """Identify the three fixed snow bosses by real portrait, then read xN
+        HP layers from game-font glyphs. No full-screen OCR in the combat loop.
+        An obscured/uncertain layer count is None, never a guessed healthy boss.
+        """
+        if img is None or img.shape[0] < 100 or img.shape[1] < 880:
+            return None, None
+        portraits, digits, prefix = cls._snow_multi_boss_templates()
+        if not portraits or prefix is None:
+            return None, None
+        patch = cv2.cvtColor(img[30:73, 385:430], cv2.COLOR_BGR2GRAY)
+        scores = sorted(((float(cv2.matchTemplate(patch, t, cv2.TM_CCOEFF_NORMED)[0, 0]), i + 1)
+                         for i, t in enumerate(portraits)), reverse=True)
+        if scores[0][0] < .72 or scores[0][0] - scores[1][0] < .18:
+            return None, None
+        stage = scores[0][1]
+        white = lambda a: cv2.cvtColor(a, cv2.COLOR_BGR2GRAY) > 180
+        def iou(a, b):
+            return np.count_nonzero(a & b) / max(1, np.count_nonzero(a | b))
+        if iou(white(img[64:80, 823:834]), prefix) < .72:
+            return stage, None
+        mask = white(img[64:80, 835:865]).astype(np.uint8)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+        glyphs = []
+        for i, (x, y, w, h, area) in enumerate(stats[1:], 1):
+            if h >= 12 and 4 <= w <= 12 and area >= 35:
+                glyph = cv2.resize((labels[y:y+h, x:x+w] == i).astype(np.uint8), (12, 18),
+                                   interpolation=cv2.INTER_NEAREST).astype(bool)
+                matches = sorted(((iou(glyph, t), d) for d, t in enumerate(digits)), reverse=True)
+                if matches[0][0] < .70 or matches[0][0] - matches[1][0] < .08:
+                    return stage, None
+                glyphs.append((x, matches[0][1]))
+        # First digit begins at stable x835; reject detached or clipped digits.
+        glyphs.sort()
+        if not 1 <= len(glyphs) <= 2 or glyphs[0][0] > 2:
+            return stage, None
+        # A spurious missing second digit would only make us conserve energy.
+        layers = int("".join(str(d) for _, d in glyphs))
+        return stage, layers if 1 <= layers <= 40 else None
+
+    @classmethod
+    def snow_multi_ult_decision(cls, img, ms, now, boss_exposed):
+        """Allow first/second boss opening burst, then bank the next full orb
+        for the next boss. Never spend on a dying elite or uncertain HP.
+        Final 何罗神 may use every confirmed full orb.
+        """
+        if not boss_exposed:
+            return False, None, None, "走廊/血条未核验"
+        stage, layers = cls.snow_multi_boss_health(img)
+        previous = int(ms.get("snow_boss_stage", 0))
+        if stage is None:
+            if previous == 3:
+                return True, 3, None, "何罗神持续爆发"
+            return False, None, None, "首领身份未核验，保留能量"
+        if stage < previous:
+            return False, stage, layers, "旧首领画面，保留能量"
+        if stage > previous:
+            ms["snow_boss_stage"] = stage
+            ms["snow_hp_history"] = []
+        if stage == 3:
+            return True, stage, layers, "何罗神持续爆发"
+        if stage in ms.get("snow_ult_used_stages", set()):
+            return False, stage, layers, "本关已开大，武器蓄能留下一关"
+        if layers is None:
+            return False, stage, layers, "层数未核验，保留能量"
+        history = [(t, hp) for t, hp in ms.get("snow_hp_history", []) if now - t <= 8.0]
+        # Layer count can animate from x1 at entry; don't infer huge damage
+        # from an increasing counter or a previous boss's health.
+        if history and layers > history[-1][1]:
+            history = []
+        if not history or history[-1][1] != layers:
+            history.append((now, layers))
+        ms["snow_hp_history"] = history
+        if layers <= (4 if stage == 1 else 5):
+            return False, stage, layers, "首领残血，保留能量"
+        if history:
+            elapsed = now - history[0][0]
+            lost = history[0][1] - layers
+            if elapsed >= .75 and lost >= 2 and layers * elapsed / lost <= 8.0:
+                return False, stage, layers, "血量下降很快，保留能量"
+        return True, stage, layers, "精英血量充足，开大后武器蓄能"
+
     @classmethod
     def detect_ultimate_ready_xy(
         cls,
@@ -974,6 +1068,7 @@ class CombatAdapter:
         #     - ZERO downward FLIP_XY on corridors/cliffs/water! Stay near rope height so 100% of 飞剑 hit Boss!
         if seasonal_event_combat and not is_arena:
             is_solo_room = "单人" in (label or "")
+            is_snow_multi = "多人" in (label or "") and any(k in (label or "") for k in ("雪落", "暖雪"))
             # Specialized sword-tech state before generic ult handling: do not consume normal skills or jump while executing it.
             if is_solo_room:
                 handled,ult_burst_until=self._bloodshadow_ult_tick(img,ms,last_slot_tap,now,ult_burst_until)
@@ -1045,6 +1140,35 @@ class CombatAdapter:
             #        3式/4式 final finisher (and ignite standby Ults like 星闪小椒)!
             sub_hits = self.detect_ult_sub_orbs(img)
             mono_now = self.is_ult_monochrome_active(img)
+            allow_new_ult = True
+            multi_stage = None
+            multi_layers = None
+            recent_probe = False
+            if is_snow_multi:
+                allow_new_ult, multi_stage, multi_layers, reason = self.snow_multi_ult_decision(img, ms, now, boss_exposed)
+                if multi_stage is not None and multi_stage >= int(ms.get("snow_stage_logged", 0)) and multi_stage != ms.get("snow_stage_logged"):
+                    ms["snow_stage_logged"] = multi_stage
+                    logger.info("[%s] 核验第%d关%s，当前血条x%s。", label, multi_stage, "何罗神" if multi_stage == 3 else "精英Boss", multi_layers or "?")
+                recent_probe = now - float(ms.get("snow_ult_probe_ts", -100.0)) <= 5.0
+                # A grey map or teammate animation is not evidence that OUR
+                # ultimate opened. Only a recent own tap or confirmed burst
+                # can enable segmented/final moves, including during HP hold.
+                mono_now = mono_now and (recent_probe or now < ult_burst_until)
+                if recent_probe and (mono_now or len([p for p in sub_hits if p != (182, 330)]) >= 2):
+                    cast_stage = ms.get("snow_ult_probe_stage")
+                    if cast_stage is not None and (multi_stage is None or multi_stage == cast_stage):
+                        ms.setdefault("snow_ult_used_stages", set()).add(cast_stage)
+                        if cast_stage < 3:
+                            allow_new_ult = False
+                        if not mono_now and now >= ult_burst_until:
+                            ult_burst_until = now + 11.5
+                if ult_ready and not allow_new_ult and not mono_now and now >= ult_burst_until:
+                    hold_key = (multi_stage, reason)
+                    if ms.get("snow_ult_hold_key") != hold_key:
+                        logger.info("[%s] 大招已保留：第%s关，血条x%s，%s。继续武器/飞剑蓄能。", label, multi_stage or "?", multi_layers or "?", reason)
+                        ms["snow_ult_hold_key"] = hold_key
+                elif allow_new_ult:
+                    ms.pop("snow_ult_hold_key", None)
             if is_solo_room:
                 mono_now = mono_now and (now - float(ms.get("ult_opened_ts", 0.0))) <= 12.0
             active_subs = [p for p in sub_hits if p != (182, 330)] if (not mono_now and now >= ult_burst_until) else sub_hits
@@ -1065,13 +1189,21 @@ class CombatAdapter:
                     u_act_xy = ms.get("ult_xy") or (self.ULTIMATE_TOP_XY if is_solo_room else (76, 330))
                     self.nav.adb.tap(u_act_xy[0], u_act_xy[1], jitter=4, delay_after=0.02)
                     last_slot_tap["__seasonal_ult_fin__"] = time.time()
-            elif ult_ready and (now - last_slot_tap.get("__seasonal_ult_probe__", 0.0)) >= 1.1:
-                logger.info("[%s] 大招满能(%d,%d)，立即开大爆发！", label, ult_xy[0], ult_xy[1])
+            elif ult_ready and allow_new_ult and not (is_snow_multi and active_subs and (recent_probe or now < ult_burst_until)) and (now - last_slot_tap.get("__seasonal_ult_probe__", 0.0)) >= 1.1:
+                if is_snow_multi:
+                    ms["snow_ult_probe_ts"] = now
+                    ms["snow_ult_probe_stage"] = multi_stage
+                    if now - float(ms.get("snow_ult_probe_log_ts", -100.0)) >= 5.0 or ms.get("snow_ult_probe_log_stage") != multi_stage:
+                        logger.info("[%s] 第%s关血条x%s，检测到满能候选(%d,%d)，尝试开大；等待爆发态核验。", label, multi_stage or "?", multi_layers or "?", *ult_xy)
+                        ms["snow_ult_probe_log_ts"] = now
+                        ms["snow_ult_probe_log_stage"] = multi_stage
+                else:
+                    logger.info("[%s] 大招满能(%d,%d)，立即开大爆发！", label, ult_xy[0], ult_xy[1])
                 ms["ult_xy"] = ult_xy
                 ms["ult_opened_ts"] = now
                 self.nav.adb.tap(ult_xy[0], ult_xy[1], jitter=4, delay_after=0.02)
                 last_slot_tap["__seasonal_ult_probe__"] = time.time()
-            elif (not is_solo_room) and active_subs and (now - last_slot_tap.get("__seasonal_sub__", 0.0)) >= 0.65:
+            elif (not is_solo_room) and active_subs and (not is_snow_multi or recent_probe or now < ult_burst_until) and (now - last_slot_tap.get("__seasonal_sub__", 0.0)) >= 0.65:
                 sx_u, sy_u = active_subs[-1]
                 self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.02)
                 last_slot_tap["__seasonal_sub__"] = time.time()
@@ -1636,6 +1768,11 @@ class CombatAdapter:
             else:
                 hud_active = dragon_active or self._looks_like_active_combat_hud(img) or mono_ult_active
             boss_exposed = False if (dragon_active or not hud_active) else self.has_boss_hp_bar(img)
+            if snow_multi and hud_active and not boss_exposed:
+                # The last HP layer can be almost white/empty; a verified boss
+                # portrait AND health counter still permit weapon charging.
+                hp_stage, hp_layers = self.snow_multi_boss_health(img)
+                boss_exposed = hp_stage is not None and hp_layers is not None
             if hud_active:
                 saw_combat_or_settle = True
                 lobby_no_hud_ticks = 0
