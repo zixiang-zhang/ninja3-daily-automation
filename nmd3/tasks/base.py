@@ -407,33 +407,33 @@ class CombatAdapter:
     @lru_cache(maxsize=1)
     def _snow_multi_boss_templates():
         root = Path(__file__).resolve().parents[2] / "assets" / "templates"
-        portraits = cv2.imread(str(root / "snow_multi_boss_portraits.png"), cv2.IMREAD_GRAYSCALE)
+        levels = cv2.imread(str(root / "snow_multi_boss_levels.png"), cv2.IMREAD_GRAYSCALE)
         digits = cv2.imread(str(root / "snow_multi_hp_digits.png"), cv2.IMREAD_GRAYSCALE)
         prefix = cv2.imread(str(root / "snow_multi_hp_prefix.png"), cv2.IMREAD_GRAYSCALE)
-        if portraits is None or digits is None or prefix is None:
+        if levels is None or digits is None or prefix is None:
             return (), (), None
-        return tuple(np.hsplit(portraits, 3)), tuple(t > 127 for t in np.hsplit(digits, 10)), prefix > 127
+        return tuple(t > 127 for t in np.hsplit(levels, 3)), tuple(t > 127 for t in np.hsplit(digits, 10)), prefix > 127
 
     @classmethod
     def snow_multi_boss_health(cls, img: np.ndarray):
-        """Identify the three fixed snow bosses by real portrait, then read xN
-        HP layers from game-font glyphs. No full-screen OCR in the combat loop.
+        """Identify the three snow stages by fixed Lv.90/100/130 HUD glyphs.
+        The elite portraits rotate, as verified in live play. Read xN HP layers
+        from game-font glyphs. No full-screen OCR in the combat loop.
         An obscured/uncertain layer count is None, never a guessed healthy boss.
         """
         if img is None or img.shape[0] < 100 or img.shape[1] < 880:
             return None, None
-        portraits, digits, prefix = cls._snow_multi_boss_templates()
-        if not portraits or prefix is None:
+        levels, digits, prefix = cls._snow_multi_boss_templates()
+        if not levels or prefix is None:
             return None, None
-        patch = cv2.cvtColor(img[30:73, 385:430], cv2.COLOR_BGR2GRAY)
-        scores = sorted(((float(cv2.matchTemplate(patch, t, cv2.TM_CCOEFF_NORMED)[0, 0]), i + 1)
-                         for i, t in enumerate(portraits)), reverse=True)
-        if scores[0][0] < .72 or scores[0][0] - scores[1][0] < .18:
-            return None, None
-        stage = scores[0][1]
         white = lambda a: cv2.cvtColor(a, cv2.COLOR_BGR2GRAY) > 180
         def iou(a, b):
             return np.count_nonzero(a & b) / max(1, np.count_nonzero(a | b))
+        patch = white(img[38:63, 448:520])
+        scores = sorted(((iou(patch, t), i + 1) for i, t in enumerate(levels)), reverse=True)
+        if scores[0][0] < .78 or scores[0][0] - scores[1][0] < .18:
+            return None, None
+        stage = scores[0][1]
         if iou(white(img[64:80, 823:834]), prefix) < .72:
             return stage, None
         mask = white(img[64:80, 835:865]).astype(np.uint8)
@@ -466,7 +466,7 @@ class CombatAdapter:
         stage, layers = cls.snow_multi_boss_health(img)
         previous = int(ms.get("snow_boss_stage", 0))
         if stage is None:
-            if previous == 3:
+            if previous == 3 and ms.get("snow_final_hp_seen"):
                 return True, 3, None, "何罗神持续爆发"
             return False, None, None, "首领身份未核验，保留能量"
         if stage < previous:
@@ -475,6 +475,12 @@ class CombatAdapter:
             ms["snow_boss_stage"] = stage
             ms["snow_hp_history"] = []
         if stage == 3:
+            # In live entry the boss HUD briefly shows x1 before x30 appears.
+            # Do not throw away the saved ult on the not-yet-vulnerable spawn.
+            if layers is not None and layers >= 2:
+                ms["snow_final_hp_seen"] = True
+            if not ms.get("snow_final_hp_seen"):
+                return False, stage, layers, "何罗神入场血条初始化，等待真实血量"
             return True, stage, layers, "何罗神持续爆发"
         if stage in ms.get("snow_ult_used_stages", set()):
             return False, stage, layers, "本关已开大，武器蓄能留下一关"
@@ -1157,7 +1163,10 @@ class CombatAdapter:
                 if recent_probe and (mono_now or len([p for p in sub_hits if p != (182, 330)]) >= 2):
                     cast_stage = ms.get("snow_ult_probe_stage")
                     if cast_stage is not None and (multi_stage is None or multi_stage == cast_stage):
-                        ms.setdefault("snow_ult_used_stages", set()).add(cast_stage)
+                        used = ms.setdefault("snow_ult_used_stages", set())
+                        if cast_stage not in used and not mono_now:
+                            logger.info("[%s] 第%d关已核验双分段忍术按钮，确认开大成功。", label, cast_stage)
+                        used.add(cast_stage)
                         if cast_stage < 3:
                             allow_new_ult = False
                         if not mono_now and now >= ult_burst_until:
@@ -1770,7 +1779,7 @@ class CombatAdapter:
             boss_exposed = False if (dragon_active or not hud_active) else self.has_boss_hp_bar(img)
             if snow_multi and hud_active and not boss_exposed:
                 # The last HP layer can be almost white/empty; a verified boss
-                # portrait AND health counter still permit weapon charging.
+                # level AND health counter still permit weapon charging.
                 hp_stage, hp_layers = self.snow_multi_boss_health(img)
                 boss_exposed = hp_stage is not None and hp_layers is not None
             if hud_active:

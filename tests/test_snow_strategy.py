@@ -117,8 +117,9 @@ class SnowStrategy(unittest.TestCase):
             frames.append(frame)
         return frames
 
-    def test_snow_multi_real_boss_portrait_and_hp_layers(self):
-        expected = [(1,12),(2,14),(2,5),(2,2),(2,1),(3,23),(3,25),(None,None),(3,30)]
+    def test_snow_multi_real_boss_level_and_hp_layers(self):
+        expected = [(1,12),(2,14),(2,5),(2,2),(2,1),(3,23),(3,25),(None,None),(3,30),
+                    (2,12),(2,8),(2,5),(2,2),(2,1),(None,None),(3,1)]
         self.assertEqual([CombatAdapter.snow_multi_boss_health(f) for f in self._snow_hp_frames()],expected)
         bad = self._snow_hp_frames()[1].copy()
         bad[64:80,823:865] = 0
@@ -131,7 +132,9 @@ class SnowStrategy(unittest.TestCase):
         self.assertFalse(c.snow_multi_ult_decision(frames[2],state,115,True)[0])
         self.assertFalse(c.snow_multi_ult_decision(frames[3],state,116,True)[0])
         self.assertFalse(c.snow_multi_ult_decision(frames[7],state,119,False)[0])
+        self.assertFalse(c.snow_multi_ult_decision(frames[15],state,121,True)[0])
         self.assertTrue(c.snow_multi_ult_decision(frames[5],state,122,True)[0])
+        self.assertTrue(c.snow_multi_ult_decision(frames[15],state,123,True)[0])
         self.assertTrue(c.snow_multi_ult_decision(frames[8],state,126,True)[0])
         self.assertFalse(c.snow_multi_ult_decision(frames[1],state,127,True)[0])
         # A missed opening can still cast while healthy, not if rapidly dying.
