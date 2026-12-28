@@ -205,6 +205,7 @@ duel:
     difficulty: 困难
     device_profile: 高配电脑
     card_group: 卡组4
+    ban_cards: [群体诅咒盾, 四象封印, 群体虚弱]  # 3V3/武道共用，仅在禁卡阶段，空列表关闭
     task_count: '5'
     time_limit: 90分钟
     claim_limited: true

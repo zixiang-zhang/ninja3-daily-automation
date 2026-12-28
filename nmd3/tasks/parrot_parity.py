@@ -2922,6 +2922,8 @@ class WudaoDahuiTask(SafeEventTask):
             score_changed=(before_score is not None and after_score is not None and before_score!=after_score)
             gifts=self._retain_verified_after_match(before,gifts,score_changed and after_score<before_score)
             progress=self._gift_progress_changed(before,gifts)
+            if before and gifts and before[1][2]!=1 and gifts[1][2]==1:
+                self._wudao_top_recheck=True
             details.append(f"{name}组战后进度:"+self._gift_summary(gifts or [])+
                            f"；积分{before_score if before_score is not None else '未知'}→{after_score if after_score is not None else '未知'}")
             if settled or score_changed or progress:
@@ -2943,20 +2945,39 @@ class WudaoDahuiTask(SafeEventTask):
         if button is None:return False
         self.nav.tap(button.cx,button.cy,wait=.4,check_drift=False)
         self.nav.clear_expected_pages()
+        from nmd3.tasks.duel_arena import Mode3v3Task
+        pvp=Mode3v3Task(self.nav,self.cfg)
+        route_key=None
+        prepared_routes={}
         last_state=time.monotonic();prev=""
         prev_countdown=None
         prev_loading=None
         # Match progress is bounded only by lack of actual stage transition.
         prep_clicked=False
         saw_prepare=False
+        ban_checked=False
+        prep_card_checked=False
+        prep_card_tries=0
+        want_card_group=pvp.parse_card_group((self.cfg.get("duel",{}).get("mode_3v3",{}) or {}).get("card_group","卡组4"))
         queue_started=time.monotonic()
         while time.monotonic()-last_state<100:
             self.nav.check_control()
-            frame=self._capture_raw()
+            cap_a=time.perf_counter()
+            frame=(self.nav.adb.screencap_route() if prep_clicked and hasattr(self.nav.adb,"screencap_route")
+                   else self._capture_raw())
+            cap_b=time.perf_counter()
             if (prep_clicked or saw_prepare) and self.combat.is_3v3_route_start_hud(frame):
+                def play_selected(seg,t0):
+                    if route_key is None or seg not in ("first","second"):return False
+                    # Preflight only; never re-resolve a route without the
+                    # verified actual match's effects at combat time.
+                    return pvp._play_route_segment(route_key[0],route_key[1],seg,t0,
+                                                   prepared_routes.get(seg,(None,None)))
                 settled=self.combat.run_3v3_until_settled(
                     max_seconds=600,label="武道大会积分赛",allow_relay=False,auto_like=False,
-                    initial_frame=frame,initial_t0=time.perf_counter())
+                    on_segment_start=play_selected,
+                    custom_second_route=bool(prepared_routes.get("second",(None,None))[0]),
+                    initial_frame=frame,initial_t0=(cap_a+cap_b)/2)
                 # The reused 3V3 settlement cleaner may return False only
                 # because Wudao has a different lobby. Require its real lobby;
                 # caller separately verifies reward counters progressed.
@@ -2972,11 +2993,38 @@ class WudaoDahuiTask(SafeEventTask):
             if "禁卡时间" in top:
                 state="ban"
                 saw_prepare=True
+                if not ban_checked:
+                    banned=pvp._ban_cards_in_prep(frame)
+                    logger.info("[武道大会] 实际已核验禁卡 %d 项：%s",len(banned),"、".join(banned))
+                    ban_checked=True
             elif "决策时间" in top:
                 state="prep"
                 saw_prepare=True
+                key=pvp._read_pvp_prep_context(frame)
+                if key[0] and key[1] and key!=route_key:
+                    route_key=key
+                    prepared_routes=pvp._prepare_pvp_routes(*key)
+                    logger.info("[武道大会] 本局实际战场=%s-%s，效果=%s；匹配路线=%s",key[0],key[1],key[2] or "未识别",
+                                "、".join(seg for seg,val in prepared_routes.items() if val[0]) or "无，不盲放")
+                if not prep_clicked and not prep_card_checked:
+                    timer=re.search(r"\d+",self.nav.vision.read_text_concat(frame,roi=(550,0,730,78)) or "")
+                    remaining=int(timer.group()) if timer else 0
+                    blue=self.nav.vision.read_text_concat(frame,roi=(585,450,1268,620)) or ""
+                    if remaining>10 and "我的卡牌" not in blue:
+                        # The decision countdown appears before the actual
+                        # card bar fades in. Wait for that real panel.
+                        self.nav.sleep(.35)
+                    elif remaining>10 and "我的卡牌" in blue:
+                        prep_card_tries+=1
+                        prep_card_checked=pvp._select_card_group_in_prep(frame,want_card_group)
+                        if prep_card_checked:logger.info("[武道大会] 已实机核验战前卡组%d",want_card_group)
+                        elif prep_card_tries>=2:prep_card_checked=True
+                        # Return from the card panel; never use stale prep coordinates.
+                        continue
+                    elif remaining<=10:
+                        prep_card_checked=True
                 done=self.nav.vision.find_text(frame,"完成",roi=(975,625,1268,715))
-                if not prep_clicked and done and self._button_is_safe(frame,done):
+                if not prep_clicked and prep_card_checked and done and self._button_is_safe(frame,done):
                     self.nav.tap(done.cx,done.cy,wait=.45,check_drift=False)
                     prep_clicked=True
             elif self._detail(frame):
@@ -3004,6 +3052,7 @@ class WudaoDahuiTask(SafeEventTask):
         return False
 
     def run(self):
+        self._wudao_top_recheck=False
         state,details=self._enter_event()
         if state!="entered":
             return super()._finish("error" if state=="hub_error" else "partial",
@@ -3035,6 +3084,11 @@ class WudaoDahuiTask(SafeEventTask):
             if self.nav.detect_page(frame)=="wudao_detail":
                 self.nav.tap(55,53,wait=1.0,check_drift=False)
             if self.nav.detect_page(self._capture_raw())!="wudao":break
+        if allow_claim and self._wudao_top_recheck:
+            from nmd3.tasks.basic_daily import LimitedEventTask
+            top_status,top_summary,_=LimitedEventTask.claim_wudao_top_from_home(self.nav)
+            details.append(top_summary)
+            if top_status=="partial":incomplete=True
         # Multiple tournament phases can open on the same day; even a
         # completely scanned phase is not equivalent to all-day completion.
         return super()._finish("partial" if incomplete else "skipped",

@@ -1973,6 +1973,60 @@ class Mode3v3Task(BaseTask):
             return f"卡组{want}已核验", True
         return f"卡组{want}未确认切换（当前={active}，将在战前决策页复核）", False
 
+    DEFAULT_PVP_BANS=("群体诅咒盾","四象封印","群体虚弱")
+
+    def _ban_cards_in_prep(self,frame,names=None):
+        """Shared verified 1V1/3V3 ban flow: card -> exact detail ->
+        free '禁用' confirmation -> name appears in own upper blue slot.
+        Never touches paid currency, pin/favorite, or any unrelated button."""
+        if names is None:
+            names=(self.cfg.get("duel",{}).get("mode_3v3",{}) or {}).get("ban_cards",self.DEFAULT_PVP_BANS)
+        if not isinstance(names,(list,tuple)):return []
+        chosen=[]
+        for name in list(dict.fromkeys(str(n).strip() for n in names if str(n).strip()))[:3]:
+            self.nav.check_control()
+            frame=self.nav.capture(check_drift=False)
+            top=self.nav.vision.read_text_concat(frame,roi=(550,0,730,78)) or ""
+            timer=re.search(r"\d+",top)
+            if "禁卡时间" not in top or not timer or int(timer.group())<4:break
+            own=self.nav.vision.read_text_concat(frame,roi=(0,80,510,290)) or ""
+            if "未选择" not in own:break
+            if name in own:
+                chosen.append(name);continue
+            card=self.nav.vision.find_text(frame,name,roi=(85,355,1225,705))
+            if card is None or card.text.strip()!=name:continue
+            # An opponent may already have forbidden this specific card.
+            card_roi=(max(0,card.cx-74),max(345,card.cy-155),min(1280,card.cx+74),min(720,card.cy+20))
+            if "已禁用" in (self.nav.vision.read_text_concat(frame,roi=card_roi) or ""):continue
+            self.nav.tap(card.cx,card.cy,wait=.35,check_drift=False)
+            dialog=self.nav.capture(check_drift=False)
+            title=self.nav.vision.read_text_concat(dialog,roi=(510,145,790,240)) or ""
+            button=self.nav.vision.find_text(dialog,"禁用",roi=(790,525,1060,615))
+            if name not in title or button is None or button.text.strip()!="禁用":break
+            nearby=(max(0,button.x1-35),max(0,button.y1-20),min(1280,button.x2+35),min(720,button.y2+20))
+            if not self.nav.vision.is_safe_non_jade_roi(dialog,nearby,strict_no_jade=True):break
+            self.nav.tap(button.cx,button.cy,wait=.35,check_drift=False)
+            verified=False
+            for _ in range(3):
+                after=self.nav.capture(check_drift=False)
+                own_after=self.nav.vision.read_text_concat(after,roi=(0,80,510,290)) or ""
+                if name in own_after and name not in own:
+                    verified=True;break
+                # The animation can hide the newly filled card name for a
+                # moment. A strictly reduced OWN empty-slot count plus this
+                # exact card's disabled badge independently confirms the tap.
+                if (own_after.count("未选择")<own.count("未选择") and own_after
+                        and "已禁用" in (self.nav.vision.read_text_concat(after,roi=card_roi) or "")):
+                    verified=True;break
+                self.nav.sleep(.25)
+            if verified:
+                chosen.append(name)
+                logger.info("[决斗禁卡] 已核验己方禁用：%s",name)
+            else:
+                logger.warning("[决斗禁卡] %s未核验进入己方禁卡槽，不重复盲点",name)
+                break
+        return chosen
+
     def _select_card_group_in_prep(self, prep_img, want: int) -> bool:
         """Inside pre-match 决策时间 room, wait until 我的卡牌 blue bar is visible, tap the white '>' arrow
         at (1205, 528), wait for sky-ship tabs 1..7, switch to configured 卡组{want}, verify bright gold
@@ -1992,7 +2046,10 @@ class Mode3v3Task(BaseTask):
         for _ in range(3):
             cur = self.nav.capture(check_drift=False)
             cur_t = self.nav.vision.read_text_concat(cur)
-            if any(k in cur_t for k in ("战场信息", "决策时间", "单人匹配", "匹配中", "3V3决斗场", "返回队伍")) or self.nav.detect_page(cur) == "home":
+            if (any(k in cur_t for k in ("战场信息", "决策时间", "单人匹配", "匹配中", "3V3决斗场", "返回队伍"))
+                    or self.nav.detect_page(cur) == "home" or self.combat._has_bottom_run_controls(cur)):
+                break
+            if self.detect_active_card_group(cur) is None and "战斗卡牌" not in cur_t:
                 break
             self.nav.tap(56, 46, wait=1.0, check_drift=False)
         return ok
@@ -2249,6 +2306,36 @@ class Mode3v3Task(BaseTask):
             except Exception as exc:logger.warning("[3V3跑法] 自定义接口失败：%s",exc)
         return select_match_route(difficulty,map_name,seg,choice,context_text=context_text)
 
+    def _prepare_pvp_routes(self,difficulty,map_name,context_text):
+        """Shared 3V3/Wudao route preflight. Never resolve a different map,
+        difficulty or an effect-specific route from unverified context."""
+        if not difficulty or not map_name:return {}
+        from nmd3.core.route_sync import load_route_trace
+        prepared={}
+        for seg in ("first","second"):
+            route=self._resolve_route_for_segment(difficulty,map_name,seg,context_text=context_text or "")
+            sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if route and getattr(route,"clock_mode","absolute")=="adaptive" else None
+            if route:
+                try:route=self.nav.adb.prepare_background_route(route)
+                except Exception as exc:
+                    logger.warning("[决斗跑法] 后台触控无法预备：%s",exc);route=None;sync=None
+            prepared[seg]=(route,sync)
+            if route:logger.info("[决斗跑法] %s-%s %s 已准备：%s",difficulty,map_name,seg,route.name)
+        return prepared
+
+    def _read_pvp_prep_context(self,frame):
+        """The real decision-room information panel is shared by Wudao
+        and ordinary 3V3. Read exact map/difficulty and visible effect names."""
+        from nmd3.core.route import detect_difficulty,detect_map_name
+        from nmd3.core.route_sync import normalize_effects
+        info=self.nav.vision.read_text_concat(frame,roi=(570,135,1250,307)) or ""
+        name=detect_map_name(info)
+        difficulty=detect_difficulty(info)
+        effects=("优惠","弱火","弱雷","禁锢","混乱","死穴","幸运","弱水","弱风","绝境","独行","镜像","统一","手雷","过载","咒盾","魑魅","盾墙","饲敌","强化","掣浪逐邪","墨龙缭舞","唤潮","灵愿之狩","舞霜裂冰","灼热利器")
+        normalized=normalize_effects(info)
+        context=" ".join(e for e in effects if e in normalized)
+        return difficulty,name,context
+
     def _play_route_segment(self, difficulty: str, map_name: str, segment: str, t0: float, prepared=None) -> bool:
         """Play one route segment ('first' | 'second') with zero-jitter async stop-watcher.
         Returns True if a real route was loaded and executed, False if no route was available.
@@ -2378,6 +2465,8 @@ class Mode3v3Task(BaseTask):
         # actually enters this match (clicking 完成 hides the white '>' arrow!).
         prep_card_checked = False
         prep_card_tries = 0
+        ban_checked=False
+        countdown_seen=None
         queue_start = time.time()
         queue_timeout_sec = 210.0  # up to 3.5 min queue + 90s prep + loading
         prepared_routes={}
@@ -2390,16 +2479,7 @@ class Mode3v3Task(BaseTask):
             nonlocal prepared_key,prepared_routes
             key=(match_difficulty or active_difficulty,match_map_name,match_context)
             if not all(key[:2]) or key==prepared_key:return
-            from nmd3.core.route_sync import load_route_trace
-            prepared_routes={}
-            for seg in ("first","second"):
-                route=self._resolve_route_for_segment(*key[:2],seg,context_text=key[2])
-                sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if route and getattr(route,"clock_mode","absolute")=="adaptive" else None
-                if route:
-                    try:route=self.nav.adb.prepare_background_route(route)
-                    except Exception as exc:logger.warning("[3V3跑法] 后台触控无法预备：%s",exc);route=None;sync=None
-                prepared_routes[seg]=(route,sync)
-                if route:logger.info("[3V3跑法] 已准备 %s：%s",seg,route.name)
+            prepared_routes=self._prepare_pvp_routes(*key)
             prepared_key=key
 
         while (time.time() - queue_start) < queue_timeout_sec:
@@ -2446,6 +2526,18 @@ class Mode3v3Task(BaseTask):
                 logger.warning("[3V3] 匹配等待期间已退回主界面，中止本场。")
                 return False
 
+            if "禁卡时间" in flat or "决策时间" in flat:
+                stage="ban" if "禁卡时间" in flat else "prep"
+                timer=re.search(r"\d+",self.nav.vision.read_text_concat(frame,roi=(550,0,730,78)) or "")
+                value=int(timer.group()) if timer else None
+                if value is not None and (countdown_seen is None or stage!=countdown_seen[0] or value<countdown_seen[1]):
+                    countdown_seen=(stage,value);queue_start=time.time()
+                if stage=="ban":
+                    if not ban_checked:
+                        self._ban_cards_in_prep(frame)
+                        ban_checked=True
+                    self.nav.sleep(.2)
+                    continue
             # Pre-match 决策时间 prep room!
             if any(k in flat for k in ("决策时间", "战场信息", "队友卡牌", "我的卡牌")):
                 if not match_map_name:
@@ -2499,6 +2591,7 @@ class Mode3v3Task(BaseTask):
                 prep_done_clicked = False
                 prep_card_checked = False
                 prep_card_tries = 0
+                ban_checked=False;countdown_seen=None
                 match_map_name = "";match_context="";prepared_key=None;prepared_routes={}
                 queue_start = time.time()
                 if not self.nav.tap_text(["返回队伍", "匹配模式"], roi=(460, 420, 920, 560), wait=1.6, img=frame, check_drift=False):
@@ -2514,6 +2607,7 @@ class Mode3v3Task(BaseTask):
                     prep_done_clicked = False
                     prep_card_checked = False
                     prep_card_tries = 0
+                    ban_checked=False;countdown_seen=None
                     match_map_name = "";match_context="";prepared_key=None;prepared_routes={}
                     queue_start = time.time()
                 b_solo = self.nav.vision.find_text(frame, ["单人匹配", "开始匹配"], roi=(450, 600, 880, 718))
@@ -2529,6 +2623,7 @@ class Mode3v3Task(BaseTask):
                     prep_done_clicked = False
                     prep_card_checked = False
                     prep_card_tries = 0
+                    ban_checked=False;countdown_seen=None
                     match_map_name = "";match_context="";prepared_key=None;prepared_routes={}
                     queue_start = time.time()
                 self.nav.sleep(1.0)

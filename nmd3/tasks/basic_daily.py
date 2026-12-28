@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import List, Optional, Tuple
 
 import cv2
@@ -1187,9 +1188,114 @@ class LimitedEventTask(BaseTask):
 
     def _checkpoint_can_skip(self,record):
         if not super()._checkpoint_can_skip(record):return False
-        if self.cfg.get("daily",{}).get("maotai_daily_gift",False):
-            return "猫太" in record.get("summary","")
+        summary=record.get("summary","")
+        daily=self.cfg.get("daily",{})
+        if daily.get("limited_event_claim",True) and "顶部武道大会" not in summary:return False
+        if daily.get("maotai_daily_gift",False) and "猫太" not in summary:return False
         return True
+
+    # Each row is fixed only after the real activity-page heading and
+    # matching row label are independently OCR-verified (2026-12-28).
+    WUDAO_TOP_ROWS = (("天枢",263),("天璇",352),("天玑",440),("天权",529),("所有组",618))
+
+    @classmethod
+    def is_wudao_top_page(cls,nav,img):
+        heading=(nav.vision.read_text_concat(img,roi=(265,130,850,195)) or "").replace(" ","")
+        return "参加武道大会" in heading and "获得游戏奖励" in heading
+
+    @classmethod
+    def _wudao_top_row(cls,nav,img,name,y):
+        if not cls.is_wudao_top_page(nav,img):return "unknown",None
+        title=(nav.vision.read_text_concat(img,roi=(680,y-44,945,y+44)) or "").replace(" ","")
+        if not all(k in title for k in ("参加",name,"武道大会")):return "unknown",None
+        roi=(1050,y-34,1171,y+34)
+        text=(nav.vision.read_text_concat(img,roi=roi) or "").replace(" ","")
+        if text in ("已领取","己领取","已领"):return "claimed",None
+        if text in ("未完成","未达成","不可领取"):return "pending",None
+        if text in ("领取","可领取","免费领取"):
+            button=nav.vision.find_text(img,["领取","可领取","免费领取"],roi=roi)
+            if button and button.text.strip() in ("领取","可领取","免费领取") and nav.vision.is_safe_non_jade_roi(img,roi,strict_no_jade=True):
+                return "ready",button
+        return "unknown",None
+
+    @classmethod
+    def claim_wudao_top_in_hub(cls,nav,initial_img=None):
+        """Find the independent Wudao participation event and claim only its
+        five labeled, genuinely claimable free buttons, without using red dots
+        as completion evidence. Returns status, detail, number newly received."""
+        frame=initial_img if initial_img is not None else nav.capture(check_drift=False)
+        if not cls.is_wudao_top_page(nav,frame):
+            # Scroll both ways; the event can appear first or last depending
+            # on the current tab and other seasonal events.
+            for direction in (None,"down","up"):
+                nav.check_control()
+                if direction=="down":nav.swipe(115,580,115,180,ms=450,wait=.65,check_drift=False)
+                elif direction=="up":nav.swipe(115,180,115,580,ms=450,wait=.65,check_drift=False)
+                frame=nav.capture(check_drift=False)
+                if nav.detect_page(frame) not in ("limited_event","maotai"):
+                    return "partial","顶部武道大会活动页未核验，未点击领奖",0
+                tab=nav.vision.find_text(frame,"武道大会",roi=(10,95,245,705))
+                if tab is None:continue
+                nav.tap(tab.cx,tab.cy,wait=1.2,check_drift=False)
+                deadline=time.monotonic()+5
+                while time.monotonic()<deadline:
+                    nav.check_control()
+                    frame=nav.capture(check_drift=False)
+                    if cls.is_wudao_top_page(nav,frame):break
+                    nav.sleep(.35)
+                if cls.is_wudao_top_page(nav,frame):break
+                return "partial","顶部武道大会页签已找到但详情未核验",0
+            else:
+                return "absent","顶部武道大会活动页签未出现",0
+        claimed=0;states=[]
+        for name,y in cls.WUDAO_TOP_ROWS:
+            nav.check_control()
+            frame=nav.capture(check_drift=False)
+            state,button=cls._wudao_top_row(nav,frame,name,y)
+            if state=="ready":
+                nav.tap(button.cx,button.cy,wait=1.0,check_drift=False)
+                nav.dismiss_reward_popups(3)
+                # The exact clicked row must become claimed; absence of a
+                # red dot or a disappearing button alone is not evidence.
+                deadline=time.monotonic()+5
+                state="unknown"
+                while time.monotonic()<deadline:
+                    frame=nav.capture(check_drift=False)
+                    new_state,_=cls._wudao_top_row(nav,frame,name,y)
+                    if new_state=="claimed":
+                        state="claimed";claimed+=1
+                        logger.info("[顶部武道大会] %s组免费参与奖励已核验领取",name)
+                        note=getattr(nav,"note_task_progress",None)
+                        if note:note(f"顶部武道大会{name}组",True)
+                        break
+                    nav.sleep(.35)
+            states.append((name,state))
+        labels={"claimed":"已领取","pending":"未完成","ready":"可领取","unknown":"未核验"}
+        summary="顶部武道大会:"+ "、".join(f"{n}{labels[st]}" for n,st in states)+f"；新领{claimed}项"
+        return ("partial" if any(st in ("unknown","ready") for _,st in states) else "ok"),summary,claimed
+
+    @classmethod
+    def claim_wudao_top_from_home(cls,nav):
+        """Dedicated post-match check; does not run unrelated limited tabs."""
+        nav.clear_expected_pages()
+        if not nav.return_home():
+            return "partial","顶部武道大会无法回主界面核验",0
+        home=nav.capture(check_drift=False)
+        banner=nav.vision.find_text(home,["月","刃间","飘雪","限时"],roi=(420,10,660,82))
+        nav.tap(banner.cx if banner else 526,max(32,min(62,banner.cy)) if banner else 48,wait=2.2,check_drift=False)
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline:
+            frame=nav.capture(check_drift=False)
+            if nav.detect_page(frame) in ("limited_event","maotai"):break
+            nav.sleep(.35)
+        else:
+            nav.clear_expected_pages()
+            nav.return_home()
+            return "partial","顶部武道大会活动入口未核验",0
+        result=cls.claim_wudao_top_in_hub(nav,frame)
+        nav.clear_expected_pages()
+        nav.return_home()
+        return result
 
     @staticmethod
     def _is_weapon_lore_page(page_txt: str) -> bool:
@@ -1463,6 +1569,7 @@ class LimitedEventTask(BaseTask):
             for _ in range(4):
                 cur = self.nav.capture()
                 _cur_txt = self.nav.vision.read_text_concat(cur, roi=(250, 90, 1180, 700))
+                if self.is_wudao_top_page(self.nav,cur):break
                 # 猫太开关关时绝不在猫太/特惠页扫领取（防绕过开关，2026-12-20审查）
                 if any(k in _cur_txt for k in ("猫太酬宾", "猫太", "每日限购1个礼包")):
                     break  # 猫太只走独立每周惊喜核验，绝不在付费页扫泛用领取。
@@ -1519,7 +1626,7 @@ class LimitedEventTask(BaseTask):
                     if (
                         not s_lbl
                         or re.fullmatch(r"[\d天小时分秒:：\-\s]+", s_lbl)
-                        or any(skip in s_lbl for skip in ("修罗", "累充", "充值", "累积", "特惠", "猫太"))
+                        or any(skip in s_lbl for skip in ("修罗", "累充", "充值", "累积", "特惠", "猫太", "武道大会"))
                     ):
                         continue
                     is_sword_lore = any(k in s_lbl for k in ("雪原剑客", "剑客行"))
@@ -1555,6 +1662,10 @@ class LimitedEventTask(BaseTask):
                                     claimed_limited += 1
                                 break
 
+            w_status,w_summary,w_count=self.claim_wudao_top_in_hub(self.nav,self.nav.capture(check_drift=False))
+            details.append(w_summary)
+            claimed_limited+=w_count
+            if w_status=="partial":limited_unverified+=1
             details.append(f"限时活动巡检领取 {claimed_limited} 项（已核验）")
             if limited_unverified:
                 details.append(f"{limited_unverified} 次限时活动领取点击未核验到账")

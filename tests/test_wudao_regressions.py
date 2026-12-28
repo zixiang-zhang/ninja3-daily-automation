@@ -138,6 +138,96 @@ class WudaoTests(unittest.TestCase):
         self.assertTrue(task._run_points_group(0,"天枢",True,[]))
         task._play_points_match.assert_not_called()
 
+    def test_real_top_wudao_five_rows(self):
+        from nmd3.tasks.basic_daily import LimitedEventTask
+        v=VisionEngine(ROOT/'assets/templates')
+        nav=SimpleNamespace(vision=v)
+        frame=np.zeros((720,1280,3),np.uint8)
+        frame[130:660,265:1175]=cv2.imread(str(ROOT/'tests/fixtures/wudao_top_reward_rows.png'))
+        self.assertTrue(LimitedEventTask.is_wudao_top_page(nav,frame))
+        states=[LimitedEventTask._wudao_top_row(nav,frame,name,y)[0] for name,y in LimitedEventTask.WUDAO_TOP_ROWS]
+        self.assertEqual(states,["ready","pending","pending","pending","pending"])
+
+    def test_top_wudao_claim_verifies_exact_row_and_skips_pending(self):
+        from nmd3.tasks.basic_daily import LimitedEventTask
+        from unittest.mock import patch
+        btn=SimpleNamespace(cx=1108,cy=263)
+        nav=SimpleNamespace(capture=Mock(return_value="page"),tap=Mock(),check_control=Mock(),
+                            dismiss_reward_popups=Mock(),sleep=Mock())
+        row_states=[("ready",btn),("claimed",None)]+[("pending",None)]*4
+        with patch.object(LimitedEventTask,"is_wudao_top_page",return_value=True),patch.object(LimitedEventTask,"_wudao_top_row",side_effect=row_states):
+            status,summary,count=LimitedEventTask.claim_wudao_top_in_hub(nav,"page")
+        self.assertEqual((status,count),("ok",1))
+        self.assertIn("天枢已领取",summary)
+        self.assertIn("天璇未完成",summary)
+        nav.tap.assert_called_once_with(1108,263,wait=1.0,check_drift=False)
+
+    def test_top_wudao_already_claimed_never_click(self):
+        from nmd3.tasks.basic_daily import LimitedEventTask
+        from unittest.mock import patch
+        nav=SimpleNamespace(capture=Mock(return_value="page"),tap=Mock(),check_control=Mock())
+        with patch.object(LimitedEventTask,"is_wudao_top_page",return_value=True),patch.object(LimitedEventTask,"_wudao_top_row",return_value=("claimed",None)):
+            status,summary,count=LimitedEventTask.claim_wudao_top_in_hub(nav,"page")
+        self.assertEqual((status,count),("ok",0))
+        nav.tap.assert_not_called()
+
+    def test_actual_wudao_prep_route_context_and_exact_route_preflight(self):
+        from nmd3.tasks.duel_arena import Mode3v3Task
+        v=VisionEngine(ROOT/'assets/templates')
+        nav=SimpleNamespace(vision=v,adb=SimpleNamespace(prepare_background_route=Mock(side_effect=lambda r:r)))
+        task=Mode3v3Task(nav,{})
+        frame=np.zeros((720,1280,3),np.uint8)
+        frame[135:307,570:1250]=cv2.imread(str(ROOT/'tests/fixtures/wudao_prep_route_context.png'))
+        difficulty,name,context=task._read_pvp_prep_context(frame)
+        self.assertEqual((difficulty,name),("困难","炎之窟"))
+        self.assertIn("弱风",context)
+        self.assertIn("强化",context)
+        self.assertIn("唤潮",context)
+        route=SimpleNamespace(name="verified route",clock_mode="absolute")
+        task._resolve_route_for_segment=Mock(side_effect=[route,None])
+        prepared=task._prepare_pvp_routes(difficulty,name,context)
+        self.assertEqual(prepared,{"first":(route,None),"second":(None,None)})
+        self.assertEqual([c.args[:3] for c in task._resolve_route_for_segment.call_args_list],
+                         [("困难","炎之窟","first"),("困难","炎之窟","second")])
+        self.assertTrue(all(c.kwargs["context_text"]==context for c in task._resolve_route_for_segment.call_args_list))
+        nav.adb.prepare_background_route.assert_called_once_with(route)
+
+    def test_wudao_master_points_rewards_and_disable_bans(self):
+        from nmd3.tasks.duel_arena import Mode3v3Task
+        nav=SimpleNamespace(tap=Mock(),check_control=Mock())
+        cfg={"parrot":{"duel":{"wudao_dahui":True,"wudao_points":True,"wudao_claim_rewards":False}},
+             "duel":{"mode_3v3":{"ban_cards":[]}}}
+        task=WudaoDahuiTask(nav,cfg)
+        self.assertTrue(task.is_enabled() and task.auto_combat)
+        self.assertFalse(task._claim_allowed()[0])
+        task._read_gifts_with_recovery=Mock(return_value=[("获胜",1,None,False),("参加",1,1,True),("参加",3,3,True)])
+        task._play_points_match=Mock()
+        self.assertFalse(task._run_points_group(0,"天枢",False,[]))
+        task._play_points_match.assert_not_called()
+        self.assertEqual(Mode3v3Task(nav,cfg)._ban_cards_in_prep("frame"),[])
+        nav.tap.assert_not_called()
+
+    def test_actual_three_banned_cards_verified_and_free_dialog_guard(self):
+        from nmd3.tasks.duel_arena import Mode3v3Task
+        v=VisionEngine(ROOT/'assets/templates')
+        real=cv2.imread(str(ROOT/'tests/fixtures/wudao_ban_selected_cards.png'))
+        names=v.read_text_concat(real) or ""
+        for name in Mode3v3Task.DEFAULT_PVP_BANS:self.assertIn(name,names)
+        name="群体诅咒盾"
+        card=SimpleNamespace(cx=180,cy=525,text=name)
+        ban=SimpleNamespace(cx=922,cy=570,x1=890,y1=550,x2=955,y2=590,text="禁用")
+        def read(frame,roi):
+            return {("before",(550,0,730,78)):"20 禁卡时间",
+                    ("before",(0,80,510,290)):"未选择 未选择 未选择",
+                    ("dialog",(510,145,790,240)):name,
+                    ("after",(0,80,510,290)):name+" 未选择 未选择"}.get((frame,roi),"")
+        vision=SimpleNamespace(read_text_concat=read,find_text=Mock(side_effect=[card,ban]),is_safe_non_jade_roi=Mock(return_value=True))
+        nav=SimpleNamespace(vision=vision,capture=Mock(side_effect=["before","dialog","after"]),tap=Mock(),check_control=Mock())
+        task=Mode3v3Task(nav,{})
+        self.assertEqual(task._ban_cards_in_prep("before",[name]),[name])
+        self.assertEqual([(c.args[0],c.args[1]) for c in nav.tap.call_args_list],[(180,525),(922,570)])
+        vision.is_safe_non_jade_roi.assert_called_once()
+
     def test_wudao_detail_detected_and_settlement_stops(self):
         nav=object.__new__(GameNavigator)
         nav.vision=VisionEngine(ROOT/'assets/templates');nav.cfg={};nav.safety={}

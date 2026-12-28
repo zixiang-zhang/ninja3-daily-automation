@@ -420,7 +420,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "claim_rewards_only": False,  # 仅领奖模式：开启后即使勾了自动匹配也只领奖不匹配(GUI可调)
             "difficulty": "困难",  # 自动匹配时选择的战场难度
             "device_profile": "高配电脑",  # 跑图设备档位
-            "card_group": "卡组4",  # 3V3战斗卡组
+            "card_group": "卡组4",  # 3V3及武道大会共用战斗卡组
+            "ban_cards": ["群体诅咒盾", "四象封印", "群体虚弱"],  # 仅出现禁卡时间才执行；空列表不禁卡
             "task_count": "5",  # 每日任务数量
             "time_limit": "90分钟",  # 任务限时
             "claim_limited": True,  # 限定活动奖励领取
