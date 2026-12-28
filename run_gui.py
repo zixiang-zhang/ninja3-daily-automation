@@ -1224,25 +1224,6 @@ class Nmd3AssistantGUI(tk.Tk):
 
         # ----- Right: Elevated Preview + Module Flow + Dark Ink Console -----
         self._build_right_panel(right_col)
-        self._hide_unimplemented_widgets(root_box)
-
-    def _hide_unimplemented_widgets(self, root):
-        """Keep legacy configuration values, not misleading clickable TODOs.
-
-        Implemented but awaiting real-game verification remain available;
-        time-gated Wudao choices stay visible and disabled until implemented.
-        """
-        for child in root.winfo_children():
-            hidden = (getattr(child, "_nmd3_unimplemented", False)
-                      or getattr(child, "unimplemented", False)
-                      or (isinstance(child, CircleToggle) and "未实现" in child.badge))
-            if hidden:
-                if child.winfo_manager() == "pack":
-                    child.pack_forget()
-                elif child.winfo_manager() == "grid":
-                    child.grid_remove()
-                continue
-            self._hide_unimplemented_widgets(child)
 
     def _redraw_header_banner(self, event=None) -> None:
         w = event.width if event else 1280
@@ -1682,7 +1663,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         # ----- 3.2 异鬼活动 -----
         yg = s_cfgs.get("异鬼活动", {})
-        p_yg, t_yg = _make_ev_pane("异鬼活动", "自定义等级区间 · 地区招募")
+        p_yg, t_yg = _make_ev_pane("异鬼活动", "自定义等级区间 · 地区用卡与自清异鬼")
         yg_r1 = tk.Frame(p_yg, bg=t["surface"])
         yg_r1.pack(fill="x", pady=(0, 5))
         tk.Label(yg_r1, text="BOSS等级:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(2, 6))
@@ -1691,7 +1672,6 @@ class Nmd3AssistantGUI(tk.Tk):
         self._make_spin(yg_r1, self._get_int_var("region.seasonal_configs.异鬼活动.max_level", int(yg.get("max_level", 135))), 20, 165, 5, 4).pack(side="left")
 
         yg_r2 = tk.Frame(p_yg, bg=t["surface"])
-        yg_r2._nmd3_unimplemented = True
         yg_r2.pack(fill="x", pady=(0, 5))
         _reg(t_yg, ev_vars["异鬼活动"], CircleToggle(yg_r2, "地区使用卡牌", self._get_bool_var("region.seasonal_configs.异鬼活动.use_cards_enabled", bool(yg.get("use_cards_enabled", False))), self.icons, t, badge="未实现")).pack(side="left", padx=(2, 8))
         self._make_combo(yg_r2, self._get_str_var("region.seasonal_configs.异鬼活动.card_count", str(yg.get("card_count", "5张"))), ["1张", "2张", "3张", "4张", "5张"], width=6).pack(side="left", padx=(0, 8))
@@ -1708,7 +1688,6 @@ class Nmd3AssistantGUI(tk.Tk):
         _reg(t_yg, ev_vars["异鬼活动"], CircleToggle(yg_r3, "奖励截图", self._get_bool_var("region.seasonal_configs.异鬼活动.reward_screenshot", bool(yg.get("reward_screenshot", False))), self.icons, t)).pack(side="left")
 
         yg_r4 = tk.Frame(p_yg, bg=t["surface"])
-        yg_r4._nmd3_unimplemented = True
         yg_r4.pack(fill="x", pady=(0, 4))
         _reg(t_yg, ev_vars["异鬼活动"], CircleToggle(yg_r4, "清理异鬼", self._get_bool_var("region.seasonal_configs.异鬼活动.clear_own_yigui", bool(yg.get("clear_own_yigui", False))), self.icons, t, badge="未实现")).pack(side="left", padx=(2, 8))
         self._make_combo(yg_r4, self._get_str_var("region.seasonal_configs.异鬼活动.clear_difficulty", str(yg.get("clear_difficulty", "普通"))), ["普通", "特殊"], width=6).pack(side="left", padx=(0, 6))
@@ -1725,10 +1704,10 @@ class Nmd3AssistantGUI(tk.Tk):
             ev_vars["拟态特训"],
             CircleToggle(
                 p_nt,
-                "做每日任务并领奖（待开放实装）",
+                "做每日任务并领奖（出售1个β核心 / 看3位好友商人 / 分享1次）[收益低，建议手动]",
                 self._get_bool_var("region.seasonal_configs.拟态特训.do_daily_tasks", bool(nt.get("do_daily_tasks", False))),
                 self.icons,
-                t, badge="未实现",
+                t,
             ),
         ).pack(anchor="w", padx=2, pady=(0, 4))
         _add_tip(p_nt, "① 挑战失败【不会】消耗能量；精英难度请配好主力，低配可先手动选体验忍者。", "blue")
@@ -1779,7 +1758,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         hy_r2 = tk.Frame(p_hy, bg=t["surface"])
         hy_r2.pack(fill="x", pady=(0, 5))
-        _reg(t_hy, ev_vars["海音长鸣"], CircleToggle(hy_r2, "救援模式", self._get_bool_var("region.seasonal_configs.海音长鸣.rescue_mode", bool(hy.get("rescue_mode", False))), self.icons, t, badge="未实现")).pack(side="left", padx=(2, 14))
+        _reg(t_hy, ev_vars["海音长鸣"], CircleToggle(hy_r2, "救援模式", self._get_bool_var("region.seasonal_configs.海音长鸣.rescue_mode", bool(hy.get("rescue_mode", False))), self.icons, t)).pack(side="left", padx=(2, 14))
         _reg(t_hy, ev_vars["海音长鸣"], CircleToggle(hy_r2, "接受邀请", self._get_bool_var("region.seasonal_configs.海音长鸣.accept_invite", bool(hy.get("accept_invite", False))), self.icons, t)).pack(side="left", padx=(0, 14))
         tk.Label(hy_r2, text="忍阶(炼狱):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
         self._make_combo(hy_r2, self._get_str_var("region.seasonal_configs.海音长鸣.rank_limit", str(hy.get("rank_limit", "影忍及以上"))), rank_choices, width=11).pack(side="left")
@@ -1787,21 +1766,26 @@ class Nmd3AssistantGUI(tk.Tk):
         hy_r3 = tk.Frame(p_hy, bg=t["surface"])
         hy_r3.pack(fill="x", pady=(0, 5))
         _reg(t_hy, ev_vars["海音长鸣"], CircleToggle(hy_r3, "奖励截图", self._get_bool_var("region.seasonal_configs.海音长鸣.reward_screenshot", bool(hy.get("reward_screenshot", False))), self.icons, t)).pack(side="left", padx=(2, 16))
-        self._get_str_var("region.seasonal_configs.海音长鸣.card_throw_timing", str(hy.get("card_throw_timing", "开局就扔")))
+        tk.Label(hy_r3, text="扔卡牌时机:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
+        self._make_combo(
+            hy_r3,
+            self._get_str_var("region.seasonal_configs.海音长鸣.card_throw_timing", str(hy.get("card_throw_timing", "开局就扔"))),
+            ["开局就扔", "忍术开完后再扔"],
+            width=15,
+        ).pack(side="left")
 
-        DashedDivider(p_hy, t, "幻音塔单人玩法")._nmd3_unimplemented = True
+        DashedDivider(p_hy, t, "幻音塔单人玩法")
         _reg(
             t_hy,
             ev_vars["海音长鸣"],
-            CircleToggle(p_hy, "幻音塔爬塔（逐层打BOSS直到失败或音符耗尽）", self._get_bool_var("region.seasonal_configs.海音长鸣.tower_climb", bool(hy.get("tower_climb", False))), self.icons, t, badge="未实现"),
+            CircleToggle(p_hy, "幻音塔爬塔（逐层打BOSS直到失败或音符耗尽）", self._get_bool_var("region.seasonal_configs.海音长鸣.tower_climb", bool(hy.get("tower_climb", False))), self.icons, t),
         ).pack(anchor="w", padx=2, pady=(0, 4))
         hy_r4 = tk.Frame(p_hy, bg=t["surface"])
-        hy_r4._nmd3_unimplemented = True
         hy_r4.pack(fill="x", pady=(0, 4))
         _reg(t_hy, ev_vars["海音长鸣"], CircleToggle(hy_r4, "幻音塔每日任务", self._get_bool_var("region.seasonal_configs.海音长鸣.tower_daily", bool(hy.get("tower_daily", False))), self.icons, t)).pack(side="left", padx=(2, 8))
         self._make_combo(hy_r4, self._get_str_var("region.seasonal_configs.海音长鸣.tower_target_floor", str(hy.get("tower_target_floor", "打第19层"))), [f"打第{n}层" for n in range(1, 33)], width=9).pack(side="left", padx=(0, 6))
         self._make_combo(hy_r4, self._get_str_var("region.seasonal_configs.海音长鸣.tower_drop_on_fail", str(hy.get("tower_drop_on_fail", "每次失败降2层"))), [f"每次失败降{n}层" for n in range(1, 6)], width=13).pack(side="left")
-        _add_tip(p_hy, "• 落铃谷多人失败【扣能量】只有基础奖励，噩梦通常不建议选；幻音塔单人、救援及扔卡功能暂未实装。", "red")
+        _add_tip(p_hy, "• 落铃谷多人失败【扣能量】只有基础奖励，噩梦通常不建议选；幻音塔爬塔前建议换高级卡并选「忍术开完后再扔」。", "red")
 
         # Activate selected seasonal activity pill
         if self._active_seasonal_ev not in self._seasonal_frames:
@@ -1815,7 +1799,7 @@ class Nmd3AssistantGUI(tk.Tk):
             self.icons,
             t,
             status_badge="部分实现",
-            tooltip="勾选总开关后可在地区频道自动识别对应招募卡并进房参战；只显示已实现的基础招募开关，专属细节暂未开放。",
+            tooltip="勾选总开关后可在地区频道自动识别对应招募卡并进房参战；下方专属细项暂未实现，勾选仅保存配置。",
         )
         c_ext.pack(fill="x", pady=(0, 10))
         sea_par = self.cfg.get("parrot", {}).get("seasonal_detail", {}) if isinstance(self.cfg.get("parrot"), dict) else {}
@@ -1830,7 +1814,7 @@ class Nmd3AssistantGUI(tk.Tk):
             c_ext.register_toggle(
                 CircleToggle(row, ev_name, self._get_bool_var(f"region.seasonal_events.{ev_name}", bool(s_flags.get(ev_name, False))), self.icons, t, badge="基础识别")
             ).pack(side="left", padx=(4, 6))
-            tk.Label(row, text="基础招募进房已实现", bg=t["surface"], fg=t["text_muted"], font=(FONT_FAMILY, 8)).pack(side="left")
+            tk.Label(row, text="地区频道基础进房已实现，下方专属细项暂未实现", bg=t["surface"], fg=t["text_muted"], font=(FONT_FAMILY, 8)).pack(side="left")
             return row
 
         def _sea_box(ev_name: str) -> tk.Frame:
@@ -1842,7 +1826,6 @@ class Nmd3AssistantGUI(tk.Tk):
                 padx=8,
                 pady=6,
             )
-            box._nmd3_unimplemented = True
             box.pack(fill="x", padx=4, pady=(2, 4))
             hdr = tk.Frame(box, bg=t["unimpl_bg"])
             hdr.pack(fill="x", pady=(0, 4))
@@ -2764,8 +2747,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g_cl, c4, "clan.pray_free", "家族祈福 (0/5 免费)", c["pray_free"], 0, 0)
         pj = tk.Frame(g_cl, bg=t["surface"])
         pj.grid(row=0, column=1, sticky="w", padx=8, pady=4)
-        tk.Label(pj, text="额外勾玉祈福（零勾玉模式停用）", bg=t["surface"], fg=t["text_muted"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
-        self._get_int_var("clan.pray_jade_count", int(c.get("pray_jade_count", 0)))
+        tk.Label(pj, text="额外勾玉祈福(0~4次，零勾玉模式不执行):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
+        self._make_spin(pj, self._get_int_var("clan.pray_jade_count", int(c.get("pray_jade_count", 0))), 0, 4, 1, 4).pack(side="left")
         self._add_circle(g_cl, c4, "clan.boss_claim_and_run", "家族首领领奖 / 邀族员+喊话开打", c["boss_claim_and_run"], 1, 0)
         bw = tk.Frame(g_cl, bg=t["surface"])
         bw.grid(row=1, column=1, sticky="w", padx=8, pady=4)
@@ -3050,7 +3033,6 @@ class Nmd3AssistantGUI(tk.Tk):
                         padx=8,
                         pady=6,
                     )
-                    box._nmd3_unimplemented = True
                     box.pack(fill="x", padx=4, pady=(8, 4))
                     hdr = tk.Frame(box, bg=t["unimpl_bg"])
                     hdr.pack(fill="x", pady=(0, 4))
@@ -3090,9 +3072,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 else:
                     key, label, default = it
                     badge = ""
-                widget = self._add_circle(g, c, key, label, bool(default), i // cols, i % cols, badge=badge)
-                if "待开放核验" in badge:
-                    widget.set_dimmed(True)
+                self._add_circle(g, c, key, label, bool(default), i // cols, i % cols, badge=badge)
             return g
 
         def _inline_pill(row, bg_c, badge: str) -> None:
@@ -3109,7 +3089,6 @@ class Nmd3AssistantGUI(tk.Tk):
             row.pack(fill="x", padx=6, pady=3)
             tk.Label(row, text=label, bg=bg_c, fg=t["text_sub"] if (badge or getattr(c, "unimplemented", False)) else t["text"], font=(FONT_FAMILY, 9)).pack(side="left")
             self._make_combo(row, self._get_str_var(key, str(default)), values, width=width).pack(side="left", padx=(6, 0))
-            row._nmd3_unimplemented = "未实现" in badge
             _inline_pill(row, bg_c, badge)
 
         def entry_row(c, label, key, default, width=28, badge=""):
@@ -3118,7 +3097,6 @@ class Nmd3AssistantGUI(tk.Tk):
             row.pack(fill="x", padx=6, pady=3)
             tk.Label(row, text=label, bg=bg_c, fg=t["text_sub"] if (badge or getattr(c, "unimplemented", False)) else t["text"], font=(FONT_FAMILY, 9)).pack(side="left")
             self._make_entry(row, self._get_str_var(key, str(default)), width=width).pack(side="left", padx=(6, 0))
-            row._nmd3_unimplemented = "未实现" in badge
             _inline_pill(row, bg_c, badge)
 
         def spin_row(c, label, key, default, lo, hi, badge=""):
@@ -3127,7 +3105,6 @@ class Nmd3AssistantGUI(tk.Tk):
             row.pack(fill="x", padx=6, pady=3)
             tk.Label(row, text=label, bg=bg_c, fg=t["text_sub"] if (badge or getattr(c, "unimplemented", False)) else t["text"], font=(FONT_FAMILY, 9)).pack(side="left")
             self._make_spin(row, self._get_int_var(key, int(default)), lo, hi, width=7).pack(side="left", padx=(6, 0))
-            row._nmd3_unimplemented = "未实现" in badge
             _inline_pill(row, bg_c, badge)
 
         if "verify" in sections:
@@ -3994,11 +3971,6 @@ class Nmd3AssistantGUI(tk.Tk):
             is_wide = bool(wspec.get("wide", kind in ("multicheck", "slots", "list_str", "text")))
             cell = _alloc_cell(is_wide)
 
-            if path in {"parrot.duel.wudao_guess", "parrot.duel.wudao_guess_screenshot", "clan.pray_jade_count"}:
-                why = "待开放核验" if path.startswith("parrot.duel.") else "零勾玉模式停用"
-                tk.Label(cell, text=f"{label}（{why}）", bg=bg_c, fg=t["text_muted"],
-                         font=(FONT_FAMILY, 9)).pack(side="left")
-                continue
             if kind == "bool":
                 var = tk.BooleanVar(value=bool(value))
                 toggle = CircleToggle(
@@ -4481,6 +4453,7 @@ class Nmd3AssistantGUI(tk.Tk):
         nr1 = tk.Frame(p_nt, bg=t["surface"]); nr1.pack(fill="x", pady=2)
         tk.Label(nr1, text="难度:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 5))
         _ev_combo(nr1, "region.seasonal_configs.拟态特训.difficulty", str(nt.get("difficulty", "精英")), ["入门", "标准", "精英"], width=8).pack(side="left", padx=(0, 14))
+        _ev_bool(nr1, "做每日任务并领奖", "region.seasonal_configs.拟态特训.do_daily_tasks", bool(nt.get("do_daily_tasks", False)), t_nt, ev_vars["拟态特训"]).pack(side="left")
 
         # 天权演武
         tq = s_cfgs.get("天权演武", {}) or {}
@@ -4514,9 +4487,14 @@ class Nmd3AssistantGUI(tk.Tk):
         _ev_combo(hr1, "region.seasonal_configs.海音长鸣.fallback_policy", str(hy.get("fallback_policy", "无难度可打时自动添加难度[简单普通]")),
                   ["无难度可打时留着手动打（能量溢出）", "无难度可打时自动添加难度[简单普通]"], width=26).pack(side="left")
         hr2 = tk.Frame(p_hy, bg=t["surface"]); hr2.pack(fill="x", pady=2)
+        _ev_bool(hr2, "救援模式", "region.seasonal_configs.海音长鸣.rescue_mode", bool(hy.get("rescue_mode", False)), t_hy, ev_vars["海音长鸣"]).pack(side="left", padx=(0, 10))
         _ev_bool(hr2, "接受邀请", "region.seasonal_configs.海音长鸣.accept_invite", bool(hy.get("accept_invite", False)), t_hy, ev_vars["海音长鸣"]).pack(side="left", padx=(0, 10))
         _ev_bool(hr2, "奖励截图", "region.seasonal_configs.海音长鸣.reward_screenshot", bool(hy.get("reward_screenshot", False)), t_hy, ev_vars["海音长鸣"]).pack(side="left")
-
+        hr3 = tk.Frame(p_hy, bg=t["surface"]); hr3.pack(fill="x", pady=2)
+        _ev_bool(hr3, "幻音塔爬塔", "region.seasonal_configs.海音长鸣.tower_climb", bool(hy.get("tower_climb", False)), t_hy, ev_vars["海音长鸣"]).pack(side="left", padx=(0, 10))
+        _ev_bool(hr3, "幻音塔每日", "region.seasonal_configs.海音长鸣.tower_daily", bool(hy.get("tower_daily", False)), t_hy, ev_vars["海音长鸣"]).pack(side="left", padx=(0, 8))
+        _ev_combo(hr3, "region.seasonal_configs.海音长鸣.tower_target_floor", str(hy.get("tower_target_floor", "打第19层")), [f"打第{n}层" for n in range(1, 33)], width=8).pack(side="left", padx=(0, 6))
+        _ev_combo(hr3, "region.seasonal_configs.海音长鸣.tower_drop_on_fail", str(hy.get("tower_drop_on_fail", "每次失败降2层")), [f"每次失败降{n}层" for n in range(1, 6)], width=12).pack(side="left")
 
         if self._test_seasonal_ev not in test_ev_frames:
             self._test_seasonal_ev = six_events[0]

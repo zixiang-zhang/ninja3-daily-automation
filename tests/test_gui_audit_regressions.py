@@ -51,27 +51,49 @@ class GuiAuditTests(unittest.TestCase):
             yield c
             yield from self.widgets(c)
 
-    def test_registered_buttons_and_hidden_legacy_placeholders(self):
+    def test_registered_buttons_and_visible_configurable_placeholders(self):
         app=self.app
         self.assertTrue(all(x["task_id"] in MODULE_FRONT_PAGE for x in list_module_specs()))
         self.assertTrue(all(get_cfg_path(DEFAULT_CONFIG,path) is not None for specs in MODULE_OPTION_SPECS.values() for path,_ in specs))
-        cards=[w for w in self.widgets(app) if isinstance(w,SectionCard) and w.unimplemented]
-        self.assertGreater(len(cards), 5)
-        self.assertTrue(all(not w.winfo_manager() for w in cards))
-        todos=[w for w in self.widgets(app) if isinstance(w,CircleToggle) and w.badge=="未实现"]
-        def effectively_hidden(w):
-            while w is not app:
-                if not w.winfo_manager(): return True
-                w=w.master
-            return False
-        self.assertTrue(todos);self.assertTrue(all(effectively_hidden(t) for t in todos))
-        pending=[w for w in self.widgets(app) if isinstance(w,CircleToggle) and w.badge=="待开放核验"]
+        widgets=list(self.widgets(app))
+        cards=[w for w in widgets if isinstance(w,SectionCard) and w.unimplemented]
+        self.assertGreater(len(cards),5)
+        self.assertTrue(all(w.winfo_manager() for w in cards))
+        todos=[w for w in widgets if isinstance(w,CircleToggle) and w.badge=="未实现"]
+        self.assertTrue(todos);self.assertTrue(all(t.winfo_manager() for t in todos))
+        pending=[w for w in widgets if isinstance(w,CircleToggle) and w.badge=="待开放核验"]
         self.assertEqual(len(pending),2)
         for w in pending:
-            self.assertTrue(w.winfo_manager()); before=w.var.get();w._on_click();self.assertEqual(w.var.get(),before)
-        # UI removal is not config removal; a legacy preset round-trip survives.
-        self.assertIn("parrot.assembly_rotating.桌球忍者",app.vars)
-        self.assertIn("parrot.duel.wudao_guess_screenshot",app.vars)
+            self.assertTrue(w.winfo_manager()); before=w.var.get();w._on_click();self.assertNotEqual(w.var.get(),before);w._on_click()
+        # Every formerly hidden regional control is mounted to its variable,
+        # even when its ordinary seasonal tab is not the current one.
+        keys=["clan.pray_jade_count", "parrot.assembly_rotating.桌球忍者", "parrot.duel.wudao_guess_screenshot"]
+        for ev,fields in [("异鬼活动",("use_cards_enabled","card_count","card_swipe","clear_own_yigui","clear_card_policy","clear_difficulty","clear_rank_limit")),("拟态特训",("do_daily_tasks",)),("海音长鸣",("rescue_mode","card_throw_timing","tower_climb","tower_daily","tower_target_floor","tower_drop_on_fail"))]:
+            keys.extend(f"region.seasonal_configs.{ev}.{field}" for field in fields)
+        for key in keys:
+            self.assertIn(key,app.vars)
+            name=str(app.vars[key])
+            mounted=[]
+            for w in widgets:
+                if isinstance(w,CircleToggle) and str(w.var)==name:mounted.append(w)
+                elif isinstance(w,SectionCard) and str(w.master_var)==name:mounted.append(w)
+                elif "textvariable" in w.keys() and str(w.cget("textvariable"))==name:mounted.append(w)
+            self.assertTrue(any(w.winfo_manager() for w in mounted),key)
+
+    def test_module_panel_preserves_region_and_wudao_placeholders(self):
+        app=self.app
+        original=app._test_selected_id
+        try:
+            app._test_subpanel_expanded["region_hangup"]=True
+            app._test_selected_id="region_hangup";app._test_options_rendered_for="";app._render_module_test_options()
+            controls=[w for w in self.widgets(app._test_options_frame) if isinstance(w,CircleToggle)]
+            labels={w._txt_lbl.cget("text") for w in controls if w.winfo_manager()}
+            for name in ("做每日任务并领奖","救援模式","幻音塔爬塔","幻音塔每日"):
+                self.assertIn(name,labels)
+            for task,paths in (("wudao_dahui",("parrot.duel.wudao_guess","parrot.duel.wudao_guess_screenshot")),("clan_daily",("clan.pray_jade_count",))):
+                self.assertTrue(all(any(p==path for p,_ in MODULE_OPTION_SPECS.get(task,[])) for path in paths),task)
+        finally:
+            app._test_selected_id=original;app._test_options_rendered_for="";app._render_module_test_options()
 
     def test_route_busy_blocks_competing_actions(self):
         app=self.app
