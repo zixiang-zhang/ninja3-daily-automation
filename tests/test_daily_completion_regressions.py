@@ -19,6 +19,29 @@ from nmd3.core.vision import TextBox
 FIXTURES=Path(__file__).parent/'fixtures'
 
 class DailyCompletionTests(unittest.TestCase):
+    def test_clan_prep_abyss_lobby_is_valid_intermediate(self):
+        from nmd3.tasks.clan import CLAN_DAILY_PAGES,ClanDailyTask
+        from nmd3.core.navigator import GameNavigator
+        self.assertIn("abyss_home",CLAN_DAILY_PAGES)
+        self.assertNotIn("home",CLAN_DAILY_PAGES)
+        self.assertNotIn("shop",CLAN_DAILY_PAGES)
+        # Exercise the real prep navigation with its normal page guard.
+        nav=SimpleNamespace(vision=Mock(),tap=Mock(),tap_text=Mock(return_value=True))
+        frames=iter(("abyss", "prep"))
+        def capture(*a,**kw):
+            frame=next(frames)
+            self.assertIn({"abyss":"abyss_home","prep":"clan_prep"}[frame],CLAN_DAILY_PAGES)
+            return frame
+        nav.capture=capture
+        task=ClanDailyTask(nav,{})
+        task._ensure_clan_right_room=Mock(return_value=True)
+        task._dismiss_stray_profile=Mock(return_value=False)
+        task._is_prep_page=lambda img:img=="prep"
+        with patch("nmd3.tasks.clan.read_zones_safe",return_value="深渊冒险深渊卡牌"):
+            self.assertEqual(task._enter_prep_page(),"prep")
+        nav.tap_text.assert_called_once()
+        self.assertEqual(nav.tap_text.call_args.args[0],"备战副本")
+
     def test_bounty_recheck_uses_verified_hall_and_resolves_partial(self):
         nav=SimpleNamespace(vision=Mock(),switch_squad_preset=Mock(),enter_or_reuse_hub=Mock(return_value=True),exit_to_hub_or_home=Mock())
         cfg={'assembly':{'bounty':{'buy_cd_books_ninbi':False,'claim_free_reward_count':False,'auto_join_daily':False,'join_call_bounty':False,'claim_daily_200_blood':True}}}

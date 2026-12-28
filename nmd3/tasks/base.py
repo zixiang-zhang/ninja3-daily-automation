@@ -85,7 +85,7 @@ class CombatAdapter:
 
     LOBBY_PAGES = (
         "home", "bounty", "arena", "duel", "mode_3v3", "assembly",
-        "clan", "clan_prep", "clan_boss", "clan_war", "rank", "workshop",
+        "clan", "clan_prep", "abyss_home", "clan_boss", "clan_war", "rank", "workshop",
         "snow_realm", "chat",
     )
 

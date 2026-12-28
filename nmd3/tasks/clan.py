@@ -19,6 +19,8 @@ from nmd3.tasks.base import BaseTask, BossRoomHelper, TaskResult, read_zones_saf
 
 logger = logging.getLogger("nmd3.tasks.clan")
 CN_TZ = timezone(timedelta(hours=8))
+# 深渊冒险是备战副本合法的中转大厅，不等同于备战副本内页。
+CLAN_DAILY_PAGES = frozenset({"clan", "clan_pray", "clan_boss", "clan_prep", "abyss_home", "profile"})
 
 
 def clan_war_verified_complete(summary: str) -> bool:
@@ -379,7 +381,7 @@ class ClanDailyTask(BaseTask):
                 self.nav.clear_expected_pages()
                 self.nav.tap(create_btn.cx, create_btn.cy, wait=2.5, check_drift=False)
                 outcome = self._handle_clan_boss_room()
-                self.nav.set_expected_pages({"clan", "clan_pray", "clan_boss", "clan_prep", "profile"})
+                self.nav.set_expected_pages(CLAN_DAILY_PAGES)
                 if outcome == "fought":
                     fought_cnt += 1
                     fights_without_claim += 1
@@ -2371,7 +2373,7 @@ class ClanDailyTask(BaseTask):
             return "非周五20:00深渊时段，跳过"
 
         self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("clan_abyss_slot", 0)))
-        if not self.nav.goto_home_entry("clan", wait=3.0, expected_pages={"clan", "clan_prep", "profile"}):
+        if not self.nav.goto_home_entry("clan", wait=3.0, expected_pages={"clan", "clan_prep", "abyss_home", "profile"}):
             return "深渊无法进入家族"
         if not self._ensure_clan_right_room():
             return "深渊无法切入右侧大厅"
@@ -2493,7 +2495,7 @@ class ClanDailyTask(BaseTask):
                 self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("clan_prep_slot", 0)))
             entered_clan = False
             for _attempt in range(2):
-                if not self.nav.goto_home_entry("clan", wait=3.0, expected_pages={"clan", "clan_pray", "clan_boss", "clan_prep", "profile"}):
+                if not self.nav.goto_home_entry("clan", wait=3.0, expected_pages=CLAN_DAILY_PAGES):
                     continue
                 # Verify we really are in the clan hall before touching anything:
                 # an "unknown" landing used to be accepted blindly and the next
@@ -2506,7 +2508,7 @@ class ClanDailyTask(BaseTask):
                     self.nav.return_home()
                     return
                 _page = self.nav.detect_page(_img)
-                if _page in ("clan", "clan_pray", "clan_boss", "clan_prep", "profile") or self._is_clan_hall(_img):
+                if _page in CLAN_DAILY_PAGES or self._is_clan_hall(_img):
                     entered_clan = True
                     break
                 logger.warning("[家族一站式] 入口落点核验失败（实际页面=%s），回主界面重试进入家族...", _page)
