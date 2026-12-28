@@ -38,6 +38,8 @@ from nmd3.core.host_input import (
     is_host_keyboard_event,
 )
 
+from nmd3.core.host_pointer import HOST_POINTER_EVENT, DOWN, HostPointerRecorder
+
 logger = logging.getLogger("nmd3.route")
 
 ROUTE_FORMAT_VERSION = 2
@@ -96,6 +98,10 @@ class Route:
     stop_on_boss: bool = True       # hand over to auto-combat at boss HP bar
     touch_frames: List[RouteTouchFrame] = field(default_factory=list)
     recording_video: str = ""
+    validation_state: str = "legacy" # draft / verified / legacy
+    end_marker: str = "" # shop / boss, observed in training
+    end_marker_t: float = 0.0
+    start_frame: str = ""
     video_alignment_offset: float = 0.0  # Seconds from route start to the first video frame.
 
     def save(self, path: Path) -> None:
@@ -174,7 +180,8 @@ class Route:
             )
             and value == 1
         )
-        return max(tracking_starts, touch_starts) + keyboard_starts
+        pointer_starts = sum(event_type == HOST_POINTER_EVENT and code == DOWN for frame in self.touch_frames for event_type, code, value in frame.events)
+        return max(tracking_starts, touch_starts) + keyboard_starts + pointer_starts
 
 
 def routes_dir(root: Optional[Path] = None) -> Path:
@@ -278,6 +285,8 @@ class RouteRecorder:
         self._legacy_touch_down = False
         self._state_lock = threading.Lock()
         self._host_keyboard = HostKeyboardRecorder()
+        self._host_pointer = HostPointerRecorder(adb_path, serial)
+        self._end_at = None
 
     def mark_start(self, started_at: Optional[float] = None) -> None:
         timeline_start = started_at if started_at is not None else time.monotonic()
@@ -287,6 +296,7 @@ class RouteRecorder:
             self._legacy_touch_down = False
             self._t0 = timeline_start
         self._host_keyboard.mark_start(timeline_start)
+        self._host_pointer.mark_start(timeline_start)
 
     def start(self) -> None:
         result = subprocess.run(
@@ -313,6 +323,7 @@ class RouteRecorder:
         self._thread.start()
         try:
             self._host_keyboard.start()
+            self._host_pointer.start()
         except Exception:
             self.stop()
             raise
@@ -327,6 +338,11 @@ class RouteRecorder:
         if self._thread is None or not self._thread.is_alive():
             raise RuntimeError("触控事件读取线程意外结束。")
         self._host_keyboard.check_running()
+        self._host_pointer.check_running()
+
+    def mark_end(self, ended_at=None):
+        self._end_at = time.monotonic() if ended_at is None else ended_at
+        self._host_pointer.mark_end(self._end_at)
 
     def stop(self) -> List[RouteTouchFrame]:
         proc = self._proc
@@ -346,6 +362,15 @@ class RouteRecorder:
             proc.stdout.close()
         self._finish_active_touches()
         key_events = self._host_keyboard.stop()
+        pointer_events = self._host_pointer.stop()
+        # LDPlayer host mouse can be invisible to Android getevent; when both
+        # paths exist native mouse is authoritative, avoid double-injecting it.
+        if pointer_events:
+            self.touch_frames = [RouteTouchFrame(t, [(HOST_POINTER_EVENT, kind, value)]) for t,kind,value in pointer_events]
+        if self._end_at is not None and self._t0 is not None:
+            end=max(0,self._end_at-self._t0)
+            self.touch_frames=[f for f in self.touch_frames if f.t<=end+.002]
+            key_events=[e for e in key_events if e[0]<=end+.002]
         self.touch_frames.extend(
             RouteTouchFrame(
                 t=event_time,
@@ -732,7 +757,7 @@ def resolve_route(mode: str, map_name: str, style: str = "",
             r = Route.load(path)
         except Exception:
             continue
-        if r.is_template or r.legacy_menu_preamble() or (map_name and r.map_name != map_name):
+        if r.is_template or r.validation_state == "draft" or r.legacy_menu_preamble() or (map_name and r.map_name != map_name):
             continue
         r_seg = str(r.segment or "").strip().lower() or "first"
         if r_seg != want_seg:
@@ -740,6 +765,7 @@ def resolve_route(mode: str, map_name: str, style: str = "",
         if difficulty and r.difficulty != difficulty:
             continue
         score = 0
+        if r.validation_state == "verified" and not owner_pref:score += 24
         if owner_pref and r.owner == owner_pref:
             score += 16
         if r.owner == "custom":
@@ -930,7 +956,7 @@ def _parse_ldplayer_record_json(data: dict) -> List[RouteAction]:
 
 
 def import_route_file(src: Path, name: str, difficulty: str, map_name: str,
-                      style: str, root: Optional[Path] = None, segment: str = "first") -> Route:
+                      style: str, root: Optional[Path] = None, segment: str = "first", validation_state: str = "legacy") -> Route:
     """Analyse an uploaded route/macro file and convert it to our format.
 
     Accepted inputs:
@@ -966,7 +992,7 @@ def import_route_file(src: Path, name: str, difficulty: str, map_name: str,
     touch_frames.sort(key=lambda frame: frame.t)
     route = Route(name=name, mode="3v3", style=style, map_name=map_name,
                   difficulty=difficulty, segment=segment, owner="custom", is_template=False,
-                  actions=actions, touch_frames=touch_frames)
+                  actions=actions, touch_frames=touch_frames, validation_state=validation_state)
     out, saved_name = route_output_path(name, "3v3", root, difficulty, map_name)
     route.name = saved_name
     route.save(out)

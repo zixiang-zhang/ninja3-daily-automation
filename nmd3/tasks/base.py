@@ -995,6 +995,18 @@ class CombatAdapter:
             return True
         return False
 
+    @classmethod
+    def is_3v3_route_start_hud(cls,img):
+        """Shared recording/replay clock: include actual controls sliding up on the first rendered frame."""
+        if cls.looks_like_relay_overlay(img):return False
+        if cls._has_bottom_run_controls(img):return True
+        if img is None or img.shape[:2]!=(720,1280):return False
+        for x in (190,1090):
+            hsv=cv2.cvtColor(img[570:720,x-50:x+50],cv2.COLOR_BGR2HSV)
+            white=(hsv[:,:,2]>=215)&(hsv[:,:,1]<=45)
+            if int(white[75:].sum())<500 or int((hsv[:,:,2]<=135).sum())<10500:return False
+        return True
+
     @staticmethod
     @lru_cache(maxsize=1)
     def _relay_title_template():
@@ -2603,9 +2615,9 @@ class CombatAdapter:
                         logger.info("[%s] [卡牌祝福] 检测到中位漂浮卡牌(%d,%d)，起跳拾取！", label, fx, fy)
                         self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.04)
 
-            if hud_active:
+            if hud_active or (not spectating and not in_boss and self.is_3v3_route_start_hud(img)):
                 saw_combat = True
-                # Dispatch Segment 1 route hook at exact first combat frame
+                # Dispatch Segment 1 route hook at shared first visible control frame.
                 if not seg1_dispatched and not in_boss:
                     seg1_dispatched = True
                     if on_segment_start is not None:

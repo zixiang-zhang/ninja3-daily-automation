@@ -2236,12 +2236,12 @@ class Mode3v3Task(BaseTask):
             try:
                 provided = provider(difficulty, map_name, seg)
                 if isinstance(provided, Route):
-                    return provided if not provided.is_template and not provided.legacy_menu_preamble() and provided.difficulty == difficulty and provided.map_name == map_name and provided.segment == seg else None
+                    return provided if not provided.is_template and provided.validation_state != "draft" and not provided.legacy_menu_preamble() and provided.difficulty == difficulty and provided.map_name == map_name and provided.segment == seg else None
                 if isinstance(provided, (str, Path)):
                     p = Path(provided)
                     if p.exists():
                         r = Route.load(p)
-                        return r if not r.is_template and not r.legacy_menu_preamble() and r.difficulty == difficulty and r.map_name == map_name and r.segment == seg else None
+                        return r if not r.is_template and r.validation_state != "draft" and not r.legacy_menu_preamble() and r.difficulty == difficulty and r.map_name == map_name and r.segment == seg else None
             except Exception as exc:
                 logger.warning("[3V3跑法] 自定义跑法接口返回异常(%s)，回退默认跑法解析。", exc)
 
@@ -2253,7 +2253,7 @@ class Mode3v3Task(BaseTask):
             _per_map = (self.cfg.get("duel", {}).get("route_map_styles", {}) or {}).get(
                 f"{difficulty}-{map_name}", "默认跑法"
             )
-            _owner_pref = "default" if _per_map == "默认跑法" else ""
+            _owner_pref = ""  # automatic mode prefers training-verified recordings; explicit named choices still win
             _style_map = {
                 "无伤": "no_damage", "no_damage": "no_damage",
                 "一速": "speed", "speed": "speed",
@@ -2270,6 +2270,7 @@ class Mode3v3Task(BaseTask):
                     r_seg = str(_r.segment or "").strip().lower() or "first"
                     if (
                         not _r.is_template
+                        and _r.validation_state != "draft"
                         and not _r.legacy_menu_preamble()
                         and r_seg == seg
                         and _r.name == _per_map
@@ -2294,7 +2295,7 @@ class Mode3v3Task(BaseTask):
                 return None
             try:
                 route = Route.load(resolved)
-                return None if route.is_template else route
+                return None if route.is_template or route.validation_state == "draft" else route
             except Exception as exc:
                 logger.warning("[3V3跑法] 跑法读取失败(%s): %s", resolved.name, exc)
                 return None
@@ -2309,7 +2310,7 @@ class Mode3v3Task(BaseTask):
             logger.warning("[3V3跑法] 路线读取失败(%s): %s", route_cfg, exc)
             return None
         r_seg = str(route.segment or "").strip().lower() or "first"
-        if route.is_template or route.legacy_menu_preamble() or r_seg != seg or route.difficulty != difficulty or route.map_name != map_name:
+        if route.is_template or route.validation_state == "draft" or route.legacy_menu_preamble() or r_seg != seg or route.difficulty != difficulty or route.map_name != map_name:
             return None
         return route
 
@@ -2325,7 +2326,12 @@ class Mode3v3Task(BaseTask):
             logger.warning("[3V3跑法] 旧录制包含非跑图菜单前缀，拒绝错时回放；保留原文件等待重新训练录制。")
             return False
         from nmd3.core.route import RoutePlayer
+        from nmd3.core.host_pointer import HOST_POINTER_EVENT
         from nmd3.tasks.base import read_zones_safe
+        if any(e[0]==HOST_POINTER_EVENT for f in route.touch_frames for e in f.events):
+            try:self.nav.adb.prepare_host_pointer(focus=True)
+            except Exception as exc:
+                logger.warning("[3V3跑法] 雷电原生鼠标不可用，拒绝向其他窗口注入：%s",exc);return False
 
         no_hud_streak = [0]
 

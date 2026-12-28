@@ -681,13 +681,24 @@ class AdbClient:
         self._touch_device = devices[0]
         return self._touch_device
 
+    def prepare_host_pointer(self, focus=False) -> None:
+        from nmd3.core.host_pointer import HostPointerPlayer
+        if getattr(self,"_pointer_player",None) is None:
+            self._pointer_player=HostPointerPlayer(self.adb_path,self.serial)
+        if focus:self._pointer_player.focus()
+
     def inject_touch_frame(self, frame) -> None:
         """Inject one recorded multi-touch frame through the emulator input device."""
         self._inject_touch_events(frame.events)
 
     def _inject_touch_events(self, events) -> None:
+        from nmd3.core.host_pointer import HOST_POINTER_EVENT
         host_events = [event for event in events if event[0] == HOST_KEY_EVENT]
-        touch_events = [event for event in events if event[0] != HOST_KEY_EVENT]
+        pointer = [event for event in events if event[0] == HOST_POINTER_EVENT]
+        touch_events = [event for event in events if event[0] not in (HOST_KEY_EVENT,HOST_POINTER_EVENT)]
+        if pointer:
+            self.prepare_host_pointer()
+            for _,kind,value in pointer:self._pointer_player.send(kind,value)
         if touch_events:
             self._inject_android_touch_events(touch_events)
         if host_events:
@@ -754,6 +765,8 @@ class AdbClient:
 
     def release_route_touches(self) -> None:
         """Release any touch contacts or keyboard keys left down during route replay."""
+        pointer=getattr(self,"_pointer_player",None)
+        if pointer:pointer.release()
         if (
             not self._active_touch_slots
             and not self._active_route_keys

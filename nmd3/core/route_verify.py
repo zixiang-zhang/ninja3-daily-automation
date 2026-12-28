@@ -158,6 +158,35 @@ def _enter_duel_from_home(nav, adb_client, pause_wait, log) -> bool:
     return True
 
 
+def estimate_start_landmark(reference, current):
+    """Conservative horizontal foreground displacement, or None if ambiguous.
+
+    Match several high-contrast terrain patches below the sky but above the
+    controls. Never guess an offset from animation/character pixels.
+    """
+    import cv2
+    import numpy as np
+    if reference is None or current is None or reference.shape!=current.shape:return None
+    a=cv2.Canny(cv2.cvtColor(reference,cv2.COLOR_BGR2GRAY),50,120)
+    b=cv2.Canny(cv2.cvtColor(current,cv2.COLOR_BGR2GRAY),50,120)
+    candidates=[]
+    for x in range(480,1050,100):
+        for y in (390,450,490):
+            patch=a[y:y+75,x:x+100]
+            if np.count_nonzero(patch)<90:continue
+            left=max(360,x-240);right=min(1280,x+340)
+            roi=b[y-15:y+90,left:right]
+            corr=cv2.matchTemplate(roi,patch,cv2.TM_CCOEFF_NORMED)
+            _,score,_,(px,py)=cv2.minMaxLoc(corr)
+            if score>=.58 and abs(py-15)<=12:candidates.append((px+left-x,score))
+    if len(candidates)<2:return None
+    # Agreement between separate terrain patches is mandatory.
+    best=max(candidates,key=lambda c:sum(abs(c[0]-d[0])<=18 for d in candidates))
+    cluster=[c for c in candidates if abs(c[0]-best[0])<=18]
+    if len(cluster)<2:return None
+    return float(np.median([c[0] for c in cluster]))
+
+
 def verify_route(route, cfg, base_dir, log, on_frame, stop_event=None) -> None:
     """Run synchronously; the GUI owns the worker thread and its button state."""
     if not str(getattr(route, "difficulty", "") or "").strip() or not str(
@@ -176,7 +205,7 @@ def verify_route(route, cfg, base_dir, log, on_frame, stop_event=None) -> None:
     try:
         from nmd3.core.instance_lock import InstanceLock
         with InstanceLock(base_dir):
-            _verify_route(route, cfg, base_dir, log, on_frame, stop_event, _sp, _sh, _time)
+            return _verify_route(route, cfg, base_dir, log, on_frame, stop_event, _sp, _sh, _time)
     except Exception as exc:
         if stop_event is not None and stop_event.is_set():
             log("验证已按请求停止。")
@@ -224,7 +253,7 @@ def _verify_route(route, cfg, base_dir, log, on_frame, stop_event, subprocess, s
             time.sleep(seconds)
 
     try:
-        _run_verify_steps(
+        return _run_verify_steps(
             route, adb_client, adb, serial, hide, vision, nav, CombatAdapter,
             stop_event, pause_wait, log, on_frame, subprocess, time, cv2, np,
         )
@@ -238,6 +267,9 @@ def _run_verify_steps(
 ) -> None:
     if not _ensure_game_foreground(adb_client, stop_event, pause_wait, log):
         return
+    from nmd3.core.host_pointer import HOST_POINTER_EVENT
+    native_pointer=any(e[0]==HOST_POINTER_EVENT for f in route.touch_frames for e in f.events)
+    if native_pointer:adb_client.prepare_host_pointer()
     nav.capture(handle_interrupts=True, check_drift=False)
 
     # -1: recover Home and locate Duel; -3: open the Duel Training card;
@@ -259,15 +291,12 @@ def _run_verify_steps(
             return
         capture_started_at = time.monotonic()
         try:
-            raw = subprocess.run(
-                [adb, "-s", serial, "exec-out", "screencap", "-p"],
-                capture_output=True,
-                timeout=5,
-                creationflags=hide,
-            ).stdout
-            img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR) if raw else None
-            if img is not None and hasattr(adb_client, "_normalize_frame"):
-                img = adb_client._normalize_frame(img, img.shape[1], img.shape[0])
+            if hasattr(adb_client,"screencap_fast"):
+                img=adb_client.screencap_fast()
+            else:
+                raw = subprocess.run([adb,"-s",serial,"exec-out","screencap","-p"], capture_output=True,timeout=5,creationflags=hide).stdout
+                img=cv2.imdecode(np.frombuffer(raw,np.uint8),cv2.IMREAD_COLOR) if raw else None
+                if img is not None and hasattr(adb_client,"_normalize_frame"):img=adb_client._normalize_frame(img,img.shape[1],img.shape[0])
         except (OSError, subprocess.SubprocessError):
             img = None
         if img is None:
@@ -287,9 +316,11 @@ def _run_verify_steps(
         on_frame(img)
         # Check the final screen before OCR so the replay clock starts at the
         # first observed combat HUD, not after text recognition and logging.
-        if step == 7 and CombatAdapter._has_bottom_run_controls(img) and not CombatAdapter.looks_like_relay_overlay(img):
+        if step == 7 and CombatAdapter.is_3v3_route_start_hud(img):
             combat_started_at = (capture_started_at + time.monotonic()) / 2
             break
+        if step==7:
+            pause_wait(.02);continue
         try:
             hits = vision.ocr(img)
         except Exception as exc:
@@ -438,21 +469,19 @@ def _run_verify_steps(
                 pause_wait(1.5)
                 step = 5
         elif step == 5:
-            if route.segment == "second":
-                if tap_text("从地图第二部分开始"):
-                    pause_wait(0.8)
-                    step = 6
-                elif tap_text("常规训练模式"):
-                    pause_wait(0.8)
-            elif any("常规训练模式" in text for text in texts):
-                step = 6
-            elif tap_text("从地图第二部分开始"):
-                pause_wait(.5)
-            else:
-                log("前半段训练模式未核验，拒绝开局");return
+            # Only the bottom selected-mode label counts; dropdown options are not selection evidence.
+            selected=vision.read_text_concat(img,roi=(700,635,965,705))
+            if route.segment=="second":
+                if "地图第二部分" in selected:step=6
+                elif tap_text("从地图第二部分开始"):pause_wait(.6)
+                else:adb_client.tap(937,670,jitter=0,delay_after=0);pause_wait(.6)
+            elif "常规训练模式" in selected or "开启秒杀BOSS模式" in selected:step=6
+            elif tap_text("常规训练模式"):pause_wait(.6)
+            else:adb_client.tap(937,670,jitter=0,delay_after=0);pause_wait(.6)
         elif step == 6:
             if not any(_training_map_matches(t,route.map_name) for t in texts) or not any(route.difficulty in t for t in texts):
                 log("训练战场配置未核验目标地图/难度，停止");return
+            if native_pointer:adb_client.prepare_host_pointer(focus=True)
             if tap_text("完成", exact=True):
                 pause_wait(0.2)
                 step = 7
@@ -475,20 +504,35 @@ def _run_verify_steps(
     else:
         log(f"检测到单人训练战斗，开始回放旧版跑法「{route.name}」{len(timeline)} 个点按/滑动")
     t0 = combat_started_at if combat_started_at is not None else time.monotonic()
+    anchor=getattr(route,"start_frame", "")
+    if anchor:
+        reference_path=(Path(__file__).resolve().parents[2]/anchor).resolve()
+        try:reference_path.relative_to((Path(__file__).resolve().parents[2]/"routes"/"recordings").resolve())
+        except ValueError:reference_path=None
+        if reference_path and reference_path.is_file():
+            shift=estimate_start_landmark(cv2.imread(str(reference_path)),img)
+            if shift is not None:
+                log(f"开局地标检查：横向偏差 {shift:.0f}px")
+                if abs(shift)>120:
+                    log("开局地标偏差过大，停止本次验证，避免错拍；请重新试跑。")
+                    return "start_mismatch"
+            else:log("开局地标对比不明确；按同一 HUD 时间轴回放，仍须终点核验。")
     from nmd3.core.route import RoutePlayer
     missing=[0]
     def stop_check():
         if stop_event is not None and stop_event.is_set():return "stopped"
         frame=adb_client.screencap()
         on_frame(frame)
+        if CombatAdapter.looks_like_relay_overlay(frame):return "relay"
         if route.stop_on_boss and CombatAdapter.is_3v3_boss_battle(frame) and CombatAdapter.is_3v3_boss_battle(frame,vision=vision):return "boss"
-        if CombatAdapter._looks_like_active_combat_hud(frame):
+        if CombatAdapter._has_bottom_run_controls(frame):
             missing[0]=0;return ""
         missing[0]+=1
         text=vision.read_text_concat(frame)
+        if "卡片商店" in text or "抵达商店" in text:return "shop"
         if any(k in text for k in ("选择忍者接力","训练结束","单人训练","回到游戏","退出训练","载入中")):
             return "training_menu_or_settlement"
-        if missing[0]>=5:return "hud_unverified"
+        if missing[0]>=12:return "hud_unverified"
         return ""
     player=RoutePlayer(route,
         tap=lambda x,y:adb_client.tap(x,y,jitter=0,delay_after=0),
@@ -496,6 +540,19 @@ def _run_verify_steps(
         should_stop=stop_check,touch_frame=adb_client.inject_touch_frame,
         release_touches=adb_client.release_route_touches,stop_check_interval=.35)
     reason=player.play(t0=t0)
-    if reason=="boss":log("跑法到达首领HUD，已安全停止跑图回放。")
-    elif reason=="finished":log("操作时间轴回放结束；尚需实际到达首领/结算核验，不能仅凭回放完毕判定过图。")
-    else:log(f"训练回放已停止：{reason}，不继续向接力/菜单发送录制输入。")
+    if reason=="finished":
+        deadline=time.monotonic()+max(8,min(45,getattr(route,"end_marker_t",0)-route.duration+8))
+        while time.monotonic()<deadline:
+            observed=stop_check()
+            if observed:reason=observed;break
+            pause_wait(.15)
+    elapsed=time.monotonic()-t0
+    if reason in ("boss","shop"):
+        expected=getattr(route,"end_marker","");expected_t=getattr(route,"end_marker_t",0)
+        if expected not in ("",reason) or (expected_t>0 and abs(elapsed-expected_t)>max(4,expected_t*.12)):
+            log(f"达到{reason}但与原录制终点/时间不一致，验证不通过。实测{elapsed:.1f}s，录制{expected_t:.1f}s。")
+            return "mismatch"
+        log(f"实际抵达{reason}，用时{elapsed:.1f}s，训练验证通过。")
+        return reason
+    log(f"训练回放结束：{reason}。未核验终点，不能判定为成功。")
+    return reason
