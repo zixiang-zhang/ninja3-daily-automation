@@ -105,4 +105,13 @@ class SnowStrategy(unittest.TestCase):
         unsafe=SnowRealmDailyTask._relic_effect_score('拾取飞镖球时视为拾取2枚。受到的伤害提升100%',0,.4)
         self.assertGreater(safe,unsafe)
 
+    def test_pending_multi_retries_after_transient_lobby_miss(self):
+        import time
+        sleeps=[]
+        nav=SimpleNamespace(check_control=lambda:None,sleep=lambda sec:sleeps.append(sec))
+        t=SnowRealmDailyTask(nav,{})
+        t._capture_raw=lambda:None;t._is_snow_entry_home=lambda _:True
+        t._run_multi_boss_daily=__import__('unittest').mock.Mock(side_effect=[(0,False,'未能进入多人模式大厅'),(1,False,'队友仍在战斗'),(0,True,'多人日常伤害已达标(402万/400万)')])
+        self.assertTrue(t._retry_pending_multi(10,time.time()+600)[0]);self.assertEqual(sleeps,[45.,45.])
+
 if __name__=='__main__': unittest.main()

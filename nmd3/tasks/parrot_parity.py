@@ -974,6 +974,9 @@ class SnowRealmDailyTask(SafeEventTask):
                     logger.info("[雪落多人] 队友尚未打完；暂缓多人，稍后复核累计伤害。")
                     return False
                 self.nav.sleep(.45)
+        if self._is_snow_entry_home(self._capture_raw()):
+            self._multi_pending=True
+            logger.info("[雪落多人] 大厅入口暂未核验，保留待复核状态。")
         return False
 
     @staticmethod
@@ -2321,6 +2324,29 @@ class SnowRealmDailyTask(SafeEventTask):
         saved = self._exit_solo_save() if not self.combat._has_bottom_run_controls(self._capture_raw()) else False
         return rooms_done, saved and (rooms_done > 0 or relics_got > 0), f"单人模式推进 {rooms_done} 房(清怪房 {combat_rooms_done}, 获圣物/精炼 {relics_got})"
 
+    def _retry_pending_multi(self, max_matches, deadline):
+        """A confirmed personal settlement may precede team damage posting by
+        several minutes. Keep verifying reentry until actual progress or configured deadline."""
+        while time.time()<deadline:
+            self.nav.check_control()
+            cur=self._capture_raw()
+            if not self._is_snow_entry_home(cur) and not self._is_multi_lobby(cur):
+                if hasattr(self.nav,"detect_page") and self.nav.detect_page(cur)=="home":
+                    state,_=self._enter_event()
+                    if state!="entered":
+                        self.nav.sleep(45.0);continue
+                elif not self._back_to_snow_home():
+                    logger.warning("[雪落多人] 结算后页面暂未核验，等待新帧后复核；不盲点。")
+                    self.nav.sleep(45.0);continue
+            played,ok,msg=self._run_multi_boss_daily(max_matches,deadline)
+            if ok:return True,msg
+            if "战斗未核验结算" in msg or "当前伤害" in msg:
+                return False,msg
+            # A transient OCR miss/entry animation is not sufficient evidence to stop.
+            logger.info("[雪落多人] 伤害尚未核验达标（%s），45秒后再复核。",msg)
+            self.nav.sleep(45.0)
+        return False,"多人到达配置时限，累计伤害及档位奖励待核验"
+
     def run(self) -> TaskResult:
         req_slot = self.required_squad_slot()
         if req_slot > 0:
@@ -2424,29 +2450,13 @@ class SnowRealmDailyTask(SafeEventTask):
             else:
                 all_settled = False
 
-        if pending_multi and self._is_snow_entry_home(self._capture_raw()):
-            lobby_misses=0
-            while time.time() < multi_deadline:
-                self.nav.check_control()
-                played, ok_multi, msg = self._run_multi_boss_daily(per_mode, multi_deadline)
-                if ok_multi:
-                    details.append(msg)
-                    break
-                if not getattr(self,"_multi_pending",False):
-                    if self._is_snow_entry_home(self._capture_raw()) and lobby_misses<2:
-                        lobby_misses+=1
-                    else:
-                        details.append(msg)
-                        all_settled=False
-                        break
-                else:
-                    lobby_misses=0
-                # The previous match can still be running; do not tap every few seconds.
-                self.nav.sleep(45.0)
-            else:
-                details.append("多人队友尚未完成战斗，伤害及档位奖励待核验")
-                all_settled = False
-            self._back_to_snow_home()
+        if pending_multi:
+            ok_multi,msg=self._retry_pending_multi(per_mode,multi_deadline)
+            details.append(msg)
+            all_settled=all_settled and ok_multi
+            if not self._back_to_snow_home():
+                details.append("多人收尾未核验到主页，保留现场")
+                return TaskResult(self.display_name,"partial","；".join(details),details=details)
 
         # 战后再次打开右上角「任务」弹窗领取刚完成的每日任务与成就奖励！
         if self._is_snow_entry_home(self._capture_raw()):
