@@ -461,7 +461,7 @@ def test_region_hangup_classifier_and_filter():
 
     # 4. Opt-in seasonal event toggle
     assert match_region_card("异鬼入侵 组队 点击加入", rcfg) is None
-    rcfg_ev = {**rcfg, "seasonal_events": {**rcfg["seasonal_events"], "异鬼活动": True}}
+    rcfg_ev = {**rcfg, "seasonal_events": {**rcfg["seasonal_events"], "异鬼活动": True}, "seasonal_configs": {k:v for k,v in rcfg.get("seasonal_configs",{}).items() if k!="异鬼活动"}}
     assert match_region_card("异鬼入侵 组队 点击加入", rcfg_ev) == ("event:异鬼活动", "异鬼活动")
 
     # 5. Pixel-calibrated 筛选 radio detector & Chat page classifier on real screenshots
@@ -617,7 +617,7 @@ def test_all_toggles_on_off_isolation():
     ):
         c_one = copy.deepcopy(cl_empty)
         c_one["clan"][k] = val
-        assert ClanDailyTask(nav, c_one).is_enabled() is True, f"Clan failed to enable for {k}={val}"
+        assert ClanDailyTask(nav, c_one).is_enabled() is (k!="pray_jade_count"), f"Clan switch mismatch for {k}={val}"
 
     # 4. Verify Arena master ON + all sub OFF -> False; each sub ON -> True
     ar_empty = copy.deepcopy(DEFAULT_CONFIG)
@@ -709,6 +709,8 @@ def test_all_toggles_on_off_isolation():
     assert RegionHangupTask(nav, rg_empty).is_enabled() is False
     rg_ev = copy.deepcopy(rg_empty)
     rg_ev["region"]["seasonal_events"]["镜界百器"] = True
+    assert RegionHangupTask(nav, rg_ev).is_enabled() is False
+    rg_ev["region"]["seasonal_configs"]["镜界百器"]["enabled"] = True
     assert RegionHangupTask(nav, rg_ev).is_enabled() is True
 
 
@@ -1980,6 +1982,7 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     runner_m = DailyRunner.__new__(DailyRunner)
     runner_m.nav = _MockMaintNav()
     runner_m.cfg = copy.deepcopy(DEFAULT_CONFIG)
+    runner_m._run_due_scheduled_game_events=lambda *args,**kw:0
     runner_m._on_task_update = None
     orig_get_reg = runner_mod.get_task_registry
     try:
@@ -3370,7 +3373,7 @@ def test_combat_escape_rank_offpage_and_repeat_signin_fixes():
     s_nav.vision.tooltip_open = False
     assert s_task._read_signin_count(plain_frame) == 15
     s_res = s_task.run()
-    assert s_res.status == "ok" and "今日已签到" in s_res.summary and "15" in s_res.summary, f"Unexpected sign-in result: {s_res}"
+    assert s_res.status == "partial" and "未核验" in s_res.summary, f"Unexpected sign-in result: {s_res}"
 
     # 4. Arena run_until_settled(max_seconds=0): NEVER times out or taps Pause (1242,34); finishes ONLY on death/settlement!
     from nmd3.tasks.base import CombatAdapter
@@ -3547,28 +3550,37 @@ def test_bp_exit_rank_green_return_claim_and_home_gate():
     class _BpTaskVision:
         def __init__(self, has_dot: bool):
             self.has_dot = has_dot
+            self.page = "daily"
 
         def read_text_concat(self, img, roi=None):
-            if roi == (330, 580, 520, 695):
+            if roi == (520,45,1265,135) or roi == (1040,45,1265,135):
+                return "试炼奖励 月度试炼 每日试炼"
+            if self.page=="daily" and roi in ((330,580,520,695),(315,575,585,705)):
                 return "今日试炼进度 65"
-            return "试炼奖励 大奖预览 一键领取 进阶战令"
+            if roi==(260,20,1040,205):return ""
+            if self.page=="monthly":return "可获得试炼点数 已完成试炼"
+            if self.page=="reward":return "试炼奖励 大奖预览 一键领取 进阶战令"
+            return "每日试炼"
 
         def read_text_zones(self, img, rois):
-            return "试炼奖励 大奖预览"
+            return self.read_text_concat(img)
 
         def has_text(self, img, kws, roi=None):
-            return True
+            t=self.read_text_concat(img,roi)
+            return any(k in t for k in kws)
 
         def find_all_text(self, img, kws, roi=None):
             return []
 
         def find_text(self, img, kws, roi=None, exact=False):
-            if "一键领取" in kws:
+            for title,x in (("试炼奖励",695),("月度试炼",925),("每日试炼",1150)):
+                if title in kws:return TextBox(title,.99,x-40,70,x+40,110)
+            if "一键领取" in kws and self.page=="reward":
                 return TextBox("一键领取", 0.99, 595, 640, 690, 674)
             return None
 
         def has_red_dot(self, img, roi=None, min_pixels=25):
-            return self.has_dot
+            return self.has_dot and self.page=="reward"
 
     class _BpTaskNav:
         def __init__(self, has_dot: bool):
@@ -3583,6 +3595,8 @@ def test_bp_exit_rank_green_return_claim_and_home_gate():
 
         def tap(self, x, y, wait=0.0, check_drift=True):
             self.taps.append((x, y))
+            if y<130:
+                self.vision.page="reward" if x<800 else "monthly" if x<1040 else "daily"
 
         def dismiss_reward_popups(self, n=2):
             pass
@@ -5024,7 +5038,7 @@ def test_2026_12_22_full_repo_audit_regressions(tmp_path):
     rcfg["story_boss_max_level"] = 130
     assert match_region_card("地区首领讨伐 快来协助", rcfg) is None
     rcfg["story_boss_min_level"] = 90
-    assert match_region_card("地区首领讨伐 快来协助", rcfg) == ("story_boss", "首领BOSS")
+    assert match_region_card("地区首领讨伐 快来协助", rcfg) is None
 
     reg_t = RegionHangupTask.__new__(RegionHangupTask)
     reg_t.cfg = copy.deepcopy(DEFAULT_CONFIG)
@@ -5383,16 +5397,19 @@ def test_pure_jade_reward_modal_and_arena_goal_logic(tmp_path):
             is_home=lambda _im: True,
             check_control=lambda: None,
         )
-        rb_seq = [0, 2, 3]
-        runner.vision = SimpleNamespace(read_rice_balls=lambda _im: rb_seq.pop(0))
+        runner._run_due_scheduled_game_events=lambda *args,**kw:0
+        balance=[0]
+        runner.vision = SimpleNamespace(read_rice_balls=lambda _im: balance[0])
 
         # Pass 1: rice=0 -> does NOT resume yet, keeps arena_daily pending
         runner.run_timed_maintenance_pass("测试饭团为0")
         assert resumed_calls == [] and runner._pending_rice_ball_ids == ["arena_daily"]
         # Pass 2: rice=2 -> resumes, still short -> keeps arena_daily pending
+        balance[0]=2
         runner.run_timed_maintenance_pass("测试饭团恢复2")
         assert resumed_calls == [1] and runner._pending_rice_ball_ids == ["arena_daily"]
         # Pass 3: rice=3 -> resumes, finishes 3/3 -> clears pending list!
+        balance[0]=3
         runner.run_timed_maintenance_pass("测试饭团恢复3")
         assert resumed_calls == [1, 2] and runner._pending_rice_ball_ids == []
     finally:
@@ -5540,11 +5557,13 @@ def test_2026_12_25_update_dynamic_tabs_s0_arena_promo():
     from datetime import datetime, timedelta, timezone
     from nmd3.tasks.shop_summon import ShopAllInOneTask
     cn = timezone(timedelta(hours=8))
-    sun_late = datetime(2026, 12, 27, 23, 30, tzinfo=cn)
-    mon_0459 = datetime(2026, 12, 28, 4, 59, tzinfo=cn)
+    sat_late = datetime(2026, 12, 26, 23, 30, tzinfo=cn)
+    sun_0504 = datetime(2026, 12, 27, 5, 4, tzinfo=cn)
+    sun_0505 = datetime(2026, 12, 27, 5, 5, tzinfo=cn)
     mon_0500 = datetime(2026, 12, 28, 5, 0, tzinfo=cn)
-    assert ShopAllInOneTask._ss_scroll_week_key(mon_0459) == ShopAllInOneTask._ss_scroll_week_key(sun_late)
-    assert ShopAllInOneTask._ss_scroll_week_key(mon_0500) != ShopAllInOneTask._ss_scroll_week_key(mon_0459)
+    assert ShopAllInOneTask._ss_scroll_week_key(sun_0504) == ShopAllInOneTask._ss_scroll_week_key(sat_late)
+    assert ShopAllInOneTask._ss_scroll_week_key(sun_0505) != ShopAllInOneTask._ss_scroll_week_key(sun_0504)
+    assert ShopAllInOneTask._ss_scroll_week_key(mon_0500) == ShopAllInOneTask._ss_scroll_week_key(sun_0505)
 
     # 3c. Figure-1 pre-group '疾风模式' matches '得分翻倍' when calligraphy '疾风' OCRs as '派风', and handles group-picker step!
     fg_stage = {"step": 0, "taps": []}
@@ -8069,6 +8088,8 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
             return None
         def has_paid_currency(self, *a, **kw):
             return False
+        def is_safe_non_jade_roi(self,*a,**kw):
+            return True
         def has_text(self, *a, **kw):
             return False
 
@@ -8094,6 +8115,7 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
     bf_task = BountyDailyTask.__new__(BountyDailyTask)
     bf_task.nav = _BFNav()
     bf_task._read_daily_remaining = lambda img: bf_state["rem"]
+    bf_task._is_daily_board = lambda img: not bf_state["modal_open"] or bf_state["claimed"]
     ok_bf, msg_bf = bf_task._claim_free_daily_count()
     assert ok_bf is True and "0->1" in msg_bf, (ok_bf, msg_bf, bf_state)
     assert bf_state["taps"][0] == (386, 169), f"Expected 每日首次免费 anchor (386,169), got {bf_state['taps']}"

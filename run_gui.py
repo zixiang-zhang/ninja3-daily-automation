@@ -203,8 +203,11 @@ class Nmd3AssistantGUI(tk.Tk):
     def _route_import(self) -> None:
         """Upload an existing route/macro file, analyse + convert it into a
         named route for the selected difficulty/map/style."""
+        if self._route_busy():
+            messagebox.showinfo("正在运行", "请先停止录制、验证或任务再导入跑法。")
+            return
         from tkinter import filedialog
-
+        from nmd3.core.instance_lock import InstanceLock
         from nmd3.core.route import import_route_file
 
         src = filedialog.askopenfilename(
@@ -218,14 +221,15 @@ class Nmd3AssistantGUI(tk.Tk):
         from nmd3.core.route import segment_from_label
         segment = segment_from_label(self._route_segment_var.get())
         try:
-            route = import_route_file(
-                Path(src), name=name,
-                difficulty=self._route_diff_var.get(),
-                map_name=self._route_map_var.get(),
-                style=style_map.get(self._route_style_var.get(), "custom"),
-                root=BASE_DIR,
-                segment=segment, validation_state="draft",
-            )
+            with InstanceLock(BASE_DIR):
+                route = import_route_file(
+                    Path(src), name=name,
+                    difficulty=self._route_diff_var.get(),
+                    map_name=self._route_map_var.get(),
+                    style=style_map.get(self._route_style_var.get(), "custom"),
+                    root=BASE_DIR,
+                    segment=segment, validation_state="draft",
+                )
         except Exception as exc:
             self._route_status.config(text=f"导入失败: {exc}")
             return
@@ -245,11 +249,8 @@ class Nmd3AssistantGUI(tk.Tk):
         from nmd3.core.adb_client import AdbClient
         from nmd3.core.route import RouteRecorder, RouteVideoRecorder
 
-        if self.worker_thread and self.worker_thread.is_alive():
-            messagebox.showinfo("正在运行", "当前已有日常或测试任务正在执行，请先停止后再录制跑法。")
-            return
-        if getattr(self, "_route_verify_stop_event", None) is not None:
-            messagebox.showinfo("正在验证", "当前正在验证跑法，请先停止验证后再录制。")
+        if self._route_busy():
+            messagebox.showinfo("正在运行", "请先停止当前任务、录制、验证或连接检查，再开始录制。")
             return
 
         # Immediate feedback first: probing ports runs off the Tk main thread.
@@ -646,6 +647,8 @@ class Nmd3AssistantGUI(tk.Tk):
             state={"draft":"待验证","verified":"已验证"}.get(r.validation_state,"旧版")
             if r.comparison.get("total"):state+=f" {r.comparison.get('percent',0):.1f}%"
             label = f"{r.difficulty}-{r.map_name}-{segment_label(r.segment)}-{r.name} ({r.action_count}操作) [{state}]"
+            if label in self._route_verify_files:
+                label += f" · {path.stem}"
             names.append(label)
             self._route_verify_files[label] = path
         if hasattr(self, "_route_verify_combo") and self._route_verify_combo.winfo_exists():
@@ -660,10 +663,16 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_show_comparison()
 
     def _route_busy(self):
-        worker=getattr(self,"worker_thread",None)
-        return bool((worker and worker.is_alive()) or getattr(self,"_route_recorder",None) is not None or
-                    getattr(self,"_route_connecting",False) or getattr(self,"_route_saving",False) or
-                    getattr(self,"_route_verify_stop_event",None) is not None)
+        # Optional instance state may not exist during GUI construction.
+        # Avoid tkinter's attribute forwarding for our own Python attributes.
+        state=self.__dict__
+        worker=state.get("worker_thread")
+        return bool((worker and worker.is_alive()) or state.get("_worker_completion_pending",False) or
+                    state.get("_run_lock") is not None or
+                    state.get("_route_recorder") is not None or
+                    state.get("_route_connecting",False) or state.get("_route_saving",False) or
+                    state.get("_route_verify_stop_event") is not None or
+                    state.get("_probe_running",False))
 
     def _route_update_actions(self, route=None):
         from nmd3.core.route import route_video_path,route_input_timing_path,list_archived_routes,eligible_match_route
@@ -677,9 +686,11 @@ class Nmd3AssistantGUI(tk.Tk):
             "_route_restore_btn":bool(list_archived_routes(BASE_DIR)) and not busy,
             "_route_default_btn":available and not busy and eligible_match_route(route,route.difficulty,route.map_name,route.segment),
             "_route_verify_btn":available and not busy,
+            "_route_rec_btn":not busy,
+            "_route_import_btn":not busy,
         }
         for name,enabled in states.items():
-            widget=getattr(self,name,None)
+            widget=self.__dict__.get(name)
             if widget is not None:widget.config(state="normal" if enabled else "disabled")
 
     def _route_archive_selected(self):
@@ -736,7 +747,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_status.config(text=f"已设置作者默认：{r.difficulty}-{r.map_name}-{segment_label(r.segment)}；个人跑法与录像不变。")
 
     def _route_show_comparison(self, _event=None):
-        if not hasattr(self,"_route_comparison_label"):return
+        if self.__dict__.get("_route_comparison_label") is None:return
         from nmd3.core.route import Route
         path=getattr(self,"_route_verify_files",{}).get(self._route_verify_var.get())
         try:r=Route.load(path) if path else None
@@ -767,11 +778,8 @@ class Nmd3AssistantGUI(tk.Tk):
         from nmd3.core.route import Route,route_artifact_paths,save_verification_and_cleanup
         from nmd3.core.route_verify import verify_route
 
-        if self.worker_thread and self.worker_thread.is_alive():
-            messagebox.showinfo("正在运行", "当前已有日常或测试任务正在执行，请先停止后再验证跑法。")
-            return
-        if getattr(self, "_route_recorder", None) is not None or getattr(self,"_route_saving",False):
-            messagebox.showinfo("正在录制", "当前正在录制跑法，请先停止录制后再验证。")
+        if self._route_busy():
+            messagebox.showinfo("正在运行", "请先停止当前任务、录制、验证或连接检查，再验证跑法。")
             return
 
         label = self._route_verify_var.get()
@@ -779,8 +787,19 @@ class Nmd3AssistantGUI(tk.Tk):
         if not path:
             self._route_status.config(text="先在「验证跑法」里选一条已保存的跑法。")
             return
-        route = Route.load(path)
+        try:
+            route = Route.load(path)
+        except (OSError, ValueError) as exc:
+            self._route_status.config(text=f"跑法读取失败：{exc}")
+            return
         previous_media=route_artifact_paths(route,BASE_DIR,verification_only=True)
+        # Freeze config for the worker. Edits/saves while verifying must not
+        # change the device, OCR, or execution policy half way through a run.
+        try:
+            verify_cfg=self._collect_ui_into_cfg(copy.deepcopy(self.cfg),strict=True)
+        except tk.TclError as exc:
+            self._route_status.config(text=f"配置有误：{exc}")
+            return
         stop_event = _th.Event()
         self._route_verify_stop_event = stop_event
         self._route_show_comparison()
@@ -790,9 +809,24 @@ class Nmd3AssistantGUI(tk.Tk):
         def _worker():
             try:
                 video_result={}
-                outcome=verify_route(route,self.cfg,BASE_DIR,self._route_log,
+                outcome=verify_route(route,verify_cfg,BASE_DIR,self._route_log,
                     lambda im:self.after(0,lambda i=im:self._update_preview(i)),
                     stop_event=stop_event,video_result=video_result)
+                # An interrupted or unstarted verification is not evidence
+                # that a previously passing route failed. Keep its metadata
+                # and original verification footage; only discard new media
+                # which has never been referenced by another route.
+                if stop_event.is_set() or (outcome is None and not video_result):
+                    if video_result:
+                        from nmd3.core.route import purge_recording_artifacts
+                        from nmd3.core.instance_lock import InstanceLock
+                        try:
+                            with InstanceLock(BASE_DIR):
+                                purge_recording_artifacts([video_result.get(k, "") for k in ("video","trace","input_timing_path")],BASE_DIR)
+                        except Exception as exc:
+                            self._route_log(f"临时验证文件暂未清理：{exc}")
+                    self._route_log("验证未完成，原有验证结果及录像保留。")
+                    return
                 endpoint_ok=route.segment in ("first","second") and outcome=="shop" and not stop_event.is_set() and not route.capture_error
                 comparison=None
                 if video_result:
@@ -1190,6 +1224,25 @@ class Nmd3AssistantGUI(tk.Tk):
 
         # ----- Right: Elevated Preview + Module Flow + Dark Ink Console -----
         self._build_right_panel(right_col)
+        self._hide_unimplemented_widgets(root_box)
+
+    def _hide_unimplemented_widgets(self, root):
+        """Keep legacy configuration values, not misleading clickable TODOs.
+
+        Implemented but awaiting real-game verification remain available;
+        time-gated Wudao choices stay visible and disabled until implemented.
+        """
+        for child in root.winfo_children():
+            hidden = (getattr(child, "_nmd3_unimplemented", False)
+                      or getattr(child, "unimplemented", False)
+                      or (isinstance(child, CircleToggle) and "未实现" in child.badge))
+            if hidden:
+                if child.winfo_manager() == "pack":
+                    child.pack_forget()
+                elif child.winfo_manager() == "grid":
+                    child.grid_remove()
+                continue
+            self._hide_unimplemented_widgets(child)
 
     def _redraw_header_banner(self, event=None) -> None:
         w = event.width if event else 1280
@@ -1215,14 +1268,16 @@ class Nmd3AssistantGUI(tk.Tk):
         )
 
     def _on_theme_change(self, _e=None) -> None:
-        if self.worker_thread and self.worker_thread.is_alive():
-            messagebox.showinfo("正在运行", "任务运行中不能切换主题（会重建界面并丢失停止按钮），请先停止任务。")
+        if self._route_busy():
+            messagebox.showinfo("正在运行", "请先停止任务、录制或验证后切换主题。")
             self._theme_var.set(self.theme_name)
             return
         chosen = self._theme_var.get()
         if chosen not in THEMES or chosen == self.theme_name:
             return
-        self._save_ui_to_config(silent=True)
+        if not self._save_ui_to_config(silent=True):
+            self._theme_var.set(self.theme_name)
+            return
         self.theme_name = chosen
         self.theme = THEMES[chosen]
         self.icons = IconCache(self.theme)
@@ -1272,6 +1327,8 @@ class Nmd3AssistantGUI(tk.Tk):
             page._on_mousewheel(event)
 
     def _switch_tab(self, key: str) -> None:
+        if self._active_tab_key == "module_test" and key != "module_test":
+            self._flush_module_test_entries()
         self._active_tab_key = key
         for k, frame in self._pages.items():
             if k == key:
@@ -1625,7 +1682,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         # ----- 3.2 异鬼活动 -----
         yg = s_cfgs.get("异鬼活动", {})
-        p_yg, t_yg = _make_ev_pane("异鬼活动", "自定义等级区间 · 地区用卡与自清异鬼")
+        p_yg, t_yg = _make_ev_pane("异鬼活动", "自定义等级区间 · 地区招募")
         yg_r1 = tk.Frame(p_yg, bg=t["surface"])
         yg_r1.pack(fill="x", pady=(0, 5))
         tk.Label(yg_r1, text="BOSS等级:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(2, 6))
@@ -1634,6 +1691,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._make_spin(yg_r1, self._get_int_var("region.seasonal_configs.异鬼活动.max_level", int(yg.get("max_level", 135))), 20, 165, 5, 4).pack(side="left")
 
         yg_r2 = tk.Frame(p_yg, bg=t["surface"])
+        yg_r2._nmd3_unimplemented = True
         yg_r2.pack(fill="x", pady=(0, 5))
         _reg(t_yg, ev_vars["异鬼活动"], CircleToggle(yg_r2, "地区使用卡牌", self._get_bool_var("region.seasonal_configs.异鬼活动.use_cards_enabled", bool(yg.get("use_cards_enabled", False))), self.icons, t, badge="未实现")).pack(side="left", padx=(2, 8))
         self._make_combo(yg_r2, self._get_str_var("region.seasonal_configs.异鬼活动.card_count", str(yg.get("card_count", "5张"))), ["1张", "2张", "3张", "4张", "5张"], width=6).pack(side="left", padx=(0, 8))
@@ -1650,6 +1708,7 @@ class Nmd3AssistantGUI(tk.Tk):
         _reg(t_yg, ev_vars["异鬼活动"], CircleToggle(yg_r3, "奖励截图", self._get_bool_var("region.seasonal_configs.异鬼活动.reward_screenshot", bool(yg.get("reward_screenshot", False))), self.icons, t)).pack(side="left")
 
         yg_r4 = tk.Frame(p_yg, bg=t["surface"])
+        yg_r4._nmd3_unimplemented = True
         yg_r4.pack(fill="x", pady=(0, 4))
         _reg(t_yg, ev_vars["异鬼活动"], CircleToggle(yg_r4, "清理异鬼", self._get_bool_var("region.seasonal_configs.异鬼活动.clear_own_yigui", bool(yg.get("clear_own_yigui", False))), self.icons, t, badge="未实现")).pack(side="left", padx=(2, 8))
         self._make_combo(yg_r4, self._get_str_var("region.seasonal_configs.异鬼活动.clear_difficulty", str(yg.get("clear_difficulty", "普通"))), ["普通", "特殊"], width=6).pack(side="left", padx=(0, 6))
@@ -1666,10 +1725,10 @@ class Nmd3AssistantGUI(tk.Tk):
             ev_vars["拟态特训"],
             CircleToggle(
                 p_nt,
-                "做每日任务并领奖（出售1个β核心 / 看3位好友商人 / 分享1次）[收益低，建议手动]",
+                "做每日任务并领奖（待开放实装）",
                 self._get_bool_var("region.seasonal_configs.拟态特训.do_daily_tasks", bool(nt.get("do_daily_tasks", False))),
                 self.icons,
-                t,
+                t, badge="未实现",
             ),
         ).pack(anchor="w", padx=2, pady=(0, 4))
         _add_tip(p_nt, "① 挑战失败【不会】消耗能量；精英难度请配好主力，低配可先手动选体验忍者。", "blue")
@@ -1720,7 +1779,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         hy_r2 = tk.Frame(p_hy, bg=t["surface"])
         hy_r2.pack(fill="x", pady=(0, 5))
-        _reg(t_hy, ev_vars["海音长鸣"], CircleToggle(hy_r2, "救援模式", self._get_bool_var("region.seasonal_configs.海音长鸣.rescue_mode", bool(hy.get("rescue_mode", False))), self.icons, t)).pack(side="left", padx=(2, 14))
+        _reg(t_hy, ev_vars["海音长鸣"], CircleToggle(hy_r2, "救援模式", self._get_bool_var("region.seasonal_configs.海音长鸣.rescue_mode", bool(hy.get("rescue_mode", False))), self.icons, t, badge="未实现")).pack(side="left", padx=(2, 14))
         _reg(t_hy, ev_vars["海音长鸣"], CircleToggle(hy_r2, "接受邀请", self._get_bool_var("region.seasonal_configs.海音长鸣.accept_invite", bool(hy.get("accept_invite", False))), self.icons, t)).pack(side="left", padx=(0, 14))
         tk.Label(hy_r2, text="忍阶(炼狱):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
         self._make_combo(hy_r2, self._get_str_var("region.seasonal_configs.海音长鸣.rank_limit", str(hy.get("rank_limit", "影忍及以上"))), rank_choices, width=11).pack(side="left")
@@ -1728,26 +1787,21 @@ class Nmd3AssistantGUI(tk.Tk):
         hy_r3 = tk.Frame(p_hy, bg=t["surface"])
         hy_r3.pack(fill="x", pady=(0, 5))
         _reg(t_hy, ev_vars["海音长鸣"], CircleToggle(hy_r3, "奖励截图", self._get_bool_var("region.seasonal_configs.海音长鸣.reward_screenshot", bool(hy.get("reward_screenshot", False))), self.icons, t)).pack(side="left", padx=(2, 16))
-        tk.Label(hy_r3, text="扔卡牌时机:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
-        self._make_combo(
-            hy_r3,
-            self._get_str_var("region.seasonal_configs.海音长鸣.card_throw_timing", str(hy.get("card_throw_timing", "开局就扔"))),
-            ["开局就扔", "忍术开完后再扔"],
-            width=15,
-        ).pack(side="left")
+        self._get_str_var("region.seasonal_configs.海音长鸣.card_throw_timing", str(hy.get("card_throw_timing", "开局就扔")))
 
-        DashedDivider(p_hy, t, "幻音塔单人玩法")
+        DashedDivider(p_hy, t, "幻音塔单人玩法")._nmd3_unimplemented = True
         _reg(
             t_hy,
             ev_vars["海音长鸣"],
-            CircleToggle(p_hy, "幻音塔爬塔（逐层打BOSS直到失败或音符耗尽）", self._get_bool_var("region.seasonal_configs.海音长鸣.tower_climb", bool(hy.get("tower_climb", False))), self.icons, t),
+            CircleToggle(p_hy, "幻音塔爬塔（逐层打BOSS直到失败或音符耗尽）", self._get_bool_var("region.seasonal_configs.海音长鸣.tower_climb", bool(hy.get("tower_climb", False))), self.icons, t, badge="未实现"),
         ).pack(anchor="w", padx=2, pady=(0, 4))
         hy_r4 = tk.Frame(p_hy, bg=t["surface"])
+        hy_r4._nmd3_unimplemented = True
         hy_r4.pack(fill="x", pady=(0, 4))
         _reg(t_hy, ev_vars["海音长鸣"], CircleToggle(hy_r4, "幻音塔每日任务", self._get_bool_var("region.seasonal_configs.海音长鸣.tower_daily", bool(hy.get("tower_daily", False))), self.icons, t)).pack(side="left", padx=(2, 8))
         self._make_combo(hy_r4, self._get_str_var("region.seasonal_configs.海音长鸣.tower_target_floor", str(hy.get("tower_target_floor", "打第19层"))), [f"打第{n}层" for n in range(1, 33)], width=9).pack(side="left", padx=(0, 6))
         self._make_combo(hy_r4, self._get_str_var("region.seasonal_configs.海音长鸣.tower_drop_on_fail", str(hy.get("tower_drop_on_fail", "每次失败降2层"))), [f"每次失败降{n}层" for n in range(1, 6)], width=13).pack(side="left")
-        _add_tip(p_hy, "• 落铃谷多人失败【扣能量】只有基础奖励，噩梦通常不建议选；幻音塔爬塔前建议换高级卡并选「忍术开完后再扔」。", "red")
+        _add_tip(p_hy, "• 落铃谷多人失败【扣能量】只有基础奖励，噩梦通常不建议选；幻音塔单人、救援及扔卡功能暂未实装。", "red")
 
         # Activate selected seasonal activity pill
         if self._active_seasonal_ev not in self._seasonal_frames:
@@ -1761,7 +1815,7 @@ class Nmd3AssistantGUI(tk.Tk):
             self.icons,
             t,
             status_badge="部分实现",
-            tooltip="勾选总开关后可在地区频道自动识别对应招募卡并进房参战；下方专属细项暂未实现，勾选仅保存配置。",
+            tooltip="勾选总开关后可在地区频道自动识别对应招募卡并进房参战；只显示已实现的基础招募开关，专属细节暂未开放。",
         )
         c_ext.pack(fill="x", pady=(0, 10))
         sea_par = self.cfg.get("parrot", {}).get("seasonal_detail", {}) if isinstance(self.cfg.get("parrot"), dict) else {}
@@ -1776,7 +1830,7 @@ class Nmd3AssistantGUI(tk.Tk):
             c_ext.register_toggle(
                 CircleToggle(row, ev_name, self._get_bool_var(f"region.seasonal_events.{ev_name}", bool(s_flags.get(ev_name, False))), self.icons, t, badge="基础识别")
             ).pack(side="left", padx=(4, 6))
-            tk.Label(row, text="地区频道基础进房已实现，下方专属细项暂未实现", bg=t["surface"], fg=t["text_muted"], font=(FONT_FAMILY, 8)).pack(side="left")
+            tk.Label(row, text="基础招募进房已实现", bg=t["surface"], fg=t["text_muted"], font=(FONT_FAMILY, 8)).pack(side="left")
             return row
 
         def _sea_box(ev_name: str) -> tk.Frame:
@@ -1788,6 +1842,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 padx=8,
                 pady=6,
             )
+            box._nmd3_unimplemented = True
             box.pack(fill="x", padx=4, pady=(2, 4))
             hdr = tk.Frame(box, bg=t["unimpl_bg"])
             hdr.pack(fill="x", pady=(0, 4))
@@ -2602,7 +2657,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_rec_btn.pack(side="left", padx=(0, 6))
         self._route_stop_btn = tk.Button(rr2b, text="停止并保存", font=(FONT_FAMILY, 9), state="disabled", command=self._route_record_stop)
         self._route_stop_btn.pack(side="left", padx=(0, 6))
-        tk.Button(rr2b, text="导入跑法文件", font=(FONT_FAMILY, 9), command=self._route_import).pack(side="left")
+        self._route_import_btn = tk.Button(rr2b, text="导入跑法文件", font=(FONT_FAMILY, 9), command=self._route_import)
+        self._route_import_btn.pack(side="left")
 
         # Per-map style table: pick a style per map; unpicked = author default.
         self._route_map_rows = tk.Frame(c_route.body, bg=t["surface"])
@@ -2708,8 +2764,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self._add_circle(g_cl, c4, "clan.pray_free", "家族祈福 (0/5 免费)", c["pray_free"], 0, 0)
         pj = tk.Frame(g_cl, bg=t["surface"])
         pj.grid(row=0, column=1, sticky="w", padx=8, pady=4)
-        tk.Label(pj, text="额外勾玉祈福(0~4次):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
-        self._make_spin(pj, self._get_int_var("clan.pray_jade_count", int(c.get("pray_jade_count", 0))), 0, 4, 1, 4).pack(side="left")
+        tk.Label(pj, text="额外勾玉祈福（零勾玉模式停用）", bg=t["surface"], fg=t["text_muted"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 5))
+        self._get_int_var("clan.pray_jade_count", int(c.get("pray_jade_count", 0)))
         self._add_circle(g_cl, c4, "clan.boss_claim_and_run", "家族首领领奖 / 邀族员+喊话开打", c["boss_claim_and_run"], 1, 0)
         bw = tk.Frame(g_cl, bg=t["surface"])
         bw.grid(row=1, column=1, sticky="w", padx=8, pady=4)
@@ -2994,6 +3050,7 @@ class Nmd3AssistantGUI(tk.Tk):
                         padx=8,
                         pady=6,
                     )
+                    box._nmd3_unimplemented = True
                     box.pack(fill="x", padx=4, pady=(8, 4))
                     hdr = tk.Frame(box, bg=t["unimpl_bg"])
                     hdr.pack(fill="x", pady=(0, 4))
@@ -3033,7 +3090,9 @@ class Nmd3AssistantGUI(tk.Tk):
                 else:
                     key, label, default = it
                     badge = ""
-                self._add_circle(g, c, key, label, bool(default), i // cols, i % cols, badge=badge)
+                widget = self._add_circle(g, c, key, label, bool(default), i // cols, i % cols, badge=badge)
+                if "待开放核验" in badge:
+                    widget.set_dimmed(True)
             return g
 
         def _inline_pill(row, bg_c, badge: str) -> None:
@@ -3050,6 +3109,7 @@ class Nmd3AssistantGUI(tk.Tk):
             row.pack(fill="x", padx=6, pady=3)
             tk.Label(row, text=label, bg=bg_c, fg=t["text_sub"] if (badge or getattr(c, "unimplemented", False)) else t["text"], font=(FONT_FAMILY, 9)).pack(side="left")
             self._make_combo(row, self._get_str_var(key, str(default)), values, width=width).pack(side="left", padx=(6, 0))
+            row._nmd3_unimplemented = "未实现" in badge
             _inline_pill(row, bg_c, badge)
 
         def entry_row(c, label, key, default, width=28, badge=""):
@@ -3058,6 +3118,7 @@ class Nmd3AssistantGUI(tk.Tk):
             row.pack(fill="x", padx=6, pady=3)
             tk.Label(row, text=label, bg=bg_c, fg=t["text_sub"] if (badge or getattr(c, "unimplemented", False)) else t["text"], font=(FONT_FAMILY, 9)).pack(side="left")
             self._make_entry(row, self._get_str_var(key, str(default)), width=width).pack(side="left", padx=(6, 0))
+            row._nmd3_unimplemented = "未实现" in badge
             _inline_pill(row, bg_c, badge)
 
         def spin_row(c, label, key, default, lo, hi, badge=""):
@@ -3066,6 +3127,7 @@ class Nmd3AssistantGUI(tk.Tk):
             row.pack(fill="x", padx=6, pady=3)
             tk.Label(row, text=label, bg=bg_c, fg=t["text_sub"] if (badge or getattr(c, "unimplemented", False)) else t["text"], font=(FONT_FAMILY, 9)).pack(side="left")
             self._make_spin(row, self._get_int_var(key, int(default)), lo, hi, width=7).pack(side="left", padx=(6, 0))
+            row._nmd3_unimplemented = "未实现" in badge
             _inline_pill(row, bg_c, badge)
 
         if "verify" in sections:
@@ -3561,6 +3623,7 @@ class Nmd3AssistantGUI(tk.Tk):
     def _refresh_module_test_list(self) -> None:
         if self.__dict__.get("_test_listbox") is None:
             return
+        self._flush_module_test_entries()
         query = self._test_search_var.get().strip().lower()
         history = load_history(BASE_DIR, self.cfg)
         self._test_listbox.delete(0, "end")
@@ -3589,6 +3652,8 @@ class Nmd3AssistantGUI(tk.Tk):
         elif self._test_list_ids:
             self._test_listbox.selection_set(0)
             self._test_selected_id = self._test_list_ids[0]
+        else:
+            self._test_selected_id = ""
         self._update_module_test_expectations()
         self._update_module_test_checked_label()
 
@@ -3630,14 +3695,24 @@ class Nmd3AssistantGUI(tk.Tk):
         if event.x <= 26:
             idx = self._test_listbox.nearest(event.y)
             if 0 <= idx < len(self._test_list_ids):
+                self._flush_module_test_entries()
+                self._test_option_committers = []
+                self._test_options_rendered_for = ""
                 self._test_selected_id = self._test_list_ids[idx]
                 self._toggle_module_test_checked(self._test_list_ids[idx])
                 return "break"
         return None
 
     def _on_module_test_double_click(self, event) -> None:
+        # First click in the checkbox column already toggled it; a double
+        # click there must not undo that first toggle on the second event.
+        if event.x <= 26:
+            return "break"
         idx = self._test_listbox.nearest(event.y)
         if 0 <= idx < len(self._test_list_ids):
+            self._flush_module_test_entries()
+            self._test_option_committers = []
+            self._test_options_rendered_for = ""
             self._test_selected_id = self._test_list_ids[idx]
             self._toggle_module_test_checked(self._test_list_ids[idx])
         return "break"
@@ -3649,6 +3724,8 @@ class Nmd3AssistantGUI(tk.Tk):
                      if s["task_id"] == self._test_selected_id), None)
         if spec is None:
             self._test_expect_label.configure(text="预期清单：先选一个模块")
+            self._render_module_test_options()
+            self._update_module_test_options_summary()
             return
         lines = "\n".join(f"  · {e}" for e in spec["expectations"])
         self._test_expect_label.configure(
@@ -3834,6 +3911,7 @@ class Nmd3AssistantGUI(tk.Tk):
                       + "（点回该模块可查看/修改）") if parts else "")
 
     def _toggle_test_subpanel(self, tid: str) -> None:
+        self._flush_module_test_entries()
         default_open = (tid == "mystery_shop")
         cur = self._test_subpanel_expanded.get(tid, default_open)
         self._test_subpanel_expanded[tid] = not cur
@@ -3916,6 +3994,11 @@ class Nmd3AssistantGUI(tk.Tk):
             is_wide = bool(wspec.get("wide", kind in ("multicheck", "slots", "list_str", "text")))
             cell = _alloc_cell(is_wide)
 
+            if path in {"parrot.duel.wudao_guess", "parrot.duel.wudao_guess_screenshot", "clan.pray_jade_count"}:
+                why = "待开放核验" if path.startswith("parrot.duel.") else "零勾玉模式停用"
+                tk.Label(cell, text=f"{label}（{why}）", bg=bg_c, fg=t["text_muted"],
+                         font=(FONT_FAMILY, 9)).pack(side="left")
+                continue
             if kind == "bool":
                 var = tk.BooleanVar(value=bool(value))
                 toggle = CircleToggle(
@@ -4385,6 +4468,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 except ValueError:
                     pass
             sb.configure(command=_cy); sb.bind("<FocusOut>", _cy); sb.bind("<Return>", _cy)
+            self._test_option_committers.append(_cy)
             if fld == "min_level":
                 tk.Label(yr1, text=" - ", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left")
         yr2 = tk.Frame(p_yg, bg=t["surface"]); yr2.pack(fill="x", pady=2)
@@ -4397,7 +4481,6 @@ class Nmd3AssistantGUI(tk.Tk):
         nr1 = tk.Frame(p_nt, bg=t["surface"]); nr1.pack(fill="x", pady=2)
         tk.Label(nr1, text="难度:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 5))
         _ev_combo(nr1, "region.seasonal_configs.拟态特训.difficulty", str(nt.get("difficulty", "精英")), ["入门", "标准", "精英"], width=8).pack(side="left", padx=(0, 14))
-        _ev_bool(nr1, "做每日任务并领奖", "region.seasonal_configs.拟态特训.do_daily_tasks", bool(nt.get("do_daily_tasks", False)), t_nt, ev_vars["拟态特训"]).pack(side="left")
 
         # 天权演武
         tq = s_cfgs.get("天权演武", {}) or {}
@@ -4431,14 +4514,9 @@ class Nmd3AssistantGUI(tk.Tk):
         _ev_combo(hr1, "region.seasonal_configs.海音长鸣.fallback_policy", str(hy.get("fallback_policy", "无难度可打时自动添加难度[简单普通]")),
                   ["无难度可打时留着手动打（能量溢出）", "无难度可打时自动添加难度[简单普通]"], width=26).pack(side="left")
         hr2 = tk.Frame(p_hy, bg=t["surface"]); hr2.pack(fill="x", pady=2)
-        _ev_bool(hr2, "救援模式", "region.seasonal_configs.海音长鸣.rescue_mode", bool(hy.get("rescue_mode", False)), t_hy, ev_vars["海音长鸣"]).pack(side="left", padx=(0, 10))
         _ev_bool(hr2, "接受邀请", "region.seasonal_configs.海音长鸣.accept_invite", bool(hy.get("accept_invite", False)), t_hy, ev_vars["海音长鸣"]).pack(side="left", padx=(0, 10))
         _ev_bool(hr2, "奖励截图", "region.seasonal_configs.海音长鸣.reward_screenshot", bool(hy.get("reward_screenshot", False)), t_hy, ev_vars["海音长鸣"]).pack(side="left")
-        hr3 = tk.Frame(p_hy, bg=t["surface"]); hr3.pack(fill="x", pady=2)
-        _ev_bool(hr3, "幻音塔爬塔", "region.seasonal_configs.海音长鸣.tower_climb", bool(hy.get("tower_climb", False)), t_hy, ev_vars["海音长鸣"]).pack(side="left", padx=(0, 10))
-        _ev_bool(hr3, "幻音塔每日", "region.seasonal_configs.海音长鸣.tower_daily", bool(hy.get("tower_daily", False)), t_hy, ev_vars["海音长鸣"]).pack(side="left", padx=(0, 8))
-        _ev_combo(hr3, "region.seasonal_configs.海音长鸣.tower_target_floor", str(hy.get("tower_target_floor", "打第19层")), [f"打第{n}层" for n in range(1, 33)], width=8).pack(side="left", padx=(0, 6))
-        _ev_combo(hr3, "region.seasonal_configs.海音长鸣.tower_drop_on_fail", str(hy.get("tower_drop_on_fail", "每次失败降2层")), [f"每次失败降{n}层" for n in range(1, 6)], width=12).pack(side="left")
+
 
         if self._test_seasonal_ev not in test_ev_frames:
             self._test_seasonal_ev = six_events[0]
@@ -4511,6 +4589,8 @@ class Nmd3AssistantGUI(tk.Tk):
         sel = self._test_listbox.curselection()
         if sel and sel[0] < len(self._test_list_ids):
             self._flush_module_test_entries()
+            self._test_option_committers = []
+            self._test_options_rendered_for = ""
             self._test_selected_id = self._test_list_ids[sel[0]]
             if self._test_batch is not None:
                 self._test_report = next(
@@ -4529,8 +4609,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self._test_queue.put(("log", line))
 
     def _start_module_test(self) -> None:
-        if self.worker_thread and self.worker_thread.is_alive():
-            messagebox.showinfo("正在运行", "当前已有任务正在执行，请先停止后再测试。")
+        if self._route_busy():
+            messagebox.showinfo("正在运行", "请先停止当前任务、录制、验证或连接检查，再测试。")
             return
         self._flush_module_test_entries()
         # 勾选了就按勾选顺序批量测；没勾选只测当前选中模块
@@ -4541,19 +4621,37 @@ class Nmd3AssistantGUI(tk.Tk):
             return
         mode = self._test_mode_var.get()
         self._test_mode_value = mode
+        try:
+            run_cfg = self._collect_ui_into_cfg(copy.deepcopy(self.cfg), strict=True)
+        except tk.TclError as exc:
+            messagebox.showwarning("无法测试", f"有数字输入框为空或不是数字，请检查后重试。\n{exc}")
+            return
         overrides_by_task = {tid: dict(self._test_overrides[tid])
                              for tid in task_ids if self._test_overrides.get(tid)}
         if mode == "live":
-            extra = ""
-            if overrides_by_task:
-                lines = []
-                for tid, ov in overrides_by_task.items():
-                    rows = options_summary(tid, self._effective_test_cfg(), ov)
+            lines = []
+            warnings = []
+            for tid in task_ids:
+                ov = overrides_by_task.get(tid, {})
+                rows = options_summary(tid, run_cfg, ov)
+                if ov:
                     lines.append(f"{tid}: " + "，".join(
                         f"{r['label']} {r['original_text']}→{r['value_text']}"
                         for r in rows if r["overridden"]))
-                    lines.extend("⚠ " + w for w in spend_override_warnings(ov))
-                extra = "\n临时改选项（只对本次测试）：\n" + "\n".join(lines)
+                # Current config can spend resources even if this particular
+                # run has zero temporary overrides.
+                active = {r["path"]:r["value"] for r in rows
+                          if r["path"] not in ("duel.arena.cat_lottery_claim_chests", "clan.pray_jade_count")}
+                if tid in ("mystery_shop", "shop_all"):
+                    from nmd3.core.module_harness import apply_overrides
+                    ms=apply_overrides(run_cfg,ov).get("daily",{}).get("mystery_shop",{})
+                    for group in ("jade_buy_items","jade_ninja_fragments"):
+                        active.update({f"daily.mystery_shop.{group}.{k}":v for k,v in (ms.get(group,{}) or {}).items()})
+                    active["daily.mystery_shop.custom_jade_fragments"]=ms.get("custom_jade_fragments",[])
+                warnings.extend(f"{tid}: {w.replace('临时改为','生效值为')}" for w in spend_override_warnings(active))
+            extra = ("\n临时改选项（只对本次测试）：\n" + "\n".join(lines)) if lines else ""
+            if warnings:
+                extra += "\n⚠ 当前生效的资源消耗选项：\n" + "\n".join(dict.fromkeys(warnings))
             if not messagebox.askyesno(
                     "实机测试确认",
                     f"将真实操作游戏，按顺序实机测试 {len(task_ids)} 个模块：\n"
@@ -4561,15 +4659,12 @@ class Nmd3AssistantGUI(tk.Tk):
                     + "\n资源类模块（召唤/商店等）勾选了就会真实消耗，请确认。\n"
                     "请确认模拟器已开、游戏在主界面附近。继续？"):
                 return
-        if not self._save_ui_to_config(silent=True):
-            return
         if mode == "live":
             try:
                 self._run_lock = InstanceLock(BASE_DIR).acquire()
             except AlreadyRunningError as e:
                 messagebox.showwarning("已在运行", str(e))
                 return
-        run_cfg = copy.deepcopy(self.cfg)
         expectation = self._test_expect_var.get().strip()
         self.stop_event.clear()
         self.pause_event.clear()
@@ -4629,13 +4724,18 @@ class Nmd3AssistantGUI(tk.Tk):
                            "expectation": expectation, "report_path": ""}
             self._test_queue.put(("done", payload))
 
+        self._worker_completion_pending = True
         self.worker_thread = threading.Thread(target=_worker, daemon=True)
         self.worker_thread.start()
+        self._route_show_comparison()
 
     def _on_module_test_finished(self, report: dict) -> None:
         if self._run_lock is not None:
             self._run_lock.release()
             self._run_lock = None
+        self.worker_thread = None
+        self._worker_completion_pending = False
+        self._route_show_comparison()
         self._test_live_status = {}
         is_batch = isinstance(report, dict) and report.get("kind") == "batch"
         if is_batch:
@@ -4683,8 +4783,12 @@ class Nmd3AssistantGUI(tk.Tk):
 
     def _run_doctor(self) -> None:
         from nmd3.core.doctor import format_doctor_text, run_doctor
-        self._save_ui_to_config(silent=True)
-        result = run_doctor(self.cfg, BASE_DIR)
+        try:
+            cfg = self._collect_ui_into_cfg(copy.deepcopy(self.cfg), strict=True)
+        except tk.TclError as exc:
+            messagebox.showwarning("配置有误", str(exc))
+            return
+        result = run_doctor(cfg, BASE_DIR)
         self._show_module_test_text(format_doctor_text(result))
 
     def _copy_module_test_report(self) -> None:
@@ -4699,10 +4803,11 @@ class Nmd3AssistantGUI(tk.Tk):
         messagebox.showinfo("单模块测试", "报告已复制，可直接粘贴用于反馈定位问题。")
 
     def _judge_module_test(self, user_verdict: str) -> None:
-        if not self._test_report:
+        if (not self._test_report or self._test_report.get("task_id") != self._test_selected_id
+                or self._test_report.get("verdict") == "not_run"):
             messagebox.showinfo(
                 "单模块测试",
-                "先跑一次测试再判定；批量测试后判定作用于当前选中模块。")
+                "当前选中模块没有可判定的本次报告，请先执行测试。")
             return
         record_user_verdict(self._test_report, user_verdict,
                             self._test_note_var.get().strip(), BASE_DIR, self.cfg)
@@ -4813,12 +4918,13 @@ class Nmd3AssistantGUI(tk.Tk):
             return False
 
     def _save_ui_to_config_inner(self, silent: bool = False) -> bool:
-        self._collect_ui_into_cfg(self.cfg, strict=True)
+        pending = self._collect_ui_into_cfg(copy.deepcopy(self.cfg), strict=True)
         # 不再强制覆盖 region.max_runs / bounty auto_join/camp 及各上限：
         # 保存时保留 config 中已有的值（GUI 无对应控件时也不得擅自改）。
 
-        self.cfg.setdefault("ui", {})["theme"] = self.theme_name
-        save_config(self.cfg, CONFIG_PATH)
+        pending.setdefault("ui", {})["theme"] = self.theme_name
+        save_config(pending, CONFIG_PATH)
+        self.cfg = pending
         if not silent:
             logging.getLogger("nmd3.gui").info("配置已保存到 %s", CONFIG_PATH)
         return True
@@ -4849,8 +4955,8 @@ class Nmd3AssistantGUI(tk.Tk):
         messagebox.showinfo("保存配置", f"已覆盖保存模板「{name}」！")
 
     def _load_selected_preset(self) -> None:
-        if self.worker_thread and self.worker_thread.is_alive():
-            messagebox.showinfo("正在运行", "任务运行中不能加载配置模板，请先停止任务。")
+        if self._route_busy():
+            messagebox.showinfo("正在运行", "请先停止任务、录制或验证后加载配置模板。")
             return
         avail = list_presets(PRESETS_DIR)
         name = self.preset_var.get().strip()
@@ -4940,21 +5046,23 @@ class Nmd3AssistantGUI(tk.Tk):
     def _probe_emulator_connection(self) -> None:
         if self._probe_running:
             return
-        if self.worker_thread and self.worker_thread.is_alive():
-            messagebox.showinfo("正在运行", "任务运行中不能检测连接（会与正在执行的 ADB 操作冲突）。")
+        if self._route_busy():
+            messagebox.showinfo("正在运行", "请先停止任务、录制或验证后检测连接。")
             return
         if not self._save_ui_to_config(silent=True):
             return
         self._probe_running = True
+        self._route_show_comparison()
         probe_cfg = copy.deepcopy(self.cfg)
 
         def _worker():
             try:
                 from nmd3.core.adb_client import AdbClient
 
-                adb = AdbClient(probe_cfg.get("emulator", {}), probe_cfg.get("safety", {}))
-                serial = adb.connect()
-                adb._auto_detect_game_package()
+                with InstanceLock(BASE_DIR):
+                    adb = AdbClient(probe_cfg.get("emulator", {}), probe_cfg.get("safety", {}))
+                    serial = adb.connect()
+                    adb._auto_detect_game_package()
                 msg = f"连接成功！\n设备端口: {serial}\n分辨率: {adb.actual_w}x{adb.actual_h}\n游戏渠道包: {adb.game_package or '自动识别'}"
                 self.after(0, lambda: self.lbl_conn_badge.configure(text=f"● {serial}", fg=self.theme["success"]))
                 self.after(0, lambda: messagebox.showinfo("模拟器连接检测", msg))
@@ -4962,6 +5070,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 self.after(0, lambda err=str(e): messagebox.showerror("模拟器连接检测", f"连接失败：{err}"))
             finally:
                 self._probe_running = False
+                self.after(0, self._route_show_comparison)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -5180,8 +5289,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self._start_run(daemon=False, only_task_ids=[task_id])
 
     def _start_run(self, daemon: bool = False, only_task_ids: Optional[List[str]] = None) -> None:
-        if self.worker_thread and self.worker_thread.is_alive():
-            messagebox.showinfo("正在运行", "当前已有任务正在执行，请先停止后再启动新任务。")
+        if self._route_busy():
+            messagebox.showinfo("正在运行", "请先停止当前任务、录制、验证或连接检查，再启动新任务。")
             return
         if not self._save_ui_to_config(silent=True):
             return
@@ -5260,8 +5369,10 @@ class Nmd3AssistantGUI(tk.Tk):
                     ),
                 )
 
+        self._worker_completion_pending = True
         self.worker_thread = threading.Thread(target=_worker, daemon=True)
         self.worker_thread.start()
+        self._route_show_comparison()
 
     def _on_worker_finished(
         self,
@@ -5273,6 +5384,9 @@ class Nmd3AssistantGUI(tk.Tk):
         if self._run_lock is not None:
             self._run_lock.release()
             self._run_lock = None
+        self.worker_thread = None
+        self._worker_completion_pending = False
+        self._route_show_comparison()
         self.btn_start_once.set_state("normal")
         self.btn_start_daemon.set_state("normal")
         for qb in self._quick_buttons:
@@ -5398,21 +5512,20 @@ class Nmd3AssistantGUI(tk.Tk):
         self.after(160, self._poll_logs)
 
     def _on_close(self, _waited_ms: int = 0) -> None:
-        if self.worker_thread and self.worker_thread.is_alive():
+        if self._route_busy():
             if _waited_ms == 0:
-                if not messagebox.askyesno("退出确认", "任务仍在运行中，确定要停止并退出吗？"):
+                if not messagebox.askyesno("退出确认", "当前仍有任务、录制、验证或连接检查，停止并保存后退出？"):
                     return
                 self.stop_event.set()
                 self.pause_event.clear()
-                self.title("正在停止任务，请稍候...")
-            if _waited_ms < 30000:
-                # Wait for the worker to actually stop instead of destroying
-                # the window mid-tap-sequence; force-close after 30s.
-                self.after(500, lambda: self._on_close(_waited_ms + 500))
-                return
-        if self._run_lock is not None:
-            self._run_lock.release()
-            self._run_lock = None
+                self._route_verify_cancel()
+                if getattr(self,"_route_recorder",None) is not None or getattr(self,"_route_connecting",False):
+                    self._route_record_stop()
+                self.title("正在安全停止并保存，请稍候...")
+            # Never release a held instance lock or destroy the app while a
+            # worker is still issuing ADB actions or writing route media.
+            self.after(500, lambda: self._on_close(_waited_ms + 500))
+            return
         self._save_ui_to_config(silent=True)
         self.destroy()
 

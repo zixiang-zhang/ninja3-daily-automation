@@ -39,7 +39,6 @@ class ClanDailyTask(BaseTask):
             return False
         return bool(
             c.get("pray_free", True)
-            or int(c.get("pray_jade_count", 0)) > 0
             or c.get("boss_claim_and_run", True)
             or c.get("prep_dungeon", True)
             or c.get("clan_war", True)
@@ -167,7 +166,6 @@ class ClanDailyTask(BaseTask):
         has_jade = self.nav.vision.has_jade_icon(img, btn_roi, min_pixels=70)
         extra_jade_prays = int(self.cfg.get("clan", {}).get("pray_jade_count", 0))
         want_free = bool(self.cfg.get("clan", {}).get("pray_free", True))
-        allow_jade = extra_jade_prays > 0
 
         def _parse_pray_count(s: str) -> Optional[int]:
             m_p = re.search(r"([0-5O〇o])\s*/\s*5", s or "")
@@ -178,60 +176,36 @@ class ClanDailyTask(BaseTask):
 
         cur_pray_cnt = _parse_pray_count(txt)
 
-        # STRICT SAFETY GUARD + POST-CHECK: free pray always allowed; extra jade prays ONLY if explicitly opted in!
-        if want_free and (not has_jade) and (cur_pray_cnt == 0 or "免费" in txt):
-            p_box = self.nav.vision.find_text(img, ["祈福", "免费"], roi=btn_roi)
-            px, py = (p_box.cx, p_box.cy) if p_box is not None else (305, 650)
-            logger.info("[家族祈福] 检测到免费祈福 (%s)，点击 (%d, %d) 执行祈福...", txt, px, py)
-            self.nav.tap(px, py, wait=5.5)  # Wait for lottery wheel spin animation
-            self.nav.dismiss_reward_popups(4)
-            after_img = self.nav.capture()
-            after_txt = self.nav.vision.read_text_concat(after_img, roi=area_roi)
-            after_cnt = _parse_pray_count(after_txt)
-            after_has_jade = self.nav.vision.has_jade_icon(after_img, btn_roi, min_pixels=70)
-            if after_has_jade or (after_cnt is not None and after_cnt >= 1):
-                msg = "免费祈福已完成(已核验)"
-            else:
-                msg = f"免费祈福未核验完成(仍为:{after_txt or '空OCR'})"
-        elif has_jade or (cur_pray_cnt is not None and cur_pray_cnt >= 1):
-            logger.info("[家族祈福] 今日免费祈福已完成或需勾玉 (%s, jade=%s)，安全跳过。", txt, has_jade)
+        # Real count evidence is authoritative. Jade pixels alone could be
+        # an unrelated green reward icon or OCR misread; never declare today's
+        # free prayer complete solely from a charge-looking button.
+        if not want_free:
+            msg = "免费祈福已按设置跳过"
+        elif cur_pray_cnt is not None and cur_pray_cnt >= 1:
+            logger.info("[家族祈福] 已核验今日祈福次数=%d，跳过重复祈福。", cur_pray_cnt)
             msg = "今日免费祈福已完成(已核验跳过勾玉)"
-        else:
-            msg = f"未能核验家族祈福状态({txt})"
-
-        if allow_jade:
-            # Cap total daily prays at 1 (free) + extra_jade_prays (max 5/5) so re-runs/retries NEVER double-spend Jade!
-            target_total = min(5, 1 + min(extra_jade_prays, 4))
-            jade_done = 0
-            for _ in range(min(extra_jade_prays, 4)):
-                cur = self.nav.capture()
-                cur_txt = self.nav.vision.read_text_concat(cur, roi=area_roi)
-                m_cnt = re.search(r"([0-5])\s*/\s*5", cur_txt)
-                if not m_cnt:
-                    logger.warning("[家族祈福] 无法核验当前祈福次数(%s)，停止额外勾玉祈福防重复扣费。", cur_txt)
-                    msg += " + 额外勾玉祈福未核验已中止"
-                    break
-                cur_n = int(m_cnt.group(1))
-                if cur_n >= target_total:
-                    break
-                logger.info(
-                    "[家族祈福] 按用户勾玉祈福配置执行额外祈福 (当前 %d/5 -> 目标 %d/5)...",
-                    cur_n, target_total,
-                )
-                p_box2 = self.nav.vision.find_text(cur, ["祈福"], roi=btn_roi)
-                px2, py2 = (p_box2.cx, p_box2.cy) if p_box2 is not None else (305, 650)
-                self.nav.tap(px2, py2, wait=5.5)
+        elif (not has_jade) and (cur_pray_cnt == 0 or "免费" in txt):
+            p_box = self.nav.vision.find_text(img, ["祈福", "免费"], roi=btn_roi)
+            btn_text = re.sub(r"\s+", "", p_box.text or "") if p_box is not None else ""
+            if btn_text not in ("祈福", "免费", "免费祈福") or not self.nav.vision.is_safe_non_jade_roi(img, btn_roi, strict_no_jade=True):
+                msg = "免费祈福按钮未核验安全，停止点击"
+            else:
+                logger.info("[家族祈福] 检测到免费祈福 (%s)，点击 (%d, %d) 执行祈福...", txt, p_box.cx, p_box.cy)
+                self.nav.tap(p_box.cx, p_box.cy, wait=5.5)
                 self.nav.dismiss_reward_popups(4)
-                after_j = self.nav.capture()
-                after_j_txt = self.nav.vision.read_text_concat(after_j, roi=area_roi)
-                m_after = re.search(r"([0-5])\s*/\s*5", after_j_txt)
-                if m_after and int(m_after.group(1)) <= cur_n:
-                    logger.warning("[家族祈福] 勾玉祈福后次数未递增(%s)，停止继续点击。", after_j_txt)
-                    msg += " + 额外勾玉祈福未核验递增"
-                    break
-                jade_done += 1
-            if jade_done:
-                msg += f" + 额外勾玉祈福{jade_done}次"
+                after_img = self.nav.capture()
+                after_txt = self.nav.vision.read_text_concat(after_img, roi=area_roi)
+                after_cnt = _parse_pray_count(after_txt)
+                if after_cnt is not None and after_cnt >= 1 and (cur_pray_cnt is None or after_cnt > cur_pray_cnt):
+                    self.note_progress("clan_free_pray",after_cnt)
+                    msg = "免费祈福已完成(已核验)"
+                else:
+                    msg = f"免费祈福未核验完成(仍为:{after_txt or '空OCR'})"
+        else:
+            msg = f"未能核验家族祈福状态({txt})，安全跳过勾玉"
+
+        if extra_jade_prays > 0:
+            msg += "；严格零勾玉保护已跳过额外祈福"
 
         self._safe_back_to_clan_hall(1)
         return msg
@@ -2075,7 +2049,7 @@ class ClanDailyTask(BaseTask):
 
     def _is_clan_war_done_today(self) -> bool:
         """检查今日(北京时间)家族战是否已完整收尾（防优先抢占完毕或受邀续做后重复进家族战！）。"""
-        cn_today = datetime.now(CN_TZ).date()
+        cn_today = self._game_day()
         today_str = cn_today.isoformat()
         if getattr(self.nav, "_clan_war_done_date", "") == today_str:
             return True
@@ -2094,7 +2068,7 @@ class ClanDailyTask(BaseTask):
 
     def _mark_clan_war_done_local(self, summary: str = "") -> None:
         """记录今日(北京时间)家族战已完整核验无剩余宝箱退出，防止同轮家族日常或受邀续做重复进入。"""
-        cn_today = datetime.now(CN_TZ).date()
+        cn_today = self._game_day()
         if not clan_war_verified_complete(summary):
             return
         today_str = cn_today.isoformat()
@@ -2365,12 +2339,52 @@ class ClanDailyTask(BaseTask):
         return f"深渊卡牌一键装配未核验（空槽仍{empty_after}），继续深渊流程"
 
 
+    @staticmethod
+    def _abyss_schedule_active(now: datetime | None = None) -> bool:
+        """Friday 20:00-21:00 China server wall time, independently of host TZ."""
+        if now is None:
+            now = datetime.now(CN_TZ)
+        elif now.tzinfo is None:
+            now = now.replace(tzinfo=CN_TZ)
+        else:
+            now = now.astimezone(CN_TZ)
+        return now.weekday() == 4 and now.hour == 20
+
+    def run_abyss_only(self) -> TaskResult:
+        """Priority Friday entry, callable during a safe tail-camp/daemon pause.
+
+        Does not rerun祈福/首领/备战/家族战. Success is a verified battle
+        settlement plus safe return to Home, not mere entry or time elapsed.
+        The runner remains responsible for scheduling/retry and marking the
+        day, so an unverified result must stay partial.
+        """
+        label = "家族深渊(周五20:00优先参战)"
+        c_cfg = self.cfg.get("clan", {}) or {}
+        if not c_cfg.get("enabled", True) or not c_cfg.get("abyss_enabled", False):
+            return TaskResult(label, "skipped", "家族深渊未启用")
+        if not self._abyss_schedule_active():
+            return TaskResult(label, "skipped", "非周五20:00-21:00北京时间深渊开放时段，跳过")
+        import time as _time
+        t0 = _time.time()
+        prev_inh = bool(getattr(self.nav, "_preempt_inhibited", False))
+        setattr(self.nav, "_preempt_inhibited", True)
+        try:
+            msg = self._do_abyss_friday(c_cfg)
+            home_ok = bool(self.nav.return_home(max_steps=8))
+            verified = bool(re.search(r"深渊挑战完成\s+[1-9]\d*\s*场（已结算）", msg))
+            has_unverified = any(k in msg for k in ("未核验", "未能", "无法", "未全部", "TODO"))
+            if not home_ok:
+                msg += "；收尾未核验回到主界面"
+            return TaskResult(label, "ok" if verified and home_ok and not has_unverified else "partial",
+                              msg, details=[msg], duration_sec=round(_time.time() - t0, 1))
+        finally:
+            setattr(self.nav, "_preempt_inhibited", prev_inh)
+
     def _do_abyss_friday(self, c_cfg: dict) -> str:
         """Friday 20:00-21:00 Clan Abyss helper with auto-leave-if-leader & idle-room timeout guard."""
         # 深渊时段按中国时区判定（与家族战一致），不依赖本机时区。
-        now = datetime.now(CN_TZ)
-        if not (now.weekday() == 4 and now.hour == 20):
-            return "非周五20:00深渊时段，跳过"
+        if not self._abyss_schedule_active():
+            return "非周五20:00-21:00北京时间深渊时段，跳过"
 
         self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("clan_abyss_slot", 0)))
         if not self.nav.goto_home_entry("clan", wait=3.0, expected_pages={"clan", "clan_prep", "abyss_home", "profile"}):
@@ -2428,12 +2442,11 @@ class ClanDailyTask(BaseTask):
             elif (
                 getattr(self.combat, "_looks_like_active_combat_hud", lambda _i: False)(r_img)
                 or self.nav.detect_page(r_img) in ("combat_relay", "combat_settle", "combat_result", "combat_pause")
-                or (
-                    not any(k in r_txt for k in ("离开队伍", "取消准备", "等待", "深渊挑战", "准备"))
-                    and self.nav.detect_page(r_img) == "unknown"
-                )
             ):
-                settled = self.combat.run_until_settled(mode="auto", max_seconds=240, allow_free_relay=True, label="家族深渊")
+                # Unknown OCR alone is not proof of entering combat. In this
+                # strict-zero-jade flow never try relay (even a purportedly
+                # free relay may expose a paid follow-up).
+                settled = self.combat.run_until_settled(mode="auto", max_seconds=240, allow_free_relay=False, label="家族深渊")
                 if settled:
                     fought += 1
                 break
@@ -2449,6 +2462,9 @@ class ClanDailyTask(BaseTask):
         without re-running Clan Pray / Boss / Prep, cleanly returning Home afterwards."""
         import time as _time
 
+        c_cfg=self.cfg.get("clan",{}) or {}
+        if not c_cfg.get("enabled",True) or not c_cfg.get("clan_war",True):
+            return TaskResult("家族战(周六/日20:00优先参战领箱)", "skipped", "家族战未启用")
         t0 = _time.time()
         prev_inh = bool(getattr(self.nav, "_preempt_inhibited", False))
         setattr(self.nav, "_preempt_inhibited", True)
@@ -2474,7 +2490,7 @@ class ClanDailyTask(BaseTask):
     def run(self) -> TaskResult:
         c_cfg = self.cfg.get("clan", {})
         details = []
-        want_pray = bool(c_cfg.get("pray_free", True)) or (int(c_cfg.get("pray_jade_count", 0)) > 0)
+        want_pray = bool(c_cfg.get("pray_free", True))
         want_boss = bool(c_cfg.get("boss_claim_and_run", True))
         want_prep = bool(c_cfg.get("prep_dungeon", True))
         want_war = bool(c_cfg.get("clan_war", True))

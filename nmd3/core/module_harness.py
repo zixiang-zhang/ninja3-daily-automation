@@ -25,6 +25,7 @@ import copy
 import inspect as _inspect
 import json
 import logging
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -127,11 +128,16 @@ def _save_history(base_dir: str | Path, cfg: Optional[dict], history: Dict[str, 
     path.write_text(json.dumps(history, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
+def _safe_report_name(value: Any) -> str:
+    """Keep untrusted CLI task/mode names inside the report directory."""
+    return re.sub(r"[^A-Za-z0-9_\-]+", "_", str(value))[:100].strip("_") or "unknown"
+
+
 def _save_report(report: Dict[str, Any], base_dir: str | Path, cfg: Optional[dict]) -> str:
     folder = report_dir(base_dir, cfg)
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-    path = folder / f"{report['task_id']}_{report['mode']}_{stamp}.json"
+    path = folder / f"{_safe_report_name(report['task_id'])}_{_safe_report_name(report['mode'])}_{stamp}.json"
     report["report_path"] = str(path)
     path.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     history = load_history(base_dir, cfg)
@@ -163,6 +169,8 @@ def record_user_verdict(
     report: Optional[Dict[str, Any]] = report_or_task_id if isinstance(report_or_task_id, dict) else None
     task_id = str(report["task_id"]) if report else str(report_or_task_id)
     if report is not None:
+        if report.get("verdict") == "not_run":
+            return load_history(base_dir, cfg).get(task_id, {})
         report["user_verdict"] = normalized
         report["user_note"] = note
         path = report.get("report_path")
@@ -175,6 +183,11 @@ def record_user_verdict(
     history = load_history(base_dir, cfg)
     entry = history.setdefault(task_id, {"verdict": "", "mode": "", "finished_at": "",
                                          "summary": "", "report_path": ""})
+    if (report is not None and entry.get("report_path") and
+            report.get("report_path") != entry["report_path"]):
+        # Older report may be judged separately; its verdict cannot overwrite
+        # the last test's badge or history.
+        return entry
     entry["user_verdict"] = normalized
     entry["user_note"] = note
     _save_history(base_dir, cfg, history)
@@ -720,13 +733,14 @@ def options_summary(task_id: str, cfg: dict,
                     overrides: Optional[dict] = None) -> List[Dict[str, Any]]:
     """模块生效选项清单：标签/生效值/是否临时改动/原值（含动态嵌入子项的临时改动）。"""
     overrides = overrides or {}
+    effective = apply_overrides(cfg, overrides) if overrides else cfg
     rows = []
     seen = set()
     for path, label in MODULE_OPTION_SPECS.get(task_id, []):
         seen.add(path)
         original = get_cfg_path(cfg, path)
-        overridden = path in overrides
-        value = overrides[path] if overridden else original
+        value = get_cfg_path(effective, path)
+        overridden = path in overrides or value != original
         rows.append({
             "path": path, "label": label, "value": value,
             "value_text": _format_option_value(value, path),
@@ -734,10 +748,11 @@ def options_summary(task_id: str, cfg: dict,
             "original": original,
             "original_text": _format_option_value(original, path),
         })
-    for path, value in overrides.items():
+    for path in overrides:
         if path in seen:
             continue
         original = get_cfg_path(cfg, path)
+        value = get_cfg_path(effective, path)
         rows.append({
             "path": path, "label": friendly_override_label(path), "value": value,
             "value_text": _format_option_value(value, path),
@@ -803,7 +818,7 @@ def _save_failure_bundle(report: Dict[str, Any], base_dir, cfg) -> str:
     log_dir = Path(base_dir) / str(
         (cfg.get("logging", {}) or {}).get("log_dir", "logs") or "logs")
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    bundle = log_dir / "failure_bundles" / f"{stamp}_{report['task_id']}"
+    bundle = log_dir / "failure_bundles" / f"{stamp}_{_safe_report_name(report['task_id'])}"
     bundle.mkdir(parents=True, exist_ok=True)
     (bundle / "report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -854,9 +869,14 @@ def run_module_test(
     t0 = time.monotonic()
     cfg = cfg if isinstance(cfg, dict) else {}
     overrides = dict(overrides or {})
-    option_rows = options_summary(task_id, cfg, overrides)
-    if overrides:
-        cfg = apply_overrides(cfg, overrides)
+    option_error = ""
+    try:
+        option_rows = options_summary(task_id, cfg, overrides)
+        if overrides:
+            cfg = apply_overrides(cfg, overrides)
+    except (ValueError, TypeError, AttributeError) as exc:
+        option_error = str(exc)
+        option_rows = []
     report: Dict[str, Any] = {
         "task_id": task_id,
         "display_name": "",
@@ -900,6 +920,10 @@ def run_module_test(
                 except OSError:
                     report["bundle_path"] = ""
         return report
+
+    if option_error:
+        report["checks"].append(_check("临时配置合法", "合法参数", option_error, False))
+        return finish("error", f"临时选项无效，未执行：{option_error}")
 
     if mode not in MODES:
         report["checks"].append(_check("模式合法", "/".join(MODES), str(mode), False))
@@ -1092,7 +1116,7 @@ def run_many_module_tests(
             folder = report_dir(base_dir, cfg)
             folder.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-            path = folder / f"batch_{mode}_{stamp}.json"
+            path = folder / f"batch_{_safe_report_name(mode)}_{stamp}.json"
             batch["report_path"] = str(path)
             path.write_text(json.dumps(batch, ensure_ascii=False, indent=1),
                             encoding="utf-8")

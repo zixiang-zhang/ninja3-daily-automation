@@ -61,6 +61,22 @@ def _clamp_int(value, default: int, lo: int, hi: int) -> int:
         return default
 
 
+
+# Game prices: cabin and village trial each require five rice balls.
+# Other deferred tasks retain their own resource checks (at least one).
+def rice_retry_minimum(task_id: str, cfg=None) -> int:
+    if task_id=="village_trial":
+        return 10 if (cfg or {}).get("daily",{}).get("ninja_cabin_training",True) else 5
+    return 5 if task_id=="ninja_cabin_training" else 1
+
+
+def ready_rice_retry_ids(task_ids, rice, cfg=None):
+    """Order only affordable pending tasks, preserving cabin before sweepers."""
+    if rice is None:return []
+    return sorted(dict.fromkeys(t for t in task_ids if rice>=rice_retry_minimum(t,cfg)),
+                  key=lambda t: 0 if t=="ninja_cabin_training" else 2 if t=="village_trial" else 1)
+
+
 def clamp_runtime_config(cfg: dict) -> dict:
     """配置钳制（原地）：手改 YAML 的极端值不得让巡逻/工坊/3V3 无上限跑。
 
@@ -169,6 +185,21 @@ def order_task_classes(classes, cfg) -> list:
 def arena_rank_reward_verified(results):
     """Rank reward completion is a specific fact, not any non-error Arena result."""
     return any(r.name==ArenaDailyTask.display_name and any(d in ("已领排行榜奖励","排行榜奖励今日已领(已核验)") for d in (r.details or [])) for r in results)
+
+
+
+def scheduled_game_event_ids(cfg,now=None):
+    """Explicit Beijing game windows, independent of the PC time zone."""
+    tz=timezone(timedelta(hours=8))
+    cn=datetime.now(tz) if now is None else (now.astimezone(tz) if now.tzinfo else now.replace(tzinfo=tz))
+    clan=cfg.get("clan",{}) or {}
+    arena=(cfg.get("duel",{}) or {}).get("arena",{}) or {}
+    due=[]
+    if clan.get("enabled",True) and clan.get("abyss_enabled",False) and cn.weekday()==4 and cn.hour==20:
+        due.append("abyss_friday")
+    if arena.get("enabled",True) and arena.get("claim_daily_rank_reward",True) and (cn.hour>=21 or cn.hour<5):
+        due.append("arena_rank_reward")
+    return due
 
 
 def merge_top_event_tasks(classes, cfg):
@@ -348,11 +379,11 @@ class DailyRunner:
     # Lightweight timed tasks interleaved periodically during long-running SS+ / helper / region camping
     TIMED_MAINTENANCE_IDS: tuple = (
         "beast_patrol",
-        "ninja_cabin_training",
         "friend_rice_ball",
         "mail_claim",
         "red_dot_sweep",
         "battlepass_claim",
+        "ninja_cabin_training",
         "rank_prestige_claim",
         "village_trial",
     )
@@ -371,6 +402,80 @@ class DailyRunner:
                            getattr(task, "display_name", task), exc)
             return False
 
+    def _remember_scheduled_event_result(self,task_id,result):
+        due=scheduled_game_event_ids(self.cfg)
+        event=None
+        if task_id=="arena_daily" and "arena_rank_reward" in due and arena_rank_reward_verified([result]):
+            event="arena_rank_reward"
+        elif task_id=="clan_daily" and "abyss_friday" in due:
+            import re
+            if re.search(r"深渊挑战完成\s+[1-9]\d*\s*场（已结算）",result.summary or ""):event="abyss_friday"
+        if event is None or (self.cfg.get("safety",{}) or {}).get("_disable_checkpoint_write",False):return
+        from nmd3.core.resilience import CheckpointStore
+        CheckpointStore(self.log_dir/"checkpoint.json").mark_completed("_scheduled_"+event,summary=result.summary,day=NinjaCabinTrainingTask(self.nav,self.cfg)._game_day())
+
+    def _run_due_scheduled_game_events(self,now=None):
+        """Service narrow competition events only at a safe Home boundary."""
+        due=scheduled_game_event_ids(self.cfg,now)
+        if not due:return 0
+        from nmd3.core.resilience import CheckpointStore
+        store=CheckpointStore(self.log_dir/"checkpoint.json")
+        game_day=NinjaCabinTrainingTask(self.nav,self.cfg)._game_day(now)
+        ran=0
+        for event in due:
+            key="_scheduled_"+event
+            if store.get_record(key,day=game_day):continue
+            self.nav.check_control()
+            if not self.nav.return_home(max_steps=8):
+                logger.warning("[定时赛事] 未核验回主页，保留%s待下轮",event);continue
+            try:
+                if event=="arena_rank_reward":
+                    task=ArenaDailyTask(self.nav,self.cfg)
+                    self._notify(task.task_id,"running","北京时间21点排行领奖...")
+                    result=task.run_rank_reward_only()
+                    verified=arena_rank_reward_verified([result])
+                else:
+                    task=ClanDailyTask(self.nav,self.cfg)
+                    self._notify(task.task_id,"running","周五北京时间20点深渊...")
+                    result=task.run_abyss_only()
+                    # Actual natural settlement is participation evidence even
+                    # if a separate card/extra reward still needs inspection.
+                    import re
+                    verified=bool(re.search(r"深渊挑战完成\s+[1-9]\d*\s*场（已结算）",result.summary or ""))
+                ran+=1
+                self._notify(task.task_id,result.status,result.summary)
+                if verified and not (self.cfg.get("safety",{}) or {}).get("_disable_checkpoint_write",False):
+                    store.mark_completed(key,summary=result.summary,day=game_day)
+                logger.info("[定时赛事] %s %s: %s",event,result.status,result.summary)
+            except (StopRequested,KickedOfflineError,ClanWarPreemptError):raise
+            except Exception as exc:
+                logger.warning("[定时赛事] %s 未核验: %s，留待下次安全巡检",event,exc)
+                self.nav.return_home(max_steps=8)
+        return ran
+
+    def _read_retry_rice(self):
+        frame=self.nav.capture(handle_interrupts=False,check_drift=False)
+        return self.vision.read_rice_balls(frame) if self.nav.is_home(frame) else None
+
+    def _due_timer_task_ids(self,home_img,exclude=()):
+        """Periodic due check: verified running timer -> no navigation; expired or new badge -> revisit."""
+        if not self.nav.is_home(home_img):return []
+        due=[]
+        rice=self.vision.read_rice_balls(home_img)
+        for cls in (NinjaCabinTrainingTask,BeastPatrolTask):
+            if cls.task_id in exclude:continue
+            task=cls(self.nav,self.cfg)
+            if not self._safe_is_enabled(task):continue
+            if cls.task_id in getattr(self,"_pending_rice_ball_ids",[]) and cls.task_id=="ninja_cabin_training":
+                if rice is None or rice<rice_retry_minimum(cls.task_id,self.cfg):continue
+            try:
+                rec=task._checkpoint_store().get_record(cls.task_id,day=task._game_day())
+                if rec and task._checkpoint_can_skip(rec):continue
+            except Exception as exc:
+                logger.warning("[定时周期] %s 倒计时证据读取失败(%s)，重新核验",cls.task_id,exc)
+            due.append(cls.task_id)
+        return due
+
     def run_timed_maintenance_pass(self, reason: str = "蹲守期间定时巡检") -> int:
         """Run one lightweight pass of currently-enabled timed tasks (patrol/cabin/friends/mail/pouches/pass/rank/trial)
         without resetting the outer camping loop, then return cleanly to Home."""
@@ -379,12 +484,16 @@ class DailyRunner:
         logger.info("---------- [定时穿插] %s：暂停蹲守，快速巡检已勾选定时任务 ----------", reason)
         self.nav.clear_expected_pages()
         self.nav.return_home(max_steps=8)
+        ran+=self._run_due_scheduled_game_events()
         # An indefinite tail camper may never return to run_daemon: service
         # safe partially-completed tasks during its regular maintenance too.
         pending = list(getattr(self,"_pending_daily_retry_ids",[]))
         maintenance_ids = list(dict.fromkeys([*self.TIMED_MAINTENANCE_IDS,*pending]))
+        attempted=set()
         for tid in maintenance_ids:
             self.nav.check_control()
+            if tid in getattr(self,"_pending_rice_ball_ids",[]) and tid in ("ninja_cabin_training","village_trial"):
+                if tid not in ready_rice_retry_ids([tid],self._read_retry_rice(),self.cfg):continue
             cls = reg.get(tid)
             if cls is None:
                 continue
@@ -394,6 +503,7 @@ class DailyRunner:
             self._notify(cls.task_id, "running", "定时穿插巡检...")
             try:
                 res = task.execute(force=False)
+                attempted.add(tid)
                 ran += 1
                 self._notify(cls.task_id, res.status, res.summary)
                 self._remember_safe_daily_retry(cls,res)
@@ -409,15 +519,19 @@ class DailyRunner:
         if pending_rb:
             chk_img = self.nav.capture(handle_interrupts=False, check_drift=False)
             cur_rb = self.vision.read_rice_balls(chk_img) if self.nav.is_home(chk_img) else None
-            if cur_rb is not None and cur_rb >= 1:
+            eligible=ready_rice_retry_ids(pending_rb,cur_rb,self.cfg)
+            if eligible:
                 logger.info(
                     "[饭团续跑] 蹲守穿插期间检测到饭团已恢复 (当前=%d)，自动续跑未完任务: %s",
                     cur_rb,
                     pending_rb,
                 )
-                still_pending: List[str] = []
-                for p_tid in pending_rb:
+                still_pending: List[str] = [t for t in pending_rb if t not in eligible or t in attempted]
+                for p_tid in eligible:
+                    if p_tid in attempted:continue
                     self.nav.check_control()
+                    if p_tid not in ready_rice_retry_ids([p_tid],self._read_retry_rice(),self.cfg):
+                        still_pending.append(p_tid);continue
                     p_cls = reg.get(p_tid)
                     if p_cls is None:
                         continue
@@ -429,7 +543,8 @@ class DailyRunner:
                         p_res = p_task.execute(force=False)
                         ran += 1
                         self._notify(p_cls.task_id, p_res.status, f"[饭团恢复续跑] {p_res.summary}")
-                        if p_res.needs_rice_ball_retry:
+                        self._remember_safe_daily_retry(p_cls,p_res)
+                        if p_res.needs_rice_ball_retry or p_res.status=="error":
                             still_pending.append(p_tid)
                     except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                         raise
@@ -614,19 +729,23 @@ class DailyRunner:
                         _maybe_run_rank_return_claim("悬赏/试炼/战令等日常模块已执行完毕")
                     # Before entering long tail camping (地区挂机 / 尾置专蹲SS+), check if rice balls already recovered
                     # (e.g. from mail/friends/battlepass/natural regen) to resume paused Arena / Rank tasks right away!
-                    if deferred_rice_ball and cls.task_id in ("region_hangup", "call_bounty_camp"):
+                    if deferred_rice_ball and cls.task_id in ("village_trial", "region_hangup", "call_bounty_camp"):
                         self.nav.return_home(max_steps=6)
                         pre_img = self.nav.capture(handle_interrupts=False, check_drift=False)
                         pre_rb = self.vision.read_rice_balls(pre_img) if self.nav.is_home(pre_img) else None
-                        if pre_rb is not None and pre_rb >= 1:
+                        pre_eligible=ready_rice_retry_ids([c.task_id for _,c in deferred_rice_ball],pre_rb,self.cfg)
+                        if pre_eligible:
                             logger.info(
                                 "[饭团调度] 进入尾置蹲守前检测到饭团已恢复 (当前=%d)，先续跑 %d 个未完任务！",
                                 pre_rb,
                                 len(deferred_rice_ball),
                             )
                             still_pre: List[tuple[int, Type[BaseTask]]] = []
-                            for r_idx, r_cls in deferred_rice_ball:
+                            ordered=sorted(deferred_rice_ball,key=lambda item: pre_eligible.index(item[1].task_id) if item[1].task_id in pre_eligible else len(pre_eligible))
+                            for r_idx, r_cls in ordered:
                                 self.nav.check_control()
+                                if r_cls.task_id not in pre_eligible or r_cls.task_id not in ready_rice_retry_ids([r_cls.task_id],self._read_retry_rice(),self.cfg):
+                                    still_pre.append((r_idx,r_cls));continue
                                 rt = r_cls(self.nav, self.cfg)
                                 self._notify(r_cls.task_id, "running", "饭团恢复，自动续跑中...")
                                 try:
@@ -643,7 +762,8 @@ class DailyRunner:
                                 rr.summary = f"[饭团恢复续跑] {rr.summary}"
                                 results[r_idx] = rr
                                 self._notify(r_cls.task_id, rr.status, rr.summary)
-                                if rr.needs_rice_ball_retry:
+                                self._remember_safe_daily_retry(r_cls,rr)
+                                if rr.needs_rice_ball_retry or rr.status=="error":
                                     still_pre.append((r_idx, r_cls))
                                 elif r_cls.task_id in self._pending_rice_ball_ids:
                                     self._pending_rice_ball_ids.remove(r_cls.task_id)
@@ -694,6 +814,7 @@ class DailyRunner:
                 self._notify(cls.task_id, res.status, res.summary)
                 if not force_single:
                     self._remember_safe_daily_retry(cls,res)
+                    self._remember_scheduled_event_result(cls.task_id,res)
 
                 if cls.task_id == RankPrestigeTask.task_id and res.status != "skipped":
                     rank_res_idx = res_idx
@@ -782,9 +903,10 @@ class DailyRunner:
                     if cur_rb is None:
                         logger.info("[饭团调度] 饭团数量读不到（未知），本轮不盲目续跑，留待巡检。")
                         break
-                    if cur_rb <= 0:
+                    eligible=ready_rice_retry_ids([c.task_id for _,c in deferred_rice_ball],cur_rb,self.cfg)
+                    if not eligible:
                         logger.info(
-                            "[饭团调度] 其余任务完成后当前饭团仍为 0，暂留 %d 项待24h巡检/饭团自然恢复后再续跑。",
+                            "[饭团调度] 其余任务完成后饭团仍未达到待续任务所需，暂留 %d 项待24h巡检/饭团自然恢复后再续跑。",
                             len(deferred_rice_ball),
                         )
                         break
@@ -795,8 +917,11 @@ class DailyRunner:
                         len(deferred_rice_ball),
                     )
                     still_deferred: List[tuple[int, Type[BaseTask]]] = []
-                    for res_idx, cls in deferred_rice_ball:
+                    ordered=sorted(deferred_rice_ball,key=lambda item: eligible.index(item[1].task_id) if item[1].task_id in eligible else len(eligible))
+                    for res_idx, cls in ordered:
                         self.nav.check_control()
+                        if cls.task_id not in eligible or cls.task_id not in ready_rice_retry_ids([cls.task_id],self._read_retry_rice(),self.cfg):
+                            still_deferred.append((res_idx,cls));continue
                         retry_task = cls(self.nav, self.cfg)
                         self._notify(cls.task_id, "running", "饭团恢复，自动续跑中...")
                         try:
@@ -813,7 +938,8 @@ class DailyRunner:
                         retry_res.summary = f"[饭团恢复续跑] {retry_res.summary}"
                         results[res_idx] = retry_res
                         self._notify(cls.task_id, retry_res.status, retry_res.summary)
-                        if retry_res.needs_rice_ball_retry:
+                        self._remember_safe_daily_retry(cls,retry_res)
+                        if retry_res.needs_rice_ball_retry or retry_res.status=="error":
                             still_deferred.append((res_idx, cls))
                         elif cls.task_id in self._pending_rice_ball_ids:
                             self._pending_rice_ball_ids.remove(cls.task_id)
@@ -876,6 +1002,8 @@ class DailyRunner:
                 rice_pending = self._pending_rice_ball_ids = []
             if cls.task_id not in rice_pending:
                 rice_pending.append(cls.task_id)
+        elif res.status in ("ok","skipped") and cls.task_id in getattr(self,"_pending_rice_ball_ids",[]):
+            self._pending_rice_ball_ids.remove(cls.task_id)
         if safe and res.status in ("partial","error") and not res.needs_rice_ball_retry:
             if cls.task_id not in pending:
                 pending.append(cls.task_id)
@@ -981,55 +1109,47 @@ class DailyRunner:
                             if tid and r.needs_rice_ball_retry and tid not in pending_rice_ball_ids:
                                 pending_rice_ball_ids.append(tid)
                         home_img = self.nav.capture(check_drift=False)
-                    a_cfg = self.cfg.get("duel", {}).get("arena", {})
-                    if (
-                        a_cfg.get("enabled", True)
-                        and a_cfg.get("claim_daily_rank_reward", True)
-                        and _is_in_arena_21h_window(cn_now)
-                        and arena_21h_claimed_day != effective_day
-                    ):
-                        logger.info("[定时调度] 已过每晚21:00竞技场排名奖励发放时间，自动前往领取每日排名奖励...")
-                        r21 = self.run_once(
-                            only_task_ids=["arena_daily"],
-                            mode_label="24h晚21点领竞技场排行奖励",
-                            force=True,
-                        )
-                        if arena_rank_reward_verified(r21):
-                            arena_21h_claimed_day = effective_day
-                        home_img = self.nav.capture(check_drift=False)
+                    self._run_due_scheduled_game_events(cn_now)
+                    home_img=self.nav.capture(check_drift=False)
+                    ran_this_poll=set()
+                    pending_rice_ball_ids=list(dict.fromkeys([*pending_rice_ball_ids,*self._pending_rice_ball_ids]))
                     if pending_rice_ball_ids:
-                        cur_rb = self.vision.read_rice_balls(home_img)
-                        if cur_rb is not None and cur_rb >= 1:
+                        cur_rb = self.vision.read_rice_balls(home_img) if self.nav.is_home(home_img) else None
+                        eligible=ready_rice_retry_ids(pending_rice_ball_ids,cur_rb,self.cfg)
+                        if eligible:
                             logger.info(
-                                "[定时调度] 检测到饭团已恢复 (当前=%s)，自动续跑未完竞技场任务: %s",
+                                "[定时调度] 检测到饭团已恢复 (当前=%s)，自动续跑未完任务: %s",
                                 cur_rb,
                                 pending_rice_ball_ids,
                             )
                             retry_results = self.run_once(
-                                only_task_ids=list(pending_rice_ball_ids),
+                                only_task_ids=eligible,
                                 mode_label="24h饭团恢复续跑",
                                 force=False,
                             )
-                            pending_rice_ball_ids = [
-                                name_to_id[r.name]
-                                for r in retry_results
+                            ran_this_poll.update(eligible)
+                            pending_rice_ball_ids=list(dict.fromkeys([t for t in pending_rice_ball_ids if t not in eligible]+[
+                                name_to_id[r.name] for r in retry_results
                                 if (r.needs_rice_ball_retry or r.status == "error") and r.name in name_to_id
-                            ]
+                            ]))
                             home_img = self.nav.capture(check_drift=False)
 
                     sweeper = RedDotSweepTask(self.nav, self.cfg)
                     active_dots = sweeper.detect_home_red_dots(home_img)
-                    if active_dots:
-                        dot_to_tasks = {"mail": "mail_claim", "chat": "red_dot_sweep", "patrol": "beast_patrol"}
-                        run_ids = [dot_to_tasks[k] for k in active_dots if k in dot_to_tasks]
-                        if run_ids:
-                            logger.info("[智能红点巡检] 发现红点 %s，立即按需触发模块 %s...", active_dots, run_ids)
-                            self.run_once(only_task_ids=run_ids, mode_label="24h红点巡检", force=False)
-                    elif poll_cycle % 4 == 0:
-                        logger.info("[定时调度] 定期复查忍者小屋碎片修炼...")
-                        self.run_once(only_task_ids=["ninja_cabin_training"], mode_label="24h定时巡检", force=False)
-                    elif not pending_rice_ball_ids:
-                        logger.info("[智能红点巡检] 主界面无新红点，本轮零打扰跳过。")
+                    dot_to_tasks = {"mail": "mail_claim", "chat": "red_dot_sweep", "patrol": "beast_patrol"}
+                    run_ids = [dot_to_tasks[k] for k in active_dots if k in dot_to_tasks]
+                    if run_ids:
+                        logger.info("[智能红点巡检] 发现红点 %s，立即按需触发模块 %s...", active_dots, run_ids)
+                        self.run_once(only_task_ids=run_ids, mode_label="24h红点巡检", force=False)
+                        ran_this_poll.update(run_ids)
+                        home_img=self.nav.capture(check_drift=False)
+                    due_timers=self._due_timer_task_ids(home_img,ran_this_poll)
+                    if due_timers:
+                        logger.info("[定时周期] 倒计时到期或尚未核验: %s，立即复核续练/巡逻",due_timers)
+                        self.run_once(only_task_ids=due_timers,mode_label="24h倒计时到期巡检",force=False)
+                    elif not run_ids and not pending_rice_ball_ids:
+                        logger.info("[智能红点巡检] 无新红点且定时任务仍在运行，本轮零打扰跳过。")
+                    pending_rice_ball_ids=list(dict.fromkeys([*pending_rice_ball_ids,*self._pending_rice_ball_ids]))
 
                 logger.info("[定时调度] 本轮完成，等待 %d 分钟后再次巡检...", poll_min)
                 # Idle wait + invite peek MUST remain inside try/except KickedOfflineError/StopRequested!

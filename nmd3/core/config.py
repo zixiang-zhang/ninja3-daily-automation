@@ -337,6 +337,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         },
         # Cabin & Beast Patrol
         "ninja_cabin_training": True,  # 小屋忍者修炼: 倒计时中绝不取消, 完成后领取并沿用原角色继续修炼
+        "ninja_cabin_training_target": "",  # 可选锁定角色碎片名称，空=沿用上次实际核验角色
         "beast_patrol": {
             "enabled": True,
             "location": "忍村",  # 各地点固定时长与普通兽粮消耗: 忍村(2h·x2)/忍之谷(4h·x4)/竹叶寨(8h夜间·x8)/雷王山(4h·x4)/雾之湖(2h·x2)/云之国(需云狐)

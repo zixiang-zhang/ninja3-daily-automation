@@ -65,7 +65,7 @@ class SnowStrategy(unittest.TestCase):
         c.nav.adb.tap_burst=lambda pts,**kw:taps.extend(pts)
         c.nav.adb.swipe=lambda *pts,**kw:swipes.append(pts)
         frame=np.zeros((720,1280,3),np.uint8); ms={}; last={}
-        with patch.object(c,'bloodshadow_move_status',side_effect=[((True,True),(True,True)),((False,False),(True,True)),((False,False),(False,False))]),patch.object(c,'bloodshadow_cinematic',return_value=True),patch('nmd3.tasks.base.time.time',side_effect=[100.,101.,104.]):
+        with patch.object(c,'bloodshadow_move_status',side_effect=[((True,True),(True,True)),((False,False),(True,True)),((False,False),(False,False))]),patch.object(c,'bloodshadow_cinematic',return_value=True),patch('nmd3.tasks.base.time.time',side_effect=[100.,101.,104.]),patch('nmd3.tasks.base.logger.info'):
             self.assertTrue(c._bloodshadow_ult_tick(frame,ms,last,100.,0.)[0])
             self.assertEqual(taps,[c.BLOODSHADOW_RIGHT_XY,c.BLOODSHADOW_LEFT_XY])
             self.assertTrue(c._bloodshadow_ult_tick(frame,ms,last,101.,102.)[0]);self.assertEqual(taps[-1],c.BLOODSHADOW_RIGHT_XY)

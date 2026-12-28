@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import re
 import time
-from datetime import datetime, timedelta
 from typing import List, Optional, Tuple
 
 import cv2
@@ -104,10 +103,7 @@ class BountyDailyTask(BaseTask):
 
     def _current_game_day(self) -> str:
         """Effective game day rolled over at daily reset (default 05:05) so unlimited camping yields for new day."""
-        sched = self.cfg.get("schedule", {})
-        rh = int(sched.get("daily_reset_hour", 5))
-        rm = int(sched.get("daily_reset_minute", 5))
-        return (datetime.now() - timedelta(hours=rh, minutes=rm)).strftime("%Y-%m-%d")
+        return self._game_day().isoformat()
 
     def _maintenance_interval_sec(self) -> float:
         sched = self.cfg.get("schedule", {})
@@ -115,9 +111,27 @@ class BountyDailyTask(BaseTask):
 
     def _checkpoint_can_skip(self,record):
         if not super()._checkpoint_can_skip(record):return False
-        if self.cfg.get("assembly",{}).get("bounty",{}).get("claim_daily_200_blood",True):
-            return "200龙血任务今日已全领(2/2" in record.get("summary","")
-        return True
+        # A checkpoint written under different switches, or by an older
+        # build that only assumed success, must not hide a newly selected
+        # subtask. Check the actual evidence for every currently requested
+        # component of this one-stop daily task.
+        b=self.cfg.get("assembly",{}).get("bounty",{})
+        text=str(record.get("summary", ""))
+        grades={str(g).upper() for g in b.get("target_grades",["A","S","SS+"])}
+        checks=[]
+        if b.get("buy_cd_books_ninbi",False):
+            checks.append(any(k in text for k in ("C/D奖册已在商店一站式核验完成","C/D奖册今日均已买完(0次)","C/D奖册已买空并核验")))
+        if b.get("claim_free_reward_count",False):
+            checks.append("免费奖励次数今日已领(弹窗已核验需勾玉)" in text or "免费次数+1(剩余" in text)
+        if b.get("claim_daily_200_blood",True):
+            checks.append("200龙血任务今日已全领(2/2" in text)
+        if b.get("auto_join_daily",False) and grades & {"D","C","B","A"} and b.get("team_mode","quick_join")!="call_only":
+            checks.append("每日悬赏已为0" in text or "每日悬赏已全打满(" in text)
+        if b.get("join_call_bounty",False) and "S" in grades:
+            checks.append(any(k in text for k in ("除SS+外悬赏已全为0","S召令已为0","每日S召令今日已清","剩余S:0/SS+:")))
+        if b.get("clear_own_s_bounty",False):
+            checks.append("背包无自持普通S悬赏(已核验库存)" in text or "已核验背包无剩余普通S悬赏" in text)
+        return all(checks)
 
     def _is_bounty_hall(self, img) -> bool:
         """悬赏令 hall markers: evidence from BOTH scrolls (inside one scroll
@@ -689,14 +703,15 @@ class BountyDailyTask(BaseTask):
             self.nav.sleep(1.0)
             img = self.nav.capture()
 
-        top_txt = self.nav.vision.read_text_concat(img, roi=(250, 80, 540, 210))
-        has_free_badge = ("免费" in top_txt) or self.nav.vision.has_red_dot(img, (440, 80, 520, 155))
-        if not has_free_badge:
-            return True, "免费奖励次数今日已领"
-
+        # A missing red dot/free label is not proof of payment or completion
+        # when the scroll is still loading or OCR briefly misses the marker.
+        if not self._is_daily_board(img):
+            return False, "免费奖励次数未核验每日悬赏卷轴"
         rem_before = self._read_daily_remaining(img)
+        if rem_before is None:
+            return False, "免费奖励次数未核验当前剩余次数"
 
-        def _locate_get_xy(frame) -> Tuple[int, int]:
+        def _locate_get_xy(frame) -> Optional[Tuple[int, int]]:
             get_box = self.nav.vision.find_text(frame, ["获取", "+获取"], roi=(290, 135, 500, 215))
             if get_box is not None:
                 # '获取' 文字偏按钮右侧，左移 8px 命中「+ 获取」整块药丸正中
@@ -704,21 +719,24 @@ class BountyDailyTask(BaseTask):
             free_box = self.nav.vision.find_text(frame, ["每日首次免费", "首次免费", "免费"], roi=(260, 75, 540, 160))
             if free_box is not None:
                 return max(330, min(410, int(free_box.cx) - 32)), max(155, min(195, int(free_box.cy) + 57))
-            return 380, 170
+            return None
 
         def _is_buy_modal_open(txt: str) -> bool:
             # 严格匹配弹窗本体文案（roi y1=155 已避开顶部 y=99..125 背景「每日首次免费」气泡，绝不误判已弹窗！）
             return any(k in txt for k in ("购买奖励次数", "首次购买免费", "今日剩余", "消耗勾玉"))
 
-        tx, ty = _locate_get_xy(img)
-        logger.info("[悬赏令] 检测到「每日首次免费」提示，点击「+ 获取」(%d, %d) 领取免费次数...", tx, ty)
+        get_xy = _locate_get_xy(img)
+        if get_xy is None:
+            return False, "免费奖励次数未核验获取入口，未盲点"
+        tx, ty = get_xy
+        logger.info("[悬赏令] 点击已识别「+ 获取」(%d, %d) 核验是否仍有每日免费次数（付费绝不点）...", tx, ty)
         pop = img
         pop_txt = ""
         modal_opened = False
         attempt_pts = (
             (tx, ty),
             (max(335, tx - 26), ty),  # 重试 1：点左侧「+」圆钮偏中
-            (380, 170),               # 重试 2：实测标准中心
+            (tx, ty),                 # 重试 2：仍以当前帧证据计算
         )
         for att_i, (ax, ay) in enumerate(attempt_pts):
             if att_i > 0:
@@ -727,9 +745,13 @@ class BountyDailyTask(BaseTask):
                 cur_rem = self._read_daily_remaining(fresh)
                 if rem_before is not None and cur_rem is not None and cur_rem > rem_before:
                     return True, f"免费次数+1(剩余{rem_before}->{cur_rem})"
-                if att_i == 1:
-                    rtx, rty = _locate_get_xy(fresh)
-                    ax, ay = max(335, rtx - 24), rty
+                if not self._is_daily_board(fresh):
+                    break
+                retry_xy = _locate_get_xy(fresh)
+                if retry_xy is None:
+                    break
+                rtx, rty = retry_xy
+                ax, ay = (max(335, rtx - 24), rty) if att_i == 1 else (rtx, rty)
                 logger.info("[悬赏令] 「购买奖励次数」弹窗未打开，第 %d 次重试点击「+ 获取」(%d, %d)...", att_i + 1, ax, ay)
             self.nav.tap(ax, ay, wait=1.25, jitter=2)
             pop = self.nav.capture()
@@ -744,20 +766,24 @@ class BountyDailyTask(BaseTask):
         if not modal_opened:
             logger.warning("[悬赏令] 多次点击「+ 获取」均未打开购买奖励次数弹窗(当前OCR=%s)，安全跳过。", pop_txt[:30])
         elif (
-            any(k in pop_txt for k in ("首次购买免费", "免费"))
-            and not self.nav.vision.has_paid_currency(pop, btn_roi, is_price_strip=False)
+            any(k in pop_txt for k in ("首次购买免费", "首次免费", "免费领取", "免费"))
+            and self.nav.vision.is_safe_non_jade_roi(pop, btn_roi, strict_no_jade=True)
         ):
             free_btn = self.nav.vision.find_text(pop, ["免费", "领取", "购买", "确定"], roi=btn_roi)
-            self.nav.tap(free_btn.cx if free_btn else 637, free_btn.cy if free_btn else 478, wait=1.3)
-            self.nav.dismiss_reward_popups(2)
-            pop_after = self.nav.capture()
-            after_txt = self.nav.vision.read_text_concat(pop_after, roi=(430, 155, 860, 545))
-            # Success is proven by the remaining count going UP (checked
-            # below), not by popup wording disappearing.
-            if any(k in after_txt for k in ("领取成功", "已领取")):
-                claimed = True
+            btn_text = re.sub(r"\s+", "", free_btn.text or "") if free_btn is not None else ""
+            if btn_text in ("免费", "免费领取", "领取", "购买", "确定"):
+                self.nav.tap(free_btn.cx, free_btn.cy, wait=1.3)
+                reward = self.nav.capture(check_drift=False)
+                reward_txt = self.nav.vision.read_text_concat(reward, roi=(430, 155, 860, 545))
+                self.nav.dismiss_reward_popups(2)
+                # Explicit领取成功 or actual remaining increase proves this claim.
+                claimed = "领取成功" in reward_txt
+            else:
+                logger.warning("[悬赏令] 免费次数确认按钮未核验，停止点击。")
         else:
-            if "购买奖励次数" in pop_txt or self.nav.vision.has_paid_currency(pop, btn_roi, is_price_strip=False):
+            # Generic modal title is not evidence of a paid-only state. Verify
+            # the actual currency/price area, or leave this as unresolved.
+            if self.nav.vision.has_paid_currency(pop, btn_roi, is_price_strip=False):
                 verified_already_paid = True
             logger.info("[悬赏令] 购买奖励次数弹窗非免费或含勾玉(%s)，安全跳过。", pop_txt[:30])
 
@@ -772,9 +798,9 @@ class BountyDailyTask(BaseTask):
             img_after = self.nav.capture()
 
         rem_after = self._read_daily_remaining(img_after)
-        if claimed or (rem_before is not None and rem_after is not None and rem_after > rem_before):
+        if self._is_daily_board(img_after) and (claimed or (rem_before is not None and rem_after is not None and rem_after > rem_before)):
             return True, f"免费次数+1(剩余{rem_before}->{rem_after})"
-        if verified_already_paid:
+        if verified_already_paid and self._is_daily_board(img_after):
             return True, "免费奖励次数今日已领(弹窗已核验需勾玉)"
         # 有免费提示却没核验到次数增加：不能报已检查成功，降级未核验重试。
         return False, f"免费次数未核验领取(剩余{rem_before}->{rem_after})"
@@ -1162,6 +1188,10 @@ class BountyDailyTask(BaseTask):
                 return True
         return False
 
+    @staticmethod
+    def _quick_join_matches_all_grades(grades) -> bool:
+        return {str(g).upper() for g in grades} >= {"D", "C", "B", "A"}
+
     def _run_daily_bounties(self, b_cfg: dict) -> Tuple[int, Optional[int]]:
         """Auto-join & fight Daily Bounties until 今日奖励剩余次数 == 0 or max attempts reached.
         Returns (bounties_completed, final_remaining).
@@ -1233,15 +1263,28 @@ class BountyDailyTask(BaseTask):
                             joined = True
                             break
                         first_room_img = None
-                # 1. Primary: tap '快捷加入' (1115, 668), then WAIT (tap nothing) until we leave the board
-                self.nav.adb.tap(1115, 668, jitter=2, delay_after=0.0)
-                first_room_img = self._wait_leave_daily_board(3.0)
-                if first_room_img is not None:
-                    joined = True
-                    break
-                # 2. Still on board -> tap a visible matching card '+'
+                    # The user selected 自己创建队伍, not a fallback to
+                    # joining strangers. Retry only while clearly on this board.
+                    if not self._is_daily_board(self._fast_cap()):
+                        break
+                    self.nav.sleep(0.6)
+                    continue
+                # The global 快捷加入 button may join ANY ordinary grade, so
+                # only use it when D/C/B/A are all explicitly selected.
+                # For a selected subset, use the grade-OCR verified visible
+                # cards directly; never silently disregard the GUI grade picks.
                 after = self._fast_cap()
-                if self._try_join_visible_card(after, daily_grades):
+                if self._quick_join_matches_all_grades(daily_grades):
+                    quick = self.nav.vision.find_text(after, "快捷加入", roi=(1040, 600, 1230, 718))
+                    if quick is not None and "快捷加入" in quick.text and self._is_daily_board(after):
+                        self.nav.adb.tap(quick.cx, quick.cy, jitter=2, delay_after=0.0)
+                        first_room_img = self._wait_leave_daily_board(3.0)
+                        if first_room_img is not None:
+                            joined = True
+                            break
+                        after = self._fast_cap()
+                # Still on board -> only tap a visible grade-matching card '+'.
+                if self._is_daily_board(after) and self._try_join_visible_card(after, daily_grades):
                     first_room_img = self._wait_leave_daily_board(4.0)
                     if first_room_img is not None:
                         joined = True
@@ -1354,20 +1397,36 @@ class BountyDailyTask(BaseTask):
         )
         return any(k in txt for k in ("我的召令", "当前没有队伍", "剩余奖励次数"))
 
-    def _clear_call_settlement(self) -> None:
-        """Clear post-battle settlement overlays (恭喜获得 / S级悬赏确定) cleanly back to 召令悬赏."""
+    def _clear_call_settlement(self) -> bool:
+        """Clear only verified post-bounty rewards/results; unknown OCR is a
+        reason to re-read/wait, not to tap old settlement coordinates."""
         for _clr in range(10):
-            self.nav.sleep(0.8)
-            c_img = self.nav.capture(check_drift=False)
+            self.nav.sleep(.8)
+            c_img=self.nav.capture(check_drift=False)
             if self._is_on_call_bounty_scroll(c_img):
-                return
-            c_txt = read_zones_safe(self.nav.vision, c_img, ((240, 20, 1040, 195), (120, 560, 1265, 718)))
-            if any(k in c_txt for k in ("恭喜获得", "点击空白处", "点击屏幕继续")):
-                self.nav.tap(640, 665, wait=0.7, check_drift=False)
+                return True
+            c_txt=read_zones_safe(self.nav.vision,c_img,((240,20,1040,195),(120,560,1265,718))) or ""
+            center=self.nav.vision.read_text_concat(c_img,roi=(250,160,1030,640)) or ""
+            if self.nav.looks_like_purchase_dialog(c_txt+center):
+                logger.warning("[悬赏结算] 检测到异常付费提示，未点击确认")
+                return False
+            if any(k in c_txt for k in ("恭喜获得","领取奖励","点击空白处","点击屏幕继续")):
+                # Existing shared popups guard handles free reward overlays,
+                # including a reward *of* jade (distinct from paying jade).
+                self.nav.dismiss_reward_popups(2)
                 continue
-            if self.nav.tap_text(["确定", "返回", "离开队伍"], roi=(200, 480, 1080, 718), wait=0.9, img=c_img, check_drift=False):
-                continue
-            self.nav.tap(640, 675, wait=0.7, check_drift=False)
+            settled_page=self.nav.detect_page(c_img) in ("combat_result","combat_settle")
+            bounty_result=bool(re.search(r"(?:[DCBAS]|SS\+?)\s*级.{0,6}悬赏",c_txt)) and any(k in c_txt+center for k in ("完成","战斗","分享","挑战","结算"))
+            if settled_page or bounty_result:
+                btn=self.nav.vision.find_text(c_img,["确定","返回","离开队伍"],roi=(200,480,1080,718),exact=True)
+                if btn is not None:
+                    guard=(max(0,btn.x1-50),max(0,btn.y1-25),min(1280,btn.x2+50),min(720,btn.y2+25))
+                    if self.nav.vision.is_safe_non_jade_roi(c_img,guard,strict_no_jade=True):
+                        self.nav.tap(btn.cx,btn.cy,wait=.9,check_drift=False)
+                        continue
+                logger.warning("[悬赏结算] 已确认结算页面但免费确认按钮未核验，等待刷新")
+        logger.warning("[悬赏结算] 未核验回到召令悬赏页，保留现场待恢复。")
+        return False
 
     def _join_call_room(self, px: int, py: int, label: str, combat_mode: str) -> Tuple[bool, bool]:
         """Tap the gold '+' ONCE, then touch NOTHING while joining (no refresh / no avatar taps!).
@@ -2070,35 +2129,84 @@ class BountyDailyTask(BaseTask):
             tap_y = max(card_box.cy + 40, btn.y1 - 80)
         return tap_x, tap_y
 
+    def _own_s_inventory(self, img):
+        """Return visible safe ordinary-S cards only on verified own-scroll
+        inventory, or None when OCR/page identity is unresolved. An empty
+        list must be supported by other grade cards or an explicit empty
+        inventory message, not by absence of OCR text alone."""
+        title = self.nav.vision.read_text_concat(img,roi=(50,5,900,140)) or ""
+        text = self.nav.vision.read_text_concat(img,roi=(60,60,1240,700)) or ""
+        boxes = self.nav.vision.find_all_text(img,["级悬赏令"],roi=(60,140,1240,640))
+        own_page = "我的召令" in title or ("寻找队伍" in text and bool(boxes))
+        empty = any(k in text for k in ("还未获得", "没有悬赏令", "暂无悬赏令"))
+        if not own_page or not (boxes or empty):
+            return None
+        ordinary = []
+        for box in boxes:
+            if self._is_ordinary_s_card_text(box.text):
+                if self._card_region_has_ss(img,box):
+                    return None
+                ordinary.append(box)
+        return ordinary
+
+    def _open_own_s_inventory_from_scroll(self, img):
+        current = self._own_s_inventory(img)
+        if current is not None:
+            return img
+        # Returning from battle normally lands on the 召令 list. Confirm
+        # the actual 我的召令 button before tapping; never click old XY.
+        if not self._is_on_call_bounty_scroll(img):
+            return None
+        box = self.nav.vision.find_text(img,"我的召令悬赏",roi=(960,610,1270,715))
+        if box is None or "我的召令" not in box.text:
+            return None
+        self.nav.tap(box.cx,box.cy,wait=1.5,check_drift=False)
+        for _ in range(3):
+            cur = self.nav.capture(check_drift=False)
+            if self._own_s_inventory(cur) is not None:
+                return cur
+            self.nav.sleep(.45)
+        return None
+
     def _clear_own_s_bounty(self, b_cfg: dict) -> str:
         """Clear own S bounty scroll(s): 召令悬赏 -> 我的召令悬赏 -> tap the
         bounty CARD itself -> leader room -> recruit (chat shout to
         组队频道 + clan invites) -> start once >=3 players -> fight.
         Verified layout 2026-12-17 (咒·弑神 S card, 队伍至少需要三人)."""
+        hall=self.nav.capture(check_drift=False)
+        if not self._is_bounty_hall(hall):
+            hall=self._enter_bounty_hall()
+        if hall is None:
+            return "自持S悬赏未核验大厅，未盲点"
         self.nav.tap(920, 400, wait=0.4)
         self._wait_call_scroll_unrolled(timeout=6.0)
-        self.nav.tap(1116, 668, wait=1.5)  # 我的召令悬赏
-        img = self.nav.capture()
-        txt = self.nav.vision.read_text_concat(img, roi=(60, 60, 1240, 700))
-        if self._find_ordinary_s_card(img) is None:
-            # No ordinary S card: leave every other own scroll untouched.
-            if any(k in txt for k in ("级悬赏令", "还未获得", "没有悬赏", "暂无", "寻找队伍")):
-                logger.info("[自持S] 无自持普通S悬赏令（其他等级悬赏令不动）。")
-                self.nav.tap(60, 52, wait=1.3)
-                return "背包无自持普通S悬赏"
-            logger.warning("[自持S] 我的召令悬赏页未识别，文本片段: %s", txt[:80])
-            self.nav.tap(60, 52, wait=1.3)
+        img=self._open_own_s_inventory_from_scroll(self.nav.capture(check_drift=False))
+        if img is None:
             return "自持S悬赏页未识别(未核验)"
+        initial=self._own_s_inventory(img)
+        if initial is None:
+            return "自持S悬赏库存未核验，未盲点"
+        if not initial:
+            logger.info("[自持S] 已核验无自持普通S悬赏（其他等级悬赏令不动）。")
+            self.nav.tap(60,52,wait=1.3,check_drift=False)
+            return "背包无自持普通S悬赏(已核验库存)"
 
         combat_mode = str(b_cfg.get("combat_mode", "auto"))
         relay_slot = int(b_cfg.get("relay_slot", 1))
         wait_team_sec = max(60, int(b_cfg.get("own_s_wait_team_sec", 240)))
         cleared = 0
         last_note = ""
-        for _round in range(3):
-            cur = self.nav.capture()
-            if self._find_ordinary_s_card(cur) is None:
-                break  # no ordinary S left; other own scrolls stay untouched
+        cur=img
+        while True:
+            self.nav.check_control()
+            inventory=self._own_s_inventory(cur)
+            if inventory is None:
+                last_note="自持S悬赏库存未核验，停止重复挑战"
+                break
+            if not inventory:
+                last_note="已核验背包无剩余普通S悬赏"
+                break
+            before_count=len(inventory)
             entered_room = False
             insufficient = ""
             for attempt in range(2):
@@ -2107,14 +2215,9 @@ class BountyDailyTask(BaseTask):
                 # goes to the find-others'-teams board (user-verified
                 # 2026-12-17; tapping it bounced straight back to the list).
                 card_box = None
-                for cand in self.nav.vision.find_all_text(cur, ["级悬赏令"], roi=(60, 140, 1240, 640)):
-                    if not self._is_ordinary_s_card_text(cand.text):
-                        continue
-                    if self._card_region_has_ss(cur, cand):
-                        logger.warning("[自持S] 卡片区域二次核验含SS/SS+特征，跳过该卡不动。")
-                        continue
-                    card_box = cand
-                    break
+                fresh_inventory=self._own_s_inventory(cur)
+                if fresh_inventory:
+                    card_box=fresh_inventory[0]
                 if card_box is None:
                     last_note = "自持S卡片二次核验含SS特征或无普通S卡，已跳过(未核验)"
                     break
@@ -2179,12 +2282,21 @@ class BountyDailyTask(BaseTask):
             logger.info("[自持S] 首轮招募核验：成功邀请%d人，地区招募(组队频道)=%s。",invited,self._recruit_result_label(broadcast))
             fought = self._wait_leader_room_and_fight(combat_mode, wait_team_sec, relay_slot)
             if fought:
-                cleared += 1
                 self._clear_call_settlement()
-                # Back on 我的召令悬赏 card page (or call board); loop re-checks.
-                back = self.nav.capture(check_drift=False)
-                if self._is_call_scroll_fast(back):
-                    self.nav.tap(1116, 668, wait=1.5)
+                # A battle settlement alone does not prove the player's S
+                # scroll was consumed. Re-open actual own inventory and
+                # verify the count, then continue without a fixed fight cap.
+                back=self._open_own_s_inventory_from_scroll(self.nav.capture(check_drift=False))
+                if back is None:
+                    last_note="自持S结算后未核验回到库存，保留待复核"
+                    break
+                after_inventory=self._own_s_inventory(back)
+                if after_inventory is None or len(after_inventory) >= before_count:
+                    last_note="自持S已结算但普通S卡片数量未核验减少，停止重复挑战"
+                    break
+                cleared += before_count-len(after_inventory)
+                self.note_progress("own_s_consumed",(cleared,len(after_inventory)))
+                cur=back
                 continue
             last_note = f"自持S悬赏招募{wait_team_sec}秒未满3人，已退出房间(悬赏令未消耗)"
             break
@@ -2193,8 +2305,8 @@ class BountyDailyTask(BaseTask):
         if self.nav.vision.has_text(cur, ["寻找队伍", "S级悬赏令"], roi=(60, 60, 1270, 718)):
             self.nav.tap(60, 52, wait=1.3)
         if cleared:
-            return f"清理自持S悬赏 {cleared} 场"+(f"；{last_note}" if last_note else "")
-        return last_note or "背包无自持普通S悬赏"
+            return f"清理自持S悬赏 {cleared} 张（已核验消耗）"+(f"；{last_note}" if last_note else "；库存未核验")
+        return last_note or "自持S悬赏库存未核验"
 
     def _wait_leader_room_and_fight(self, combat_mode: str, wait_team_sec: int, relay_slot: int) -> bool:
         """As room leader: wait for >=3 players, re-shout periodically, tap
@@ -2516,6 +2628,63 @@ class WorkshopDailyTask(BaseTask):
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("assembly", {}).get("workshop_daily", {}).get("enabled", False))
 
+    @staticmethod
+    def _workshop_bounty_tab_selected(img: np.ndarray) -> bool:
+        # Real workshop golden: selected sidebar tab is a broad yellow
+        # stripe; unselected 工坊赏金 is dark. Check only the left row.
+        patch = img[505:604, 5:221]
+        if patch.size == 0:
+            return False
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        yellow = (hsv[:,:,0] >= 12) & (hsv[:,:,0] <= 42) & (hsv[:,:,1] >= 55) & (hsv[:,:,2] >= 160)
+        return float(yellow.mean()) >= .35
+
+    def _enter_bounty_tab(self, frame):
+        if not self._workshop_bounty_tab_selected(frame):
+            tab = self.nav.vision.find_text(frame, "工坊赏金", roi=(0, 500, 230, 605))
+            if tab is None or re.sub(r"\s+", "", tab.text or "") != "工坊赏金":
+                return None
+            self.nav.tap(tab.cx, tab.cy, wait=1.2, check_drift=False)
+        for _ in range(4):
+            cur = self.nav.capture(check_drift=False)
+            if self._workshop_bounty_tab_selected(cur):
+                return cur
+            self.nav.sleep(.5)
+        return None
+
+    def _open_verified_workshop_card(self, frame):
+        """Golden workshop screenshots show the first map card thumbnail
+        and category tag in x274..744,y186..444. A separate real screenshot
+        shows that exact region completely empty while the page loads.
+        Do not click its center until category/card text has loaded."""
+        for i in range(5):
+            cur = frame if i == 0 else self.nav.capture(check_drift=False)
+            title=self.nav.vision.read_text_concat(cur,roi=(55,0,410,100)) or ""
+            card=self.nav.vision.read_text_concat(cur,roi=(270,180,748,445)) or ""
+            category=self.nav.vision.read_text_concat(cur,roi=(275,186,744,245)) or ""
+            if "创意工坊" in title and any(k in category for k in ("金币","合作","竞速","闯关","挑战","战斗")) and card.strip():
+                self.nav.tap(490,315,wait=1.4,check_drift=False)
+                return self.nav.capture(check_drift=False)
+            self.nav.sleep(.65)
+        return None
+
+    def _tap_verified_workshop_start(self, frame) -> bool:
+        # Card-details can load slowly; require an exact single-player start
+        # button plus a proved free cost area. Never fall back to fixed XY.
+        roi=(760,620,1275,718)
+        for i in range(4):
+            cur = frame if i == 0 else self.nav.capture(check_drift=False)
+            button=self.nav.vision.find_text(cur,["单人挑战","开始挑战","开始"],roi=roi)
+            label=re.sub(r"\s+", "", button.text or "") if button is not None else ""
+            if label in ("单人挑战","开始挑战","开始"):
+                btn_roi=(max(0,button.x1-55),max(0,button.y1-30),min(1280,button.x2+55),min(720,button.y2+30))
+                detail=self.nav.vision.read_text_concat(cur,roi=(100,80,1180,620)) or ""
+                if any(k in detail for k in ("地图","作者","作品","通关","挑战","工坊")) and self.nav.vision.is_safe_non_jade_roi(cur,btn_roi,strict_no_jade=True):
+                    self.nav.tap(button.cx,button.cy,wait=2.2,check_drift=False)
+                    return True
+            self.nav.sleep(.6)
+        return False
+
     def run(self) -> TaskResult:
         w_cfg = self.cfg.get("assembly", {}).get("workshop_daily", {})
         if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "workshop"}):
@@ -2545,7 +2714,10 @@ class WorkshopDailyTask(BaseTask):
 
         if bounty_mins > 0:
             deadline = time.time() + bounty_mins * 60.0
-            self.nav.tap_text("工坊赏金", roi=(60, 50, 1220, 260), wait=1.4, img=inner, check_drift=False)
+            inner = self._enter_bounty_tab(inner)
+            if inner is None:
+                self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
+                return TaskResult(self.display_name, "partial", "工坊赏金左侧页签未核验选中，未盲点地图")
             stop_reason = ""
             while time.time() < deadline:
                 self.nav.check_control()
@@ -2555,16 +2727,15 @@ class WorkshopDailyTask(BaseTask):
                     logger.warning("[创意工坊] 未核验停留在创意工坊页面，停止继续盲点。")
                     stop_reason = "工坊页面未核验"
                     break
-                if "工坊赏金" in ws_cur_txt and "单人挑战" not in ws_cur_txt:
-                    self.nav.tap_text("工坊赏金", roi=(60, 50, 1220, 260), wait=1.0, img=ws_cur, check_drift=False)
-                self.nav.tap(490, 315, wait=1.4, check_drift=False)
-                detail = self.nav.capture(check_drift=False)
-                if not self.nav.tap_text(["单人挑战", "开始挑战", "开始"], roi=(760, 620, 1275, 718), wait=2.2, img=detail, check_drift=False):
-                    if not self.nav.vision.has_text(detail, ["地图", "作者", "通关", "挑战", "工坊"], roi=(100, 80, 1180, 680)):
-                        logger.warning("[创意工坊] 未检测到地图详情/开始按钮，停止本轮。")
-                        stop_reason = "地图详情/开始按钮未核验"
+                if not self._workshop_bounty_tab_selected(ws_cur):
+                    ws_cur = self._enter_bounty_tab(ws_cur)
+                    if ws_cur is None:
+                        stop_reason = "工坊赏金页签未核验选中"
                         break
-                    self.nav.tap(956, 682, wait=2.2, check_drift=False)
+                detail = self._open_verified_workshop_card(ws_cur)
+                if detail is None or not self._tap_verified_workshop_start(detail):
+                    stop_reason = "工坊地图详情/免费开始按钮未核验"
+                    break
                 self.nav.clear_expected_pages()
                 settled = self.combat.run_until_settled(mode=combat_mode, max_seconds=max_run_sec, label=f"工坊赏金第{runs_done + 1}局")
                 if not settled:
@@ -2584,15 +2755,12 @@ class WorkshopDailyTask(BaseTask):
                 return TaskResult(self.display_name, "partial", f"创意工坊已结算{runs_done}局，{stop_reason}，等待续做")
             return TaskResult(self.display_name, "ok", f"创意工坊赏金限时({bounty_mins}分钟)完成 {runs_done} 局（已结算）")
 
-        # Default: Open first featured map card at (490, 315) and tap '单人挑战' (works for both solo-only right corner & co-op left-of-2!)
-        self.nav.tap(490, 315, wait=1.8)
-        detail = self.nav.capture()
-        if not self.nav.tap_text(["单人挑战", "开始挑战", "开始"], roi=(760, 620, 1275, 718), wait=3.5, img=detail):
-            self.nav.tap(956, 682, wait=3.5)
-        # If map detail modal took an extra beat to register, tap 单人挑战 once more before combat loop
-        chk = self.nav.capture(check_drift=False)
-        if self.nav.vision.find_text(chk, ["单人挑战"], roi=(760, 620, 1275, 718)):
-            self.nav.tap_text(["单人挑战"], roi=(760, 620, 1275, 718), wait=3.5, img=chk, check_drift=False)
+        # Default: confirmed loaded featured card then exact free start;
+        # never click into a blank loading page or assume a missing button.
+        detail=self._open_verified_workshop_card(inner)
+        if detail is None or not self._tap_verified_workshop_start(detail):
+            self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
+            return TaskResult(self.display_name, "partial", "创意工坊地图详情/免费开始按钮未核验，未进入战斗")
 
         self.nav.clear_expected_pages()
         settled = self.combat.run_until_settled(
@@ -2635,26 +2803,13 @@ class SnowRealmEventTask(BaseTask):
             verify_fn=_is_snow_screen,
             card_label="雪落忍界",
         )
-        # Future seasonal reskin fallback: if event renamed, locate any non-permanent Assembly card with '后结束'!
-        if sr_img is None:
-            cur_asm = self.nav.capture(check_drift=False)
-            if self.nav.detect_page(cur_asm) == "assembly":
-                perm_cards = ("悬赏令", "四象探秘", "创意工坊", "忍村试炼", "多人竞速", "距离悬赏令失效")
-                for eb in self.nav.vision.find_all_text(cur_asm, ["后结束"], roi=(180, 520, 1220, 705)):
-                    card_txt = self.nav.vision.read_text_concat(
-                        cur_asm, roi=(max(60, eb.cx - 170), 100, min(1265, eb.cx + 170), 690)
-                    )
-                    if not any(p in card_txt for p in perm_cards):
-                        self.nav.tap(eb.cx, 360, wait=2.0, check_drift=False)
-                        cand = self.nav.capture(check_drift=False)
-                        if _is_snow_screen(cand):
-                            sr_img = cand
-                            break
+        # Do not guess arbitrary timed cards after an event rotates: the
+        # current checkbox specifically refers to 雪落忍界.
         if sr_img is None:
             cur_asm = self.nav.capture(check_drift=False)
             if self.nav.detect_page(cur_asm) == "assembly":
                 self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
-                return TaskResult(self.display_name, "ok", "当前集会所无雪落忍界/限时活动，跳过")
+                return TaskResult(self.display_name, "skipped", "当前集会所未核验找到雪落忍界入口，跳过")
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "error", "未能进入雪落忍界界面")
 
@@ -2664,27 +2819,45 @@ class SnowRealmEventTask(BaseTask):
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "partial", "雪落忍界页未定位到「任务」入口，未盲点")
         self.nav.tap(task_btn.cx, task_btn.cy, wait=1.3)
+        def _task_modal_text(frame):
+            title = self.nav.vision.read_text_concat(frame,roi=(420,80,870,205)) or ""
+            body = self.nav.vision.read_text_concat(frame,roi=(200,140,1180,660)) or ""
+            if "任务" not in title or not any(k in body for k in ("领取","前往","进度","完成")):
+                return None
+            return body
+
         modal_chk = self.nav.capture(check_drift=False)
-        if not self.nav.vision.has_text(modal_chk, ["任务", "领取", "已领取", "前往", "进度"], roi=(180, 100, 1200, 680)):
+        if _task_modal_text(modal_chk) is None:
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "partial", "点击雪落忍界「任务」后未核验打开任务弹窗")
         claimed = 0
         claim_unverified = 0
         last_modal_txt = ""
+        verified_claimed_rows = False
+        pending_rows = False
         for scroll_pass in range(2):
             for _ in range(5):
                 cur = self.nav.capture(check_drift=False)
-                last_modal_txt = self.nav.vision.read_text_concat(cur, roi=(200, 140, 1180, 660))
+                modal_text = _task_modal_text(cur)
+                if modal_text is None:
+                    claim_unverified += 1
+                    break
+                last_modal_txt = modal_text
                 boxes = self.nav.vision.find_all_text(cur, ["一键领取", "领取"], roi=(200, 140, 1180, 660))
                 tapped = False
                 for box in boxes:
                     if any(done_k in box.text for done_k in ("已领取", "己领取", "已领", "不可领取", "未领取",
                                                              "已完成", "前往", "购买", "充值", "勾玉", "龙玉", "解锁")):
                         continue
-                    if not self.nav.vision.has_paid_currency(
-                        cur, (max(0, box.x1 - 40), max(0, box.y1 - 20), min(1280, box.x2 + 40), min(720, box.y2 + 20))
+                    if re.sub(r"\s+", "", box.text or "") not in ("一键领取", "领取", "领取奖励"):
+                        continue
+                    if self.nav.vision.is_safe_non_jade_roi(
+                        cur, (max(0, box.x1 - 40), max(0, box.y1 - 20), min(1280, box.x2 + 40), min(720, box.y2 + 20)), strict_no_jade=True
                     ):
                         self.nav.tap(box.cx, box.cy, wait=1.0, check_drift=False)
+                        reward = self.nav.capture(check_drift=False)
+                        reward_title = self.nav.vision.read_text_concat(reward,roi=(340,25,940,200)) or ""
+                        explicit_reward = any(k in reward_title for k in ("恭喜获得","领取成功","获得奖励"))
                         self.nav.dismiss_reward_popups(2)
                         after = self.nav.capture(check_drift=False)
                         still = [b for b in self.nav.vision.find_all_text(after, ["一键领取", "领取"], roi=(200, 140, 1180, 660))
@@ -2692,8 +2865,9 @@ class SnowRealmEventTask(BaseTask):
                                  and not any(k in b.text for k in ("已领取", "己领取", "已领", "已完成", "不可领取", "未领取"))]
                         local_roi = (max(0, box.x1 - 55), max(0, box.y1 - 28), min(1280, box.x2 + 55), min(720, box.y2 + 28))
                         local_txt = self.nav.vision.read_text_concat(after, roi=local_roi)
-                        if still and not any(k in local_txt for k in ("已领取", "己领取", "领取成功")):
-                            logger.warning("[雪落忍界] 点击领取后按钮仍在原位，未核验到账，停止重复点击")
+                        row_claimed = any(k in local_txt for k in ("已领取", "己领取", "领取成功"))
+                        if _task_modal_text(after) is None or not (row_claimed or (explicit_reward and not still)):
+                            logger.warning("[雪落忍界] 领取后未核验奖励弹窗/同一行已领状态，停止重复点击")
                             claim_unverified += 1
                             tapped = True
                             break
@@ -2702,18 +2876,31 @@ class SnowRealmEventTask(BaseTask):
                         break
                 if not tapped or claim_unverified:
                     break
+            if not claim_unverified:
+                latest = self.nav.capture(check_drift=False)
+                last_modal_txt = _task_modal_text(latest) or ""
+                if not last_modal_txt:
+                    claim_unverified += 1
+                else:
+                    verified_claimed_rows |= any(k in last_modal_txt for k in ("已领取", "己领取"))
+                    pending_rows |= any(k in last_modal_txt for k in ("前往", "未完成", "未领取", "未达成", "不可领取"))
+                    pending_rows |= any(re.sub(r"\s+", "", b.text or "") in ("一键领取", "领取", "领取奖励")
+                                        for b in self.nav.vision.find_all_text(latest,["领取"],roi=(200,140,1180,660)))
             if claim_unverified or scroll_pass == 1:
                 break
             self.nav.swipe(640, 560, 640, 260, ms=500, wait=0.8, check_drift=False)
 
-        # Close 任务 modal cleanly via top-right X (1190, 108) before returning to Assembly or Home
-        self.nav.tap(1190, 108, wait=0.8)
+        # Close task modal only while its actual title/body are still verified.
+        if _task_modal_text(self.nav.capture(check_drift=False)) is not None:
+            self.nav.tap(1190, 108, wait=0.8)
         self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
         if claim_unverified:
             return TaskResult(self.display_name, "partial",
                               f"雪落忍界领取 {claimed} 项（已核验），{claim_unverified} 次点击未核验到账")
+        if pending_rows:
+            return TaskResult(self.display_name, "partial", f"雪落忍界已核验领取{claimed}项；仍有未完成/待领奖励，保留后续复核")
         if claimed == 0:
-            if any(k in last_modal_txt for k in ("已领取", "己领取")) and "前往" not in last_modal_txt:
+            if verified_claimed_rows:
                 return TaskResult(self.display_name, "ok", "雪落忍界任务奖励已全部领取（已核验）")
             # 无已核验领取证据：任务可能未完成，也可能领取按钮未识别，
             # 不恒报 ok 写 checkpoint，报未核验下次重试。

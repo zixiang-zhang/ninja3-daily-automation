@@ -124,6 +124,7 @@ daily:
       极刃血影: false
     custom_jade_fragments: []
   ninja_cabin_training: true
+  ninja_cabin_training_target: "" # 空=沿用原角色；可填完整角色名称以严格锁定
   beast_patrol:
     enabled: true
     location: 忍村

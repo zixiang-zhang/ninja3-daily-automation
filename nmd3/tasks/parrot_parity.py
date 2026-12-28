@@ -208,9 +208,17 @@ class SafeEventTask(BaseTask):
         img = img if img is not None else self._capture_raw()
         return read_zones_safe(self.nav.vision, img, VERIFY_ROIS)
 
-    def _verify_page(self) -> bool:
-        txt = self._page_text()
+    def _verify_event_frame(self, img) -> bool:
+        # The entry card itself also contains the event name. On a real
+        # hub/home frame, that name is not evidence that navigation succeeded.
+        detector = getattr(self.nav, "detect_page", None)
+        if callable(detector) and detector(img) in {"home", "duel", "assembly", "clan", "activity", "mode_3v3"}:
+            return False
+        txt = self._page_text(img)
         return any(k in txt for k in self.verify_keywords)
+
+    def _verify_page(self) -> bool:
+        return self._verify_event_frame(self._capture_raw())
 
     def _enter_event(self) -> Tuple[str, List[str]]:
         """返回 (state, details)：entered / absent（各大厅均无入口，活动未开）/
@@ -275,6 +283,9 @@ class SafeEventTask(BaseTask):
                 self._page_drifted = True
                 return claimed, paid_popup, unverified + 1
             cur = self._capture_raw()
+            if not self._verify_event_frame(cur):
+                self._page_drifted = True
+                return claimed, paid_popup, unverified + 1
             txt = self._page_text(cur)
             if any(k in txt for k in ("购买饭团", "饭团不足", "确认购买", "是否消耗", "龙玉充值")):
                 logger.warning("[%s] 检测到购买/消耗弹窗，拒绝确认并停止领取扫描", self.display_name)
@@ -284,17 +295,25 @@ class SafeEventTask(BaseTask):
                 break
             tapped = False
             for box in self.nav.vision.find_all_text(cur, list(CLAIM_WORDS), roi=(60, 80, 1245, 705)):
-                if not self._button_is_safe(cur, box):
+                if (box.text or "").replace(" ", "").strip() not in CLAIM_WORDS or not self._button_is_safe(cur, box):
                     continue
                 logger.info("[%s] 领取免费奖励「%s」(%d,%d)", self.display_name, box.text, box.cx, box.cy)
                 self.nav.tap(box.cx, box.cy, wait=1.1, check_drift=False)
+                raw = self._capture_raw()
+                raw_txt = self._page_text(raw)
+                if any(k in raw_txt for k in ("购买饭团", "饭团不足", "确认购买", "是否消耗", "龙玉充值")):
+                    self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160, 420, 900, 718), wait=.9, img=raw, check_drift=False)
+                    return claimed, True, unverified + 1
                 self.nav.dismiss_reward_popups(3)
                 after = self._capture_raw()
+                if not self._verify_event_frame(after):
+                    self._page_drifted = True
+                    return claimed, paid_popup, unverified + 1
                 local_roi = (max(60, box.cx - 70), max(80, box.cy - 45), min(1245, box.cx + 70), min(705, box.cy + 45))
                 still = [b for b in self.nav.vision.find_all_text(after, list(CLAIM_WORDS), roi=local_roi)
                          if not any(w in b.text for w in DONE_WORDS)]
                 local_txt = self.nav.vision.read_text_concat(after, roi=local_roi)
-                if still and not any(k in local_txt for k in ("已领取", "己领取", "领取成功")):
+                if getattr(self.nav.vision, "last_ocr_failed", False) or (still and not any(k in local_txt for k in ("已领取", "己领取", "领取成功"))):
                     logger.warning("[%s] 点击领取后按钮仍在原位，未核验到账，停止重复点击", self.display_name)
                     unverified += 1
                     return claimed, paid_popup, unverified
@@ -337,12 +356,18 @@ class SafeEventTask(BaseTask):
                 all_settled = False
                 break
             cur = self.nav.capture(check_drift=False)
+            if not self._verify_event_frame(cur):
+                self._page_drifted = True
+                all_settled = False
+                break
             start = None
             for kw in START_WORDS:
                 box = self.nav.vision.find_text(cur, kw, roi=(200, 300, 1265, 718))
                 if box is not None and self._button_is_safe(cur, box):
-                    start = box
-                    break
+                    around = self.nav.vision.read_text_concat(cur, roi=(max(0, box.x1-120), max(0, box.y1-45), min(1280, box.x2+120), min(720, box.y2+45))) or ""
+                    if "排位" not in around:
+                        start = box
+                        break
             if start is None:
                 logger.info("[%s] 未找到安全的开始按钮（或次数已用完），停止自动战斗", self.display_name)
                 if played == 0:
@@ -353,8 +378,8 @@ class SafeEventTask(BaseTask):
             # 开战前若弹购买/饭团确认，立即取消，绝不确认（raw 截屏避免全局弹窗吞掉）。
             pre_img = self._capture_raw()
             pre_txt = self._page_text(pre_img)
-            if any(k in pre_txt for k in ("购买饭团", "饭团不足", "确认购买", "是否消耗", "消耗勾玉", "龙玉")):
-                logger.warning("[%s] 开战前出现付费确认弹窗，已取消本局", self.display_name)
+            if any(k in pre_txt for k in ("购买饭团", "饭团不足", "确认购买", "是否消耗", "消耗勾玉", "龙玉", "排位赛", "排位匹配", "进入排位", "确认排位", "开始排位")):
+                logger.warning("[%s] 开战前出现付费/排位确认弹窗，已取消本局", self.display_name)
                 self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160, 420, 900, 718), wait=0.9, img=pre_img, check_drift=False)
                 all_settled = False
                 break
@@ -416,10 +441,14 @@ class SafeEventTask(BaseTask):
                 details.append(claim_note)
         if claimed:
             details.append(f"领取免费奖励 {claimed} 项（已核验）")
-        played, settled = self._try_auto_combat(self.display_name)
+        if paid_popup or claim_unverified or self._page_drifted:
+            played, settled = 0, False
+        else:
+            played, settled = self._try_auto_combat(self.display_name)
         if played:
             details.append(f"自动战斗完成 {played} 局（已结算）")
-            more, paid2, unv2 = (self._claim_free_rewards() if self._verify_page() else (0, False, 0))
+            more, paid2, unv2 = ((self._claim_free_rewards() if self._verify_page() else (0, False, 1))
+                                  if claim_allowed else (0, False, 0))
             if more:
                 details.append(f"战后补领 {more} 项（已核验）")
             paid_popup = paid_popup or paid2

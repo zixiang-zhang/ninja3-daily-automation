@@ -16,6 +16,16 @@ from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
 logger = logging.getLogger("nmd3.tasks.basic")
 
 
+def _verified_reward_receipt(nav) -> bool:
+    """A dismissed generic confirmation is not proof of a reward receipt."""
+    raw=nav.capture(handle_interrupts=False,check_drift=False)
+    text=nav.vision.read_text_concat(raw,roi=(260,20,1040,205))
+    if not isinstance(text,str):return False
+    return any(k in text for k in ("恭喜获得","领取成功","签到成功")) and not any(
+        k in text for k in ("充值","购买","消耗","是否","取消")
+    )
+
+
 class MailClaimTask(BaseTask):
     task_id = "mail_claim"
     display_name = "邮件一键领取与未读消红"
@@ -62,9 +72,11 @@ class MailClaimTask(BaseTask):
                         # If right mail body happens to have an individual '领取' button, claim it safely!
                         body_img = self.nav.capture()
                         claim_btn = self.nav.vision.find_text(body_img, ["领取"], roi=(620, 520, 1140, 670))
-                        if claim_btn and "已领取" not in claim_btn.text:
-                            self.nav.tap(claim_btn.cx, claim_btn.cy, wait=0.9)
-                            self.nav.dismiss_reward_popups(2)
+                        if claim_btn and claim_btn.text.strip()=="领取":
+                            button_roi=(max(0,claim_btn.x1-35),max(0,claim_btn.y1-18),min(1280,claim_btn.x2+35),min(720,claim_btn.y2+18))
+                            if self.nav.vision.is_safe_non_jade_roi(body_img,button_roi,strict_no_jade=True):
+                                self.nav.tap(claim_btn.cx, claim_btn.cy, wait=0.9)
+                                self.nav.dismiss_reward_popups(2)
                         after_row = self._fast_cap()
                         if not self.nav.vision.has_red_dot(after_row, dot_roi, min_pixels=18):
                             read_cnt += 1
@@ -140,6 +152,28 @@ class DailySignInTask(BaseTask):
                 return val
         return -1
 
+    @staticmethod
+    def _has_claimed_day25_card(img,vision) -> bool:
+        """The real 25th reward card ends with a circular gold check at its
+        lower right. This is positive monthly-cap evidence, not a failed tap.
+        """
+        if img is None or getattr(img,"size",0)==0:return False
+        box=vision.find_text(img,"第25天",roi=(250,275,1265,690))
+        if not box or re.sub(r"\s+","",box.text)!="第25天":return False
+        y1,y2=max(280,box.cy+145),min(715,box.cy+205)
+        x1,x2=max(250,box.cx+49),min(1265,box.cx+103)
+        if y2<=y1 or x2<=x1:return False
+        patch=img[y1:y2,x1:x2]
+        hsv=cv2.cvtColor(patch,cv2.COLOR_BGR2HSV)
+        gold=((hsv[:,:,0]>=14)&(hsv[:,:,0]<=38)&(hsv[:,:,1]>=130)&(hsv[:,:,2]>=150)).astype(np.uint8)
+        cnt,_,stats,_=cv2.connectedComponentsWithStats(gold)
+        for x,y,w,h,area in stats[1:]:
+            if not (17<=w<=40 and 17<=h<=40 and area>=150 and .6<=w/h<=1.5):
+                continue
+            sub=patch[y:y+h,x:x+w]
+            if int((cv2.cvtColor(sub,cv2.COLOR_BGR2GRAY)<65).sum())>=35:return True
+        return False
+
     def run(self) -> TaskResult:
         if not self.nav.goto_home_entry("activity", wait=1.5, expected_pages={"activity"}):
             return TaskResult(self.display_name, "error", "无法打开活动界面")
@@ -164,13 +198,17 @@ class DailySignInTask(BaseTask):
         # Month-end guard: if player already signed every day of this month (CN game day), finish cleanly!
         import calendar as _calendar
         from datetime import datetime as _dt, timedelta as _td, timezone as _tz
-        _game_cn = _dt.now(_tz(_td(hours=8))) - _td(hours=5)
+        _game_cn = _dt.now(_tz(_td(hours=8))) - _td(hours=5, minutes=5)
         _days_in_month = _calendar.monthrange(_game_cn.year, _game_cn.month)[1]
         if days_before >= _days_in_month:
             self.nav.clear_expected_pages()
             self.nav.tap(1235, 45, wait=0.8)
             self.nav.return_home()
             return TaskResult(self.display_name, "ok", f"本月签到已全满 ({days_before}/{_days_in_month} 次)")
+        if days_before>=25 and self._has_claimed_day25_card(img,self.nav.vision):
+            self.nav.clear_expected_pages()
+            self.nav.return_home()
+            return TaskResult(self.display_name,"ok",f"本月25天签到奖励已全部领满(累计 {days_before} 次，第25天勾选已核验)")
         target_day = days_before + 1
         target_row = (target_day - 1) // 5  # 0-based row (0=1..5, 1=6..10, 2=11..15...)
         target_col = (target_day - 1) % 5
@@ -188,6 +226,10 @@ class DailySignInTask(BaseTask):
         for step in range(max_scrolls + 1):
             cur = self.nav.capture()
             tap_xy = None
+            if days_before>=25 and self._has_claimed_day25_card(cur,self.nav.vision):
+                self.nav.clear_expected_pages()
+                self.nav.return_home()
+                return TaskResult(self.display_name,"ok",f"本月25天签到奖励已全部领满(累计 {days_before} 次，第25天勾选已核验)")
 
             # Method 1: Direct OCR match for "第{target_day}天"
             box = self.nav.vision.find_text(cur, target_txt, roi=(250, 275, 1265, 690))
@@ -212,11 +254,11 @@ class DailySignInTask(BaseTask):
                 card_roi = (max(250, tap_xy[0] - 95), max(260, tap_xy[1] - 95), min(1265, tap_xy[0] + 95), min(715, tap_xy[1] + 95))
                 card_txt = self.nav.vision.read_text_concat(cur, roi=card_roi)
                 if "补签" in card_txt:
-                    logger.info("[每日签到] 目标卡 %s 为付费「补签」卡，说明今日已签到，安全跳过不点击！", target_txt)
+                    logger.info("[每日签到] 目标卡 %s 为付费「补签」卡，不点击；未核验今日签到状态。", target_txt)
                     self.nav.clear_expected_pages()
                     self.nav.tap(1235, 45, wait=0.8)
                     self.nav.return_home()
-                    return TaskResult(self.display_name, "ok", f"今日已签到(本月累计 {days_before} 次，已跳过付费补签卡 {target_txt})")
+                    return TaskResult(self.display_name, "partial", f"今日签到未核验(本月累计 {days_before} 次，已跳过付费补签卡 {target_txt})")
                 self.nav.tap(tap_xy[0], tap_xy[1], wait=1.3)
                 pop = self.nav.capture(handle_interrupts=False, check_drift=False)
                 pop_top = self.nav.vision.read_text_concat(pop, roi=(320, 20, 960, 200))
@@ -244,6 +286,10 @@ class DailySignInTask(BaseTask):
             self.nav.tap(120, 420, wait=0.7, check_drift=False)
             after_img = self.nav.capture(check_drift=False)
             days_after = self._read_signin_count(after_img) if self.nav.detect_page(after_img) == "activity" else -1
+        today_label_confirmed = self.nav.detect_page(after_img) == "activity" and any(
+            k in self.nav.vision.read_text_concat(after_img, roi=(250, 200, 1265, 690))
+            for k in ("今日已签到", "今天已签到", "今日已签")
+        )
         if self.nav.detect_page(after_img) == "activity":
             self.nav.tap(1235, 45, wait=0.8)
         # Always leave on Home so the runner's end-of-module check stays quiet
@@ -256,29 +302,15 @@ class DailySignInTask(BaseTask):
                 "ok",
                 f"签到成功！本月累计签到 {days_before} → {days_after if days_after >= 0 else target_day} 次 ({target_txt})",
             )
-        if tapped_card and days_after == days_before and days_before >= 1:
-            if saw_paid_prompt:
-                return TaskResult(
-                    self.display_name,
-                    "ok",
-                    f"今日已签到(本月累计 {days_before} 次，已拦截付费补签弹窗)",
-                )
-            return TaskResult(
-                self.display_name,
-                "ok",
-                f"今日已签到(本月累计 {days_before} 次，{target_txt}暂不可签)",
-            )
+        if today_label_confirmed:
+            return TaskResult(self.display_name, "ok", f"今日已签到（页面确认，累计 {days_after if days_after >= 0 else days_before} 次）")
+        if saw_paid_prompt:
+            return TaskResult(self.display_name, "partial", f"今日签到未核验（累计 {days_before} 次，已拦截付费补签弹窗）")
         if tapped_card:
             return TaskResult(
                 self.display_name,
                 "partial",
-                f"已点击 {target_txt} 但累计签到未增长({days_before}→{days_after})，未确认签到成功",
-            )
-        if days_before >= 25:
-            return TaskResult(
-                self.display_name,
-                "ok",
-                f"本月25天签到奖励已全部领满(累计 {days_before} 次)",
+                f"已点击 {target_txt} 但累计签到未增长({days_before}→{days_after})，未核验签到成功",
             )
         return TaskResult(
             self.display_name,
@@ -352,6 +384,7 @@ class FriendRiceBallTask(BaseTask):
 
         # Step 2: Optional extra send to friends in friend list who have bright orange send arrow
         sent_count = 0
+        send_unverified = False
         if want_send:
             row_rois = [
                 (1140, 195, 1255, 280),
@@ -367,19 +400,31 @@ class FriendRiceBallTask(BaseTask):
                     if self.nav.vision.has_orange_send_arrow(cur, r):
                         cx = (r[0] + r[2]) // 2
                         cy = (r[1] + r[3]) // 2
+                        # Use new frame after every click; a stale list can re-sort.
                         self.nav.tap(cx, cy, wait=0.45)
-                        sent_count += 1
+                        after = self.nav.capture()
+                        if self.nav.detect_page(after) != "friends":
+                            send_unverified = True
+                            break
+                        if self.nav.vision.has_orange_send_arrow(after, r):
+                            send_unverified = True
+                            logger.warning("[好友饭团] 点击补送后同一位置仍有橙色箭头，未核验发送；不再重复点击该行。")
+                        else:
+                            sent_count += 1
+                        cur = after
                         hit_in_page = True
-                if not hit_in_page or sent_count >= 15:
+                if send_unverified or self.nav.detect_page(cur) != "friends" or sent_count >= 15:
                     break
                 if scroll_round == 0:
                     self.nav.swipe(700, 600, 700, 240, ms=400, wait=0.8)
             details.append(f"列表补送: {sent_count}人")
+            if send_unverified:
+                details.append("列表补送部分未核验")
 
         self.nav.return_home()
         if not receive_verified:
             details.append("今日饭团未达领取上限或未核验，待新饭团")
-        return TaskResult(self.display_name, "ok" if receive_verified else "partial", "；".join(details) or "已完成饭团互赠", details=details)
+        return TaskResult(self.display_name, "ok" if receive_verified and not send_unverified else "partial", "；".join(details) or "已完成饭团互赠", details=details)
 
 
 class RankPrestigeTask(BaseTask):
@@ -403,7 +448,9 @@ class RankPrestigeTask(BaseTask):
 
     def _rank_week_key(self):
         from datetime import timedelta
-        day=self._game_day()
+        # Game weekly reset is Sunday 05:00 CN; _game_day already applies
+        # the 05:05 safety buffer. Keep the ISO Monday label for compatibility.
+        day=self._game_day()+timedelta(days=1)
         return day-timedelta(days=day.weekday())
 
     def _weekly_rank_record(self):
@@ -1007,12 +1054,30 @@ class BattlePassTask(BaseTask):
                 return "unavailable", img, ""
         return "unverified", img, ""
 
+    @staticmethod
+    def _trial_claim_verified(after, vision, box, receipt: bool) -> bool:
+        if receipt:
+            return True
+        roi=(max(0,box.x1-45),max(0,box.y1-20),min(1280,box.x2+45),min(720,box.y2+20))
+        text=(vision.read_text_concat(after,roi=roi) or "").replace(" ","")
+        return any(k in text for k in ("已领取","己领取","领取成功","前往","已完成")) and not any(
+            k in text for k in ("不可领取","未领取")
+        )
+
     def _claim_monthly_trial_tab(self) -> int:
         """Inside 战令 → 月度试炼 (OCR-located top tab): claim any completed monthly trial mission rewards!"""
+        self._monthly_claim_unverified=False
         if not self._tap_bp_top_tab("月度试炼", (925, 92), wait=0.95):
+            bar=self.nav.vision.read_text_concat(self.nav.capture(check_drift=False),roi=(520,45,1265,135)) or ""
+            self._monthly_claim_unverified=("月度试炼" in bar or not any(k in bar for k in ("每日试炼","试炼奖励")))
             return 0
         chk = self.nav.capture()
-        if not self.nav.vision.has_text(chk, ["月度试炼", "本月", "试炼", "进度", "领取", "已完成", "前往"], roi=(250, 45, 1265, 700)):
+        # Do not mistake the common top tab labels for monthly body content or
+        # scan a still-visible daily/level reward tab.
+        if (self._read_daily_trial_progress(chk) or
+            self.nav.vision.has_text(chk,["进阶战令","购买等级","获取经验"],roi=(450,560,1180,718)) or
+            not self.nav.vision.has_text(chk, ["可获得试炼点数", "已完成试炼", "挑战剩余时间"], roi=(300, 140, 1255, 690))):
+            self._monthly_claim_unverified=True
             return 0
         claimed = 0
         for _ in range(4):
@@ -1026,7 +1091,13 @@ class BattlePassTask(BaseTask):
                 if not self.nav.vision.is_safe_non_jade_roi(cur, b_roi, strict_no_jade=True):
                     continue
                 self.nav.tap(b.cx, b.cy, wait=0.9)
+                receipt=_verified_reward_receipt(self.nav)
                 self.nav.dismiss_reward_popups(2)
+                after=self.nav.capture(check_drift=False)
+                if not self._trial_claim_verified(after,self.nav.vision,b,receipt):
+                    self._monthly_claim_unverified=True
+                    logger.warning("[战令] 月度试炼点击后未核验领取，不重复点击")
+                    return claimed
                 claimed += 1
                 hit = True
                 break
@@ -1077,9 +1148,14 @@ class BattlePassTask(BaseTask):
                         logger.warning("[战令] 每日试炼领取按钮附近检出付费标识，安全跳过。")
                         break
                     self.nav.tap(d_box.cx, d_box.cy, wait=0.8)
+                    receipt=_verified_reward_receipt(self.nav)
                     self.nav.dismiss_reward_popups(2)
-                    daily_tasks_claimed += 1
                     img = self.nav.capture()
+                    if not self._trial_claim_verified(img,self.nav.vision,d_box,receipt):
+                        claim_unverified=True
+                        details.append("每日试炼任务领取点击后未核验")
+                        break
+                    daily_tasks_claimed += 1
                 else:
                     break
 
@@ -1097,6 +1173,10 @@ class BattlePassTask(BaseTask):
             for cx, req_pts in self.DAILY_CHESTS:
                 if prog_val < req_pts:
                     continue
+                if not self._read_daily_trial_progress(img):
+                    claim_unverified=True
+                    details.append("每日试炼页变更，剩余宝箱未核验")
+                    break
                 if not self._is_bp_chest_claimed(img, cx):
                     self.nav.tap(cx, 615, wait=0.85)
                     self.nav.dismiss_reward_popups(2)
@@ -1121,7 +1201,10 @@ class BattlePassTask(BaseTask):
             details.append("每日试炼进度页未核验，待下次续做")
 
         # Step 2: 月度试炼 (925, 92) — check & claim any completed monthly trial points in the SAME visit!
-        monthly_claimed = self._claim_monthly_trial_tab()
+        monthly_claimed = (self._claim_monthly_trial_tab() if self.cfg.get("daily", {}).get("battlepass_mode", "all") == "all" else 0)
+        if getattr(self,"_monthly_claim_unverified",False):
+            claim_unverified=True
+            details.append("月度试炼页面或领奖未核验")
         if monthly_claimed:
             logger.info("[战令一站式] ② 月度试炼：已领取 %d 项奖励！", monthly_claimed)
             details.append(f"月度试炼领奖 {monthly_claimed} 项")
@@ -1130,17 +1213,27 @@ class BattlePassTask(BaseTask):
 
         # Step 3: 试炼奖励 (OCR-located top tab) — one-click claim unlocked Battle Pass tier rewards ONLY when red badge + OCR button!
         if self.cfg.get("daily", {}).get("battlepass_mode", "all") == "all":
+            reward_page_ready = False
             for _ in range(2):
                 self._tap_bp_top_tab("试炼奖励", (695, 92), wait=0.95)
                 img = self.nav.capture()
-                if self.nav.vision.has_text(img, ["一键领取", "进阶战令", "获取经验"], roi=(450, 150, 1180, 718)):
+                # The verified reward panel has a bottom-row upgrade action next
+                # to the one-click claim. The monthly panel instead has the
+                # progress body "可获得试炼点数 / 已完成试炼".
+                reward_page_ready = (not self._read_daily_trial_progress(img) and
+                    not self.nav.vision.has_text(img, ["可获得试炼点数", "已完成试炼"], roi=(450, 140, 1255, 560)) and
+                    self.nav.vision.has_text(img, ["一键领取", "进阶战令"], roi=(450, 600, 1180, 718)))
+                if reward_page_ready:
                     break
             # Strictly x < 815 — NEVER touches yellow '进阶战令' (x=840..1030)!
             # Require red dot AND positive OCR of '一键领取'/'领取' (never blind-tap (642, 656) without OCR!).
             claim_box = self.nav.vision.find_text(img, ["一键领取", "领取"], roi=(480, 600, 815, 718))
             has_btn_badge = self.nav.vision.has_red_dot(img, (665, 608, 765, 675), min_pixels=25)
             has_tab_badge = self.nav.vision.has_red_dot(img, (720, 58, 800, 112), min_pixels=20)
-            if (has_btn_badge or has_tab_badge) and claim_box is not None and "已领取" not in claim_box.text and "进阶" not in claim_box.text:
+            if not reward_page_ready:
+                claim_unverified=True
+                details.append("试炼奖励页面未核验")
+            elif (has_btn_badge or has_tab_badge) and claim_box is not None and "已领取" not in claim_box.text and "进阶" not in claim_box.text:
                 tx, ty = claim_box.cx, claim_box.cy
                 logger.info(
                     "[战令] 检测到「试炼奖励」可一键领取 (%d, %d, btn_dot=%s, tab_dot=%s)，点击领取...",
@@ -1150,17 +1243,21 @@ class BattlePassTask(BaseTask):
                     has_tab_badge,
                 )
                 self.nav.tap(tx, ty, wait=1.2)
-                dismissed=int(self.nav.dismiss_reward_popups(3) or 0)
+                receipt=_verified_reward_receipt(self.nav)
+                self.nav.dismiss_reward_popups(3)
                 after=self.nav.capture()
                 btn_left=self.nav.vision.has_red_dot(after,(665,608,765,675),min_pixels=25)
                 tab_left=self.nav.vision.has_red_dot(after,(720,58,800,112),min_pixels=20)
-                if dismissed>0 or (not btn_left and not tab_left):
+                if receipt or (not btn_left and not tab_left):
                     details.append("已一键领取试炼奖励")
                 else:
                     claim_unverified=True
                     details.append("试炼奖励一键领取后红点仍在(未核验)")
+            elif has_btn_badge or has_tab_badge:
+                claim_unverified=True
+                details.append("试炼奖励有红点但领取按钮未核验")
             else:
-                logger.info("[战令一站式] ③ 试炼奖励：当前无可领等级奖励(无红点或无一键领取按钮)，跳过。")
+                logger.info("[战令一站式] ③ 试炼奖励：当前无可领等级奖励(无红点)，跳过。")
 
         home_ok = self.nav.return_home()
         if not home_ok:
@@ -1306,7 +1403,7 @@ class LimitedEventTask(BaseTask):
         )
 
     @staticmethod
-    def find_unclaimed_weapon_lore_rows(img: np.ndarray, vision) -> List[Tuple[int, int, str]]:
+    def _read_weapon_lore_rows(img: np.ndarray, vision) -> List[Tuple[int, int, str, bool]]:
         """Locate ONLY unclaimed chapter strips on a weapon-lore event page (e.g. 雪原剑客行).
         Calibrated on real screenshots: claimed rows have 3 crimson claw-slashes ('///', red_slash=234..326 px)
         right beside the chapter title; unclaimed rows have a reward icon & red_slash=0..55 px (< 140).
@@ -1315,7 +1412,7 @@ class LimitedEventTask(BaseTask):
         if img is None or img.size == 0:
             return []
         boxes = vision.ocr(img, roi=(640, 275, 1080, 585))
-        unclaimed: List[Tuple[int, int, str]] = []
+        rows: List[Tuple[int, int, str, bool]] = []
         for b in sorted(boxes, key=lambda x: x.cy):
             bt = (b.text or "").strip()
             if not bt or len(bt) < 2 or any(
@@ -1339,10 +1436,19 @@ class LimitedEventTask(BaseTask):
                     & (hsv[:, :, 2] >= 110)
                 )
             )
-            if red_slash >= 140:
-                continue  # Already claimed ('///' red claw-slashes) -> NEVER click into story replay!
-            unclaimed.append((b.cx, b.cy, bt))
-        return unclaimed
+            rows.append((b.cx,b.cy,bt,red_slash>=140))
+        return rows
+
+    @classmethod
+    def find_unclaimed_weapon_lore_rows(cls,img: np.ndarray,vision) -> List[Tuple[int,int,str]]:
+        return [(x,y,title) for x,y,title,claimed in cls._read_weapon_lore_rows(img,vision) if not claimed]
+
+    @classmethod
+    def _weapon_lore_complete(cls,img,vision) -> bool:
+        rows=cls._read_weapon_lore_rows(img,vision)
+        # All four actual distinct chapter rows must be positively recognized
+        # and each marked claimed. Blank OCR must not become "4章已核验".
+        return len(rows)==4 and len({title for _,_,title,_ in rows})==4 and all(r[3] for r in rows)
 
     def _claim_weapon_lore_chapters(self, initial_img: np.ndarray, tab_has_red_dot: bool) -> int:
         """Claim all unclaimed free lore chapters on a weapon-lore event page (skipping cutscenes safely).
@@ -1384,8 +1490,9 @@ class LimitedEventTask(BaseTask):
                     self.nav.tap(960, 560, wait=0.55, check_drift=False)
                 self.nav.dismiss_reward_popups(2)
                 after = self.nav.adb.screencap()
-                rows_after = self.find_unclaimed_weapon_lore_rows(after, self.nav.vision)
-                if got_this or len(rows_after) < len(rows):
+                after_rows=self._read_weapon_lore_rows(after,self.nav.vision)
+                same_claimed=any(row_title==title and row_claimed for _,_,row_title,row_claimed in after_rows)
+                if same_claimed:
                     claimed += 1
                     logger.info("[限时武器秘闻] ✓ 章节「%s」免费奖励已领取并核验！", title)
                 else:
@@ -1425,32 +1532,28 @@ class LimitedEventTask(BaseTask):
             frame = cur if attempt == 0 else self.nav.capture()
             btn_txt = re.sub(r"\s+", "", self.nav.vision.read_text_concat(frame, roi=btn_roi))
             has_dot = self.nav.vision.has_red_dot(frame, dot_roi, min_pixels=25)
-            if "已领取" in btn_txt and not has_dot:
+            if "已领取" in btn_txt or "已领完" in btn_txt:
                 return True, "累充每日免费奖励今日已领取"
-            if (
-                any(bad in btn_txt for bad in ("不可领取", "未达成", "立即充值", "充值", "购买", "¥", "￥"))
-                or re.search(r"\d+\s*元", btn_txt)
-            ) and not has_dot:
+            if any(bad in btn_txt for bad in ("不可领取","未达成","立即充值","充值","购买","¥","￥")) or re.search(r"\d+\s*元",btn_txt):
                 return True, "累充页今日无可领免费奖励"
-            if not ("可领取" in btn_txt or "免费领取" in btn_txt or has_dot or ("领取" in btn_txt and "已领" not in btn_txt)):
-                return True, "累充页今日无可领免费奖励"
-            logger.info("[累充每日] 检测到累计充值页免费「可领取」按钮 (txt=%s, red_dot=%s)，安全领取...", btn_txt, has_dot)
+            if not btn_txt:
+                return True,"累充每日免费领取按钮未核验"
             box = self.nav.vision.find_text(frame, ["可领取", "免费领取", "领取"], roi=btn_roi)
-            if box is not None:
-                tap_xy = (box.cx, box.cy)
-            elif has_dot and not self.nav.vision.has_paid_currency(frame, btn_roi, is_price_strip=False):
-                tap_xy = (745, 240)
-            else:
-                logger.warning("[累充每日] 未定位到「可领取」按钮且红点区未通过安全核验，拒绝盲点。")
-                return True, "累充每日免费奖励未定位到安全按钮(未核验)"
+            if box is None or re.sub(r"\s+","",box.text) not in ("可领取","免费领取","领取"):
+                return True, "累充每日免费奖励未定位到安全按钮(未核验)" if has_dot else "累充页领取状态未核验"
+            local=(max(0,box.x1-30),max(0,box.y1-15),min(1280,box.x2+30),min(720,box.y2+15))
+            if not self.nav.vision.is_safe_non_jade_roi(frame,local,strict_no_jade=True):
+                return True,"累充每日免费领取按钮安全性未核验"
+            tap_xy=(box.cx,box.cy)
             self.nav.tap(tap_xy[0], tap_xy[1], wait=1.3)
+            receipt=_verified_reward_receipt(self.nav)
             self.nav.dismiss_reward_popups(3)
             after = self.nav.capture()
             after_txt = re.sub(r"\s+", "", self.nav.vision.read_text_concat(after, roi=btn_roi))
-            after_dot = self.nav.vision.has_red_dot(after, dot_roi, min_pixels=25)
-            if "已领取" in after_txt or (has_dot and not after_dot) or ("可领取" in btn_txt and "可领取" not in after_txt):
+            if "已领取" in after_txt or receipt:
                 return True, "已领取累充每日免费奖励(已核验)"
-            logger.warning("[累充每日] 点击后「可领取」状态未变化，重试一次...")
+            logger.warning("[累充每日] 点击后无法核验免费领取，不重复确认。")
+            break
         return True, "累充每日免费奖励点击后仍显示可领取(未核验)"
 
     def run(self) -> TaskResult:
@@ -1595,6 +1698,7 @@ class LimitedEventTask(BaseTask):
                     if not self.nav.vision.is_safe_non_jade_roi(cur, roi, strict_no_jade=self.nav.strict_no_jade):
                         continue
                     self.nav.tap(b.cx, b.cy, wait=1.1)
+                    receipt=_verified_reward_receipt(self.nav)
                     self.nav.dismiss_reward_popups(2)
                     # 领取计数加核验：只在被点按钮局部区域检查按钮消失或变为已领取/已签到，不被同页其他行"已领取"欺骗！
                     after = self.nav.capture()
@@ -1604,7 +1708,7 @@ class LimitedEventTask(BaseTask):
                         roi=local_roi)
                         if not any(k in x.text for k in ("已领取", "己领取", "已签到"))]
                     local_txt = self.nav.vision.read_text_concat(after, roi=local_roi)
-                    if still and not any(k in local_txt for k in ("已领取", "己领取", "领取成功", "已签到")):
+                    if not receipt and not any(k in local_txt for k in ("已领取", "己领取", "领取成功", "已签到")):
                         logger.warning("[限时活动] 点击领取后按钮仍在原位，未核验到账，停止重复点击")
                         limited_unverified += 1
                         clicked = True
@@ -1638,13 +1742,25 @@ class LimitedEventTask(BaseTask):
                     self.nav.tap(b.cx, b.cy, wait=1.2)
                     pg_img = self.nav.capture()
                     pg_txt = self.nav.vision.read_text_concat(pg_img, roi=(250, 90, 1180, 620))
-                    if self._is_weapon_lore_page(pg_txt) or is_sword_lore:
+                    if self._is_weapon_lore_page(pg_txt):
+                        rows_before=self._read_weapon_lore_rows(pg_img,self.nav.vision)
+                        if len(rows_before)!=4 or len({r[2] for r in rows_before})!=4:
+                            limited_unverified+=1
+                            details.append(f"武器秘闻({s_lbl})章节未核验")
+                            continue
                         lore_c = self._claim_weapon_lore_chapters(pg_img, tab_has_red_dot=True)
                         if lore_c > 0:
                             claimed_limited += lore_c
                             details.append(f"武器秘闻({s_lbl})免费领x{lore_c}")
-                        else:
+                        lore_after=self.nav.capture(check_drift=False)
+                        if self._weapon_lore_complete(lore_after,self.nav.vision):
                             details.append(f"武器秘闻({s_lbl})4章已核验")
+                        else:
+                            limited_unverified+=1
+                            details.append(f"武器秘闻({s_lbl})仍有未核验章节")
+                    elif is_sword_lore:
+                        limited_unverified+=1
+                        details.append(f"武器秘闻({s_lbl})页面未核验")
                     elif not self._is_cum_recharge_page(pg_txt) and not any(k in pg_txt for k in ("猫太酬宾", "猫太")):
                         # Standard free claim button on any other newly-scrolled limited tab (strict filter + verify!)
                         for b_c in self.nav.vision.find_all_text(
@@ -1655,11 +1771,14 @@ class LimitedEventTask(BaseTask):
                             b_roi = (max(0, b_c.x1 - 90), max(0, b_c.y1 - 35), min(1280, b_c.x2 + 90), min(720, b_c.y2 + 35))
                             if self.nav.vision.is_safe_non_jade_roi(pg_img, b_roi, strict_no_jade=self.nav.strict_no_jade):
                                 self.nav.tap(b_c.cx, b_c.cy, wait=1.1)
-                                pop_c = self.nav.dismiss_reward_popups(2)
+                                receipt=_verified_reward_receipt(self.nav)
+                                self.nav.dismiss_reward_popups(2)
                                 after_lim = self.nav.capture()
-                                still_same = self.nav.vision.find_text(after_lim, [b_c.text], roi=b_roi)
-                                if pop_c > 0 or still_same is None:
+                                local_after=self.nav.vision.read_text_concat(after_lim,roi=b_roi)
+                                if receipt or any(k in local_after for k in ("已领取","己领取","领取成功")):
                                     claimed_limited += 1
+                                else:
+                                    limited_unverified+=1
                                 break
 
             w_status,w_summary,w_count=self.claim_wudao_top_in_hub(self.nav,self.nav.capture(check_drift=False))

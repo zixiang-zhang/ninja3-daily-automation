@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -26,10 +26,24 @@ class ArenaDailyTask(BaseTask):
     hub_key = "duel"
     idempotent = False
 
+    @staticmethod
+    def rank_reward_window(now=None) -> bool:
+        """The game uses Beijing time: leaderboard grants at 21:00, reset at 05:00."""
+        cn = timezone(timedelta(hours=8))
+        now = datetime.now(cn) if now is None else (now.astimezone(cn) if now.tzinfo else now.replace(tzinfo=cn))
+        return now.hour >= 21 or now.hour < 5
+
+    @staticmethod
+    def rank_reward_claimed_text(text: str) -> bool:
+        return bool(re.search(r"当前排名奖励.{0,32}(?:今日已领取|已领取|己领取)", (text or "").replace(" ", "")))
+
     def _checkpoint_can_skip(self,record):
         if not super()._checkpoint_can_skip(record):return False
         a=self.cfg.get("duel",{}).get("arena",{})
         summary=record.get("summary","")
+        if (a.get("claim_daily_rank_reward", True) and self.rank_reward_window()
+                and not any(k in summary for k in ("已领排行榜奖励", "排行榜奖励今日已领(已核验)"))):
+            return False  # Daytime daily completion does not seal the 21:00 grant.
         if a.get("cat_lottery_claim_chests",False) and not any(k in summary for k in ("已领累计箱(已核验","累计箱已无待领(按钮已灰置)")):
             return False
         if a.get("cat_lottery_enabled",False) and "竞技币已抽完" not in summary:return False
@@ -561,16 +575,18 @@ class ArenaDailyTask(BaseTask):
                         bad in band_txt for bad in ("小时", "分钟", "已领取", "己领取")
                     )
                     if not has_blue_clock and not is_countdown:
-                        if any(ok in band_txt for ok in ("排名奖励", "当前排名", "领取", "点击", "结算")) or not band_txt.strip():
-                            return (510, (y1 + y2) // 2)
+                        if any(ok in band_txt for ok in ("排名奖励", "当前排名")):
+                            return (793, (y1 + y2) // 2)
 
         # Fallback: full-leaderboard OCR search (excluding claimed / countdown text)
         boxes = vision.find_all_text(img, ["现在点击领取", "点击领取", "领取", "结算"], roi=(145, 190, 880, 645))
         for b in boxes:
             if not re.search(r"\d+\s*(?:小时|分钟|分|秒)", b.text) and not any(
-                bad in b.text for bad in ("已领取", "己领取", "距离", "小时", "分钟")
+                bad in b.text for bad in ("已领取", "己领取", "距离", "小时", "分钟", "不可领取", "未领取")
             ):
-                return (b.cx, b.cy)
+                row_txt = vision.read_text_concat(img, roi=(145,max(190,b.cy-35),880,min(645,b.cy+35))) or ""
+                if any(k in row_txt for k in ("当前排名", "排名奖励")) and not any(k in row_txt for k in ("已领取", "己领取", "距离领取")):
+                    return (b.cx, b.cy)
         return None
 
     def _is_quiz_done_screen(self, img, bubble_txt: str) -> bool:
@@ -1298,11 +1314,10 @@ class ArenaDailyTask(BaseTask):
             priority_ult=priority_ult,
         )
 
-    def run(self) -> TaskResult:
-        a_cfg = self.cfg.get("duel", {}).get("arena", {})
-        self.nav.switch_squad_preset(self.required_squad_slot())  # 尊重小队总开关
+    def _enter_arena_lobby(self):
+        """Shared entry only, no squad change or battle; returns frame, group hint and failure reason."""
         if not self.nav.enter_or_reuse_hub("duel", wait=1.5, expected_pages={"duel", "arena", "arena_quiz", "arena_shop"}):
-            return TaskResult(self.display_name, "error", "无法进入决斗场")
+            return None, False, "无法进入决斗场"
 
         # OCR-locate 竞技场 on Duel Hub (also check if Duel card already shows 当前排名第X名 -> already in group!)
         duel_hint_in_group = False
@@ -1340,9 +1355,118 @@ class ArenaDailyTask(BaseTask):
                 break
             logger.warning("[竞技场一站式] 点击竞技场卡后未核验进页(page=%s)，仅在决斗大厅才允许重试", page)
         if not entered_arena:
+            return None, duel_hint_in_group, "未能进入竞技场大厅（进页未核验），已中止未盲点"
+        return img, duel_hint_in_group, ""
+
+
+    def _claim_rank_reward_from_lobby(self, img):
+        """Return (fresh frame, specific status, evidence message). Only touches the daily rank reward."""
+        if not self.rank_reward_window():
+            return img, "wait", "未到北京时间21:00排行榜领奖时间，等待晚间调度"
+        if not self.is_verified_arena_lobby(img, self.nav.vision):
+            return img, "partial", "排行榜领奖大厅未核验，拒绝点击"
+        if self.is_pre_group_splash(img, self.nav.vision):
+            return img, "partial", "本周尚未进组，排行榜奖励未核验（不自动组队/跑图）"
+        def already_claimed(frame):
+            rank_board = self.nav.vision.read_text_concat(frame, roi=(130,185,880,640)) or ""
+            return self.rank_reward_claimed_text(rank_board)
+        if already_claimed(img):
+            return img, "already", "排行榜奖励今日已领(已核验)"
+        rank_xy = self.find_daily_rank_reward_bar(img, self.nav.vision)
+        if rank_xy is None:
+            return img, "partial", "北京时间领奖窗口内，排行榜奖励尚未核验已领（待重试）"
+        for _attempt in range(2):
+            if not self.rank_reward_window():
+                return img, "wait", "游戏日已刷新，等待下一次北京时间21:00排行榜奖励"
+            # Confirm the exact same lobby on every initial/retry tap, and do not
+            # enter ranked play or paid dialogs even if the OCR locator misfires.
+            if not self.is_verified_arena_lobby(img, self.nav.vision):
+                break
+            roi=(max(0,rank_xy[0]-110),max(0,rank_xy[1]-30),min(1280,rank_xy[0]+110),min(720,rank_xy[1]+30))
+            if self.nav.vision.has_paid_currency(img, roi, is_price_strip=False) or not self.nav.vision.is_safe_non_jade_roi(img, roi, strict_no_jade=True):
+                return img, "partial", "排行榜奖励按钮付费风险未排除，未点击"
+            logger.info("[竞技场排行] 检测到当前排名奖励可领取 (%d,%d)，点击领取",*rank_xy)
+            self.nav.tap(rank_xy[0],rank_xy[1],wait=1.2)
+            after_rank = self.nav.capture(handle_interrupts=False,check_drift=False)
+            rules_txt = self.nav.vision.read_text_concat(after_rank, roi=(500,120,1120,460)) or ""
+            if any(k in rules_txt for k in ("排名奖励规则","晚上9点","根据你的排名发放")):
+                self.nav.tap(90,360,wait=.9,check_drift=False)
+                img=self.nav.capture(check_drift=False)
+                return img, "partial", "北京时间已进入领奖窗口但排行榜仍显示规则/未开放（未核验，待重试）"
+            modal = self.nav.vision.read_text_concat(after_rank,roi=(250,120,1030,620)) or ""
+            if any(k in modal for k in ("确认购买","是否消耗","购买饭团","饭团不足","充值确认")):
+                self.nav.tap_text(["取消","关闭","放弃"], roi=(160,420,900,718), wait=.8,img=after_rank,check_drift=False)
+                return self.nav.capture(check_drift=False), "partial", "排行榜奖励出现消耗/购买提示，安全取消"
+            # The yellow ranking strip only opens the daily reward confirmation.
+            # Verify its exact title, daily-rank prize body and yellow claim button
+            # before submitting. Never confuse an offered prize with a receipt.
+            claim_roi = (515,540,815,620)
+            prize_title = self.nav.vision.read_text_concat(after_rank,roi=(350,0,950,220)) or ""
+            prize_button = self.nav.vision.read_text_concat(after_rank,roi=claim_roi) or ""
+            is_rank_prize = (
+                "排名奖励" in prize_title
+                and bool(re.search(r"名排名奖励[！!]?.{0,18}[xX×]\s*\d+", prize_title))
+                and bool(re.fullmatch(r"领取\s*[xX×]\s*\d+", prize_button.strip()))
+            )
+            if is_rank_prize:
+                if not self.rank_reward_window():
+                    return after_rank, "wait", "游戏日期刷新，未提交排行榜奖励"
+                if self.nav.vision.has_paid_currency(after_rank, claim_roi, is_price_strip=False) or not self.nav.vision.is_safe_non_jade_roi(after_rank, claim_roi, strict_no_jade=True):
+                    return after_rank, "partial", "排行榜领取按钮付费风险未排除，未点击"
+                logger.info("[竞技场奖励] 已核验免费排名奖励弹窗，点击领取")
+                self.nav.tap(660,580,wait=1.2,check_drift=False)
+                after_rank = self.nav.capture(handle_interrupts=False,check_drift=False)
+                modal = self.nav.vision.read_text_concat(after_rank,roi=(250,120,1030,620)) or ""
+                if any(k in modal for k in ("确认购买","是否购买","购买后","勾玉不足","充值确认")):
+                    self.nav.tap_text(["取消","关闭","返回"], roi=(160,420,900,718), wait=.8,img=after_rank,check_drift=False)
+                    return self.nav.capture(check_drift=False), "partial", "排行榜领取出现付费提示，安全取消"
+                # Still-open prize modal is not proof of a successful grant.
+                if re.fullmatch(r"领取\s*[xX×]\s*\d+", (self.nav.vision.read_text_concat(after_rank,roi=claim_roi) or "").strip()):
+                    return after_rank, "partial", "排行榜奖励弹窗未确认领取，请稍后重试"
+            reward_title = self.nav.vision.read_text_concat(after_rank,roi=(340,25,940,200)) or ""
+            got_reward = any(k in reward_title for k in ("恭喜获得","领取成功","获得奖励"))
+            self.nav.dismiss_reward_popups(3)
+            img = self.nav.capture(check_drift=False)
+            next_xy = self.find_daily_rank_reward_bar(img, self.nav.vision)
+            if self.is_verified_arena_lobby(img,self.nav.vision) and (already_claimed(img) or (got_reward and next_xy is None)):
+                return img, "claimed", "已领排行榜奖励"
+            if next_xy is None or not self.is_verified_arena_lobby(img,self.nav.vision):
+                break
+            rank_xy = next_xy
+        return img, "partial", "排行榜奖励点击后未核验领取（待重试）"
+
+    def run_rank_reward_only(self) -> TaskResult:
+        """21:00–05:00 Beijing scheduler hook; never runs quiz, lottery, squad changes or matches."""
+        a_cfg = self.cfg.get("duel", {}).get("arena", {})
+        if not a_cfg.get("enabled", True) or not a_cfg.get("claim_daily_rank_reward", True):
+            return TaskResult(self.display_name,"skipped","排行榜每日奖励已关闭")
+        if not self.rank_reward_window():
+            return TaskResult(self.display_name,"skipped","未到北京时间21:00排行榜领奖时间")
+        result_status = "partial"
+        msg = "未核验竞技场排行奖励"
+        try:
+            img, _hint, error = self._enter_arena_lobby()
+            if img is None:
+                msg = error
+            else:
+                _fresh, rank_status, msg = self._claim_rank_reward_from_lobby(img)
+                result_status = "ok" if rank_status in ("claimed","already") else ("skipped" if rank_status=="wait" else "partial")
+        finally:
+            self.nav.clear_expected_pages()
+            home_ok = self.nav.return_home(max_steps=8)
+        details = [msg]
+        if not home_ok:
+            result_status = "partial"
+            details.append("排行领奖收尾未核验返回主界面")
+        return TaskResult(self.display_name,result_status,"；".join(details),details=details)
+
+    def run(self) -> TaskResult:
+        a_cfg = self.cfg.get("duel", {}).get("arena", {})
+        self.nav.switch_squad_preset(self.required_squad_slot())  # 尊重小队总开关
+        img, duel_hint_in_group, error = self._enter_arena_lobby()
+        if img is None:
             self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
-            return TaskResult(self.display_name, "error",
-                              "未能进入竞技场大厅（进页未核验），已中止未盲点")
+            return TaskResult(self.display_name,"error",error)
 
         details = []
         has_unverified = False
@@ -1400,48 +1524,14 @@ class ArenaDailyTask(BaseTask):
             already_in_group,
         )
 
-        # 1. Claim daily rank reward bar ('当前排名奖励 [宝箱] 现在点击领取!') anywhere in the leaderboard
-        #    (Available daily starting at 21:00 China time; before 21:00 shows countdown & opens '排名奖励规则' if clicked.)
+        # Daily rank check shares the dedicated 21:00 scheduler entry.
         if a_cfg.get("claim_daily_rank_reward", True) and not still_pre_group:
-            rank_xy = self.find_daily_rank_reward_bar(img, self.nav.vision)
-            if rank_xy is not None:
-                already_in_group = True  # Presence of 当前排名奖励 proves 100% we are in weekly group!
-                claimed_rank = False
-                opened_rules_popup = False
-                for _attempt in range(2):
-                    logger.info("[竞技场一站式] ① 检测到橙色「当前排名奖励」可领取 (%d, %d)，点击领取...", rank_xy[0], rank_xy[1])
-                    self.nav.tap(rank_xy[0], rank_xy[1], wait=1.2)
-                    after_rank = self.nav.capture(check_drift=False)
-                    rules_txt = self.nav.vision.read_text_concat(after_rank, roi=(500, 120, 1120, 460))
-                    if any(k in rules_txt for k in ("排名奖励规则", "晚上9点", "根据你的排名发放")):
-                        logger.info("[竞技场一站式] ① 未到每晚21:00领奖时间（弹出排名奖励规则），关闭规则弹窗跳过。")
-                        self.nav.tap(90, 360, wait=0.9, check_drift=False)
-                        img = self.nav.capture(check_drift=False)
-                        opened_rules_popup = True
-                        break
-                    self.nav.dismiss_reward_popups(3)
-                    img = self.nav.capture()
-                    next_xy = self.find_daily_rank_reward_bar(img, self.nav.vision)
-                    if next_xy is None and self.is_verified_arena_lobby(img,self.nav.vision):
-                        claimed_rank = True
-                        break
-                    if next_xy is None:
-                        break
-                    rank_xy = next_xy
-                if opened_rules_popup:
-                    pass
-                elif claimed_rank:
-                    logger.info("[竞技场一站式] ① 排行榜每日奖励：已领取并核验！")
-                    details.append("已领排行榜奖励")
-                else:
-                    logger.warning("[竞技场一站式] ① 排行榜每日奖励：点击后橙色领奖条仍在，未核验。")
-                    has_unverified = True
-                    details.append("排行榜奖励点击后仍在（未核验）")
-            else:
-                rank_board=self.nav.vision.read_text_concat(img,roi=(130,185,880,640)) or ""
-                if re.search(r"当前排名奖励.{0,32}(?:今日已领取|已领取)",rank_board):
-                    details.append("排行榜奖励今日已领(已核验)")
-                logger.info("[竞技场一站式] ① 排行榜每日奖励：当前无已核验可领条，跳过。")
+            img, rank_status, rank_msg = self._claim_rank_reward_from_lobby(img)
+            details.append(rank_msg)
+            if rank_status in ("claimed", "already"):
+                already_in_group = True
+            elif rank_status == "partial":
+                has_unverified = True
 
         # 2. Claim completed Weekly Challenge rewards on right panel (900, 170, 1255, 465)
         weekly_checked = False
@@ -1748,12 +1838,16 @@ class Mode3v3Task(BaseTask):
             parsed = None
             for rb in row_right:
                 t = (rb.text or "").replace(" ", "")
-                if any(k in t for k in ("已领取", "己领取", "已完成", "领取")):
-                    parsed = (1, 1)
-                    break
+                # OCR may show 不可领取/未领取 on an incomplete row. A substring
+                # match on 领取 would incorrectly count it as complete.
+                if any(k in t for k in ("不可领取", "未领取", "未完成", "未达成")):
+                    continue
                 m = re.search(r"(\d+)/(\d+)", t)
-                if m:
+                if m and int(m.group(2)) > 0:
                     parsed = (int(m.group(1)), int(m.group(2)))
+                    break
+                if t in ("已领取", "己领取", "已完成", "领取", "可领取"):
+                    parsed = (1, 1)
                     break
             if parsed is not None:
                 out[key] = parsed
@@ -1778,7 +1872,9 @@ class Mode3v3Task(BaseTask):
                 oi = window.find(other_kw, len(kw))
                 if oi > 0:
                     window = window[:oi]
-            if any(k in window for k in ("已领取", "己领取", "已完成", "领取")) and not re.search(r"\d+/\d+", window):
+            if (not any(k in window for k in ("不可领取", "未领取", "未完成", "未达成"))
+                    and any(k in window for k in ("已领取", "己领取", "已完成", "领取"))
+                    and not re.search(r"\d+/\d+", window)):
                 out[kw] = (1, 1)
                 continue
             tgt = default_targets[kw]
@@ -1825,11 +1921,16 @@ class Mode3v3Task(BaseTask):
         if solo_mode:
             solo_items = {k: v for k, v in progress.items() if k != "组队参加"}
             if solo_items:
-                effective_want = min(want, len(solo_items))
-                solo_done = sum(1 for cur, tgt in solo_items.values() if cur >= tgt)
+                # Four distinct solo quests are visible on the real daily pane;
+                # a missing OCR row is NOT proof that fewer quests exist.
+                canonical = {key for key, *_ in cls.DAILY_KEYWORDS if key != "组队参加"}
+                effective_want = min(want, len(canonical))
+                solo_done = sum(1 for key, (cur, tgt) in solo_items.items()
+                                if key in canonical and tgt > 0 and cur >= tgt)
                 if solo_done >= effective_want:
                     return True
-        done = sum(1 for cur, tgt in progress.values() if cur >= tgt)
+        done = sum(1 for key, (cur, tgt) in progress.items()
+                   if key in dict(cls.DAILY_TARGETS) and tgt > 0 and cur >= tgt)
         return done >= want
 
     def _device_profile(self) -> str:
@@ -1887,26 +1988,47 @@ class Mode3v3Task(BaseTask):
             else:
                 self.nav.tap(30, 360, wait=1.0, check_drift=False)
 
+    def _3v3_panel_verified(self, label: str, img) -> bool:
+        """Panel-specific proof from Dec 25 live screenshots, never main icon names."""
+        read = self.nav.vision.read_text_concat
+        regions = {
+            "每日任务": ((400, 113, 880, 189), ("每日任务",)),
+            "限定活动": ((490, 118, 1160, 190), ("活动奖励", "本周任务", "赛季任务")),
+            "赛季充电站": ((490, 145, 1160, 600), ("生存任务", "击杀任务", "收集任务", "评分任务", "完成所有任务后可获得")),
+            "个人数据": ((270, 101, 920, 158), ("基本资料", "历史战绩", "信誉分")),
+            "战斗卡牌": ((0, 105, 1280, 718), ("战斗技能", "被动技能", "按花费排序", "已收集")),
+            "赛季效果": ((300, 110, 1150, 640), ("赛季效果",)),
+        }
+        roi, keywords = regions.get(label, ((300, 110, 1150, 640), (label,)))
+        txt = (read(img, roi=roi) or "").replace(" ", "")
+        hits = sum(k in txt for k in keywords)
+        if label in ("限定活动", "个人数据"):
+            return hits >= 2
+        if label == "赛季充电站":
+            # Real charging panel body retains reward header and category even
+            # when the calligraphic title OCR is clipped/missed.
+            return hits >= 2 and "完成所有任务后可获得" in txt
+        if label == "战斗卡牌":
+            # Existing visual card-group selector is also independent of OCR.
+            return hits >= 1 or self.detect_active_card_group(img) is not None and not self._is_3v3_main(img)
+        return hits >= 1
+
     def _tap_top_icon(self, label: str) -> bool:
         """Tap one 3V3 top bar icon reliably (immune to RapidOCR merging adjacent icon labels!)."""
         xy = self.TOP_ICONS.get(label)
         if not xy:
             return False
         self._dismiss_3v3_intro_popups()
-        verify_kws = {
-            "每日任务": ("每日任务", "每日5：00", "每日5:00", "参加3场", "金鱼币"),
-            "战斗卡牌": ("战斗技能", "被动技能", "按花费排序", "已收集", "卡组"),
-            "个人数据": ("基本资料", "历史战绩", "信誉分"),
-            "限定活动": ("限定活动", "活动奖励", "本周任务", "赛季任务"),
-            "赛季充电站": ("赛季充电站", "生存任务", "击杀任务", "收集任务", "评分任务"),
-            "赛季效果": ("赛季效果",),
-        }.get(label, (label,))
-
         for attempt in range(2):
+            before = self.nav.capture(check_drift=False)
+            if self._3v3_panel_verified(label, before):
+                return True
+            if not self._is_3v3_main(before):
+                logger.warning("[3V3] 未核验在3V3主界面，拒绝点击顶部图标「%s」。", label)
+                break
             self.nav.tap(xy[0], xy[1], wait=1.5, check_drift=False)
             after = self.nav.capture(check_drift=False)
-            txt = self.nav.vision.read_text_concat(after)
-            if any(k in txt for k in verify_kws):
+            if self._3v3_panel_verified(label, after):
                 return True
             # First tap may have dismissed a tooltip (e.g. 头像·萌界历险); retry once
             if attempt == 0:
@@ -2054,16 +2176,21 @@ class Mode3v3Task(BaseTask):
             self.nav.tap(56, 46, wait=1.0, check_drift=False)
         return ok
 
-    def _claim_rewards_and_chests(self, max_clicks: int = 8) -> int:
+    def _claim_rewards_and_chests(self, max_clicks: int = 8, *, panel: str = "") -> int:
         """Claim free 领取 / 一键领取 buttons inside an open 3V3 panel (strictly skips paid/已领取)."""
         claimed = 0
         for _ in range(max_clicks):
             cur = self.nav.capture(check_drift=False)
+            if panel and not self._3v3_panel_verified(panel, cur):
+                self._claim_scan_unverified = True
+                break
             boxes = self.nav.vision.find_all_text(cur, ["一键领取", "键领取", "领取"], roi=(50, 120, 1240, 710))
             tapped = False
             # Prefer 一键领取 first
             boxes.sort(key=lambda b: 0 if "键领取" in b.text else 1)
             for b in boxes:
+                if (b.text or "").replace(" ", "").strip() not in ("一键领取", "键领取", "领取", "可领取"):
+                    continue
                 if any(bad in b.text for bad in ("已领取", "己领取", "已领", "不可领取", "未领取",
                                                  "赛季结束后", "结束后领取", "活动结束后",
                                                  "当前有可领取", "可领取的",
@@ -2076,9 +2203,20 @@ class Mode3v3Task(BaseTask):
                 if not self.nav.vision.is_safe_non_jade_roi(cur, roi, strict_no_jade=self.nav.strict_no_jade):
                     continue
                 self.nav.tap(b.cx, b.cy, wait=1.2, check_drift=False)
+                # Read the modal before generic popup dismissal can hide a refusal.
+                raw = self.nav.capture(handle_interrupts=False, check_drift=False)
+                modal = self.nav.vision.read_text_concat(raw, roi=(250, 120, 1030, 620)) or ""
+                if any(k in modal for k in ("确认购买", "是否消耗", "购买饭团", "饭团不足", "充值确认")):
+                    self._claim_scan_unverified = True
+                    self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160, 420, 900, 718), wait=.8, img=raw, check_drift=False)
+                    break
                 self.nav.dismiss_reward_popups(3)
                 self.nav.sleep(0.5)
                 after = self.nav.capture(check_drift=False)
+                if panel and not self._3v3_panel_verified(panel, after):
+                    logger.warning("[3V3领奖] 点击后未核验返回原领奖面板，不能将按钮消失计为到账。")
+                    self._claim_scan_unverified = True
+                    break
                 still = [
                     x for x in self.nav.vision.find_all_text(after, ["一键领取", "键领取", "领取"], roi=(50, 120, 1240, 710))
                     if abs(x.cx - b.cx) <= 60 and abs(x.cy - b.cy) <= 40
@@ -2086,8 +2224,9 @@ class Mode3v3Task(BaseTask):
                 ]
                 local_roi = (max(0, b.x1 - 55), max(0, b.y1 - 28), min(1280, b.x2 + 55), min(720, b.y2 + 28))
                 local_txt = self.nav.vision.read_text_concat(after, roi=local_roi)
-                if still and not any(k in local_txt for k in ("已领取", "己领取", "领取成功")):
-                    logger.warning("[3V3领奖] 点击「%s」后按钮仍在原位，未核验到账，停止重复点击。", b.text)
+                if getattr(self.nav.vision, "last_ocr_failed", False) or (still and not any(k in local_txt for k in ("已领取", "己领取", "领取成功"))):
+                    logger.warning("[3V3领奖] 点击「%s」后未核验到账，停止重复点击。", b.text)
+                    self._claim_scan_unverified = True
                     break
                 claimed += 1
                 tapped = True
@@ -2101,14 +2240,20 @@ class Mode3v3Task(BaseTask):
         if not self._tap_top_icon("限定活动"):
             return 0, False
         claimed = 0
+        self._claim_scan_unverified = False
         for tab_name, tab_xy in (("活动奖励", (635, 160)), ("本周任务", (848, 161)), ("赛季任务", (1061, 161))):
+            if not self._3v3_panel_verified("限定活动", self.nav.capture(check_drift=False)):
+                self._claim_scan_unverified = True
+                break
             self.nav.tap(tab_xy[0], tab_xy[1], wait=0.9, check_drift=False)
-            c = self._claim_rewards_and_chests(max_clicks=4)
+            c = self._claim_rewards_and_chests(max_clicks=4, panel="限定活动")
             if c > 0:
                 logger.info("[3V3限定活动] 「%s」领取 %d 项。", tab_name, c)
                 claimed += c
+            if self._claim_scan_unverified:
+                break
         self._close_3v3_panel("限定活动")
-        return claimed, True
+        return claimed, not self._claim_scan_unverified
 
     def _claim_season_charging(self) -> Tuple[int, bool]:
         """Open 赛季充电站 (640, 60), expand any red-dotted category row (生存/每日/击杀/收集/评分任务),
@@ -2116,11 +2261,17 @@ class Mode3v3Task(BaseTask):
         if not self._tap_top_icon("赛季充电站"):
             return 0, False
         claimed = 0
+        self._claim_scan_unverified = False
         # Claim any top-level 领取 first (e.g. final x10 chest)
-        claimed += self._claim_rewards_and_chests(max_clicks=3)
+        claimed += self._claim_rewards_and_chests(max_clicks=3, panel="赛季充电站")
         categories = ("生存任务", "每日任务", "击杀任务", "收集任务", "评分任务")
         for cat in categories:
+            if self._claim_scan_unverified:
+                break
             cur = self.nav.capture(check_drift=False)
+            if not self._3v3_panel_verified("赛季充电站", cur):
+                self._claim_scan_unverified = True
+                break
             b = self.nav.vision.find_text(cur, [cat], roi=(470, 220, 760, 600))
             if b is None:
                 continue
@@ -2130,22 +2281,29 @@ class Mode3v3Task(BaseTask):
                 continue
             logger.info("[3V3赛季充电站] 「%s」有红点，展开领取奖励...", cat)
             self.nav.tap(820, b.cy, wait=1.1, check_drift=False)
-            c = self._claim_rewards_and_chests(max_clicks=5)
+            c = self._claim_rewards_and_chests(max_clicks=5, panel="赛季充电站")
             claimed += c
+            if self._claim_scan_unverified:
+                break
             # Collapse back so subsequent rows stay visible
             self.nav.tap(820, b.cy, wait=0.7, check_drift=False)
         self._close_3v3_panel("赛季充电站")
-        return claimed, True
+        return claimed, not self._claim_scan_unverified
 
     def _read_daily_progress(self, claim: bool = True) -> Tuple[dict, int]:
         """Open 每日任务 (888, 60), optionally claim any completed quests via 一键领取/领取,
         parse all rows (including scrolling down for a 5th row if present), and close via X (1165, 131)."""
+        self._claim_scan_unverified = False
         if not self._tap_top_icon("每日任务"):
+            self._claim_scan_unverified = True
             return {}, 0
         claimed = 0
         if claim:
-            claimed += self._claim_rewards_and_chests(max_clicks=5)
+            claimed += self._claim_rewards_and_chests(max_clicks=5, panel="每日任务")
         panel = self.nav.capture(check_drift=False)
+        if not self._3v3_panel_verified("每日任务", panel):
+            self._claim_scan_unverified = True
+            return {}, claimed
         boxes = self.nav.vision.ocr(panel)
         progress = self.parse_daily_progress_boxes(boxes)
         if not progress:
@@ -2153,12 +2311,23 @@ class Mode3v3Task(BaseTask):
         # Scroll down once inside the quest list to catch any 5th quest (e.g. 组队参加1场 on higher tiers)
         self.nav.adb.swipe(640, 520, 640, 260, duration_ms=320, delay_after=0.9)
         panel2 = self.nav.capture(check_drift=False)
+        if not self._3v3_panel_verified("每日任务", panel2):
+            self._claim_scan_unverified = True
+            return {}, claimed
+        if claim and not self._claim_scan_unverified:
+            claimed += self._claim_rewards_and_chests(max_clicks=5, panel="每日任务")
+            panel2 = self.nav.capture(check_drift=False)
+            if not self._3v3_panel_verified("每日任务", panel2):
+                self._claim_scan_unverified = True
+                return {}, claimed
         boxes2 = self.nav.vision.ocr(panel2)
         p2 = self.parse_daily_progress_boxes(boxes2) or self.parse_daily_progress("".join(b.text for b in boxes2))
         for k, v in p2.items():
             if k not in progress:
                 progress[k] = v
         self._close_3v3_panel("每日任务")
+        if not progress:
+            self._claim_scan_unverified = True
         return progress, claimed
 
     def _select_difficulty_if_needed(self) -> str:
@@ -2676,9 +2845,10 @@ class Mode3v3Task(BaseTask):
         )
 
     @staticmethod
-    def parse_reputation(text: str, today: str) -> dict:
+    def parse_reputation(text: str, today: str, *, cn_now=None) -> dict:
         """Parse 信誉分 & 信誉分记录 OCR (supports BOTH '今天HH:MM' and 'MM-DD HH:MM', plus standalone 100).
-        Also sets ``has_older_date=True`` whenever a non-today date row appears so scroll pagination stops cleanly.
+        Optional cn_now filters the actual game day (05:00 Beijing time to now).
+        Without cn_now calendar-day parsing is retained for existing callers.
         """
         flat = (text or "").replace(" ", "")
         score = None
@@ -2692,12 +2862,32 @@ class Mode3v3Task(BaseTask):
         rows = []
         has_older_date = False
         pattern = r"(匹配赛|排位赛)(今天|\d{2}-\d{2})(\d{2}:\d{2})([+-]?\d+)([+-]?\d+)(正常比赛结算|消极比赛(?:[（(][^）)]*[）)])?|中途退出|逃跑|挂机|违规)"
+        if cn_now is not None:
+            cn = timezone(timedelta(hours=8))
+            cn_now = cn_now.astimezone(cn) if cn_now.tzinfo else cn_now.replace(tzinfo=cn)
+            day_start = (cn_now - timedelta(hours=5)).replace(hour=5, minute=0, second=0, microsecond=0)
+            today = cn_now.strftime("%m-%d")
         for m in re.finditer(pattern, flat):
             day_tag = m.group(2)
-            if day_tag in ("今天", today):
+            row_date = today if day_tag == "今天" else day_tag
+            within = row_date == today
+            if cn_now is not None:
+                # Use the actual date within both calendar dates spanning the reset,
+                # including a year rollover; unknown/stale date must not count.
+                possible = {d.strftime("%m-%d"): d for d in (cn_now.date(), day_start.date())}
+                date_obj = possible.get(row_date)
+                within = False
+                if date_obj is not None:
+                    hour, minute = map(int, m.group(3).split(":"))
+                    if 0 <= hour < 24 and 0 <= minute < 60:
+                        row_time = datetime(date_obj.year, date_obj.month, date_obj.day, hour, minute, tzinfo=cn_now.tzinfo)
+                        within = day_start <= row_time <= cn_now
+                        if row_time > cn_now:
+                            continue  # Future/misread time is not an older-row boundary.
+            if within:
                 rows.append({
                     "type": m.group(1),
-                    "date": today if day_tag == "今天" else day_tag,
+                    "date": row_date,
                     "time": m.group(3),
                     "score_delta": int(m.group(4)),
                     "exp_delta": int(m.group(5)),
@@ -2726,7 +2916,8 @@ class Mode3v3Task(BaseTask):
         img = self.nav.capture(check_drift=False)
         self.nav.tap_text(["信誉分"], roi=(600, 80, 960, 180), wait=1.3, img=img, check_drift=False)
         panel = self.nav.capture(check_drift=False)
-        today_str = datetime.now().strftime("%m-%d")
+        cn_now = datetime.now(timezone(timedelta(hours=8)))
+        today_str = cn_now.strftime("%m-%d")
         # Click 信誉分记录 (797, 351) so we get both score ('信誉分：100') AND ALL today's match rows!
         b_rec = self.nav.vision.find_text(panel, ["信誉分记录"], roi=(620, 290, 940, 410))
         if b_rec:
@@ -2738,12 +2929,12 @@ class Mode3v3Task(BaseTask):
                 log_img = self.nav.capture(check_drift=False)
                 # Crop to the centered 信誉分记录 modal table ROI to keep background text out
                 log_txt = self.nav.vision.read_text_concat(log_img, roi=(200, 145, 1085, 665))
-                page_rep = self.parse_reputation(log_txt, today_str)
+                page_rep = self.parse_reputation(log_txt, today_str, cn_now=cn_now)
                 if scroll_i == 0 and not page_rep.get("rows") and not page_rep.get("has_older_date"):
                     self.nav.sleep(0.8)
                     log_img = self.nav.capture(check_drift=False)
                     log_txt = self.nav.vision.read_text_concat(log_img, roi=(200, 145, 1085, 665))
-                    page_rep = self.parse_reputation(log_txt, today_str)
+                    page_rep = self.parse_reputation(log_txt, today_str, cn_now=cn_now)
                 if score is None and page_rep.get("score") is not None:
                     score = page_rep["score"]
                 added = 0
@@ -2771,7 +2962,7 @@ class Mode3v3Task(BaseTask):
             self._close_3v3_panel("个人数据")
         else:
             # Fallback: extract large score number from main 信誉分 banner (340..530, 190..300)
-            rep = self.parse_reputation(self.nav.vision.read_text_concat(panel), today_str)
+            rep = self.parse_reputation(self.nav.vision.read_text_concat(panel), today_str, cn_now=cn_now)
             rep.pop("has_older_date", None)
             if rep.get("score") is None:
                 sc_txt = self.nav.vision.read_text_concat(panel, roi=(350, 200, 520, 305))
@@ -2804,7 +2995,7 @@ class Mode3v3Task(BaseTask):
                 history = []
                 if log_path.exists():
                     history = _json.loads(log_path.read_text(encoding="utf-8"))
-                history.append({"date": datetime.now().strftime("%Y-%m-%d %H:%M"), **rep})
+                history.append({"date": datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M"), **rep})
                 log_path.write_text(_json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
             except Exception as exc:
                 logger.warning("[3V3信誉] 记录保存失败：%s", exc)
@@ -2884,6 +3075,8 @@ class Mode3v3Task(BaseTask):
 
         # Always claim any already-completed 每日任务 rewards on entry
         progress, daily_claimed = self._read_daily_progress(claim=True)
+        daily_verified = not getattr(self, "_claim_scan_unverified", False)
+        claim_unverified = claim_unverified or not daily_verified
         claimed += daily_claimed
         if progress:
             self.note_progress("3v3_daily",tuple(sorted(progress.items())))
@@ -2909,6 +3102,11 @@ class Mode3v3Task(BaseTask):
 
         played = 0
         while played < max_matches:
+            # Missing/failed daily pane OCR is not proof of unfinished work.
+            # Do not enter another real match until at least one task read succeeds.
+            if not daily_verified or not progress:
+                logger.warning("[3V3每日] 每日任务面板/领奖未核验，停止本轮重复匹配，稍后复核。")
+                break
             if deadline is not None and time.time() >= deadline:
                 logger.info("[3V3每日] 已达任务限时%d分钟，停止匹配。", limit_min)
                 break
@@ -2917,6 +3115,10 @@ class Mode3v3Task(BaseTask):
                 if self.daily_target_met(progress, task_count, solo_mode=True):
                     logger.info("[3V3每日] ✓ 单人可完成的每日任务已达标（目标%d条），收工！", task_count)
                     break
+            if not {"参加3场", "击杀", "金鱼币", "伤害"}.issubset(progress):
+                logger.warning("[3V3每日] 每日任务OCR缺少已知单人条目，无法确定仍需匹配；保留待复核。")
+                claim_unverified = True
+                break
             if not self._ensure_on_3v3_main():
                 logger.warning("[3V3每日] 无法回到3V3主界面，停止循环。")
                 break
@@ -2926,6 +3128,8 @@ class Mode3v3Task(BaseTask):
             played += 1
             self._ensure_on_3v3_main()
             progress, c_daily = self._read_daily_progress(claim=True)
+            daily_verified = not getattr(self, "_claim_scan_unverified", False)
+            claim_unverified = claim_unverified or not daily_verified
             claimed += c_daily
             if progress:
                 self.note_progress("3v3_daily",tuple(sorted(progress.items())))
@@ -2934,10 +3138,12 @@ class Mode3v3Task(BaseTask):
         if played > 0:
             post_img = self.nav.capture(check_drift=False)
             if m3.get("claim_limited", True) and self.nav.vision.has_red_dot(post_img, roi=(822, 12, 860, 48), min_pixels=8):
-                c, _ = self._claim_limited_activity()
+                c, ok = self._claim_limited_activity()
+                claim_unverified = claim_unverified or not ok
                 claimed += c
             if m3.get("claim_charging", True) and self.nav.vision.has_red_dot(post_img, roi=(658, 12, 696, 48), min_pixels=8):
-                c, _ = self._claim_season_charging()
+                c, ok = self._claim_season_charging()
+                claim_unverified = claim_unverified or not ok
                 claimed += c
 
         done = self.daily_target_met(progress, task_count, solo_mode=True) if progress else False

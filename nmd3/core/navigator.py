@@ -1148,18 +1148,11 @@ class GameNavigator:
         return self.handle_global_popups(latest)
 
     def _seasonal_accept_invite_event(self, text: str) -> str:
-        """弹窗文案命中已启用且勾选 accept_invite 的季节活动时返回活动名（纯逻辑）。"""
-        aliases = {"镜界百器": ("镜界百器", "镜界", "明镜"), "天权演武": ("天权演武", "天权"),
-                   "幽狱永镇": ("幽狱永镇", "幽狱"), "海音长鸣": ("海音长鸣", "海音", "幻音塔")}
+        """Only accept invites matching the same active, configured regional filters."""
         region = (self.cfg.get("region", {}) or {}) if isinstance(self.cfg, dict) else {}
-        s_cfgs = region.get("seasonal_configs") or {}
-        s_flags = region.get("seasonal_events") or {}
-        for ev, names in aliases.items():
-            ecfg = s_cfgs.get(ev) if isinstance(s_cfgs.get(ev), dict) else {}
-            enabled = bool(ecfg.get("enabled", False)) or bool(s_flags.get(ev, False))
-            if enabled and bool(ecfg.get("accept_invite", False)) and any(n in (text or "") for n in names):
-                return ev
-        return ""
+        if not region.get("enabled",True):return ""
+        from nmd3.tasks.region_hangup import seasonal_invite_matches_config
+        return seasonal_invite_matches_config(text,region)
 
     def handle_global_popups(self, img: np.ndarray) -> np.ndarray:
         """Inspect and safely clear unexpected global popups (invites, rewards, recharge, disconnects)."""

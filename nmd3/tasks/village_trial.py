@@ -33,6 +33,17 @@ class VillageTrialTask(BaseTask):
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("daily", {}).get("village_trial", {}).get("enabled", True))
 
+    def required_sweep_balance(self) -> int:
+        """Sweep costs five; keep another five for the higher-priority cabin
+        whenever cabin training is enabled (requested 2026-12-28)."""
+        return 5 + (5 if self.cfg.get("daily", {}).get("ninja_cabin_training", True) else 0)
+
+    def _rice_shortage_note(self, observed: Optional[int]) -> str:
+        required = self.required_sweep_balance()
+        balance = "未核验" if observed is None else str(observed)
+        suffix = "，预留5饭团给小屋" if required > 5 else ""
+        return f"饭团不足({balance}<需{required}){suffix}，待恢复续扫"
+
     @staticmethod
     def _vote_rice(candidates: List[int]) -> Optional[int]:
         """Vote among rice readings. A truncated read (13 -> 1) is a digit
@@ -180,6 +191,7 @@ class VillageTrialTask(BaseTask):
             vt_cfg.get("resource_priority", ["忍币", "随机纹石", "忍币", "随机纹石", "锤子", "锤子"])
         )
 
+        required_rice = self.required_sweep_balance()
         # Home shows the current rice-ball balance: if insufficient, avoid
         # opening the entire Assembly/Village sequence. This is temporary, not
         # a completed daily ledger entry; later recovery can retry normally.
@@ -187,8 +199,8 @@ class VillageTrialTask(BaseTask):
             home=self.nav.capture(handle_interrupts=False,check_drift=False)
             if self.nav.is_home(home):
                 balance=self.nav.vision.read_rice_balls(home)
-                if balance is not None and balance<5:
-                    return TaskResult(self.display_name,"skipped",f"主界面已核验饭团不足({balance}<5)，暂不进入试炼")
+                if balance is not None and balance < required_rice:
+                    return TaskResult(self.display_name, "partial", "主界面已核验" + self._rice_shortage_note(balance), needs_rice_ball_retry=True)
         except (AttributeError,TypeError):
             pass
 
@@ -199,12 +211,15 @@ class VillageTrialTask(BaseTask):
         from nmd3.tasks.assembly import find_and_tap_assembly_card
 
         def _is_vt_page(frame) -> bool:
-            if self.nav.detect_page(frame) == "village_trial":
+            page = self.nav.detect_page(frame)
+            if page == "village_trial":
                 return True
+            if page == "assembly":
+                return False  # carousel's card title is NOT the entered page
             vt_txt = read_zones_safe(
                 self.nav.vision, frame, ((60, 10, 700, 140), (40, 200, 1245, 500), (40, 560, 1245, 712))
             )
-            return any(k in vt_txt for k in ("忍村试炼", "关卡列表", "战斗部署", "剩余挑战"))
+            return "忍村试炼" in vt_txt and any(k in vt_txt for k in ("关卡列表", "战斗部署", "剩余挑战", "扫荡"))
 
         img = find_and_tap_assembly_card(
             self.nav,
@@ -220,10 +235,10 @@ class VillageTrialTask(BaseTask):
 
         rice = self._read_rice_balls(img)
         logger.info("[忍村试炼] 已进入试炼大厅，扫描当前饭团=%s，目标资源队列=%s...", rice if rice is not None else "?", priority)
-        if rice is not None and rice < 5:
-            logger.info("[忍村试炼] ✓ 当前饭团不足(%d < 5)，安全跳过直接退出！", rice)
+        if rice is not None and rice < required_rice:
+            logger.info("[忍村试炼] %s，安全退出。", self._rice_shortage_note(rice))
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
-            return TaskResult(self.display_name, "ok", f"饭团不足({rice} < 5)，安全跳过直接退出")
+            return TaskResult(self.display_name, "partial", self._rice_shortage_note(rice), needs_rice_ball_retry=True)
 
         swept_log: List[str] = []
         stop_note = ""
@@ -233,15 +248,20 @@ class VillageTrialTask(BaseTask):
         exhausted_resources = set()
 
         for target_res in priority:
-            if stop_out_of_rice:
+            if stop_out_of_rice or progress_unverified:
                 break
             if target_res in exhausted_resources:
                 continue
 
             img = self.nav.capture()
             rice = self._read_rice_balls(img)
-            if rice is not None and rice < 5:
-                stop_note = f"饭团不足({rice})停止"
+            if rice is None:
+                progress_unverified = True
+                stop_note = "真实饭团余额未核验，停止扫荡防止耗尽小屋预留"
+                break
+            if rice < required_rice:
+                stop_out_of_rice = True
+                stop_note = self._rice_shortage_note(rice)
                 break
 
             # Search up to 2 pages (highest floors first, only swipe left if not found on page 0!)
@@ -281,9 +301,13 @@ class VillageTrialTask(BaseTask):
                     # reading is not a reliable maximum.
                     while True:
                         rice_before = self._read_rice_balls(sel_img)
-                        if rice_before is not None and rice_before < 5:
+                        if rice_before is None:
+                            progress_unverified = True
+                            stop_note = "扫荡前真实饭团余额未核验，停止扫荡防止耗尽小屋预留"
+                            break
+                        if rice_before < required_rice:
                             stop_out_of_rice = True
-                            stop_note = f"饭团不足({rice_before})停止"
+                            stop_note = self._rice_shortage_note(rice_before)
                             break
 
                         rem_before = self._read_selected_remaining(sel_img)
@@ -322,7 +346,7 @@ class VillageTrialTask(BaseTask):
                             logger.warning("[安全保护] 饭团不足，取消购买并停止忍村试炼扫荡！")
                             self.nav.tap(470, 528, wait=0.8, check_drift=False)  # 取消
                             stop_out_of_rice = True
-                            stop_note = "饭团不足停止"
+                            stop_note = self._rice_shortage_note(None)
                             break
 
                         # Dismiss sweep reward dialog cleanly (strictly centered, never near '出发')
@@ -335,18 +359,11 @@ class VillageTrialTask(BaseTask):
                             rem_after = self._read_card_remaining(sel_img, x1, x2)
                         rice_after = self._read_rice_balls(sel_img)
 
-                        verified_decrement = (
-                            (rem_after is not None and rem_after < rem_before)
-                            or (rice_before is not None and rice_after is not None and rice_after < rice_before)
-                        )
+                        verified_decrement = rem_after is not None and rem_after < rem_before
                         if verified_decrement:
                             sweeps_done += 1
                             stagnant_tries = 0
                             self.note_progress("village_sweep",(floor_name,target_res,rem_after,rice_after))
-                            if rem_after is None or rem_after >= rem_before:
-                                progress_unverified = True
-                                stop_note = "扫荡扣除饭团但剩余次数未核验减少，暂退"
-                                break
                             logger.info(
                                 "[忍村试炼] %s 扫荡核验成功 (剩余 %d -> %s, 饭团 %s -> %s)。",
                                 floor_name,
@@ -357,10 +374,24 @@ class VillageTrialTask(BaseTask):
                             )
                             if rem_after is not None and rem_after <= 0:
                                 break
+                            if rice_after is None:
+                                progress_unverified = True
+                                stop_note = "扫荡后真实饭团余额未核验，暂停续扫"
+                                break
+                            if rice_after < required_rice:
+                                stop_out_of_rice = True
+                                stop_note = self._rice_shortage_note(rice_after)
+                                break
+                        elif rice_before is not None and rice_after is not None and rice_after < rice_before:
+                            # A debit is NOT proof of a successful sweep. Avoid another
+                            # click while the actual remaining attempts are unknown.
+                            progress_unverified = True
+                            stop_note = "扫荡扣除饭团但剩余次数未核验减少，暂退"
+                            break
                         else:
                             stagnant_tries += 1
                             logger.warning(
-                                "[忍村试炼] 点击扫荡后次数未变化 (剩余=%d, 重试 %d/2)...",
+                                "[忍村试炼] 点击扫荡后次数未变化 (剩余=%s, 重试 %d/2)...",
                                 rem_after,
                                 stagnant_tries,
                             )
@@ -378,19 +409,19 @@ class VillageTrialTask(BaseTask):
                     found_floor = True
                     break
 
-                if found_floor or stop_out_of_rice:
+                if found_floor or stop_out_of_rice or progress_unverified:
                     break
                 if page == 0:
                     # Only swipe left if target_res was NOT available on the highest floors (page 0)
                     self.nav.swipe(260, 360, 1080, 360, ms=450, wait=0.9)
                     did_swipe_left = True
 
-            if not found_floor and not stop_out_of_rice:
+            if not found_floor and not stop_out_of_rice and not progress_unverified:
                 exhausted_resources.add(target_res)
                 logger.info("[忍村试炼] 资源「%s」在当前高阶层已无剩余可扫次数，跳过后续重复项。", target_res)
 
             # ONLY swipe back right if we actually swiped left during this slot!
-            if did_swipe_left and not stop_out_of_rice:
+            if did_swipe_left and not stop_out_of_rice and not progress_unverified:
                 self.nav.swipe(1080, 360, 260, 360, ms=400, wait=0.7)
 
         exited = bool(self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub))
@@ -411,5 +442,10 @@ class VillageTrialTask(BaseTask):
                 "partial",
                 f"{summary}；收尾未能退出回主界面",
                 details=swept_log + ([stop_note] if stop_note else []) + ["收尾未能退出回主界面"],
+                needs_rice_ball_retry=stop_out_of_rice and not progress_unverified,
             )
-        return TaskResult(self.display_name, "partial" if progress_unverified else "ok", summary, details=swept_log + ([stop_note] if stop_note else []))
+        # Partial rice-shortage completion is queued at the five-rice threshold;
+        # never record an OK daily checkpoint for temporarily interrupted work.
+        return TaskResult(self.display_name, "partial" if progress_unverified or stop_out_of_rice else "ok", summary,
+                          details=swept_log + ([stop_note] if stop_note else []),
+                          needs_rice_ball_retry=stop_out_of_rice and not progress_unverified)

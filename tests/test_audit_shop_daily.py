@@ -1,0 +1,218 @@
+"""Independent regressions for positive daily/shop completion evidence."""
+import unittest
+from datetime import datetime, timedelta, timezone, date
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import cv2
+import numpy as np
+
+from nmd3.core.vision import TextBox
+from nmd3.tasks.basic_daily import DailySignInTask, BattlePassTask, LimitedEventTask, RankPrestigeTask, FriendRiceBallTask
+from nmd3.tasks.shop_summon import MysteryShopTask, ShopAllInOneTask
+
+
+class AuditShopDailyTests(unittest.TestCase):
+    def test_signin_unchanged_counter_not_proof(self):
+        frame=np.zeros((720,1280,3),dtype=np.uint8)
+        nav=Mock()
+        nav.goto_home_entry.return_value=True
+        nav.detect_page.return_value="activity"
+        nav.capture.return_value=frame
+        nav.tap_text.return_value=False
+        nav.return_home.return_value=True
+        nav.vision.read_text_concat.side_effect=lambda im,roi: "本月累计签到 15 次" if roi==(540,215,930,280) else ""
+        nav.vision.find_text.side_effect=lambda im,kw,roi: TextBox("第16天",.99,320,520,390,560) if kw=="第16天" else None
+        res=DailySignInTask(nav,{}).run()
+        self.assertEqual(res.status,"partial")
+        self.assertNotIn("今日已签到",res.summary)
+
+    def test_signin_final_card_gold_check_required(self):
+        frame=np.zeros((720,1280,3),dtype=np.uint8)
+        v=Mock()
+        v.find_text.return_value=TextBox("第25天",.99,1128,459,1182,482)
+        self.assertFalse(DailySignInTask._has_claimed_day25_card(frame,v))
+        cv2.circle(frame,(1232,650),15,(0,220,255),-1)
+        cv2.line(frame,(1224,650),(1230,656),(0,0,0),4)
+        cv2.line(frame,(1230,656),(1240,642),(0,0,0),4)
+        self.assertTrue(DailySignInTask._has_claimed_day25_card(frame,v))
+        v.find_text.return_value=TextBox("第24天",.99,1128,459,1182,482)
+        self.assertFalse(DailySignInTask._has_claimed_day25_card(frame,v))
+
+    def test_bp_claim_only_positive_evidence(self):
+        v=Mock();box=TextBox("领取",.99,620,260,670,285)
+        for s in ("","领取","未领取","不可领取","不可领取 已完成"):
+            v.read_text_concat.return_value=s
+            self.assertFalse(BattlePassTask._trial_claim_verified("frame",v,box,0),s)
+        v.read_text_concat.return_value="已领取"
+        self.assertTrue(BattlePassTask._trial_claim_verified("frame",v,box,0))
+        v.read_text_concat.return_value=""
+        self.assertTrue(BattlePassTask._trial_claim_verified("frame",v,box,1))
+
+    def test_bp_daily_only_does_not_call_monthly(self):
+        nav=Mock();nav.goto_home_entry.return_value=True;nav.capture.return_value="daily";nav.return_home.return_value=True
+        nav.vision.read_text_zones.return_value="";nav.vision.read_text_concat.return_value=""
+        nav.vision.find_all_text.return_value=[]
+        task=BattlePassTask(nav,{"daily":{"battlepass_mode":"daily_only"}})
+        with patch.object(task,"_open_daily_trial_tab",return_value=("unavailable","daily","")), patch.object(task,"_claim_monthly_trial_tab") as monthly, patch.object(task,"_tap_bp_top_tab") as levels:
+            self.assertEqual(task.run().status,"ok");monthly.assert_not_called();levels.assert_not_called()
+
+    def test_monthly_found_but_wrong_body_is_unverified(self):
+        nav=Mock();nav.capture.return_value="wrong"
+        task=BattlePassTask(nav,{})
+        with patch.object(task,"_tap_bp_top_tab",return_value=True),patch.object(task,"_read_daily_trial_progress",return_value="今日试炼进度 50"):
+            self.assertEqual(task._claim_monthly_trial_tab(),0)
+            self.assertTrue(task._monthly_claim_unverified)
+            nav.tap.assert_not_called()
+
+    def test_monthly_real_body_and_claimed_rows_no_tap(self):
+        nav=Mock();nav.capture.return_value="monthly"
+        nav.vision.has_text.side_effect=lambda im,kw,roi:any(k in ("可获得试炼点数","已完成试炼") for k in kw)
+        nav.vision.find_all_text.return_value=[TextBox("已领取",.99,800,430,865,450),TextBox("已领取",.99,1100,430,1165,450)]
+        task=BattlePassTask(nav,{})
+        with patch.object(task,"_tap_bp_top_tab",return_value=True),patch.object(task,"_read_daily_trial_progress",return_value=""):
+            self.assertEqual(task._claim_monthly_trial_tab(),0)
+            self.assertFalse(task._monthly_claim_unverified)
+            nav.tap.assert_not_called()
+
+    def test_bp_level_button_on_wrong_page_not_tapped(self):
+        nav=Mock();nav.goto_home_entry.return_value=True;nav.capture.return_value="monthly";nav.return_home.return_value=True
+        nav.vision.read_text_zones.return_value="";nav.vision.read_text_concat.return_value=""
+        nav.vision.has_text.side_effect=lambda im,kw,roi:any(k in ("可获得试炼点数","一键领取") for k in kw)
+        nav.vision.find_text.return_value=TextBox("一键领取",.99,620,640,680,675)
+        nav.vision.has_red_dot.return_value=True
+        task=BattlePassTask(nav,{})
+        with patch.object(task,"_open_daily_trial_tab",return_value=("unavailable","daily","")),patch.object(task,"_claim_monthly_trial_tab",return_value=0),patch.object(task,"_tap_bp_top_tab",return_value=True),patch.object(task,"_read_daily_trial_progress",return_value=""):
+            r=task.run()
+            self.assertEqual(r.status,"partial")
+            self.assertIn("试炼奖励页面未核验",r.summary)
+            nav.tap.assert_not_called()
+
+    def test_lore_blank_ocr_is_not_four_chapters(self):
+        frame=np.zeros((720,1280,3),dtype=np.uint8);v=Mock();v.ocr.return_value=[]
+        self.assertFalse(LimitedEventTask._weapon_lore_complete(frame,v))
+        titles=["白雪隐寒芒","踏雪寻白狼","寒锋破长夜","孤刃行归途"]
+        boxes=[]
+        for i,t in enumerate(titles):
+            y=300+60*i
+            boxes.append(TextBox(t,.99,750,y,892,y+30))
+            frame[y:y+30,905:960]=(15,20,220)
+        v.ocr.return_value=boxes
+        self.assertTrue(LimitedEventTask._weapon_lore_complete(frame,v))
+        frame[420:450,905:960]=0
+        self.assertFalse(LimitedEventTask._weapon_lore_complete(frame,v))
+
+    def test_cum_recharge_unsafe_text_never_tapped_even_red_dot(self):
+        for text in ("不可领取","已领取","购买 ¥6",""):
+            nav=Mock();nav.vision.read_text_concat.side_effect=lambda im,roi: "累计充值" if roi==(250,90,1180,430) else text
+            nav.vision.has_red_dot.return_value=True
+            res=LimitedEventTask(nav,{})._try_claim_cum_recharge_daily("frame")
+            self.assertTrue(res[0]);nav.tap.assert_not_called()
+
+    def test_mystery_custom_fragment_and_refresh_only_switch(self):
+        for extra in ({"custom_jade_fragments":["星穹小黑"]},{"jade_refresh_count":1}):
+            cfg={"daily":{"mystery_shop":{"enabled":True,"buy_items":{},"jade_buy_items":{},"jade_ninja_fragments":{},**extra}}}
+            self.assertTrue(MysteryShopTask(None,cfg).is_enabled())
+            self.assertTrue(ShopAllInOneTask(None,{"daily":{"shenlong_contract":False,"limit_shop_free_claim":False,"limit_shop_ss_scroll_blood":False,**cfg["daily"]},"assembly":{"bounty":{"enabled":False}}}).is_enabled())
+        self.assertFalse(MysteryShopTask(None,{"daily":{"mystery_shop":{"enabled":False,"jade_refresh_count":1}}}).is_enabled())
+
+    def test_mystery_quantities_do_not_guess(self):
+        for s,num in (("剩余次数：10/10",10),("剩余：1/",1),("已售罄",0),("剩余次数：0",0),("剩余次数：3/3",3),("不明确",None),("9/2",None)):
+            self.assertEqual(MysteryShopTask.parse_slot_remaining(s),num,s)
+
+    def test_wanted_slot_unknown_count_is_partial(self):
+        nav=Mock();v=nav.vision;nav._last_img="shop";nav.detect_page.return_value="shop";nav.capture.return_value="shop"
+        v.read_text_zones.return_value="";v.has_text.return_value=True;v.has_longyu_icon.return_value=False;v.has_jade_icon.return_value=False
+        v.mean_brightness.return_value=200;v._has_rmb_price_text.return_value=False
+        card,title,count,price=MysteryShopTask.SLOTS[0]
+        def read(im,roi=None):
+            if roi==title:return "金钥匙"
+            if roi==price:return "10000"
+            return ""
+        v.read_text_concat.side_effect=read
+        cfg={"daily":{"mystery_shop":{"buy_items":{"金钥匙":True}}}}
+        with patch("nmd3.tasks.shop_summon._tap_shop_bottom_tab",return_value=(True,"shop")):
+            r=MysteryShopTask(nav,cfg)._run_core(False)
+        self.assertEqual(r.status,"partial");nav.tap.assert_not_called();self.assertIn("剩余次数未核验",r.summary)
+
+    def _mock_mystery_shop(self,price_text="10000"):
+        nav=Mock();v=nav.vision
+        nav._last_img="shop";nav.detect_page.return_value="shop";nav.capture.return_value="shop"
+        v.read_text_zones.return_value="";v.has_text.return_value=False
+        v.has_longyu_icon.return_value=False;v.has_jade_icon.return_value=False
+        v.has_paid_currency.return_value=False;v.has_rmb_symbol.return_value=False
+        v.mean_brightness.return_value=200;v._has_rmb_price_text.return_value=False
+        v.find_text.return_value=None;nav.tap_text.return_value=False
+        nav.dismiss_reward_popups.return_value=0
+        card,title,count,price=MysteryShopTask.SLOTS[0]
+        def read(im,roi=None):
+            if roi==title:return "金钥匙"
+            if roi==price:return price_text
+            if roi==count:return "剩余次数：1/1"
+            return ""
+        v.read_text_concat.side_effect=read
+        return nav
+
+    def test_jade_icon_missed_uses_price_but_requires_opt_in(self):
+        nav=self._mock_mystery_shop("勾玉 20")
+        with patch("nmd3.tasks.shop_summon._tap_shop_bottom_tab",return_value=(True,"shop")):
+            r=MysteryShopTask(nav,{"daily":{"mystery_shop":{"jade_buy_items":{"金钥匙":True}}}})._run_core(False)
+        nav.tap.assert_called_once()
+        self.assertEqual(r.status,"partial")  # no real count change
+        nav=self._mock_mystery_shop("勾玉 20")
+        with patch("nmd3.tasks.shop_summon._tap_shop_bottom_tab",return_value=(True,"shop")):
+            r=MysteryShopTask(nav,{"daily":{"mystery_shop":{"buy_items":{"金钥匙":True}}}})._run_core(False)
+        nav.tap.assert_not_called()
+
+    def test_mystery_max_rechecks_button_before_confirm(self):
+        nav=self._mock_mystery_shop()
+        nav.vision.find_text.side_effect=[TextBox("购买",.99,620,550,680,580),None]
+        nav.tap_text.side_effect=lambda kw,**args: kw=="MAX"
+        cfg={"daily":{"mystery_shop":{"buy_items":{"金钥匙":True},"max_buy_per_slot":0}}}
+        with patch("nmd3.tasks.shop_summon._tap_shop_bottom_tab",return_value=(True,"shop")):
+            r=MysteryShopTask(nav,cfg)._run_core(False)
+        self.assertEqual(r.status,"partial")
+        self.assertIn("MAX后购买按钮未核验",r.summary)
+        nav.tap.assert_called_once()  # card only, never old buy coordinate
+
+    def test_refresh_unchanged_counter_stops_immediately(self):
+        nav=self._mock_mystery_shop()
+        nav.vision.mean_brightness.return_value=100
+        nav.vision.read_text_concat.side_effect=lambda im,roi=None: "20刷新 剩余10次" if roi and roi[0]>=1000 else "刷新"
+        nav.adb.screencap.return_value="shop"
+        nav.tap_text.return_value=True
+        cfg={"daily":{"mystery_shop":{"jade_refresh_count":2}}}
+        with patch("nmd3.tasks.shop_summon._tap_shop_bottom_tab",return_value=(True,"shop")):
+            r=MysteryShopTask(nav,cfg)._run_core(False)
+        self.assertEqual(r.status,"partial");self.assertIn("刷新后剩余次数未减少",r.summary)
+        nav.tap.assert_called_once()
+
+    def test_friend_send_count_requires_arrow_change(self):
+        nav=Mock();nav.goto_home_entry.return_value=True;nav.detect_page.return_value="friends"
+        nav.capture.return_value="friends"
+        nav.vision.has_orange_send_arrow.side_effect=lambda im,r:r==(1140,195,1255,280)
+        cfg={"daily":{"friend_rice_ball":False,"friend_list_extra_send":True}}
+        result=FriendRiceBallTask(nav,cfg).run()
+        self.assertEqual(result.status,"partial")
+        self.assertIn("列表补送: 0人",result.summary)
+        self.assertIn("未核验",result.summary)
+        nav.tap.assert_called_once()
+        nav.swipe.assert_not_called()
+
+    def test_sunday_week_reset_cn_safe_buffer(self):
+        cn=timezone(timedelta(hours=8));jp=timezone(timedelta(hours=9))
+        before=datetime(2026,12,27,5,4,tzinfo=cn);after=datetime(2026,12,27,5,5,tzinfo=cn)
+        self.assertNotEqual(ShopAllInOneTask._ss_scroll_week_key(before),ShopAllInOneTask._ss_scroll_week_key(after))
+        self.assertEqual(ShopAllInOneTask._ss_scroll_week_key(after),ShopAllInOneTask._ss_scroll_week_key(after.astimezone(jp)))
+        self.assertEqual(ShopAllInOneTask._ss_scroll_week_key(after),ShopAllInOneTask._ss_scroll_week_key(datetime(2026,12,28,5,5,tzinfo=cn)))
+        task=RankPrestigeTask(None,{})
+        with patch.object(task,"_game_day",return_value=date(2026,12,26)):
+            old=task._rank_week_key()
+        with patch.object(task,"_game_day",return_value=date(2026,12,27)):
+            self.assertNotEqual(old,task._rank_week_key())
+        with patch.object(task,"_game_day",return_value=date(2026,12,28)):
+            self.assertEqual(task._rank_week_key(),date(2026,12,28))
+
+
+if __name__=="__main__":
+    unittest.main()

@@ -1,0 +1,225 @@
+"""Offline GUI button audit; never starts ADB or changes real configuration."""
+from __future__ import annotations
+import copy
+import logging
+import tempfile
+import tkinter as tk
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+from types import SimpleNamespace
+
+import run_gui
+from nmd3.core.config import DEFAULT_CONFIG, save_config
+from nmd3.core.module_harness import (
+    run_module_test, record_user_verdict, load_history, options_summary,
+    list_module_specs, MODULE_FRONT_PAGE, MODULE_OPTION_SPECS, get_cfg_path,
+)
+from nmd3.gui_widgets import CircleToggle, SectionCard
+
+
+class GuiAuditTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.base = Path(cls.tmp.name)
+        cls.cfg = cls.base / "config.yaml"
+        save_config(copy.deepcopy(DEFAULT_CONFIG), cls.cfg)
+        cls.patches = [patch.object(run_gui, "CONFIG_PATH", cls.cfg),
+                       patch.object(run_gui, "BASE_DIR", cls.base),
+                       patch.object(run_gui, "PRESETS_DIR", cls.base/"presets")]
+        for p in cls.patches: p.start()
+        init=tk.Tk.__init__
+        def hidden_init(window,*a,**kw):
+            init(window,*a,**kw)
+            window.withdraw()
+        with patch.object(tk.Tk, "__init__", hidden_init):
+            cls.app=run_gui.Nmd3AssistantGUI()
+        cls.app.update_idletasks()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.app.destroy()
+        for h in list(logging.getLogger().handlers):
+            logging.getLogger().removeHandler(h)
+            h.close()
+        for p in reversed(cls.patches): p.stop()
+        cls.tmp.cleanup()
+
+    def widgets(self, parent):
+        for c in parent.winfo_children():
+            yield c
+            yield from self.widgets(c)
+
+    def test_registered_buttons_and_hidden_legacy_placeholders(self):
+        app=self.app
+        self.assertTrue(all(x["task_id"] in MODULE_FRONT_PAGE for x in list_module_specs()))
+        self.assertTrue(all(get_cfg_path(DEFAULT_CONFIG,path) is not None for specs in MODULE_OPTION_SPECS.values() for path,_ in specs))
+        cards=[w for w in self.widgets(app) if isinstance(w,SectionCard) and w.unimplemented]
+        self.assertGreater(len(cards), 5)
+        self.assertTrue(all(not w.winfo_manager() for w in cards))
+        todos=[w for w in self.widgets(app) if isinstance(w,CircleToggle) and w.badge=="未实现"]
+        def effectively_hidden(w):
+            while w is not app:
+                if not w.winfo_manager(): return True
+                w=w.master
+            return False
+        self.assertTrue(todos);self.assertTrue(all(effectively_hidden(t) for t in todos))
+        pending=[w for w in self.widgets(app) if isinstance(w,CircleToggle) and w.badge=="待开放核验"]
+        self.assertEqual(len(pending),2)
+        for w in pending:
+            self.assertTrue(w.winfo_manager()); before=w.var.get();w._on_click();self.assertEqual(w.var.get(),before)
+        # UI removal is not config removal; a legacy preset round-trip survives.
+        self.assertIn("parrot.assembly_rotating.桌球忍者",app.vars)
+        self.assertIn("parrot.duel.wudao_guess_screenshot",app.vars)
+
+    def test_route_busy_blocks_competing_actions(self):
+        app=self.app
+        app._route_connecting=True
+        try:
+            with patch.object(run_gui.messagebox,"showinfo") as called, patch.object(run_gui,"InstanceLock") as lock:
+                app._start_run()
+                app._start_module_test()
+                app._route_record_start()
+                app._route_verify_replay()
+                app._route_import()
+                app._probe_emulator_connection()
+                app._load_selected_preset()
+                app._on_theme_change()
+                self.assertEqual(called.call_count,8)
+                lock.assert_not_called()
+            app._route_show_comparison()
+            self.assertEqual(app._route_rec_btn.cget("state"),"disabled")
+            self.assertEqual(app._route_import_btn.cget("state"),"disabled")
+        finally:
+            app._route_connecting=False
+            app._route_show_comparison()
+
+    def test_cancelled_verification_preserves_previous_metadata_and_video(self):
+        from nmd3.core.route import Route
+        app=self.app
+        media=self.base/"routes"/"recordings"
+        media.mkdir(parents=True,exist_ok=True)
+        old=media/"old.mp4"; old.write_bytes(b"old video")
+        new=media/"cancelled.mp4"; new.write_bytes(b"partial video")
+        route=Route(name="gui-cancel",map_name="map",difficulty="hard",
+                    validation_state="verified",comparison={"endpoint_ok":True},
+                    last_verification_video="routes/recordings/old.mp4")
+        path=self.base/"routes"/"route-gui-cancel.json"; route.save(path)
+        before=path.read_bytes()
+        app._route_verify_files={"cancel-route":path}; app._route_verify_var.set("cancel-route")
+        class DoneThread:
+            def __init__(self,target,daemon):self.target=target
+            def start(self):self.target()
+        def cancelled(*args,stop_event,video_result,**kwargs):
+            stop_event.set(); video_result["video"]="routes/recordings/cancelled.mp4"
+        try:
+            with patch("nmd3.core.route_verify.verify_route",side_effect=cancelled),patch.object(run_gui.threading,"Thread",DoneThread),patch.object(app,"after"):
+                app._route_verify_replay()
+            self.assertEqual(path.read_bytes(),before)
+            self.assertTrue(old.exists());self.assertFalse(new.exists())
+        finally:
+            app._route_verify_stop_event=None
+            app._route_verify_files={};app._route_verify_var.set("")
+            app._route_show_comparison()
+
+    def test_close_waits_for_recording_and_does_not_destroy(self):
+        app=self.app
+        app._route_connecting=True
+        try:
+            with patch.object(run_gui.messagebox,"askyesno",return_value=True), patch.object(app,"_route_record_stop") as stop, patch.object(app,"after") as after, patch.object(app,"destroy") as destroy, patch.object(app,"_save_ui_to_config") as save:
+                app._on_close()
+                stop.assert_called_once();after.assert_called_once();destroy.assert_not_called();save.assert_not_called()
+                app._on_close(31000)
+                destroy.assert_not_called();save.assert_not_called()
+        finally:
+            app._route_connecting=False
+            app.stop_event.clear()
+
+    def test_offline_button_uses_current_unsaved_config_without_overwriting_file(self):
+        app=self.app
+        app._test_selected_id="friend_rice_ball"
+        app._test_checked_ids=[]
+        app._test_mode_var.set("inspect")
+        app.vars["daily.friend_list_extra_send"].set(True)
+        before=self.cfg.read_bytes()
+        invoked=[]
+        class DoneThread:
+            def __init__(self,target,daemon): self.target=target
+            def start(self): self.target()
+            def is_alive(self): return False
+        def test_runner(tid,cfg,base_dir,**kw):
+            invoked.append((tid,cfg["daily"]["friend_list_extra_send"]))
+            return {"task_id":tid,"mode":"inspect","verdict":"pass","summary":"offline"}
+        # Fake worker exercises the actual submit + config freeze entry point.
+        with patch.object(run_gui.threading,"Thread",DoneThread),patch.object(run_gui,"run_module_test",side_effect=test_runner):
+            app._start_module_test()
+        self.assertEqual(invoked,[("friend_rice_ball",True)])
+        self.assertEqual(self.cfg.read_bytes(),before)
+        app._test_queue.get_nowait()
+        self.assertTrue(app._route_busy())  # callback not processed yet, cannot start another operation
+        app._worker_completion_pending=False;app.worker_thread=None
+
+    def test_search_no_match_cannot_launch_stale_selection(self):
+        app=self.app
+        app._test_checked_ids=[]
+        app._test_search_var.set("__not_a_real_module__")
+        app._refresh_module_test_list()
+        self.assertEqual(app._test_selected_id,"")
+        with patch.object(run_gui.messagebox,"showinfo") as info,patch.object(run_gui,"run_module_test") as runner:
+            app._start_module_test()
+            info.assert_called_once();runner.assert_not_called()
+        app._test_search_var.set("");app._refresh_module_test_list()
+
+    def test_checkbox_switch_flushes_old_module_first(self):
+        app=self.app
+        app._test_selected_id="mail_claim"
+        idx=app._test_list_ids.index("friend_rice_ball")
+        seen=[]
+        with patch.object(app._test_listbox,"nearest",return_value=idx),patch.object(app,"_flush_module_test_entries",side_effect=lambda:seen.append(app._test_selected_id)),patch.object(app,"_toggle_module_test_checked") as toggle:
+            self.assertEqual(app._on_module_test_click(SimpleNamespace(x=2,y=3)),"break")
+            self.assertEqual(seen,["mail_claim"])
+            toggle.assert_called_once_with("friend_rice_ball")
+            self.assertEqual(app._on_module_test_double_click(SimpleNamespace(x=2,y=3)),"break")
+            self.assertEqual(toggle.call_count,1)
+
+    def test_cannot_judge_unselected_or_unrun_report(self):
+        app=self.app
+        app._test_selected_id="daily_signin"
+        with patch.object(run_gui.messagebox,"showinfo") as info,patch.object(run_gui,"record_user_verdict") as record:
+            app._test_report={"task_id":"mail_claim","verdict":"pass"}
+            app._judge_module_test("符合预期")
+            app._test_report={"task_id":"daily_signin","verdict":"not_run"}
+            app._judge_module_test("符合预期")
+            self.assertEqual(info.call_count,2);record.assert_not_called()
+        app._test_report=None
+
+
+class HarnessAuditTests(unittest.TestCase):
+    def test_report_shows_normalized_effective_star_range(self):
+        rows=options_summary("bounty_daily",copy.deepcopy(DEFAULT_CONFIG),{
+            "assembly.bounty.ss_plus_min_star":5,"assembly.bounty.ss_plus_max_star":2})
+        by_path={r["path"]:r for r in rows}
+        self.assertEqual(by_path["assembly.bounty.ss_plus_min_star"]["value"],5)
+        self.assertEqual(by_path["assembly.bounty.ss_plus_max_star"]["value"],5)
+
+    def test_invalid_override_returns_structured_error_and_safe_report_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg=copy.deepcopy(DEFAULT_CONFIG)
+            result=run_module_test("bounty_daily",cfg,td,overrides={"assembly.bounty.ss_plus_min_star":"bad"})
+            self.assertEqual(result["verdict"],"error")
+            result=run_module_test("../../bad",cfg,td,mode="../fail")
+            self.assertEqual(result["verdict"],"error")
+            root=Path(td)/"logs"/"module_tests"
+            self.assertEqual(Path(result["report_path"]).parent.resolve(),root.resolve())
+
+    def test_unrun_report_cannot_pollute_last_test_history(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg=copy.deepcopy(DEFAULT_CONFIG)
+            report=run_module_test("mail_claim",cfg,td)
+            initial=load_history(td,cfg)["mail_claim"]
+            record_user_verdict({"task_id":"mail_claim","verdict":"not_run"},"符合预期",base_dir=td,cfg=cfg)
+            self.assertEqual(load_history(td,cfg)["mail_claim"],initial)
+            self.assertTrue(Path(report["report_path"]).exists())
+
+if __name__ == "__main__": unittest.main()

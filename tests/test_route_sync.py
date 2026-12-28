@@ -83,6 +83,7 @@ class RouteSyncTests(unittest.TestCase):
                 Route(name="r",difficulty="困难",map_name="炎之窟",validation_state="draft").save(path)
                 messages=[]
                 gui=SimpleNamespace(worker_thread=None,_route_recorder=None,_route_saving=False,
+                    _route_busy=lambda:False,_collect_ui_into_cfg=lambda cfg,strict=True:cfg,
                     _route_verify_var=SimpleNamespace(get=lambda:"r"),_route_verify_files={"r":path},
                     _route_verify_btn=Button(),_route_verify_stop_btn=Button(),cfg={},
                     _route_log=messages.append,after=lambda delay,f:f(),_route_verify_finished=lambda:None,

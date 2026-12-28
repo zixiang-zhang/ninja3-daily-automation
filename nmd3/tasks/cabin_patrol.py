@@ -26,7 +26,7 @@ class NinjaCabinTrainingTask(BaseTask):
     TIMER_ROI = (245, 668, 398, 715)  # Starts at x=245 so '问' stays a full CJK char (never sliced into '1') & 2-digit hours never clip!
     ICON_RED_DOT_ROI = (322, 600, 376, 652)
     ICON_PORTRAIT_ROI = (292, 632, 338, 676)  # 46x44 inner headshot safely away from top-right red dot!
-    NINJA_BAR_ROI = (20, 568, 900, 712)  # Bottom ninja selection bar inside '选择忍者' modal
+    NINJA_BAR_ROI = (20, 560, 960, 712)  # Bottom ninja selection bar inside '选择忍者' modal
 
     def _checkpoint_can_skip(self,record):
         summary=record.get("summary","")
@@ -35,6 +35,18 @@ class NinjaCabinTrainingTask(BaseTask):
 
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("daily", {}).get("ninja_cabin_training", True))
+
+    @staticmethod
+    def normalize_training_target(name: str) -> str:
+        return re.sub(r"[·・\s]", "", (name or "").replace("碎片", ""))
+
+    def locked_training_target(self) -> str:
+        return str((self.cfg.get("daily",{}) or {}).get("ninja_cabin_training_target","") or "").strip()
+
+    @classmethod
+    def target_memory_verified(cls,target,portrait,fragment):
+        return bool(portrait is not None and portrait.size>0 and
+                    (not target or cls.normalize_training_target(target)==cls.normalize_training_target(fragment)))
 
     @staticmethod
     def is_dispatch_modal_open(img: np.ndarray, vision) -> bool:
@@ -186,6 +198,7 @@ class NinjaCabinTrainingTask(BaseTask):
         modal_img: np.ndarray,
         portrait_icon: np.ndarray,
         threshold: float = 0.65,
+        scales=(1.25,1.30,1.35,1.40,1.55,1.60,1.65),
     ) -> Optional[Tuple[int, int, float]]:
         """Locate the previously trained ninja inside the '选择忍者' bar (scale ~1.6x, verified 0.888 vs <=0.30!).
 
@@ -199,7 +212,7 @@ class NinjaCabinTrainingTask(BaseTask):
             return None
         best_score = -1.0
         best_pt: Optional[Tuple[int, int]] = None
-        for scale in (1.55, 1.60, 1.65):
+        for scale in scales:
             tpl = cv2.resize(portrait_icon, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
             if tpl.shape[0] >= bar.shape[0] or tpl.shape[1] >= bar.shape[1]:
                 continue
@@ -212,6 +225,27 @@ class NinjaCabinTrainingTask(BaseTask):
                 best_pt = (cx, cy)
         if best_pt is not None and best_score >= threshold:
             return best_pt[0], best_pt[1], best_score
+        return None
+
+    @staticmethod
+    def selected_target_verified(frame,portrait,expected_xy,preview=None):
+        # The live selected card is visibly enlarged (1.55–1.65x), while
+        # unselected dark cards are ~1.30x. Verify the same clicked slot.
+        matched=NinjaCabinTrainingTask.match_ninja_in_select_bar(frame,portrait,threshold=.86,scales=(1.55,1.60,1.65))
+        if matched is None or abs(matched[0]-expected_xy[0])>48 or abs(matched[1]-expected_xy[1])>40:return False
+        if preview is None:return True
+        actual=frame[575:635,1140:1206]
+        if actual.shape!=preview.shape:return False
+        score=float(cv2.matchTemplate(actual,preview,cv2.TM_CCOEFF_NORMED)[0,0])
+        return score>=.85
+
+    def _locked_target_preview(self,target):
+        root=self._memory_paths()[0].parent
+        try:
+            meta=json.loads((root/"cabin_target_fragment.json").read_text(encoding="utf-8"))
+            if self.normalize_training_target(meta.get("target",""))==self.normalize_training_target(target):
+                return imread_unicode(root/"cabin_target_fragment.png")
+        except (OSError,ValueError,TypeError):pass
         return None
 
     @staticmethod
@@ -294,7 +328,14 @@ class NinjaCabinTrainingTask(BaseTask):
         # When cabin is IDLE ('忍者修炼' + red dot, e.g. after declining '是否消耗5饭团继续进行修炼？'),
         # the icon displays Slot #1's default ninja, so we MUST preserve saved_portrait!
         saved_portrait, saved_frag = self._load_trained_ninja_memory()
-        if self.should_update_trained_portrait(img, self.nav.vision, is_running, has_dot):
+        locked_target=self.locked_training_target()
+        if locked_target and not self.target_memory_verified(locked_target,saved_portrait,saved_frag):
+            self.nav.return_home()
+            return TaskResult(self.display_name,"partial",f"锁定角色「{locked_target}」的头像或碎片记录未核验，拒绝盲选，保留当前修炼")
+        if locked_target:
+            # Never replace a pinned character with the first/default slot or a different active ninja.
+            target_portrait=saved_portrait
+        elif self.should_update_trained_portrait(img, self.nav.vision, is_running, has_dot):
             cur_portrait = self.extract_icon_portrait(img)
             if cur_portrait is not None:
                 changed_ninja = saved_portrait is not None and not self.portraits_match(cur_portrait, saved_portrait)
@@ -315,13 +356,25 @@ class NinjaCabinTrainingTask(BaseTask):
                 )
 
         # If we entered cabin while '是否消耗5饭团继续进行修炼？' is already open, confirm it right away!
-        pre_confirmed, img = self._confirm_rice_training_modal(img)
+        pre_confirmed=False
+        if locked_target:
+            mid=self.nav.vision.read_text_concat(img,roi=(200,180,1080,560)) or ""
+            if self.is_continue_training_rice_modal(mid):
+                # A pre-existing confirmation has no character identity; cancel it,
+                # then select and verify the pinned target instead.
+                self.nav.tap(470,528,wait=.8,check_drift=False)
+                img=self.nav.capture()
+        else:
+            pre_confirmed, img = self._confirm_rice_training_modal(img)
         if pre_confirmed:
             self.nav.dismiss_reward_popups(2)
             img = self.nav.capture()
             is_running, has_dot, timer_txt = self.read_cabin_training_status(img, self.nav.vision)
 
         if is_running:
+            if locked_target and not self.portraits_match(self.extract_icon_portrait(img),target_portrait):
+                self.nav.return_home()
+                return TaskResult(self.display_name,"partial",f"已有其他或未核验角色修炼进行中({timer_txt})；不取消，完成后再锁定「{locked_target}」")
             logger.info("[忍者小屋] 当前修炼进行中 (%s)，已记住当前修炼角色并严格保护进度不点击！", timer_txt)
             self.nav.return_home()
             return TaskResult(self.display_name, "ok", f"修炼进行中({timer_txt})，无需操作")
@@ -332,6 +385,7 @@ class NinjaCabinTrainingTask(BaseTask):
         pop = self.nav.capture(handle_interrupts=False)
         claimed_frag = False
         claimed_frag_name = ""
+        identity_verified=not bool(locked_target)
 
         # Double safety check: NEVER cancel active training!
         def _is_cancel_training_modal(txt: str) -> bool:
@@ -353,9 +407,17 @@ class NinjaCabinTrainingTask(BaseTask):
             claimed_frag_name = self.parse_claimed_fragment_name(pop, self.nav.vision)
             if claimed_frag_name:
                 logger.info("[忍者小屋] 已记录本次领取的角色碎片: 「%s」", claimed_frag_name)
-                self._save_trained_ninja_memory(portrait=target_portrait, fragment_name=claimed_frag_name)
+                if not locked_target or self.normalize_training_target(locked_target)==self.normalize_training_target(claimed_frag_name):
+                    identity_verified=True
+                    self._save_trained_ninja_memory(portrait=target_portrait, fragment_name=claimed_frag_name)
         self.nav.dismiss_reward_popups(3)
         pop = self.nav.capture()
+        if locked_target and claimed_frag_name and self.normalize_training_target(locked_target)!=self.normalize_training_target(claimed_frag_name):
+            mid=self.nav.vision.read_text_concat(pop,roi=(200,180,1080,560)) or ""
+            if self.is_continue_training_rice_modal(mid):
+                self.nav.tap(470,528,wait=.8,check_drift=False)
+            self.nav.return_home()
+            return TaskResult(self.display_name,"partial",f"领取了其他角色碎片「{claimed_frag_name}」，未继续其修炼；锁定「{locked_target}」待下一次核验")
 
         # Helper: check if confirming 5-rice-ball modal popped '饭团不足 / 购买饭团' -> cancel immediately!
         def _handle_low_rice_modal(frame_img: np.ndarray) -> bool:
@@ -374,7 +436,14 @@ class NinjaCabinTrainingTask(BaseTask):
         # If back in cabin without training dispatch modal, check confirm popup or tap (320, 650) once more
         started = False
         low_rice = False
-        confirmed_early, pop = self._confirm_rice_training_modal(pop)
+        confirmed_early=False
+        if locked_target and not (claimed_frag_name and self.normalize_training_target(locked_target)==self.normalize_training_target(claimed_frag_name)):
+            mid=self.nav.vision.read_text_concat(pop,roi=(200,180,1080,560)) or ""
+            if self.is_continue_training_rice_modal(mid):
+                self.nav.tap(470,528,wait=.8,check_drift=False)
+                pop=self.nav.capture()
+        else:
+            confirmed_early, pop = self._confirm_rice_training_modal(pop)
         if confirmed_early:
             if _handle_low_rice_modal(pop):
                 low_rice = True
@@ -393,7 +462,14 @@ class NinjaCabinTrainingTask(BaseTask):
                 self.nav.tap(470, 528, wait=0.8, check_drift=False)
                 self.nav.return_home()
                 return TaskResult(self.display_name, "ok", "修炼进行中，已保护取消")
-            confirmed_2, pop = self._confirm_rice_training_modal(pop)
+            confirmed_2=False
+            if locked_target and not (claimed_frag_name and self.normalize_training_target(locked_target)==self.normalize_training_target(claimed_frag_name)):
+                if self.is_continue_training_rice_modal(mid_txt2):
+                    self.nav.tap(470,528,wait=.8,check_drift=False)
+                    self.nav.return_home()
+                    return TaskResult(self.display_name,"partial",f"锁定「{locked_target}」需要重新核验选中角色，拒绝未知续练确认")
+            else:
+                confirmed_2, pop = self._confirm_rice_training_modal(pop)
             if confirmed_2:
                 if _handle_low_rice_modal(pop):
                     low_rice = True
@@ -406,7 +482,7 @@ class NinjaCabinTrainingTask(BaseTask):
             matched_slot = None
             bx1, by1, bx2, by2 = self.NINJA_BAR_ROI
             for scroll_i in range(10):
-                m = self.match_ninja_in_select_bar(pop, target_portrait, threshold=0.62)
+                m = self.match_ninja_in_select_bar(pop, target_portrait, threshold=0.82 if locked_target else 0.65)
                 if m is not None:
                     matched_slot = m
                     break
@@ -430,6 +506,14 @@ class NinjaCabinTrainingTask(BaseTask):
                 )
                 self.nav.tap(mx, my, wait=0.8, jitter=4)
                 pop = self.nav.capture(handle_interrupts=False)
+                if locked_target:
+                    verified=self.selected_target_verified(pop,target_portrait,(mx,my),self._locked_target_preview(locked_target))
+                    if not verified:
+                        self.nav.tap(470,528,wait=.6,check_drift=False) if self.is_continue_training_rice_modal(self.nav.vision.read_text_concat(pop,roi=(200,180,1080,560)) or "") else self.nav.tap(640,300,wait=.6,check_drift=False)
+                        self.nav.return_home()
+                        return TaskResult(self.display_name,"partial",f"选中「{locked_target}」的高亮头像/碎片预览未核验，拒绝开始修炼")
+                    identity_verified=True
+                    logger.info("[忍者小屋] 锁定角色「%s」选中后头像与本地碎片预览核验通过",locked_target)
                 # Some versions pop a small confirm dialog directly after selecting a character
                 confirmed_sel, pop = self._confirm_rice_training_modal(pop)
                 if confirmed_sel:
@@ -458,12 +542,12 @@ class NinjaCabinTrainingTask(BaseTask):
 
         # On training dispatch screen (dbg_cabin_modal.png): tap 🍙5 开始修炼
         # NOTE: NEVER match the static label '修炼完成后可获得' at y=592..614! Yellow button sits strictly in y=628..708!
-        if (not started) and (not low_rice):
+        if (not started) and (not low_rice) and identity_verified:
             btn = self.nav.vision.find_text(pop, ["开始修炼", "立即修炼"], roi=(980, 625, 1265, 710))
             tap_start_xy = None
             if btn and "取消" not in btn.text and "完成后" not in btn.text:
                 tap_start_xy = (btn.cx, btn.cy)
-            elif self.is_dispatch_modal_open(pop, self.nav.vision):
+            elif not locked_target and self.is_dispatch_modal_open(pop, self.nav.vision):
                 # Exact calibrated center of the yellow '🍙5 开始修炼' button verified on dbg_cabin_modal.png
                 tap_start_xy = (1118, 665)
 
@@ -497,8 +581,9 @@ class NinjaCabinTrainingTask(BaseTask):
             prefix = f"已领取{frag_label}；" if claimed_frag else ""
             return TaskResult(
                 self.display_name,
-                "ok",
-                f"{prefix}饭团不足(需5饭团)，已安全跳过开启新一轮修炼(不花勾玉)",
+                "partial",
+                f"{prefix}饭团不足(需5饭团)，等待饭团恢复后继续原角色修炼(不花勾玉)",
+                needs_rice_ball_retry=True,
             )
 
         # Post-verify active countdown timer in cabin (retry up to 3x in case UI animates or a late confirm box pops!)
@@ -506,7 +591,9 @@ class NinjaCabinTrainingTask(BaseTask):
         after_timer = ""
         for verify_i in range(3):
             after_img = self.nav.capture(handle_interrupts=False, check_drift=False)
-            late_confirmed, after_img = self._confirm_rice_training_modal(after_img)
+            late_confirmed=False
+            if identity_verified:
+                late_confirmed, after_img = self._confirm_rice_training_modal(after_img)
             if late_confirmed:
                 started = True
             if self.is_dispatch_modal_open(after_img, self.nav.vision):
@@ -515,6 +602,9 @@ class NinjaCabinTrainingTask(BaseTask):
                 after_img = self.nav.capture(handle_interrupts=False, check_drift=False)
             timer_running, _, after_timer = self.read_cabin_training_status(after_img, self.nav.vision)
             if timer_running:
+                if locked_target and not self.portraits_match(self.extract_icon_portrait(after_img),target_portrait):
+                    self.nav.return_home()
+                    return TaskResult(self.display_name,"partial",f"新修炼倒计时已出现，但锁定角色「{locked_target}」头像未核验，保护现场不取消")
                 # Persist newly started character's portrait if we had no prior memory yet
                 if target_portrait is None:
                     new_p = self.extract_icon_portrait(after_img)

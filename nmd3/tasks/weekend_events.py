@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from typing import List, Tuple
 
 from nmd3.tasks.base import BaseTask, TaskResult
@@ -29,18 +29,18 @@ class WeekendEventTask(BaseTask):
         txt = self.nav.vision.read_text_concat(img, roi=(60, 60, 1265, 718))
         return next((k for k in self.RANKED_CONFIRM_KEYWORDS if k in txt), "")
 
-    def _verify_event_page(self, label: str) -> bool:
-        """点卡后验进页：不在集会所/主界面，且活动名或活动页强文案出现。"""
-        img = self.nav.capture(check_drift=False)
+    def _verify_event_frame(self, label: str, img) -> bool:
+        """Require the specific event, not unrelated generic activity/task words."""
         page = self.nav.detect_page(img)
-        if page in ("assembly", "home"):
+        if page in ("assembly", "home", "duel", "shop", "bounty", "mode_3v3"):
             return False
-        txt = self.nav.vision.read_text_concat(img, roi=(40, 10, 1265, 718))
-        if label and label != "周末活动" and label in txt:
-            return True
-        if any(ev in txt for ev in self.KNOWN_EVENTS):
-            return True
-        return any(k in txt for k in ("活动剩余", "活动时间", "每日任务", "任务奖励", "排行榜奖励"))
+        txt = self.nav.vision.read_text_concat(img, roi=(40, 10, 1265, 718)) or ""
+        if label and label != "周末活动":
+            return label in txt
+        return any(ev in txt for ev in self.KNOWN_EVENTS)
+
+    def _verify_event_page(self, label: str) -> bool:
+        return self._verify_event_frame(label, self.nav.capture(check_drift=False))
 
     def required_squad_slot(self) -> int:
         sq = self.cfg.get("squad", {})
@@ -59,11 +59,15 @@ class WeekendEventTask(BaseTask):
                 logger.warning("[周末活动] 领取前页面复核不符（已离开活动页），停止领取扫描")
                 return claimed, unverified + 1
             cur = self.nav.capture(check_drift=False)
+            if label and not self._verify_event_frame(label, cur):
+                return claimed, unverified + 1
             boxes = self.nav.vision.find_all_text(
-                cur, ["一键领取", "领取奖励", "全部领取", "领取", "开箱", "开启"], roi=(60, 80, 1240, 700)
+                cur, ["一键领取", "领取奖励", "全部领取", "领取", "开箱"], roi=(60, 80, 1240, 700)
             )
             hit = False
             for b in boxes:
+                if (b.text or "").replace(" ", "").strip() not in ("一键领取", "领取奖励", "全部领取", "领取", "开箱"):
+                    continue
                 if any(bad in b.text for bad in ("已领取", "己领取", "已领", "不可领取", "未领取",
                                                  "已开启", "未开启", "购买", "充值", "勾玉", "龙玉",
                                                  "前往", "解锁", "付费", "排位", "匹配", "挑战")):
@@ -74,15 +78,22 @@ class WeekendEventTask(BaseTask):
                 if not self.nav.vision.is_safe_non_jade_roi(cur, roi, strict_no_jade=self.nav.strict_no_jade):
                     continue
                 self.nav.tap(b.cx, b.cy, wait=1.1, check_drift=False)
+                raw = self.nav.capture(handle_interrupts=False, check_drift=False)
+                modal = self.nav.vision.read_text_concat(raw, roi=(250, 120, 1030, 620)) or ""
+                if any(k in modal for k in ("确认购买", "是否消耗", "购买饭团", "饭团不足", "充值确认")):
+                    self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160,420,900,718), img=raw, wait=.8, check_drift=False)
+                    return claimed, unverified + 1
                 self.nav.dismiss_reward_popups(3)
                 after = self.nav.capture(check_drift=False)
+                if label and not self._verify_event_frame(label, after):
+                    return claimed, unverified + 1
                 still = [x for x in self.nav.vision.find_all_text(
                     after, ["一键领取", "领取奖励", "全部领取", "领取", "开箱", "开启"], roi=(60, 80, 1240, 700))
                     if abs(x.cx - b.cx) <= 60 and abs(x.cy - b.cy) <= 40
                     and not any(k in x.text for k in ("已领取", "己领取", "已领", "已开启", "已完成", "不可领取", "未领取"))]
                 local_roi = (max(0, b.x1 - 55), max(0, b.y1 - 28), min(1280, b.x2 + 55), min(720, b.y2 + 28))
                 local_txt = self.nav.vision.read_text_concat(after, roi=local_roi)
-                if still and not any(k in local_txt for k in ("已领取", "己领取", "已开启", "领取成功")):
+                if getattr(self.nav.vision, "last_ocr_failed", False) or (still and not any(k in local_txt for k in ("已领取", "己领取", "已开启", "领取成功"))):
                     logger.warning("[周末活动] 点击领取后按钮仍在原位，未核验到账，停止重复点击")
                     unverified += 1
                     return claimed, unverified
@@ -141,7 +152,8 @@ class WeekendEventTask(BaseTask):
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             # 工作日无周末活动属预期跳过；周末找不到卡片可能是 OCR/页面
             # 变化，不能报 ok 写 checkpoint，报未核验下次重试。
-            if datetime.now().weekday() >= 5:
+            # Game dates use Beijing time and the daily 05:00 reset.
+            if (datetime.now(timezone(timedelta(hours=8))) - timedelta(hours=5)).weekday() >= 5:
                 return TaskResult(self.display_name, "partial",
                                   "周末未在集会所检测到周末活动卡片，未核验完成，下次重试")
             return TaskResult(self.display_name, "ok", "非周末时段，集会所无周末活动，跳过")
@@ -220,7 +232,7 @@ class WeekendEventTask(BaseTask):
 
         # Optional auto-play matches when event is LIVE (NOT settled) and auto_play_matches=True
         played = 0
-        if not is_settled and w_cfg.get("auto_play_matches", False):
+        if not is_settled and not claim_unverified and w_cfg.get("auto_play_matches", False):
             max_m = max(1, min(10, int(w_cfg.get("max_matches", 4))))
             combat_mode = str(w_cfg.get("combat_mode", "auto"))
             for m_idx in range(max_m):
@@ -229,6 +241,9 @@ class WeekendEventTask(BaseTask):
                     claim_unverified += 1
                     break
                 cur = self.nav.capture(check_drift=False)
+                if not self._verify_event_frame(label, cur):
+                    claim_unverified += 1
+                    break
                 ranked_kw = self._ranked_confirm_keyword(cur)
                 if ranked_kw:
                     logger.warning("[周末活动] 检测到排位确认文案「%s」，中止自动打局（绝不打排位）", ranked_kw)
@@ -243,7 +258,8 @@ class WeekendEventTask(BaseTask):
                     claim_unverified += 1
                     break
                 s_roi = (max(0, start_box.x1 - 50), max(0, start_box.y1 - 20), min(1280, start_box.x2 + 50), min(720, start_box.y2 + 20))
-                if self.nav.vision.has_paid_currency(cur, s_roi, is_price_strip=False):
+                if self.nav.vision.has_paid_currency(cur, s_roi, is_price_strip=False) or not self.nav.vision.is_safe_non_jade_roi(cur, s_roi, strict_no_jade=True):
+                    claim_unverified += 1
                     break
                 near_txt = self.nav.vision.read_text_concat(
                     cur, roi=(max(0, start_box.x1 - 160), max(0, start_box.y1 - 60),
@@ -255,7 +271,13 @@ class WeekendEventTask(BaseTask):
                 logger.info("[周末活动] 启动「%s」第 %d/%d 局...", label, m_idx + 1, max_m)
                 self.nav.tap(start_box.cx, start_box.cy, wait=3.5, check_drift=False)
                 # 点开始后、进战斗前再查排位确认弹窗：有则取消，绝不确认。
-                post = self.nav.capture(check_drift=False)
+                post = self.nav.capture(handle_interrupts=False, check_drift=False)
+                modal = self.nav.vision.read_text_concat(post, roi=(250, 120, 1030, 620)) or ""
+                if any(k in modal for k in ("确认购买", "是否消耗", "购买饭团", "饭团不足", "充值确认")):
+                    self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160,420,900,718), img=post, wait=.8, check_drift=False)
+                    details.append("开始后出现付费/不足确认，安全取消")
+                    claim_unverified += 1
+                    break
                 ranked_kw = self._ranked_confirm_keyword(post)
                 if ranked_kw:
                     logger.warning("[周末活动] 开始后出现排位确认文案「%s」，取消中止", ranked_kw)
@@ -277,8 +299,10 @@ class WeekendEventTask(BaseTask):
 
         self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
         # 进了活动页却无任何已核验领取/结算证据、且非已结算无奖：不恒报 ok。
+        # Playing one configured match is progress, not proof of event-wide
+        # completion. Active events can unlock new rewards later the same day.
         verified_any = claimed > 0 or played > 0 or is_settled
-        status = "ok" if (verified_any and not claim_unverified) else "partial"
+        status = "ok" if (is_settled and not claim_unverified) else ("skipped" if verified_any and not claim_unverified else "partial")
         if claim_unverified:
             details.append(f"{claim_unverified} 次操作未核验到账/结算")
         if not verified_any:

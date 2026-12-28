@@ -1,0 +1,319 @@
+"""12/28 audit: simulate actual page evidence without launching game or paying."""
+import unittest
+from datetime import date, datetime, timezone, timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from nmd3.tasks.assembly import BountyDailyTask, WorkshopDailyTask, SnowRealmEventTask
+from nmd3.tasks.clan import ClanDailyTask
+from nmd3.tasks.village_trial import VillageTrialTask
+
+
+def _nav():
+    return SimpleNamespace(
+        vision=Mock(), strict_no_jade=True, adb=Mock(),
+        capture=Mock(return_value="frame"), tap=Mock(), return_home=Mock(return_value=True),
+        exit_to_hub_or_home=Mock(return_value=True), enter_or_reuse_hub=Mock(return_value=True),
+        is_home=Mock(return_value=False), detect_page=Mock(return_value="village_trial"),
+        set_expected_pages=Mock(), dismiss_reward_popups=Mock(), swipe=Mock(), sleep=Mock(),
+        note_task_progress=Mock(return_value=True), check_control=Mock(),
+    )
+
+
+class VillageAuditTests(unittest.TestCase):
+    def test_recoverable_home_shortage_protects_cabin_and_never_enters(self):
+        nav = _nav()
+        nav.is_home.return_value = True
+        nav.vision.read_rice_balls.return_value = 9
+        task = VillageTrialTask(nav, {"daily":{"ninja_cabin_training":True}})
+        self.assertEqual(task.required_sweep_balance(), 10)
+        result = task.run()
+        self.assertEqual(result.status, "partial")
+        self.assertTrue(result.needs_rice_ball_retry)
+        self.assertIn("预留5饭团给小屋", result.summary)
+        nav.enter_or_reuse_hub.assert_not_called()
+        nav.tap.assert_not_called()
+
+    def test_cabin_disabled_requires_only_five(self):
+        nav = _nav()
+        nav.is_home.return_value = True
+        nav.vision.read_rice_balls.return_value = 5
+        nav.enter_or_reuse_hub.return_value = False
+        task = VillageTrialTask(nav, {"daily":{"ninja_cabin_training":False}})
+        self.assertEqual(task.required_sweep_balance(), 5)
+        result = task.run()
+        nav.enter_or_reuse_hub.assert_called_once()
+        self.assertEqual(result.status, "error")  # mocked unavailable hub, not low rice
+        self.assertFalse(result.needs_rice_ball_retry)
+
+    def _sweep_case(self, before, after, rem_before, rem_after):
+        nav = _nav()
+        nav.vision.read_text_concat.return_value = "恭喜获得"
+        nav.vision.has_jade_icon.return_value = False
+        task = VillageTrialTask(nav, {"daily":{"ninja_cabin_training":True,"village_trial":{"resource_priority":["忍币", "锤子"]}}})
+        task._read_rice_balls = Mock(side_effect=[before,before,before,after])
+        task._find_visible_cards = Mock(return_value=[(900,800,1000,.95)])
+        task._read_card_remaining = Mock(return_value=rem_before)
+        task._read_card_floor_name = Mock(return_value="第43关")
+        task._find_sweep_button_xy = Mock(return_value=(879,649))
+        task._read_selected_remaining = Mock(side_effect=[rem_before,rem_after])
+        with patch("nmd3.tasks.assembly.find_and_tap_assembly_card",return_value="frame"):
+            result = task.run()
+        sweep_taps = [c for c in nav.tap.call_args_list if c.args[:2] == (879,649)]
+        return result, sweep_taps, nav
+
+    def test_reserve_checked_after_real_sweep(self):
+        result, taps, nav = self._sweep_case(10,5,2,1)
+        self.assertEqual(len(taps),1)
+        self.assertEqual(result.status,"partial")
+        self.assertTrue(result.needs_rice_ball_retry)
+        self.assertIn("第43关(忍币)×1",result.summary)
+        self.assertIn("预留5饭团给小屋",result.summary)
+        nav.note_task_progress.assert_called_once()
+
+    def test_debit_does_not_prove_sweep_and_no_second_resource_clicked(self):
+        result, taps, nav = self._sweep_case(15,10,2,2)
+        self.assertEqual(len(taps),1)
+        self.assertEqual(result.status,"partial")
+        self.assertFalse(result.needs_rice_ball_retry)
+        self.assertNotIn("×1",result.summary)
+        self.assertIn("剩余次数未核验减少",result.summary)
+        nav.note_task_progress.assert_not_called()
+
+    def test_unknown_rice_refuses_sweep(self):
+        nav = _nav()
+        task = VillageTrialTask(nav,{"daily":{"ninja_cabin_training":True}})
+        task._read_rice_balls = Mock(side_effect=[10,None])
+        with patch("nmd3.tasks.assembly.find_and_tap_assembly_card", return_value="frame"):
+            result=task.run()
+        self.assertEqual(result.status,"partial")
+        self.assertIn("真实饭团余额未核验",result.summary)
+        nav.tap.assert_not_called()
+
+
+class ClanAssemblyAuditTests(unittest.TestCase):
+    def _pray_task(self, text, jade, paid_count=0, want_free=True):
+        nav = _nav()
+        nav.vision.read_text_concat.return_value = text
+        nav.vision.read_text_zones.return_value = text
+        nav.vision.has_jade_icon.return_value = jade
+        task = ClanDailyTask(nav,{"clan":{"pray_jade_count":paid_count,"pray_free":want_free}})
+        task._dismiss_stray_profile=Mock(return_value=False)
+        task._safe_back_to_clan_hall=Mock()
+        return task,nav
+
+    def test_pray_paid_legacy_count_cannot_override_strict_guard(self):
+        task,nav=self._pray_task("家族祈福 今日已祈福次数：1/5 30 祈福",True,paid_count=4)
+        msg=task._do_clan_pray()
+        self.assertIn("已完成",msg)
+        self.assertIn("严格零勾玉",msg)
+        self.assertEqual(nav.tap.call_count,1)  # navigation to prayer screen only
+
+    def test_pray_unknown_count_and_jade_is_not_completed(self):
+        task,nav=self._pray_task("家族祈福 30 祈福",True)
+        msg=task._do_clan_pray()
+        self.assertIn("未能核验",msg)
+        self.assertNotIn("已完成",msg)
+        self.assertEqual(nav.tap.call_count,1)
+
+    def test_actual_pray_count_increments_before_success(self):
+        task,nav=self._pray_task("家族祈福",False)
+        nav.vision.read_text_zones.return_value="家族祈福"
+        nav.vision.read_text_concat.side_effect=["今日已祈福次数:0/5 免费祈福","今日已祈福次数:1/5 30 祈福"]
+        nav.vision.find_text.return_value=SimpleNamespace(text="免费祈福",cx=305,cy=650)
+        nav.vision.is_safe_non_jade_roi.return_value=True
+        msg=task._do_clan_pray()
+        self.assertIn("免费祈福已完成(已核验)",msg)
+        self.assertEqual(nav.tap.call_count,2)
+        nav.note_task_progress.assert_called_once()
+
+    def test_pray_no_safe_text_button_never_blind_taps(self):
+        task,nav=self._pray_task("家族祈福 今日已祈福次数:0/5 免费祈福",False)
+        nav.vision.find_text.return_value=None
+        msg=task._do_clan_pray()
+        self.assertIn("按钮未核验",msg)
+        self.assertEqual(nav.tap.call_count,1)
+
+    def test_abyss_window_is_beijing_not_host_japan(self):
+        jst=timezone(timedelta(hours=9))
+        self.assertFalse(ClanDailyTask._abyss_schedule_active(datetime(2027,1,1,20,59,tzinfo=jst)))
+        self.assertTrue(ClanDailyTask._abyss_schedule_active(datetime(2027,1,1,21,0,tzinfo=jst)))
+        self.assertTrue(ClanDailyTask._abyss_schedule_active(datetime(2027,1,1,21,59,tzinfo=jst)))
+        self.assertFalse(ClanDailyTask._abyss_schedule_active(datetime(2027,1,1,22,0,tzinfo=jst)))
+        self.assertFalse(ClanDailyTask._abyss_schedule_active(datetime(2027,1,2,21,0,tzinfo=jst)))
+
+    def test_abyss_priority_disabled_or_off_window_never_enters(self):
+        nav=_nav()
+        task=ClanDailyTask(nav,{"clan":{"abyss_enabled":False}})
+        task._do_abyss_friday=Mock()
+        self.assertEqual(task.run_abyss_only().status,"skipped")
+        task.cfg={"clan":{"abyss_enabled":True}}
+        with patch.object(task,"_abyss_schedule_active",return_value=False):
+            self.assertEqual(task.run_abyss_only().status,"skipped")
+        task._do_abyss_friday.assert_not_called()
+        nav.return_home.assert_not_called()
+
+    def test_abyss_priority_requires_verified_settlement_and_home(self):
+        nav=_nav()
+        task=ClanDailyTask(nav,{"clan":{"abyss_enabled":True}})
+        task._do_abyss_friday=Mock(return_value="深渊挑战完成 1 场（已结算）；深渊卡牌装配已关闭")
+        with patch.object(task,"_abyss_schedule_active",return_value=True):
+            self.assertEqual(task.run_abyss_only().status,"ok")
+            nav.return_home.return_value=False
+            self.assertEqual(task.run_abyss_only().status,"partial")
+            nav.return_home.return_value=True
+            task._do_abyss_friday.return_value="深渊未核验完成战斗（防卡房退出/无队伍/未结算）"
+            self.assertEqual(task.run_abyss_only().status,"partial")
+        self.assertFalse(getattr(nav,"_preempt_inhibited",False))
+
+    def test_camp_game_day_delegates_to_shared_china_reset(self):
+        task=BountyDailyTask(_nav(),{})
+        with patch.object(task,"_game_day",return_value=date(2026,12,27)) as day:
+            self.assertEqual(task._current_game_day(),"2026-12-27")
+        day.assert_called_once_with()
+
+    def test_quick_join_not_used_for_selected_grade_subset(self):
+        self.assertFalse(BountyDailyTask._quick_join_matches_all_grades(["A","S","SS+"]))
+        self.assertFalse(BountyDailyTask._quick_join_matches_all_grades(["D","C","A"]))
+        self.assertTrue(BountyDailyTask._quick_join_matches_all_grades(["D","C","B","A"]))
+
+    def test_free_bounty_no_board_not_success_or_click(self):
+        task=BountyDailyTask(_nav(),{})
+        task.nav.vision.read_text_concat.return_value=""
+        task._is_daily_board=Mock(return_value=False)
+        ok,msg=task._claim_free_daily_count()
+        self.assertFalse(ok)
+        self.assertIn("未核验每日悬赏卷轴",msg)
+        task.nav.tap.assert_not_called()
+
+    def test_free_bounty_no_confirm_button_not_spent_or_completed(self):
+        nav=_nav()
+        task=BountyDailyTask(nav,{})
+        task._is_daily_board=Mock(return_value=True)
+        task._read_daily_remaining=Mock(return_value=0)
+        nav.vision.read_text_concat.side_effect=lambda img,roi=None:"购买奖励次数 首次购买免费" if roi==(430,155,860,545) else "获取"
+        nav.vision.find_text.side_effect=lambda img,w,roi=None:SimpleNamespace(cx=391,cy=170,text="获取") if roi==(290,135,500,215) else None
+        nav.vision.is_safe_non_jade_roi.return_value=True
+        nav.vision.has_text.return_value=False
+        ok,msg=task._claim_free_daily_count()
+        self.assertFalse(ok)
+        self.assertIn("未核验领取",msg)
+        self.assertEqual(nav.tap.call_count,1)
+        nav.dismiss_reward_popups.assert_not_called()
+
+
+    def test_checkpoint_requires_current_enabled_bounty_evidence(self):
+        task=BountyDailyTask(_nav(),{"assembly":{"bounty":{"claim_daily_200_blood":True,"claim_free_reward_count":True,"clear_own_s_bounty":True}}})
+        base={"summary":"200龙血任务今日已全领(2/2)，免费奖励次数今日已领"}
+        self.assertFalse(task._checkpoint_can_skip(base))
+        base["summary"]+="；免费奖励次数今日已领(弹窗已核验需勾玉)"
+        self.assertFalse(task._checkpoint_can_skip(base))
+        base["summary"]+="；已核验背包无剩余普通S悬赏"
+        self.assertTrue(task._checkpoint_can_skip(base))
+
+    def test_own_s_inventory_requires_verified_page_and_card_or_empty(self):
+        nav=_nav(); task=BountyDailyTask(nav,{})
+        nav.vision.read_text_concat.return_value=""
+        nav.vision.find_all_text.return_value=[]
+        self.assertIsNone(task._own_s_inventory("loading"))
+        nav.vision.read_text_concat.return_value="我的召令悬赏"
+        self.assertIsNone(task._own_s_inventory("loading"))
+        nav.vision.read_text_concat.return_value="我的召令悬赏 暂无悬赏令"
+        self.assertEqual(task._own_s_inventory("empty"),[])
+        ss=SimpleNamespace(text="SS+级悬赏令")
+        nav.vision.read_text_concat.return_value="我的召令悬赏 寻找队伍"
+        nav.vision.find_all_text.return_value=[ss]
+        self.assertEqual(task._own_s_inventory("only_ss"),[])
+        s1=SimpleNamespace(text="S级悬赏令")
+        s2=SimpleNamespace(text="S级悬赏令")
+        nav.vision.find_all_text.return_value=[ss,s1,s2]
+        task._card_region_has_ss=Mock(return_value=False)
+        self.assertEqual(task._own_s_inventory("mixed"),[s1,s2])
+        task._card_region_has_ss.return_value=True
+        self.assertIsNone(task._own_s_inventory("ambiguous_ss"))
+
+    def test_unknown_settlement_never_blindly_taps_old_coordinate(self):
+        nav=_nav(); task=BountyDailyTask(nav,{})
+        task._is_on_call_bounty_scroll=Mock(return_value=False)
+        nav.vision.read_text_concat.return_value=""
+        nav.vision.read_text_zones.return_value=""
+        nav.looks_like_purchase_dialog=Mock(return_value=False)
+        self.assertFalse(task._clear_call_settlement())
+        nav.tap.assert_not_called()
+        nav.dismiss_reward_popups.assert_not_called()
+        nav.looks_like_purchase_dialog.return_value=True
+        self.assertFalse(task._clear_call_settlement())
+        nav.tap.assert_not_called()
+
+    def test_paid_only_bounty_modal_is_verified_without_confirmation(self):
+        nav=_nav(); task=BountyDailyTask(nav,{})
+        task._is_daily_board=Mock(return_value=True)
+        task._read_daily_remaining=Mock(return_value=0)
+        nav.vision.read_text_concat.side_effect=lambda img,roi=None:"购买奖励次数 消耗勾玉" if roi==(430,155,860,545) else "获取"
+        nav.vision.find_text.side_effect=lambda img,w,roi=None:SimpleNamespace(cx=391,cy=170,text="获取") if roi==(290,135,500,215) else None
+        nav.vision.is_safe_non_jade_roi.return_value=False
+        nav.vision.has_text.return_value=False
+        nav.vision.has_paid_currency.return_value=True
+        ok,msg=task._claim_free_daily_count()
+        self.assertTrue(ok)
+        self.assertIn("弹窗已核验需勾玉",msg)
+        self.assertEqual(nav.tap.call_count,1)
+        nav.dismiss_reward_popups.assert_not_called()
+
+
+class WorkshopSnowAuditTests(unittest.TestCase):
+    def test_actual_golden_workshop_sidebar_selected_indicator(self):
+        import base64
+        import cv2
+        import numpy as np
+        from pathlib import Path
+        raw=base64.b64decode((Path(__file__).parent / "golden" / "workshop.jpg.b64").read_text(encoding="ascii"))
+        img=cv2.imdecode(np.frombuffer(raw,np.uint8),cv2.IMREAD_COLOR)
+        self.assertFalse(WorkshopDailyTask._workshop_bounty_tab_selected(img))
+        # The same game's genuine selected 地图作品 stripe supplies the
+        # expected selected 工坊赏金 color, not an arbitrary color threshold.
+        selection=img.copy()
+        selection[505:604,5:221]=img[99:198,5:221]
+        self.assertTrue(WorkshopDailyTask._workshop_bounty_tab_selected(selection))
+
+    def test_workshop_empty_loading_region_is_never_clicked(self):
+        nav=_nav()
+        nav.vision.read_text_concat.side_effect=lambda img,roi=None:"创意工坊" if roi==(55,0,410,100) else ""
+        task=WorkshopDailyTask(nav,{})
+        self.assertIsNone(task._open_verified_workshop_card("blank"))
+        nav.tap.assert_not_called()
+
+    def test_workshop_visible_category_then_open_card(self):
+        nav=_nav()
+        nav.vision.read_text_concat.side_effect=lambda img,roi=None:"创意工坊" if roi==(55,0,410,100) else "金币 合作"
+        task=WorkshopDailyTask(nav,{})
+        self.assertEqual(task._open_verified_workshop_card("loaded"),"frame")
+        nav.tap.assert_called_once_with(490,315,wait=1.4,check_drift=False)
+
+    def test_workshop_start_requires_exact_button_and_free_guard(self):
+        nav=_nav()
+        nav.vision.find_text.return_value=SimpleNamespace(text="开始挑战",cx=956,cy=682,x1=900,x2=1000,y1=650,y2=710)
+        nav.vision.read_text_concat.return_value="地图作者 挑战"
+        nav.vision.is_safe_non_jade_roi.return_value=False
+        task=WorkshopDailyTask(nav,{})
+        self.assertFalse(task._tap_verified_workshop_start("detail"))
+        nav.tap.assert_not_called()
+        nav.vision.is_safe_non_jade_roi.return_value=True
+        self.assertTrue(task._tap_verified_workshop_start("detail"))
+        nav.tap.assert_called_once()
+
+    def test_snow_task_modal_not_open_no_swipe_or_reward_tap(self):
+        nav=_nav()
+        nav.vision.find_text.return_value=SimpleNamespace(text="任务",cx=1100,cy=80)
+        nav.vision.read_text_concat.return_value="雪落忍界 商店"
+        task=SnowRealmEventTask(nav,{})
+        with patch("nmd3.tasks.assembly.find_and_tap_assembly_card",return_value="snow"):
+            result=task.run()
+        self.assertEqual(result.status,"partial")
+        self.assertIn("未核验打开任务弹窗",result.summary)
+        nav.swipe.assert_not_called()
+        self.assertEqual(nav.tap.call_count,1)
+
+
+if __name__ == "__main__":
+    unittest.main()
