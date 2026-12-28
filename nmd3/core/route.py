@@ -38,11 +38,18 @@ from nmd3.core.host_input import (
     is_host_keyboard_event,
 )
 
-from nmd3.core.host_pointer import HOST_POINTER_EVENT, DOWN, HostPointerRecorder
+from nmd3.core.host_pointer import HOST_POINTER_EVENT, DOWN, HostPointerRecorder, precise_windows_timer
 
 logger = logging.getLogger("nmd3.route")
 
-ROUTE_FORMAT_VERSION = 2
+ROUTE_FORMAT_VERSION = 3
+SEGMENT_LABELS = {"first": "前半段", "second": "后半段", "full": "全程"}
+
+def segment_label(segment):
+    return SEGMENT_LABELS.get(segment, "前半段")
+
+def segment_from_label(label):
+    return next((k for k,v in SEGMENT_LABELS.items() if v==label), "first")
 BASE_W, BASE_H = 1280, 720
 ROUTES_DIRNAME = "routes"
 
@@ -102,6 +109,17 @@ class Route:
     end_marker: str = "" # shop / boss, observed in training
     end_marker_t: float = 0.0
     start_frame: str = ""
+    setup_frame: str = ""
+    season_effect: str = ""
+    battle_effect: str = ""
+    clock_source: str = "adb"
+    last_verification_video: str = ""
+    last_verification_trace: str = ""
+    last_verification_offset: float = 0.0
+    last_verification_result: str = ""
+    comparison: dict = field(default_factory=dict)
+    visual_trace: str = ""  # timestamped visual landmarks, independent of MP4 limits
+    capture_error: str = ""
     video_alignment_offset: float = 0.0  # Seconds from route start to the first video frame.
 
     def save(self, path: Path) -> None:
@@ -345,6 +363,7 @@ class RouteRecorder:
         self._host_pointer.mark_end(self._end_at)
 
     def stop(self) -> List[RouteTouchFrame]:
+        if self._end_at is None: self.mark_end()
         proc = self._proc
         if proc is not None:
             if proc.poll() is None:
@@ -370,7 +389,12 @@ class RouteRecorder:
         if self._end_at is not None and self._t0 is not None:
             end=max(0,self._end_at-self._t0)
             self.touch_frames=[f for f in self.touch_frames if f.t<=end+.002]
-            key_events=[e for e in key_events if e[0]<=end+.002]
+            key_events=[e for e in key_events if e[0]<=end]
+            pressed=set()
+            for t,key,down in key_events:
+                if down:pressed.add(key)
+                else:pressed.discard(key)
+            key_events.extend((end,key,0) for key in sorted(pressed))
         self.touch_frames.extend(
             RouteTouchFrame(
                 t=event_time,
@@ -444,7 +468,7 @@ class RouteRecorder:
                 events.append((0, 0, 0))
                 self.touch_frames.append(
                     RouteTouchFrame(
-                        t=max(0.0, round(time.monotonic() - self._t0, 3)),
+                        t=max(0.0, (self._end_at if self._end_at is not None else time.monotonic()) - self._t0),
                         events=events,
                     )
                 )
@@ -572,6 +596,7 @@ class RoutePlayer:
         release_touches: Optional[Callable[[], None]] = None,
         async_stop_watcher: bool = True,
         stop_check_interval: float = 0.35,
+        visual_sync=None, input_guard=None,
     ):
         self.route, self.tap, self.swipe = route, tap, swipe
         self.should_stop = should_stop or (lambda: "")
@@ -581,8 +606,14 @@ class RoutePlayer:
         self.release_touches = release_touches
         self.async_stop_watcher = async_stop_watcher
         self.stop_check_interval = max(0.1, float(stop_check_interval))
+        self.visual_sync = visual_sync
+        self.input_guard = input_guard
 
     def play(self, t0: Optional[float] = None) -> str:
+        with precise_windows_timer():
+            return self._play(t0)
+
+    def _play(self, t0: Optional[float] = None) -> str:
         """Returns why replay ended: finished | boss | settlement | shop | drift | stopped.
 
         When ``async_stop_watcher=True`` and ``should_stop`` is provided, stop checks
@@ -603,7 +634,7 @@ class RoutePlayer:
         logger.info(
             "[跑法] 开始回放「%s」(%s) %d 个操作，预计 %.1fs。",
             self.route.name,
-            "后半段" if str(self.route.segment or "").lower() == "second" else "前半段",
+            segment_label(self.route.segment),
             self.route.action_count,
             self.route.duration,
         )
@@ -631,6 +662,10 @@ class RoutePlayer:
             watcher_thread.start()
 
         next_stop_check = start
+        from nmd3.core.host_pointer import HOST_POINTER_EVENT
+        native=any(e[0]==HOST_POINTER_EVENT for f in self.route.touch_frames for e in f.events)
+        dispatch_errors=[]
+        last_dispatch=None
         try:
             while ai < len(timeline):
                 if watcher_thread is not None:
@@ -645,7 +680,7 @@ class RoutePlayer:
                     if reason:
                         logger.info("[跑法] 回放交接：%s。", reason)
                         return reason
-                now = time.monotonic() - start + offset
+                now = time.monotonic() - start + offset + (self.visual_sync.offset if self.visual_sync else 0.0)
                 while ci < len(checkpoints) and checkpoints[ci].t <= now:
                     cp = checkpoints[ci]
                     ci += 1
@@ -667,6 +702,19 @@ class RoutePlayer:
                     )
                     return "drift"
                 if remaining <= 0.002:
+                    # Reliable absolute deadlines; never collapse adjacent distinct inputs
+                    # after a stall. Preserve a tiny gap between independent events.
+                    stamp=time.monotonic()
+                    if last_dispatch is not None and stamp-last_dispatch < .002 and event_time > timeline[ai-1][0]+.002:
+                        time.sleep(.001);continue
+                    if native and remaining < -.15:
+                        logger.warning("[跑法] 原生输入错拍 %.3fs，停止避免连点。", -remaining)
+                        return "drift"
+                    if self.input_guard:
+                        guard=self.input_guard(event_time,stamp-start)
+                        if guard:return guard
+                    dispatch_errors.append(max(0.,-remaining))
+                    last_dispatch=stamp
                     ai += 1
                     if self.route.touch_frames:
                         self.touch_frame(event)
@@ -680,13 +728,15 @@ class RoutePlayer:
             return "finished"
         finally:
             watcher_done.set()
-            if watcher_thread is not None:
-                watcher_thread.join(timeout=2.5)
             if self.route.touch_frames and self.release_touches is not None:
                 try:
                     self.release_touches()
                 except Exception as exc:
                     logger.debug("[跑法] release_touches 清理异常(已忽略，不掩盖上层停止/顶号信号): %s", exc)
+            if watcher_thread is not None:
+                watcher_thread.join(timeout=2.5)
+            if dispatch_errors:
+                logger.info("[跑法] 已送出 %d/%d 帧，最大调度延迟 %.1fms", len(dispatch_errors), len(timeline), max(dispatch_errors)*1000)
 
 
 # ------------------------------------------------- map-aware route picking
@@ -757,10 +807,12 @@ def resolve_route(mode: str, map_name: str, style: str = "",
             r = Route.load(path)
         except Exception:
             continue
-        if r.is_template or r.validation_state == "draft" or r.legacy_menu_preamble() or (map_name and r.map_name != map_name):
+        if r.is_template or r.capture_error or r.validation_state == "draft" or r.legacy_menu_preamble() or (map_name and r.map_name != map_name):
             continue
         r_seg = str(r.segment or "").strip().lower() or "first"
         if r_seg != want_seg:
+            continue
+        if r_seg == "full" and (r.validation_state != "verified" or r.end_marker != "complete"):
             continue
         if difficulty and r.difficulty != difficulty:
             continue
@@ -780,6 +832,27 @@ def resolve_route(mode: str, map_name: str, style: str = "",
     if not candidates:
         return None
     return max(candidates, key=lambda c: (c[0], c[1]))[2]
+
+
+def eligible_match_route(route, difficulty, map_name, segment):
+    return bool(difficulty and map_name and not route.is_template and not route.capture_error
+        and route.validation_state=="verified" and not route.legacy_menu_preamble()
+        and bool(route.comparison.get("green"))
+        and route.difficulty==difficulty and route.map_name==map_name and route.segment==segment
+        and (segment!="full" or (route.end_marker=="complete" and route.visual_trace and route.checkpoints)))
+
+def select_match_route(difficulty, map_name, segment, choice="自动选择", root=None, context_text=None):
+    """Exact selection. A missing/disabled named route never falls back to another map."""
+    if choice=="不使用":return None
+    found=[]
+    for path in list_routes("3v3",root):
+        try:r=Route.load(path)
+        except Exception:continue
+        if not eligible_match_route(r,difficulty,map_name,segment):continue
+        if context_text is not None and any(effect and effect not in context_text for effect in (r.battle_effect,r.season_effect)):continue
+        if choice not in ("","自动选择","默认跑法") and choice not in (r.name,path.name):continue
+        found.append(r)
+    return max(found,key=lambda r:(r.owner=="custom",r.recorded_at),default=None)
 
 
 # ---------- Clean External Route Provider Hook (用户跑法接入标准接口) ----------

@@ -394,6 +394,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "duel": {
         "route_3v3": "",  # routes/ 下的跑法文件名，空=不用跑法纯自动战斗
         "route_3v3_style": "",  # 3V3跑法风格: ""(默认)/无伤/一速/金币 (或 no_damage/speed/coins)
+        "route_map_segments": {},  # 每张地图的前/后/全程：自动选择、不使用、已验证跑法名
         "route_map_styles": {},  # 按图覆盖风格: {"难度-地图名": "默认跑法"/无伤/一速/金币}
         "arena": {
             "enabled": True,

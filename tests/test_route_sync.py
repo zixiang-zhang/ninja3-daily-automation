@@ -1,0 +1,97 @@
+
+import unittest,tempfile
+from pathlib import Path
+import numpy as np,cv2
+from nmd3.core.route import Route,RouteAction,RouteCheckpoint,select_match_route,segment_label,segment_from_label
+from nmd3.core.route_sync import RouteTrace,VisualClock,scene_signature,FullRouteGuard,compare_samples,normalize_effects
+
+class RouteSyncTests(unittest.TestCase):
+    def test_segment_choice_exact_verified(self):
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t);folder=root/"routes"
+            def put(name,segment,validation="verified",marker="",map_name="炎之窟"):
+                r=Route(name=name,difficulty="困难",map_name=map_name,segment=segment,validation_state=validation,comparison={"green":True},end_marker=marker,visual_trace="routes/recordings/a.npz",checkpoints=[RouteCheckpoint(0,"phase:run")])
+                r.save(folder/(name+".json"))
+            put("前","first");put("后","second");put("全","full",marker="complete");put("未验证","full","draft","complete");put("错误地图","full",marker="complete",map_name="鸦之巢")
+            self.assertEqual(select_match_route("困难","炎之窟","full",root=root).name,"全")
+            self.assertEqual(select_match_route("困难","炎之窟","first",root=root).name,"前")
+            self.assertIsNone(select_match_route("困难","炎之窟","second","不使用",root))
+            self.assertIsNone(select_match_route("困难","炎之窟","first","全",root))
+            self.assertEqual(segment_from_label(segment_label("full")),"full")
+    def test_ocr_effect_alias(self):
+        self.assertEqual(normalize_effects("丰浪逐邪"),"掣浪逐邪")
+        self.assertEqual(normalize_effects("浪逐邪"),"掣浪逐邪")
+        self.assertEqual(normalize_effects("掣浪逐邪"),"掣浪逐邪")
+    def test_actual_match_context_filter(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            r=Route(name="r",map_name="炎之窟",difficulty="困难",validation_state="verified",comparison={"green":True},battle_effect="盾墙",season_effect="掣浪逐邪")
+            r.save(root/"routes"/"r.json")
+            self.assertIsNone(select_match_route("困难","炎之窟","first",root=root,context_text="禁锢 唤潮"))
+            self.assertIsNotNone(select_match_route("困难","炎之窟","first",root=root,context_text="盾墙 掣浪逐邪"))
+    def test_full_guard_no_shop_click_on_other_page(self):
+        r=Route(name="r",segment="full",checkpoints=[RouteCheckpoint(0,"phase:run"),RouteCheckpoint(4,"phase:shop"),RouteCheckpoint(8,"phase:boss")])
+        g=FullRouteGuard(r)
+        self.assertEqual(g.allow(4.5,4.5),"phase_mismatch")
+        g.observe(4.4,"shop")
+        self.assertEqual(g.allow(4.5,4.5),"")
+        self.assertEqual(g.allow(5.6,5.6),"phase_unverified")
+    def test_visual_clock_corrects_only_unique_repeated_landmarks(self):
+        rng=np.random.default_rng(41)
+        times=np.arange(0,4,.1)
+        ims=[cv2.resize(rng.integers(0,256,(72,128),dtype=np.uint8),(1280,720),interpolation=cv2.INTER_NEAREST) for t in times]
+        ims=[cv2.cvtColor(im,cv2.COLOR_GRAY2BGR) for im in ims]
+        sigs=np.asarray([scene_signature(im) for im in ims])
+        clk=VisualClock(times,sigs)
+        clk.observe(1.4,ims[12]);self.assertEqual(clk.offset,0.)
+        clk.observe(1.5,ims[13]);self.assertLess(clk.offset,0.)
+        clk.observe(1.6,np.zeros_like(ims[0]));self.assertLessEqual(abs(clk.offset),.75)
+        amb=VisualClock(times,np.repeat(sigs[:1],len(times),axis=0))
+        for t in (1.,1.2,1.4):amb.observe(t,ims[0])
+        self.assertEqual(amb.offset,0.)
+    def test_comparison_missing_or_wrong_endpoint_never_green(self):
+        sig=np.ones(3,dtype=np.float32)/np.sqrt(3)
+        seq=[(i*.1,sig,sig,sig) for i in range(100)]
+        result=compare_samples(seq,seq,9.5,True)
+        self.assertTrue(result["green"]);self.assertEqual(result["percent"],100)
+        self.assertFalse(compare_samples(seq,seq[:40],9.5,True)["green"])
+        self.assertFalse(compare_samples(seq,seq,9.5,False)["green"])
+    def test_gui_verify_entry_saves_result_and_gates_green(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from run_gui import Nmd3AssistantGUI
+        class ImmediateThread:
+            def __init__(self,target,daemon=True):self.target=target
+            def start(self):self.target()
+        class Button:
+            def config(self,**kw):pass
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/"r.json"
+            for passed in (False,True):
+                Route(name="r",difficulty="困难",map_name="炎之窟",validation_state="draft").save(path)
+                messages=[]
+                gui=SimpleNamespace(worker_thread=None,_route_recorder=None,_route_saving=False,
+                    _route_verify_var=SimpleNamespace(get=lambda:"r"),_route_verify_files={"r":path},
+                    _route_verify_btn=Button(),_route_verify_stop_btn=Button(),cfg={},
+                    _route_log=messages.append,after=lambda delay,f:f(),_route_verify_finished=lambda:None,
+                    _update_preview=lambda im:None)
+                def verify(*a,video_result=None,**kw):
+                    self.assertIsNotNone(video_result)
+                    video_result.update(video="routes/recordings/verify.mp4",offset=.1)
+                    return "shop"
+                result={"green":passed,"percent":100. if passed else 72.,"matched":10 if passed else 7,
+                        "total":10,"first_mismatch":None if passed else .5,"endpoint_ok":True}
+                with patch("threading.Thread",ImmediateThread),patch("nmd3.core.route_verify.verify_route",verify),patch("nmd3.core.route_sync.compare_route_videos",return_value=result):
+                    Nmd3AssistantGUI._route_verify_replay(gui)
+                saved=Route.load(path)
+                self.assertEqual(saved.validation_state,"verified" if passed else "draft")
+                self.assertEqual(saved.comparison,result)
+                self.assertEqual(saved.last_verification_video,"routes/recordings/verify.mp4")
+    def test_trace_sample_gap(self):
+        r=RouteTrace();rng=np.random.default_rng(2)
+        im=rng.integers(0,256,(720,1280,3),dtype=np.uint8)
+        for i in range(20):r.add(i*.04,im)
+        self.assertTrue(5<=len(r.times)<=8)
+        with tempfile.TemporaryDirectory() as d:self.assertTrue(r.save(Path(d)/"trace.npz"))
+
+if __name__=="__main__":unittest.main()

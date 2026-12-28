@@ -187,7 +187,58 @@ def estimate_start_landmark(reference, current):
     return float(np.median([c[0] for c in cluster]))
 
 
-def verify_route(route, cfg, base_dir, log, on_frame, stop_event=None) -> None:
+def recorded_effects(route, reference, vision, base_path):
+    from nmd3.core.route_sync import normalize_effects
+    season=normalize_effects(getattr(route,"season_effect",""))
+    battle=getattr(route,"battle_effect","")
+    if reference is not None:
+        if not season:
+            text=vision.read_text_concat(reference,roi=(630,655,860,718))
+            for name in ("掣浪逐邪","墨龙缭舞","唤潮","灵愿之狩","舞霜裂冰"):
+                if name in normalize_effects(text):season=name;break
+        if not battle:
+            import cv2,numpy as np
+            template=cv2.imread(str(Path(base_path)/"assets"/"templates"/"route_effect_shield.png"))
+            if template is not None:
+                patch=reference[8:46,928:966]
+                ref=cv2.resize(template,(38,38))
+                hsv=cv2.cvtColor(patch,cv2.COLOR_BGR2HSV)
+                purple=float(((hsv[:,:,0]>125)&(hsv[:,:,0]<165)&(hsv[:,:,1]>60)).mean())
+                score=float(cv2.matchTemplate(cv2.cvtColor(patch,cv2.COLOR_BGR2GRAY),cv2.cvtColor(ref,cv2.COLOR_BGR2GRAY),cv2.TM_CCOEFF_NORMED)[0,0])
+                if purple>.20 and score>.52:battle="盾墙"
+    return battle,season
+
+
+def select_training_effect(adb,vision,which,name,pause_wait,log):
+    """Effect icon opens details; yellow Choose commits it."""
+    if not name:return True
+    from nmd3.core.route_sync import normalize_effects
+    aliases=[name,"丰浪逐邪","浪逐邪"] if name=="掣浪逐邪" else [name]
+    tab=(795,169) if which=="battle" else (945,166)
+    adb.tap(*tab,jitter=0,delay_after=0);pause_wait(.3)
+    for attempt in range(4):
+        frame=adb.screencap_fast()
+        selected=vision.read_text_concat(frame,roi=(690,202,1030,326))
+        if name in normalize_effects(selected):return True
+        hit=vision.find_text(frame,aliases,roi=(460,330,1240,525))
+        if hit and name in normalize_effects(hit.text):
+            adb.tap(hit.cx,max(350,hit.cy-35),jitter=0,delay_after=0);pause_wait(.3)
+            detail=adb.screencap_fast()
+            txt=vision.read_text_concat(detail,roi=(462,525,1040,595))
+            btn=vision.find_text(detail,["选择"],roi=(1050,520,1240,598))
+            if name not in normalize_effects(txt) or not btn:
+                log(f"未确认效果「{name}」详情，拒绝盲选。");return False
+            adb.tap(btn.cx,btn.cy,jitter=0,delay_after=0);pause_wait(.4)
+            check=adb.screencap_fast()
+            if name in normalize_effects(vision.read_text_concat(check,roi=(690,202,1030,326))):
+                log(f"已核验训练效果：{name}");return True
+            log(f"效果选择未确认：{name}");return False
+        x1,x2=(1180,550) if attempt<2 else (550,1180)
+        adb.swipe(x1,419,x2,419,duration_ms=350,humanize=False,delay_after=0);pause_wait(.3)
+    log(f"训练效果列表未找到：{name}");return False
+
+
+def verify_route(route, cfg, base_dir, log, on_frame, stop_event=None, video_result=None):
     """Run synchronously; the GUI owns the worker thread and its button state."""
     if not str(getattr(route, "difficulty", "") or "").strip() or not str(
         getattr(route, "map_name", "") or ""
@@ -205,7 +256,7 @@ def verify_route(route, cfg, base_dir, log, on_frame, stop_event=None) -> None:
     try:
         from nmd3.core.instance_lock import InstanceLock
         with InstanceLock(base_dir):
-            return _verify_route(route, cfg, base_dir, log, on_frame, stop_event, _sp, _sh, _time)
+            return _verify_route(route, cfg, base_dir, log, on_frame, stop_event, _sp, _sh, _time, video_result)
     except Exception as exc:
         if stop_event is not None and stop_event.is_set():
             log("验证已按请求停止。")
@@ -218,7 +269,7 @@ def verify_route(route, cfg, base_dir, log, on_frame, stop_event=None) -> None:
             pass
 
 
-def _verify_route(route, cfg, base_dir, log, on_frame, stop_event, subprocess, shutil, time) -> None:
+def _verify_route(route, cfg, base_dir, log, on_frame, stop_event, subprocess, shutil, time, video_result=None):
     import cv2
     import numpy as np
 
@@ -252,22 +303,66 @@ def _verify_route(route, cfg, base_dir, log, on_frame, stop_event, subprocess, s
         else:
             time.sleep(seconds)
 
+    from nmd3.core.route_sync import RouteTrace
+    trace=RouteTrace() if video_result is not None else None
+    video=None;video_thread=None
+    def record_replay(t0):
+        nonlocal video,video_thread
+        if video_result is None:return
+        import threading
+        from nmd3.core.route import RouteVideoRecorder
+        video=RouteVideoRecorder(adb_client.adb_path,adb_client.serial)
+        def start_video():
+            try:video.start();video.mark_alignment(t0)
+            except Exception as exc:log(f"验证录像启动失败（仍继续回放）：{exc}")
+        video_thread=threading.Thread(target=start_video,daemon=True);video_thread.start()
     try:
         return _run_verify_steps(
             route, adb_client, adb, serial, hide, vision, nav, CombatAdapter,
-            stop_event, pause_wait, log, on_frame, subprocess, time, cv2, np,
+            stop_event, pause_wait, log, on_frame, subprocess, time, cv2, np, record_replay, trace,
         )
     finally:
+        if video_thread:video_thread.join(timeout=5)
+        if video is not None and video.process is not None and video.remote_pid is not None:
+            import uuid
+            from datetime import datetime
+            path=base_path/"routes"/"recordings"/f"verify_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}.mp4"
+            try:
+                video.stop(path)
+                video_result.update(video=path.relative_to(base_path).as_posix(),offset=video.alignment_offset)
+                log(f"验证录像已保存：{path.name}")
+            except Exception as exc:log(f"验证录像保存失败：{exc}")
+        if trace is not None:
+            import uuid
+            path=base_path/"routes"/"recordings"/f"verify_trace_{uuid.uuid4().hex[:8]}.npz"
+            try:
+                if trace.save(path):video_result["trace"]=path.relative_to(base_path).as_posix()
+            except Exception as exc:log(f"验证地标保存失败：{exc}")
         adb_client.close_shell()
 
 
 def _run_verify_steps(
     route, adb_client, adb, serial, hide, vision, nav, CombatAdapter,
-    stop_event, pause_wait, log, on_frame, subprocess, time, cv2, np,
+    stop_event, pause_wait, log, on_frame, subprocess, time, cv2, np, record_replay=None, replay_trace=None,
 ) -> None:
     if not _ensure_game_foreground(adb_client, stop_event, pause_wait, log):
         return
     from nmd3.core.host_pointer import HOST_POINTER_EVENT
+    from nmd3.core.route_sync import load_route_trace, observed_marker, FullRouteGuard
+    sync=load_route_trace(route,Path(__file__).resolve().parents[2])
+    if sync:log("已载入连续画面地标，回放时进行可信时间校准。")
+    full=route.segment=="full"
+    guard=FullRouteGuard(route) if full and route.checkpoints else None
+    reference=None
+    anchor=getattr(route,"start_frame","")
+    if anchor:
+        from nmd3.core.route_sync import _recording_path
+        path=_recording_path(Path(__file__).resolve().parents[2],anchor)
+        if path:reference=cv2.imread(str(path))
+    battle_effect,season_effect=recorded_effects(route,reference,vision,Path(__file__).resolve().parents[2])
+    if battle_effect:route.battle_effect=battle_effect
+    if season_effect:route.season_effect=season_effect
+    if battle_effect or season_effect:log(f"录制战场条件：{battle_effect or '未识别'} / {season_effect or '未识别'}")
     native_pointer=any(e[0]==HOST_POINTER_EVENT for f in route.touch_frames for e in f.events)
     if native_pointer:adb_client.prepare_host_pointer()
     nav.capture(handle_interrupts=True, check_drift=False)
@@ -292,7 +387,7 @@ def _run_verify_steps(
         capture_started_at = time.monotonic()
         try:
             if hasattr(adb_client,"screencap_fast"):
-                img=adb_client.screencap_fast()
+                img=adb_client.screencap_route(prefer_host=route.clock_source=="host") if step==7 and hasattr(adb_client,"screencap_route") else adb_client.screencap_fast()
             else:
                 raw = subprocess.run([adb,"-s",serial,"exec-out","screencap","-p"], capture_output=True,timeout=5,creationflags=hide).stdout
                 img=cv2.imdecode(np.frombuffer(raw,np.uint8),cv2.IMREAD_COLOR) if raw else None
@@ -313,11 +408,12 @@ def _run_verify_steps(
                 log("检测到横向页面未移动，按到达滑动边界处理，不再继续拖动。")
             last_swipe_frame = None
 
+        captured_at=(capture_started_at+time.monotonic())/2
         on_frame(img)
         # Check the final screen before OCR so the replay clock starts at the
         # first observed combat HUD, not after text recognition and logging.
         if step == 7 and CombatAdapter.is_3v3_route_start_hud(img):
-            combat_started_at = (capture_started_at + time.monotonic()) / 2
+            combat_started_at = captured_at
             break
         if step==7:
             pause_wait(.02);continue
@@ -459,6 +555,9 @@ def _run_verify_steps(
                 log(f"未在当前难度地图列表定位到{route.map_name}，不盲点")
                 return
         elif step == 3:
+            if battle_effect and not select_training_effect(adb_client,vision,"battle",battle_effect,pause_wait,log):return "setup_mismatch"
+            if season_effect and not select_training_effect(adb_client,vision,"season",season_effect,pause_wait,log):return "setup_mismatch"
+            img=adb_client.screencap_fast();hits=vision.ocr(img);texts=[hit.text.strip() for hit in hits if hit.text.strip()]
             if tap_text("确定", exact=True):
                 pause_wait(1.0)
                 step = 4
@@ -475,12 +574,20 @@ def _run_verify_steps(
                 if "地图第二部分" in selected:step=6
                 elif tap_text("从地图第二部分开始"):pause_wait(.6)
                 else:adb_client.tap(937,670,jitter=0,delay_after=0);pause_wait(.6)
-            elif "常规训练模式" in selected or "开启秒杀BOSS模式" in selected:step=6
+            elif "常规训练模式" in selected or (not full and "开启秒杀BOSS模式" in selected):step=6
             elif tap_text("常规训练模式"):pause_wait(.6)
             else:adb_client.tap(937,670,jitter=0,delay_after=0);pause_wait(.6)
         elif step == 6:
             if not any(_training_map_matches(t,route.map_name) for t in texts) or not any(route.difficulty in t for t in texts):
                 log("训练战场配置未核验目标地图/难度，停止");return
+            effect=vision.read_text_concat(img,roi=(580,245,1235,323)).strip()
+            if effect:log(f"当前训练赛季效果：{effect}")
+            from nmd3.core.route_sync import normalize_effects
+            if season_effect and season_effect not in normalize_effects(effect) and season_effect not in normalize_effects("".join(texts)):
+                log(f"录制赛季效果是「{season_effect}」，当前为「{effect}」，初始战场条件不同。")
+                return "setup_mismatch"
+            if battle_effect and battle_effect not in vision.read_text_concat(img,roi=(580,190,1235,251)):
+                log(f"录制战场效果「{battle_effect}」未核验，拒绝错配。");return "setup_mismatch"
             if native_pointer:adb_client.prepare_host_pointer(focus=True)
             if tap_text("完成", exact=True):
                 pause_wait(0.2)
@@ -504,41 +611,41 @@ def _run_verify_steps(
     else:
         log(f"检测到单人训练战斗，开始回放旧版跑法「{route.name}」{len(timeline)} 个点按/滑动")
     t0 = combat_started_at if combat_started_at is not None else time.monotonic()
-    anchor=getattr(route,"start_frame", "")
-    if anchor:
-        reference_path=(Path(__file__).resolve().parents[2]/anchor).resolve()
-        try:reference_path.relative_to((Path(__file__).resolve().parents[2]/"routes"/"recordings").resolve())
-        except ValueError:reference_path=None
-        if reference_path and reference_path.is_file():
-            shift=estimate_start_landmark(cv2.imread(str(reference_path)),img)
-            if shift is not None:
-                log(f"开局地标检查：横向偏差 {shift:.0f}px")
-                if abs(shift)>120:
-                    log("开局地标偏差过大，停止本次验证，避免错拍；请重新试跑。")
-                    return "start_mismatch"
-            else:log("开局地标对比不明确；按同一 HUD 时间轴回放，仍须终点核验。")
+    if replay_trace is not None:replay_trace.add(0.,img)
+    if record_replay:record_replay(t0)
     from nmd3.core.route import RoutePlayer
     missing=[0]
+    first=[True]
     def stop_check():
         if stop_event is not None and stop_event.is_set():return "stopped"
-        frame=adb_client.screencap()
+        a=time.monotonic();frame=adb_client.screencap_route();cap_time=(a+time.monotonic())/2
+        if first[0]:
+            first[0]=False
+            if reference is not None:
+                shift=estimate_start_landmark(reference,img)
+                if shift is not None:
+                    log(f"开局地标核验：横向偏移 {shift:.0f}px")
+                    if abs(shift)>120:return "start_mismatch"
+        if replay_trace is not None:replay_trace.add(cap_time-t0,frame)
         on_frame(frame)
-        if CombatAdapter.looks_like_relay_overlay(frame):return "relay"
-        if route.stop_on_boss and CombatAdapter.is_3v3_boss_battle(frame) and CombatAdapter.is_3v3_boss_battle(frame,vision=vision):return "boss"
-        if CombatAdapter._has_bottom_run_controls(frame):
+        marker=observed_marker(frame,CombatAdapter,vision,full=full)
+        if marker in ("relay","unsafe","interrupted"):return marker
+        if marker=="complete":return marker
+        if guard:guard.observe(cap_time-t0,marker if marker in ("boss","shop") else ("run" if CombatAdapter._has_bottom_run_controls(frame) else ""))
+        if not full and marker in ("shop","boss"):return marker
+        if sync and CombatAdapter._has_bottom_run_controls(frame) and marker!="boss":
+            state=sync.observe(cap_time-t0,frame)
+            if state:return state
+        if marker in ("shop","boss") or CombatAdapter._looks_like_active_combat_hud(frame):
             missing[0]=0;return ""
         missing[0]+=1
-        text=vision.read_text_concat(frame)
-        if "卡片商店" in text or "抵达商店" in text:return "shop"
-        if any(k in text for k in ("选择忍者接力","训练结束","单人训练","回到游戏","退出训练","载入中")):
-            return "training_menu_or_settlement"
         if missing[0]>=12:return "hud_unverified"
         return ""
     player=RoutePlayer(route,
         tap=lambda x,y:adb_client.tap(x,y,jitter=0,delay_after=0),
         swipe=lambda x,y,x2,y2,ms:adb_client.swipe(x,y,x2,y2,duration_ms=max(80,ms),delay_after=0,humanize=False),
         should_stop=stop_check,touch_frame=adb_client.inject_touch_frame,
-        release_touches=adb_client.release_route_touches,stop_check_interval=.35)
+        release_touches=adb_client.release_route_touches, stop_check_interval=.12, visual_sync=sync, input_guard=guard.allow if guard else None)
     reason=player.play(t0=t0)
     if reason=="finished":
         deadline=time.monotonic()+max(8,min(45,getattr(route,"end_marker_t",0)-route.duration+8))
@@ -547,7 +654,7 @@ def _run_verify_steps(
             if observed:reason=observed;break
             pause_wait(.15)
     elapsed=time.monotonic()-t0
-    if reason in ("boss","shop"):
+    if reason in (("complete",) if full else ("boss","shop")):
         expected=getattr(route,"end_marker","");expected_t=getattr(route,"end_marker_t",0)
         if expected not in ("",reason) or (expected_t>0 and abs(elapsed-expected_t)>max(4,expected_t*.12)):
             log(f"达到{reason}但与原录制终点/时间不一致，验证不通过。实测{elapsed:.1f}s，录制{expected_t:.1f}s。")

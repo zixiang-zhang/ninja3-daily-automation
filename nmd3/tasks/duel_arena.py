@@ -2215,7 +2215,7 @@ class Mode3v3Task(BaseTask):
                 return True
         return False
 
-    def _resolve_route_for_segment(self, difficulty: str, map_name: str, segment: str):
+    def _resolve_route_for_segment(self, difficulty: str, map_name: str, segment: str, context_text=None):
         """Standard 3V3 Route Hook: resolves a Route for (difficulty, map_name, segment='first'|'second').
 
         Resolution order:
@@ -2227,99 +2227,39 @@ class Mode3v3Task(BaseTask):
         if "高配" not in self._device_profile():
             logger.info("[3V3跑法] 跑图设备=%s（非高配），跳过跑法回放。", self._device_profile())
             return None
-        from nmd3.core.route import Route, get_3v3_route_provider, list_routes, resolve_route, routes_dir
-
-        seg = str(segment or "first").strip().lower()
-        # 1. External registered route provider hook
-        provider = get_3v3_route_provider()
-        if provider is not None:
+        from nmd3.core.route import Route, get_3v3_route_provider, eligible_match_route, select_match_route
+        seg=str(segment or "first").strip().lower()
+        duel=self.cfg.get("duel",{})
+        route_cfg=str(duel.get("route_3v3","") or "").strip()
+        if route_cfg=="不使用跑法":return None
+        choices=(duel.get("route_map_segments",{}) or {}).get(f"{difficulty}-{map_name}",{}) or {}
+        choice=choices.get(seg,"自动选择")
+        if choice=="不使用":return None
+        if route_cfg not in ("","自动识别地图"):
+            choice=route_cfg
+        elif seg not in choices:
+            legacy=(duel.get("route_map_styles",{}) or {}).get(f"{difficulty}-{map_name}","默认跑法")
+            if legacy not in ("默认跑法","无伤","一速","金币","自定义"):choice=legacy
+        provider=get_3v3_route_provider()
+        if provider is not None and choice=="自动选择":
             try:
-                provided = provider(difficulty, map_name, seg)
-                if isinstance(provided, Route):
-                    return provided if not provided.is_template and provided.validation_state != "draft" and not provided.legacy_menu_preamble() and provided.difficulty == difficulty and provided.map_name == map_name and provided.segment == seg else None
-                if isinstance(provided, (str, Path)):
-                    p = Path(provided)
-                    if p.exists():
-                        r = Route.load(p)
-                        return r if not r.is_template and r.validation_state != "draft" and not r.legacy_menu_preamble() and r.difficulty == difficulty and r.map_name == map_name and r.segment == seg else None
-            except Exception as exc:
-                logger.warning("[3V3跑法] 自定义跑法接口返回异常(%s)，回退默认跑法解析。", exc)
+                provided=provider(difficulty,map_name,seg)
+                if isinstance(provided,(str,Path)):provided=Route.load(Path(provided))
+                if isinstance(provided,Route) and eligible_match_route(provided,difficulty,map_name,seg) and (context_text is None or all(not e or e in context_text for e in (provided.battle_effect,provided.season_effect))):return provided
+            except Exception as exc:logger.warning("[3V3跑法] 自定义接口失败：%s",exc)
+        return select_match_route(difficulty,map_name,seg,choice,context_text=context_text)
 
-        route_cfg = str(self.cfg.get("duel", {}).get("route_3v3", "") or "").strip()
-        if route_cfg == "不使用跑法":
-            return None
-        # Default empty route_3v3 to auto-detect so dropping a route in routes/ works out of the box!
-        if route_cfg in ("", "自动识别地图"):
-            _per_map = (self.cfg.get("duel", {}).get("route_map_styles", {}) or {}).get(
-                f"{difficulty}-{map_name}", "默认跑法"
-            )
-            _owner_pref = ""  # automatic mode prefers training-verified recordings; explicit named choices still win
-            _style_map = {
-                "无伤": "no_damage", "no_damage": "no_damage",
-                "一速": "speed", "speed": "speed",
-                "金币": "coins", "coins": "coins",
-                "自定义": "custom", "custom": "custom",
-            }
-            _named_route = None
-            if _per_map not in ("默认跑法",) and _per_map not in _style_map:
-                for _p in list_routes("3v3"):
-                    try:
-                        _r = Route.load(_p)
-                    except Exception:
-                        continue
-                    r_seg = str(_r.segment or "").strip().lower() or "first"
-                    if (
-                        not _r.is_template
-                        and _r.validation_state != "draft"
-                        and not _r.legacy_menu_preamble()
-                        and r_seg == seg
-                        and _r.name == _per_map
-                        and _r.difficulty == difficulty
-                        and _r.map_name == map_name
-                    ):
-                        _named_route = _p
-                        break
-            if _per_map in _style_map:
-                style = _style_map[_per_map]
-            else:
-                raw_style = str(self.cfg.get("duel", {}).get("route_3v3_style", "") or "").strip()
-                style = _style_map.get(raw_style, "")
-            resolved = _named_route or resolve_route(
-                "3v3", map_name, style, difficulty=difficulty, owner_pref=_owner_pref, segment=seg
-            )
-            if resolved is None:
-                logger.info(
-                    "[3V3跑法] 地图「%s-%s」(%s)暂无录制/导入跑法，跑图段保持零干扰监视。",
-                    difficulty or "未知", map_name or "未识别", "后半段" if seg == "second" else "前半段",
-                )
-                return None
-            try:
-                route = Route.load(resolved)
-                return None if route.is_template or route.validation_state == "draft" else route
-            except Exception as exc:
-                logger.warning("[3V3跑法] 跑法读取失败(%s): %s", resolved.name, exc)
-                return None
-
-        # Explicit route file only runs on Segment 1 unless tagged second
-        path = routes_dir() / route_cfg
-        if not path.exists():
-            return None
-        try:
-            route = Route.load(path)
-        except Exception as exc:
-            logger.warning("[3V3跑法] 路线读取失败(%s): %s", route_cfg, exc)
-            return None
-        r_seg = str(route.segment or "").strip().lower() or "first"
-        if route.is_template or route.validation_state == "draft" or route.legacy_menu_preamble() or r_seg != seg or route.difficulty != difficulty or route.map_name != map_name:
-            return None
-        return route
-
-    def _play_route_segment(self, difficulty: str, map_name: str, segment: str, t0: float) -> bool:
+    def _play_route_segment(self, difficulty: str, map_name: str, segment: str, t0: float, prepared=None) -> bool:
         """Play one route segment ('first' | 'second') with zero-jitter async stop-watcher.
         Returns True if a real route was loaded and executed, False if no route was available.
         Stops immediately on: true Boss, 卡片商店, 选择忍者接力/跳过/观战 (death!), or settlement!
         """
-        route = self._resolve_route_for_segment(difficulty, map_name, segment)
+        from nmd3.core.route_sync import load_route_trace, observed_marker, FullRouteGuard
+        if prepared is not None:
+            route,sync=prepared
+        else:
+            route=self._resolve_route_for_segment(difficulty,map_name,segment)
+            sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if route else None
         if route is None:
             return False
         if getattr(route,"legacy_menu_preamble",lambda:False)():
@@ -2334,11 +2274,25 @@ class Mode3v3Task(BaseTask):
                 logger.warning("[3V3跑法] 雷电原生鼠标不可用，拒绝向其他窗口注入：%s",exc);return False
 
         no_hud_streak = [0]
+        full=route.segment=="full"
+        guard=FullRouteGuard(route) if full else None
 
         def should_stop() -> str:
             self.nav.check_control()
-            frame = self.nav.adb.screencap_fast()
+            a=time.monotonic();frame = self.nav.adb.screencap_route();elapsed=(a+time.monotonic())/2-t0
             if self.combat.looks_like_relay_overlay(frame):return "relay"
+            if sync and self.combat._has_bottom_run_controls(frame) and not self.combat.is_3v3_boss_battle(frame):
+                outcome=sync.observe(elapsed,frame)
+                if outcome:return outcome
+            if full:
+                marker=observed_marker(frame,self.combat,self.nav.vision,full=True)
+                if marker in ("relay","unsafe","interrupted","complete"):return marker
+                guard.observe(elapsed,marker if marker in ("boss","shop") else ("run" if self.combat._has_bottom_run_controls(frame) else ""))
+                if marker in ("boss","shop") or self.combat._looks_like_active_combat_hud(frame):
+                    no_hud_streak[0]=0
+                    return ""
+                no_hud_streak[0]+=1
+                return "no_hud" if no_hud_streak[0]>=5 else ""
             if route.stop_on_boss and self.combat.is_3v3_boss_battle(frame):
                 # Secondary tight-ROI OCR verification so pitch-black/lava maps NEVER falsely abort a route!
                 if self.combat.is_3v3_boss_battle(frame, vision=self.nav.vision):
@@ -2363,7 +2317,7 @@ class Mode3v3Task(BaseTask):
                 no_hud_streak[0] = 0
             return ""
 
-        RoutePlayer(
+        result=RoutePlayer(
             route,
             tap=lambda x, y: self.nav.adb.tap(x, y, jitter=0, delay_after=0.0),
             swipe=lambda x, y, x2, y2, d: self.nav.adb.swipe(x, y, x2, y2, duration_ms=d, delay_after=0.0, humanize=False),
@@ -2371,8 +2325,9 @@ class Mode3v3Task(BaseTask):
             touch_frame=self.nav.adb.inject_touch_frame,
             release_touches=self.nav.adb.release_route_touches,
             async_stop_watcher=True,
-            stop_check_interval=0.30,
+            stop_check_interval=0.12, visual_sync=sync, input_guard=guard.allow if guard else None,
         ).play(t0=t0)
+        logger.info("[3V3跑法] %s 结束原因=%s",route.name,result)
         return True
 
     def _play_one_match(self, m3: Optional[dict] = None, card_group_verified: bool = False) -> bool:
@@ -2422,13 +2377,34 @@ class Mode3v3Task(BaseTask):
         prep_card_tries = 0
         queue_start = time.time()
         queue_timeout_sec = 210.0  # up to 3.5 min queue + 90s prep + loading
+        prepared_routes={}
+        prepared_key=None
+        match_context=""
+        initial_frame=None
+        initial_t0=None
+        last_loading_ocr=0.
+        def prepare_routes():
+            nonlocal prepared_key,prepared_routes
+            key=(match_difficulty or active_difficulty,match_map_name,match_context)
+            if not all(key[:2]) or key==prepared_key:return
+            from nmd3.core.route_sync import load_route_trace
+            prepared_routes={}
+            for seg in ("full","first","second"):
+                route=self._resolve_route_for_segment(*key[:2],seg,context_text=key[2])
+                sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if route else None
+                prepared_routes[seg]=(route,sync)
+                if route:logger.info("[3V3跑法] 已准备 %s：%s",seg,route.name)
+            prepared_key=key
 
         while (time.time() - queue_start) < queue_timeout_sec:
             self.nav.check_control()
-            frame = self.nav.adb.screencap_fast()
+            cap_a=time.monotonic();frame = self.nav.adb.screencap_route() if prep_done_clicked else self.nav.adb.screencap_fast();cap_b=time.monotonic()
 
             # Fast-path: did TRUE 3V3 combat HUD appear after loading bar?
             # STRICT: must have bottom Flip+Jump controls AND zero non-combat text!
+            if prep_done_clicked and self.combat.is_3v3_route_start_hud(frame):
+                initial_frame=frame;initial_t0=(cap_a+cap_b)/2
+                break
             if self.combat._has_bottom_run_controls(frame):
                 chk_txt = self.nav.vision.read_text_concat(frame, roi=(0, 0, 1280, 220))
                 if not any(
@@ -2439,8 +2415,12 @@ class Mode3v3Task(BaseTask):
                         "[3V3] ✓ 读条结束，正式进入战斗画面！(地图=%s, 难度=%s)",
                         match_map_name or "未识别", match_difficulty or "未知",
                     )
+                    initial_frame=frame;initial_t0=(cap_a+cap_b)/2
                     break
 
+            if prep_done_clicked and time.monotonic()-last_loading_ocr<.7:
+                self.nav.sleep(.025);continue
+            last_loading_ocr=time.monotonic()
             boxes = self.nav.vision.ocr(frame)
             flat = "".join(b.text for b in boxes)
 
@@ -2468,6 +2448,12 @@ class Mode3v3Task(BaseTask):
                     match_difficulty = detect_difficulty(info_txt) or detect_difficulty(flat) or match_difficulty
                     if match_map_name:
                         logger.info("[3V3战前] 识别到本局战场：%s (%s)！", match_map_name, match_difficulty or active_difficulty)
+                # Keep only named effects, not countdown text, in the preloaded route key.
+                effect_names=("优惠","弱火","弱雷","禁锢","混乱","死穴","幸运","弱水","弱风","绝境","独行","镜像","统一","手雷","过载","咒盾","魑魅","盾墙","饲敌","掣浪逐邪","墨龙缭舞","唤潮","灵愿之狩","舞霜裂冰")
+                from nmd3.core.route_sync import normalize_effects
+                current_effects=" ".join(e for e in effect_names if e in normalize_effects(flat))
+                if current_effects:match_context=current_effects
+                prepare_routes()
                 # Read remaining prep countdown (top-center x=580..700, y=5..60)
                 cd_txt = self.nav.vision.read_text_concat(frame, roi=(580, 5, 700, 62))
                 m_cd = re.search(r"(\d+)", cd_txt or "")
@@ -2498,7 +2484,7 @@ class Mode3v3Task(BaseTask):
                             queue_timeout_sec += 60.0  # Never abandon a match mid-countdown/loading (prevents AFK penalty!)
                             prep_loading_extended = True
                         continue
-                self.nav.sleep(0.5)
+                self.nav.sleep(0.12 if prep_done_clicked else 0.5)
                 continue
 
             # Bounced all the way back to 3V3 Main ('返回队伍' / '匹配模式') after room dissolve/dodge? Re-enter Match Lobby!
@@ -2507,7 +2493,7 @@ class Mode3v3Task(BaseTask):
                 prep_done_clicked = False
                 prep_card_checked = False
                 prep_card_tries = 0
-                match_map_name = ""
+                match_map_name = "";match_context="";prepared_key=None;prepared_routes={}
                 queue_start = time.time()
                 if not self.nav.tap_text(["返回队伍", "匹配模式"], roi=(460, 420, 920, 560), wait=1.6, img=frame, check_drift=False):
                     self.nav.tap(680, 490, wait=1.6, check_drift=False)
@@ -2522,7 +2508,7 @@ class Mode3v3Task(BaseTask):
                     prep_done_clicked = False
                     prep_card_checked = False
                     prep_card_tries = 0
-                    match_map_name = ""
+                    match_map_name = "";match_context="";prepared_key=None;prepared_routes={}
                     queue_start = time.time()
                 b_solo = self.nav.vision.find_text(frame, ["单人匹配", "开始匹配"], roi=(450, 600, 880, 718))
                 if b_solo:
@@ -2537,7 +2523,7 @@ class Mode3v3Task(BaseTask):
                     prep_done_clicked = False
                     prep_card_checked = False
                     prep_card_tries = 0
-                    match_map_name = ""
+                    match_map_name = "";match_context="";prepared_key=None;prepared_routes={}
                     queue_start = time.time()
                 self.nav.sleep(1.0)
                 continue
@@ -2560,7 +2546,8 @@ class Mode3v3Task(BaseTask):
                 if m_try:
                     match_map_name = m_try
                     match_difficulty = detect_difficulty(flat) or match_difficulty
-            self.nav.sleep(0.45)
+                    prepare_routes()
+            self.nav.sleep(0.12 if prep_done_clicked else 0.45)
         else:
             logger.warning("[3V3] 匹配/备战超时 (%.0fs) 未进入战斗，取消匹配并中止本场。", queue_timeout_sec)
             end_f = self.nav.capture(check_drift=False)
@@ -2572,11 +2559,21 @@ class Mode3v3Task(BaseTask):
         final_diff = match_difficulty or active_difficulty
         allow_relay = bool(m3.get("relay_enabled", False))
         auto_like = bool(m3.get("auto_like_teammates", False))
+        full_used=False
+        def play_selected(seg,t0):
+            nonlocal full_used
+            if prepared_key is None or prepared_key[:2]!=(final_diff,match_map_name):return False
+            if seg=="first" and prepared_routes.get("full",(None,None))[0] is not None:
+                full_used=self._play_route_segment(final_diff,match_map_name,"full",t0,prepared_routes["full"])
+                return full_used
+            if full_used:return False
+            return self._play_route_segment(final_diff,match_map_name,seg,t0,prepared_routes.get(seg,(None,None)))
         return self.combat.run_3v3_until_settled(
             max_seconds=360,
             label="3V3匹配",
             save_settlement=True,
-            on_segment_start=lambda seg, t0: self._play_route_segment(final_diff, match_map_name, seg, t0),
+            on_segment_start=play_selected,
+            initial_frame=initial_frame, initial_t0=initial_t0,
             allow_relay=allow_relay,
             auto_like=auto_like,
         )

@@ -1,6 +1,7 @@
 """Window-scoped LDPlayer mouse capture/playback. No global mouse history."""
 from __future__ import annotations
 import ctypes
+from contextlib import contextmanager
 from ctypes import wintypes
 import os
 from pathlib import Path
@@ -53,6 +54,18 @@ def resolve_ld_windows(adb_path, serial):
     except (OSError, subprocess.SubprocessError):
         return None
 
+@contextmanager
+def precise_windows_timer():
+    """Restore the prior Windows timer resolution even on cancellation."""
+    enabled = False
+    if os.name == "nt":
+        try: enabled = ctypes.windll.winmm.timeBeginPeriod(1) == 0
+        except (OSError, AttributeError): pass
+    try:
+        yield
+    finally:
+        if enabled: ctypes.windll.winmm.timeEndPeriod(1)
+
 def user32():
     u = ctypes.windll.user32
     try: u.SetProcessDPIAware()
@@ -78,7 +91,7 @@ class HostPointerRecorder:
     def start(self):
         self.windows=resolve_ld_windows(self.adb_path,self.serial)
         if not self.windows: return
-        self._stop.clear();self._thread=threading.Thread(target=self._loop,daemon=True);self._thread.start()
+        self._stop.clear();self._thread=threading.Thread(target=self._timed_loop,daemon=True);self._thread.start()
     def mark_start(self,t):
         with self._lock:self._t0=t
     def mark_end(self,t):
@@ -93,6 +106,9 @@ class HostPointerRecorder:
             if self._t0 is None:return []
             end=self._end if self._end is not None else self.clock()
             return trim_pointer_events(self._events,self._t0,end)
+    def _timed_loop(self):
+        with precise_windows_timer():
+            self._loop()
     def _loop(self):
         root,render=self.windows;u=user32();prev=bool(u.GetAsyncKeyState(1)&0x8000);active=False;last=None;last_move=0
         def add(t,kind,xy):
@@ -107,15 +123,15 @@ class HostPointerRecorder:
                 inside=bool(rect and focused and rect.left<=pt.x<rect.right and rect.top<=pt.y<rect.bottom)
                 if active and (not focused or not rect):
                     add(t,UP,last);active=False
-                    if self._t0 is not None:raise RuntimeError("game window lost during drag")
+                    # Switching back to the GUI to save must not end the recording.
                 if rect:
                     xy=(max(0,min(1279,round((pt.x-rect.left)*1280/(rect.right-rect.left)))),max(0,min(719,round((pt.y-rect.top)*720/(rect.bottom-rect.top)))))
                     kind=None
                     if down and not prev and inside:active=True;kind=DOWN
                     elif not down and prev and active:active=False;kind=UP
-                    elif down and active and xy!=last and t-last_move>=.012:kind=MOVE
+                    elif down and active and xy!=last and t-last_move>=.004:kind=MOVE
                     if kind:add(t,kind,xy);last=xy;last_move=t
-                prev=down;self._stop.wait(.004)
+                prev=down;self._stop.wait(.002)
         except Exception as exc:self._error=exc
         finally:
             if active and last is not None:add(self.clock(),UP,last)
@@ -176,3 +192,22 @@ class HostPointerPlayer:
     def release(self):
         if self.pressed:self.u.mouse_event(4,0,0,0,0);self.pressed=False
         self.started=False
+
+class HostGameCapture:
+    """Fast foreground-only render capture. Never capture another window."""
+    def __init__(self,adb_path,serial):
+        self.windows=resolve_ld_windows(adb_path,serial)
+        self.u=user32() if self.windows else None
+    def capture(self):
+        if not self.windows or self.u.GetForegroundWindow()!=self.windows[0]:return None
+        rect=canvas_rect(self.u,*self.windows)
+        if rect is None:return None
+        try:
+            from PIL import ImageGrab
+            import numpy as np
+            import cv2
+            rgb=np.asarray(ImageGrab.grab(bbox=(rect.left,rect.top,rect.right,rect.bottom)))
+            if self.u.GetForegroundWindow()!=self.windows[0] or rgb.ndim!=3 or rgb.shape[2]!=3:return None
+            if rgb.shape[:2]!=(rect.bottom-rect.top,rect.right-rect.left) or rgb.std()<2:return None
+            return cv2.resize(cv2.cvtColor(rgb,cv2.COLOR_RGB2BGR),(WIDTH,HEIGHT),interpolation=cv2.INTER_AREA)
+        except (OSError,ValueError,ImportError):return None

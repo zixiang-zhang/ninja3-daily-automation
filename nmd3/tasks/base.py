@@ -2482,6 +2482,7 @@ class CombatAdapter:
         on_segment_start: Optional[Any] = None,
         allow_relay: bool = False,
         auto_like: bool = False,
+        initial_frame=None, initial_t0=None,
     ) -> bool:
         """Run one complete 3V3 casual match from combat HUD start through BOTH stages (Segment 1 -> Shop 1
         -> Boss 1 -> Floating Card Blessing(s) -> Segment 2 -> Shop 2 -> Boss 2) to clean 4-screen settlement.
@@ -2520,9 +2521,13 @@ class CombatAdapter:
 
         while time.time() - start < max_seconds:
             self.nav.check_control()
-            cap_t0 = time.monotonic()
-            img = self.nav.adb.screencap_fast()
-            cap_t1 = time.monotonic()
+            if initial_frame is not None:
+                img=initial_frame;initial_frame=None
+                cap_t0=cap_t1=initial_t0 if initial_t0 is not None else time.monotonic()
+            else:
+                cap_t0 = time.monotonic()
+                img = self.nav.adb.screencap_fast()
+                cap_t1 = time.monotonic()
             now = time.time()
 
             # 1. Fast visual checks (<1ms): HUD controls + monochrome Ult + runner Ult + strict 3V3 Boss detector

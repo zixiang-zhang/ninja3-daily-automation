@@ -910,6 +910,19 @@ class AdbClient:
         """Fast RAW-framebuffer capture normalized to 1280x720 (alias to RAW-first screencap)."""
         return self.screencap()
 
+    def screencap_route(self, prefer_host=True):
+        """Use exact emulator render capture for route timing when it is foreground."""
+        if prefer_host:
+            from nmd3.core.host_pointer import HostGameCapture
+            if not hasattr(self,"_route_host_capture"):
+                self._route_host_capture=HostGameCapture(self.adb_path,self.serial)
+            im=self._route_host_capture.capture()
+            if im is not None:
+                self.last_route_capture_source="host"
+                return im
+        self.last_route_capture_source="adb"
+        return self.screencap_fast()
+
     def tap(self, x: int, y: int, jitter: int = 5, delay_after: float | None = None) -> None:
         serial = self.ensure_connected()
         if jitter > 0:

@@ -181,6 +181,7 @@ assembly:
 duel:
   route_3v3_style: ''
   route_3v3: ''
+  route_map_segments: {}
   route_map_styles: {}
   arena:
     enabled: true

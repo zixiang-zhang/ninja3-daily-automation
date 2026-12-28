@@ -215,7 +215,8 @@ class Nmd3AssistantGUI(tk.Tk):
             return
         style_map = {"无伤跑法": "no_damage", "一速跑法": "speed", "金币跑法": "coins", "自定义": "custom"}
         name = (self._route_name_var.get() or "导入跑法").strip()
-        segment = "second" if self._route_segment_var.get() == "后半段" else "first"
+        from nmd3.core.route import segment_from_label
+        segment = segment_from_label(self._route_segment_var.get())
         try:
             route = import_route_file(
                 Path(src), name=name,
@@ -252,13 +253,26 @@ class Nmd3AssistantGUI(tk.Tk):
             return
 
         # Immediate feedback first: probing ports runs off the Tk main thread.
+        self._route_connecting=True
+        self._route_cancel_requested=False
         self._route_rec_btn.config(state="disabled", text="连接中...")
+        self._route_stop_btn.config(state="normal",text="停止并保存")
         self._route_status.config(text="正在连接模拟器...")
         self.update_idletasks()
         emu_cfg = dict(self.cfg.get("emulator", {}) or {})
         self._record_metadata = (self._route_name_var.get().strip() or "我的跑法", self._route_style_var.get(), self._route_map_var.get().strip(), self._route_diff_var.get(), self._route_segment_var.get())
         self._route_end_marker = ""
+        self._route_end_marker_t = 0.0
+        self._route_saving = False
+        from nmd3.core.route_sync import RouteTrace
+        self._route_trace = RouteTrace()
+        self._route_phase_markers = []
+        self._route_setup_frame = ""
+        self._route_season_effect = ""
+        self._route_battle_effect = ""
+        self._route_clock_source = "adb"
         self._route_start_frame = ""
+        self._route_video_thread=None
         self._route_record_error = ""
 
         def _connect_and_wait_hud():
@@ -268,12 +282,14 @@ class Nmd3AssistantGUI(tk.Tk):
             from nmd3.tasks.base import CombatAdapter
             from nmd3.core.vision import VisionEngine
             from nmd3.core.route_verify import _training_map_matches
+            from nmd3.core.route_sync import observed_marker,effect_name,BATTLE_EFFECTS,SEASON_EFFECTS
 
             try:
                 from nmd3.core.instance_lock import InstanceLock
                 self._route_instance_lock=InstanceLock(BASE_DIR).acquire()
                 client = AdbClient(emu_cfg, dict(self.cfg.get("safety", {}) or {}))
                 client.connect()
+                if self._route_cancel_requested:raise RuntimeError("已取消待命")
                 adb = client.adb_path
                 serial = client.serial
                 vision=VisionEngine(BASE_DIR / "assets" / "templates", ocr_backend=str(self.cfg.get("safety",{}).get("ocr_backend","auto")))
@@ -281,10 +297,13 @@ class Nmd3AssistantGUI(tk.Tk):
                 self._route_record_error = ""
                 recorder = RouteRecorder(adb, serial)
                 recorder.start()
+                if self._route_cancel_requested:
+                    recorder.stop();raise RuntimeError("已取消待命")
                 video_recorder = RouteVideoRecorder(adb, serial)
                 video_id = _dt.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8]
                 with self._route_record_lock:
                     self._route_recorder = recorder
+                    self._route_connecting=False
                     self._route_video_recorder = video_recorder
                     self._route_video_output_path = BASE_DIR / "routes" / "recordings" / f"{video_id}.mp4"
             except Exception as exc:
@@ -295,6 +314,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 return
 
             def _armed_ui():
+                if self._route_recorder is not recorder or self._route_saving:return
                 if not self.winfo_exists():
                     return
                 if hasattr(self, "_route_rec_btn") and self._route_rec_btn.winfo_exists():
@@ -304,17 +324,13 @@ class Nmd3AssistantGUI(tk.Tk):
                 if hasattr(self, "_route_status") and self._route_status.winfo_exists():
                     self._route_status.config(
                         text=f"已连接 {serial}，等待单人训练战斗画面；鼠标和键盘录制时请保持雷电游戏窗口在前台。"
-                        "检测到实际开局后自动录制，抵达商店或首领自动结束；也可手动停止。"
+                        "检测到实际开局后自动录制，抵达目标只标记；随时点击停止并保存。"
                     )
 
             self.after(0, _armed_ui)
 
-            deadline = time.monotonic() + 180.0
             map_verified=False;last_ocr=0
-            while time.monotonic() < deadline:
-                recorder = self._route_recorder
-                if recorder is None:
-                    return
+            while not self._route_saving and self._route_recorder is recorder:
                 try:
                     recorder.check_running()
                 except RuntimeError as exc:
@@ -330,15 +346,16 @@ class Nmd3AssistantGUI(tk.Tk):
                     return
                 capture_started_at = time.monotonic()
                 try:
-                    img = client.screencap_fast()
+                    img = client.screencap_route()
                 except Exception:
                     img = None
                 if img is not None:
                     self.after(0, lambda im=img: self._update_preview(im))
+                if self._route_saving:return
                 if img is not None and CombatAdapter.is_3v3_route_start_hud(img):
                     if not map_verified:
                         self._route_record_error="未核验所选单人训练地图/难度；请在选关页面开启录制。"
-                        self.after(0,self._route_record_stop);return
+                        self.after(0,lambda:self._route_status.config(text=self._route_record_error+" 请停止并保存后重新录制。"));return
                     try:
                         with self._route_record_lock:
                             if self._route_recorder is recorder:
@@ -349,14 +366,18 @@ class Nmd3AssistantGUI(tk.Tk):
                                     capture_started_at + time.monotonic()
                                 ) / 2
                                 recorder.mark_start(combat_started_at)
+                                self._route_trace.add(0.,img)
+                                self._route_clock_source=client.last_route_capture_source
                                 start_file=BASE_DIR / "routes" / "recordings" / f"{video_id}_start.jpg"
                                 start_file.parent.mkdir(parents=True,exist_ok=True)
                                 if cv2.imwrite(str(start_file),img):self._route_start_frame=start_file.relative_to(BASE_DIR).as_posix()
-                                try:
-                                    video_recorder.start()
-                                    video_recorder.mark_alignment(combat_started_at)
-                                except Exception as exc:
-                                    self._route_log(f"录像启动失败，但保留原生输入录制：{exc}")
+                                def _start_video():
+                                    try:
+                                        video_recorder.start()
+                                        video_recorder.mark_alignment(combat_started_at)
+                                    except Exception as exc:self._route_log(f"录像启动失败，但保留原生输入录制：{exc}")
+                                self._route_video_thread=_th.Thread(target=_start_video,daemon=True)
+                                self._route_video_thread.start()
                             else:
                                 return
                     except Exception as exc:
@@ -367,30 +388,41 @@ class Nmd3AssistantGUI(tk.Tk):
                         self.after(0, lambda message=str(exc): self._route_record_start_failed(message))
                         return
                     self.after(0, lambda: self._route_status.winfo_exists() and self._route_status.config(
-                        text="已对齐战斗 HUD，正在采集鼠标、键盘、触控；抵达商店/首领自动保存草稿。"))
-                    while self._route_recorder is recorder:
+                        text="已对齐实际开局，持续录制中；随时点击停止并保存。"))
+                    # Stop only when explicitly requested. Landmarks never disable the save button.
+                    full=self._record_metadata[-1]=="全程"
+                    last_marker=""
+                    phase="run"
+                    from nmd3.core.route import RouteCheckpoint
+                    self._route_phase_markers.append(RouteCheckpoint(0,"phase:run"))
+                    while self._route_recorder is recorder and not self._route_saving:
                         try:
                             recorder.check_running()
                         except RuntimeError as exc:
                             self._route_record_error = str(exc)
-                            self.after(0, self._route_record_stop)
+                            self.after(0, lambda: self._route_status.config(text="采集连接中断；已录数据保留，请点击停止并保存。"))
                             return
                         try:
-                            frame_started=time.monotonic(); frame = client.screencap_fast(); frame_time=(frame_started+time.monotonic())/2
+                            frame_started=time.monotonic(); frame = client.screencap_route(); frame_time=(frame_started+time.monotonic())/2
                         except Exception:
                             frame = None
-                        if frame is not None:
+                        if frame is not None and not self._route_saving:
+                            self._route_trace.add(frame_time-combat_started_at,frame)
                             self.after(0, lambda im=frame: self._update_preview(im))
-                            marker=""
-                            if CombatAdapter.looks_like_relay_overlay(frame):marker="relay"
-                            elif CombatAdapter.is_3v3_boss_battle(frame) and CombatAdapter.is_3v3_boss_battle(frame,vision=vision):marker="boss"
-                            elif not CombatAdapter._has_bottom_run_controls(frame):
-                                txt=vision.read_text_concat(frame,roi=(320,15,960,245))
-                                if "卡片商店" in txt or "抵达商店" in txt:marker="shop"
-                                elif any(k in txt for k in ("关卡选择","重新开始","训练结束","选择忍者接力")):marker="interrupted"
-                            if marker:
-                                self._route_end_marker=marker;recorder.mark_end(frame_time)
-                                self.after(0,self._route_record_stop);return
+                            marker=observed_marker(frame,CombatAdapter,vision,full=full)
+                            observed_phase=marker if marker in ("shop","boss") else ("run" if CombatAdapter._has_bottom_run_controls(frame) else "")
+                            if observed_phase and observed_phase!=phase:
+                                phase=observed_phase
+                                self._route_phase_markers.append(RouteCheckpoint(frame_time-combat_started_at,"phase:"+phase))
+                            if marker in ("relay","unsafe") and not self._route_end_marker:
+                                self._route_record_error="录制中出现接力/支付风险，保留草稿，不自动启用"
+                            target=marker=="complete" if full else marker in ("shop","boss")
+                            if target and not self._route_end_marker:
+                                self._route_end_marker=marker
+                                self._route_end_marker_t=frame_time-combat_started_at
+                            if marker and marker!=last_marker:
+                                self._route_log(f"录制地标：{marker}（{frame_time-combat_started_at:.2f}s）；仍在录制，请手动停止保存")
+                            last_marker=marker
                         _th.Event().wait(0.02)
                     return
                 if img is not None and time.monotonic()-last_ocr>1.1:
@@ -402,22 +434,25 @@ class Nmd3AssistantGUI(tk.Tk):
                         selected_mode=vision.read_text_concat(img,roi=(700,635,965,705))
                         target_ok=_training_map_matches(txt,target_map) and target_diff in txt
                         if seg=="后半段":map_verified=target_ok and "地图第二部分" in selected_mode
+                        elif seg=="全程":map_verified=target_ok and "常规训练模式" in selected_mode
                         else:map_verified=target_ok and ("常规训练模式" in selected_mode or "开启秒杀BOSS模式" in selected_mode)
-                        if map_verified and not before:self.after(0,lambda:self._route_status.config(text="地图、难度、阶段已核验，现在点游戏内「完成」开始跑图。"))
+                        if map_verified:
+                            self._route_battle_effect=effect_name(vision.read_text_concat(img,roi=(580,190,1235,248)),BATTLE_EFFECTS)
+                            effect=vision.read_text_concat(img,roi=(835,248,1235,315)).strip()
+                            if effect:self._route_season_effect=effect_name(effect,SEASON_EFFECTS)
+                            setup_file=BASE_DIR/"routes"/"recordings"/f"{video_id}_setup.jpg"
+                            if not setup_file.exists():
+                                setup_file.parent.mkdir(parents=True,exist_ok=True)
+                                if cv2.imwrite(str(setup_file),img):self._route_setup_frame=setup_file.relative_to(BASE_DIR).as_posix()
+                            if not before:self.after(0,lambda:self._route_status.config(text="地图、难度、阶段已核验，现在点游戏内「完成」开始跑图。"))
                     elif "单人训练" in txt and "进入战场" in txt:map_verified=False
                 _th.Event().wait(0.02)
-            with self._route_record_lock:
-                if self._route_recorder is recorder:
-                    recorder.stop()
-                    self._route_recorder = None
-                    self._route_video_recorder = None
-                    self._route_release_instance()
-                    self.after(0, lambda: self._route_record_start_failed(
-                        "等待三分钟仍未检测到战斗画面；请确认已进入单人训练后重新录制。"))
 
         _th.Thread(target=_connect_and_wait_hud, daemon=True).start()
 
     def _route_record_start_failed(self, message: str) -> None:
+        self._route_connecting=False
+        self._route_saving=False
         self._route_rec_btn.config(state="normal", text="开始录制")
         self._route_stop_btn.config(state="disabled", text="停止并保存")
         self._route_status.config(text=f"录制未启动: {message}")
@@ -426,18 +461,25 @@ class Nmd3AssistantGUI(tk.Tk):
         import threading as _th
         from datetime import datetime as _dt
 
-        from nmd3.core.route import Route, route_output_path
+        from nmd3.core.route import Route, route_output_path, segment_from_label, segment_label
 
         recorder = self._route_recorder
-        if recorder is None:
+        if recorder is None and getattr(self,"_route_connecting",False):
+            self._route_cancel_requested=True
+            self._route_status.config(text="正在取消连接...")
             return
+        if recorder is None or self._route_saving:
+            return
+        self._route_saving = True
+        recorder.mark_end()
         lock = self._route_record_lock or _th.Lock()
         self._route_stop_btn.config(state="disabled", text="正在保存...")
         self._route_status.config(text="正在结束录制并保存视频/跑法，请稍候...")
         name,style_label,map_name,difficulty,segment_label=self._record_metadata
         style_map = {"无伤跑法": "no_damage", "一速跑法": "speed", "金币跑法": "coins", "自定义": "custom"}
         style = style_map.get(style_label, "custom")
-        segment = "second" if segment_label == "后半段" else "first"
+        segment = segment_from_label(segment_label)
+        from nmd3.core.route import segment_label as segment_display
         video_output_path = getattr(self, "_route_video_output_path", None)
         video_recorder = self._route_video_recorder
 
@@ -451,6 +493,7 @@ class Nmd3AssistantGUI(tk.Tk):
                     touch_frames = recorder.stop()
                 video_file = ""
                 video_error = ""
+                if self._route_video_thread:self._route_video_thread.join(timeout=5)
                 if video_recorder is not None and video_recorder.process is not None:
                     try:
                         if video_output_path is None:
@@ -476,13 +519,23 @@ class Nmd3AssistantGUI(tk.Tk):
                         message += f" 视频保存失败：{video_error}"
                     self.after(0, lambda text=message: self._route_record_finished(text))
                     return
+                trace_path=video_output_path.with_suffix(".npz") if video_output_path else None
+                trace_file=""
+                if trace_path is not None:
+                    try:
+                        if self._route_trace.save(trace_path):trace_file=trace_path.relative_to(BASE_DIR).as_posix()
+                    except Exception as exc:self._route_log(f"地标保存失败：{exc}")
                 route = Route(
                     name=name, mode="3v3", style=style, map_name=map_name,
                     difficulty=difficulty, owner="custom", segment=segment,
                     recorded_at=_dt.now().strftime("%Y-%m-%d %H:%M"),
                     touch_frames=touch_frames, recording_video=video_file, validation_state="draft",
+                    checkpoints=list(self._route_phase_markers),
                     end_marker=getattr(self,"_route_end_marker", ""),
-                    end_marker_t=max(0,(recorder._end_at-recorder._t0)) if recorder._end_at and recorder._t0 else 0,
+                    end_marker_t=self._route_end_marker_t,
+                    stop_on_boss=segment!="full",
+                    visual_trace=trace_file, capture_error=self._route_record_error,
+                    setup_frame=self._route_setup_frame, season_effect=self._route_season_effect,battle_effect=self._route_battle_effect,clock_source=self._route_clock_source,
                     start_frame=getattr(self,"_route_start_frame", ""),
                     video_alignment_offset=(
                         video_recorder.alignment_offset if video_recorder is not None else 0.0
@@ -495,13 +548,14 @@ class Nmd3AssistantGUI(tk.Tk):
                 route.save(out)
                 label = (
                     f"{route.difficulty}-{route.map_name}-"
-                    f"{'后半段' if route.segment == 'second' else '前半段'}-"
+                    f"{segment_display(route.segment)}-"
                     f"{route.name} ({route.action_count}操作) [待验证]"
                 )
                 message = (
                     f"已保存「{route.name}」：{route.action_count} 个操作，"
                     f"{len(route.touch_frames)} 个输入帧，{route.duration:.1f} 秒。草稿：需验证后才会自动使用。"
                 )
+                if self._route_record_error:message += f"（{self._route_record_error}）"
                 if route.name != name:
                     message += " 同名跑法已存在，为保护旧记录已另存为新名称。"
                 if video_file:
@@ -524,6 +578,8 @@ class Nmd3AssistantGUI(tk.Tk):
         _th.Thread(target=_finish_recording, daemon=True).start()
 
     def _route_record_finished(self, message: str, selected_route: str = "") -> None:
+        self._route_saving = False
+        self._route_connecting=False
         self._route_rec_btn.config(state="normal", text="开始录制")
         self._route_stop_btn.config(state="disabled", text="停止并保存")
         self._route_status.config(text=message)
@@ -563,7 +619,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self.after(0, _show)
 
     def _route_verify_refresh(self) -> None:
-        from nmd3.core.route import Route, list_routes
+        from nmd3.core.route import Route, list_routes, segment_label
 
         names = []
         self._route_verify_files = {}
@@ -575,13 +631,30 @@ class Nmd3AssistantGUI(tk.Tk):
             if r.is_template:
                 continue
             state={"draft":"待验证","verified":"已验证"}.get(r.validation_state,"旧版")
-            label = f"{r.difficulty}-{r.map_name}-{'后半段' if r.segment == 'second' else '前半段'}-{r.name} ({r.action_count}操作) [{state}]"
+            if r.comparison:state+=f" {r.comparison.get('percent',0):.1f}%"
+            label = f"{r.difficulty}-{r.map_name}-{segment_label(r.segment)}-{r.name} ({r.action_count}操作) [{state}]"
             names.append(label)
             self._route_verify_files[label] = path
         if hasattr(self, "_route_verify_combo") and self._route_verify_combo.winfo_exists():
             self._route_verify_combo["values"] = names
             if names and self._route_verify_var.get() not in names:
                 self._route_verify_var.set(names[0])
+        if hasattr(self,"_route_rebuild_map_rows"):self._route_rebuild_map_rows()
+        self._route_show_comparison()
+
+    def _route_show_comparison(self, _event=None):
+        if not hasattr(self,"_route_comparison_label"):return
+        from nmd3.core.route import Route
+        path=getattr(self,"_route_verify_files",{}).get(self._route_verify_var.get())
+        try:r=Route.load(path) if path else None
+        except Exception:r=None
+        result=r.comparison if r else {}
+        if not result:
+            self._route_comparison_label.config(text="画面对齐率：尚未验证或缺少对比录像",fg="#999999")
+            return
+        bad=result.get("first_mismatch");end="实际终点通过" if result.get("endpoint_ok") else "终点未通过"
+        percent=result.get("percent",0);passed=bool(result.get("green"))
+        self._route_comparison_label.config(text=f"{'✓' if passed else '✗'} 有效画面对齐率 {percent:.1f}% ({result.get('matched',0)}/{result.get('total',0)}) | {end} | 最早偏差：{bad if bad is not None else '无'}秒 | 通过标准≥95%",fg="#16804a" if passed else "#d33c3c")
 
     def _route_verify_replay(self) -> None:
         """Thin GUI wrapper: logic lives in nmd3.core.route_verify."""
@@ -593,7 +666,7 @@ class Nmd3AssistantGUI(tk.Tk):
         if self.worker_thread and self.worker_thread.is_alive():
             messagebox.showinfo("正在运行", "当前已有日常或测试任务正在执行，请先停止后再验证跑法。")
             return
-        if getattr(self, "_route_recorder", None) is not None:
+        if getattr(self, "_route_recorder", None) is not None or getattr(self,"_route_saving",False):
             messagebox.showinfo("正在录制", "当前正在录制跑法，请先停止录制后再验证。")
             return
 
@@ -610,19 +683,41 @@ class Nmd3AssistantGUI(tk.Tk):
 
         def _worker():
             try:
-                outcome=verify_route(route, self.cfg, BASE_DIR, self._route_log,
-                             lambda im: self.after(0, lambda i=im: self._update_preview(i)),
-                             stop_event=stop_event)
-                if outcome in ("shop","boss") and not stop_event.is_set():
-                    route.validation_state="verified";route.end_marker=outcome;route.save(path)
-                    self._route_log("实际到达目标，已通过单人训练验证；该跑法具备自动选用资格。")
-                else:self._route_log("未通过实际终点验证；不会启用未通过的新录制。")
+                video_result={}
+                outcome=verify_route(route,self.cfg,BASE_DIR,self._route_log,
+                    lambda im:self.after(0,lambda i=im:self._update_preview(i)),
+                    stop_event=stop_event,video_result=video_result)
+                endpoint_ok=outcome in (("complete",) if route.segment=="full" else ("shop","boss")) and not stop_event.is_set() and not route.capture_error
+                comparison=None
+                if video_result:
+                    from nmd3.core.route_sync import compare_route_videos
+                    self._route_log("正在对比原录像与验证录像...")
+                    comparison=compare_route_videos(route,video_result.get("video",""),video_result.get("offset",0.),BASE_DIR,endpoint_ok,replay_trace=video_result.get("trace",""))
+                    route.last_verification_video=video_result.get("video","")
+                    route.last_verification_trace=video_result.get("trace","")
+                    route.last_verification_offset=video_result.get("offset",0.)
+                    route.last_verification_result=outcome or "未完成"
+                if comparison:
+                    route.comparison=comparison
+                    pct=comparison["percent"];bad=comparison["first_mismatch"];count=comparison["matched"];total=comparison["total"]
+                    self._route_log(f"有效画面对齐率 {pct:.1f}%（{count}/{total}）；首个未对齐时间点：{bad if bad is not None else '无'}秒。")
+                if endpoint_ok and comparison and comparison.get("green"):
+                    route.validation_state="verified";route.end_marker=outcome
+                    self._route_log("实际到达目标且画面对齐率达标，允许真人匹配使用。")
+                else:
+                    if not stop_event.is_set():
+                        route.validation_state="draft"
+                        if not comparison:route.comparison={"green":False,"percent":0.,"matched":0,"total":0,"first_mismatch":None,"endpoint_ok":endpoint_ok}
+                    self._route_log("未达到实际终点及95%画面对齐双重标准；未通过的路线保留草稿。")
+                route.save(path)
+            except Exception as exc:
+                self._route_log(f"验证/对比失败：{exc}")
             finally:
-                self.after(0, self._route_verify_finished)
+                self.after(0,self._route_verify_finished)
 
         _th.Thread(target=_worker, daemon=True).start()
 
-    def _route_open_video(self) -> None:
+    def _route_open_video(self, verification=False) -> None:
         import os
         from pathlib import Path
 
@@ -634,11 +729,12 @@ class Nmd3AssistantGUI(tk.Tk):
             self._route_status.config(text="请先选择一条跑法。")
             return
         route = Route.load(route_path)
-        if not route.recording_video:
-            self._route_status.config(text="这条旧跑法没有关联录制视频；新录制会自动保存视频。")
+        source=route.last_verification_video if verification else route.recording_video
+        if not source:
+            self._route_status.config(text="没有关联的验证录像。" if verification else "这条旧跑法没有关联录制视频；新录制会自动保存视频。")
             return
         video_root = (BASE_DIR / "routes" / "recordings").resolve()
-        video_path = (BASE_DIR / Path(route.recording_video)).resolve()
+        video_path = (BASE_DIR / Path(source)).resolve()
         try:
             video_path.relative_to(video_root)
         except ValueError:
@@ -676,6 +772,7 @@ class Nmd3AssistantGUI(tk.Tk):
         for label,path in self._route_verify_files.items():
             if path==selected_path:self._route_verify_var.set(label);break
         if hasattr(self,"_route_rebuild_map_rows"):self._route_rebuild_map_rows()
+        self._route_show_comparison()
 
     def _setup_logging(self) -> None:
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -2378,7 +2475,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_style_var = tk.StringVar(value="无伤跑法")
         _labeled(rr2, "录制风格:", self._make_combo(rr2, self._route_style_var, ["无伤跑法", "一速跑法", "金币跑法", "自定义"], width=10))
         self._route_segment_var = tk.StringVar(value="前半段")
-        _labeled(rr2, "段落:", self._make_combo(rr2, self._route_segment_var, ["前半段", "后半段"], width=6))
+        _labeled(rr2, "段落:", self._make_combo(rr2, self._route_segment_var, ["前半段", "后半段", "全程"], width=6))
 
         rr2b = tk.Frame(c_route.body, bg=t["surface"]); rr2b.pack(fill="x", pady=(2, 2))
         self._route_name_var = tk.StringVar(value="我的跑法")
@@ -2391,7 +2488,6 @@ class Nmd3AssistantGUI(tk.Tk):
 
         # Per-map style table: pick a style per map; unpicked = author default.
         self._route_map_rows = tk.Frame(c_route.body, bg=t["surface"])
-        self._route_map_rows.pack(fill="x", pady=(2, 2))
 
         def _rebuild_map_rows(*_args):
             for w in self._route_map_rows.winfo_children():
@@ -2401,26 +2497,28 @@ class Nmd3AssistantGUI(tk.Tk):
             self._route_map_combo["values"] = maps
             if self._route_map_var.get() not in maps and maps:
                 self._route_map_var.set(maps[0])
-            saved = self.cfg.get("duel", {}).get("route_map_styles", {}) or {}
-            tk.Label(self._route_map_rows, text=f"{diff} 每张地图用哪种跑法（默认=自动优先已验证跑法）:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(anchor="w", padx=8)
-            from nmd3.core.route import Route as _Route, list_routes as _list_routes
-
+            saved = self.cfg.get("duel", {}).get("route_map_segments", {}) or {}
+            tk.Label(self._route_map_rows, text=f"⑤ 真人匹配跑法设置（{diff}）：每张图可选全程，或分别选前/后半段。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(anchor="w", padx=8)
+            from nmd3.core.route import Route as _Route, list_routes as _list_routes, SEGMENT_LABELS
             saved_routes = {}
             for _p in _list_routes("3v3", BASE_DIR):
-                try:
-                    _r = _Route.load(_p)
-                except Exception:
-                    continue
-                if not _r.is_template and _r.validation_state != "draft" and _r.difficulty == diff:
-                    saved_routes.setdefault(_r.map_name, []).append(_r.name)
+                try:_r = _Route.load(_p)
+                except Exception:continue
+                if not _r.is_template and _r.validation_state == "verified" and not _r.capture_error and _r.comparison.get("green") and _r.difficulty == diff:
+                    if _r.segment=="full" and _r.end_marker!="complete":continue
+                    saved_routes.setdefault((_r.map_name,_r.segment), []).append(_r.name)
             for map_name in maps:
+                map_key=f"{diff}-{map_name}"
                 row = tk.Frame(self._route_map_rows, bg=t["surface"]); row.pack(fill="x", pady=1)
-                key = f"duel.route_map_styles.{diff}-{map_name}"
-                cur = str(saved.get(f"{diff}-{map_name}", "默认跑法") or "默认跑法")
-                options = ["默认跑法"] + saved_routes.get(map_name, [])
-                if cur not in options:
-                    cur = "默认跑法"
-                _labeled(row, f"{map_name}:", self._make_combo(row, self._get_str_var(key, cur), options, width=16))
+                tk.Label(row,text=map_name,bg=t["surface"],fg=t["text_sub"],width=8,anchor="w").pack(side="left")
+                for seg,label in SEGMENT_LABELS.items():
+                    key=f"duel.route_map_segments.{map_key}.{seg}"
+                    cur=str((saved.get(map_key,{}) or {}).get(seg,"自动选择"))
+                    options=["自动选择","不使用"]+saved_routes.get((map_name,seg),[])
+                    var=self._get_str_var(key,cur)
+                    if var.get() not in options:var.set("自动选择")
+                    _labeled(row,label+":",self._make_combo(row,var,options,width=9))
+            tk.Label(self._route_map_rows,text="全程优先；不使用全程时分段执行。自动选择仅使用训练验证通过的同图同难度跑法；没有就交回原有战斗逻辑。",bg=t["surface"],fg=t["text_sub"],wraplength=640,justify="left",font=(FONT_FAMILY,9)).pack(anchor="w",padx=8)
 
         self._route_rebuild_map_rows=_rebuild_map_rows
         _rebuild_map_rows()
@@ -2430,16 +2528,22 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_verify_var = tk.StringVar(value="")
         self._route_verify_combo = self._make_combo(vr, self._route_verify_var, [], width=24)
         self._route_verify_combo.pack(side="left", padx=(0, 6))
+        self._route_verify_combo.bind("<<ComboboxSelected>>",self._route_show_comparison)
         tk.Button(vr, text="刷新跑法列表", font=(FONT_FAMILY, 9), command=self._route_verify_refresh).pack(side="left", padx=(0, 6))
-        tk.Button(vr, text="查看录制视频", font=(FONT_FAMILY, 9), command=self._route_open_video).pack(side="left", padx=(0, 6))
-        self._route_verify_btn = tk.Button(vr, text="验证回放(单人训练)", font=(FONT_FAMILY, 9), command=self._route_verify_replay)
+        vr_actions=tk.Frame(c_route.body,bg=t["surface"]);vr_actions.pack(fill="x",pady=(2,2),padx=8)
+        tk.Button(vr_actions, text="原录像", font=(FONT_FAMILY, 9), command=self._route_open_video).pack(side="left", padx=(0, 6))
+        tk.Button(vr_actions, text="验证录像", font=(FONT_FAMILY, 9), command=lambda:self._route_open_video(True)).pack(side="left", padx=(0, 6))
+        self._route_verify_btn = tk.Button(vr_actions, text="验证回放(单人训练)", font=(FONT_FAMILY, 9), command=self._route_verify_replay)
         self._route_verify_btn.pack(side="left")
         self._route_verify_stop_btn = tk.Button(
-            vr, text="停止验证", font=(FONT_FAMILY, 9), state="disabled", command=self._route_verify_cancel
+            vr_actions, text="停止验证", font=(FONT_FAMILY, 9), state="disabled", command=self._route_verify_cancel
         )
         self._route_verify_stop_btn.pack(side="left", padx=(6, 0))
-        self._route_status = tk.Label(c_route.body, text="① 选难度/地图/段落；② 开始录制，在单人训练亲自跑图（雷电窗口保持前台）；③ 识别实际开局，抵达商店/首领自动保存草稿；④ 点验证回放，通过后自动选用。角色、武器、卡组与速度须一致。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
+        self._route_comparison_label=tk.Label(c_route.body,text="画面对齐率：尚未验证",bg=t["surface"],fg=t["text_sub"],font=(FONT_FAMILY,9),wraplength=640,justify="left")
+        self._route_comparison_label.pack(fill="x",padx=8)
+        self._route_status = tk.Label(c_route.body, text="① 选难度/地图/段落；② 开始录制，在单人训练亲自跑图（雷电窗口保持前台）；③ 识别实际开局，随时按停止并保存；④ 点验证回放；⑤ 在下方真人匹配设置选择已验证跑法。角色、武器、卡组与速度须一致。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
         self._route_status.pack(fill="x", padx=8, pady=(2, 4))
+        self._route_map_rows.pack(fill="x",pady=(2,2))
         self._make_note(c_route.body, "⚠ 账号曾被警告/禁赛过禁止使用；只打匹配模式绝不排位；只能在当前雷电模拟器和手机本体登录，禁止其他模拟器/云机。", danger=True).pack(fill="x", padx=8)
         self.after(300, self._route_verify_refresh)
         self._make_note(c_route.body, "携带宝物: 煌昼、忍宗。禁用卡牌: 力量代价、能量代价、两败、破斧、贪婪之壶、诅咒盾、奔袭、疾风步、通灵号角、断波锁澜。禁用忍者: 隼白、二段跳+飘的忍者。").pack(fill="x", padx=8, pady=(0, 4))
@@ -3551,6 +3655,9 @@ class Nmd3AssistantGUI(tk.Tk):
             str(v or "").strip() not in ("", "默认跑法") for v in _route_styles.values()
         ):
             target_cfg.setdefault("duel", {})["route_3v3"] = "自动识别地图"
+
+        if any(v not in ("","自动选择") for m in (target_cfg.get("duel",{}).get("route_map_segments",{}) or {}).values() if isinstance(m,dict) for v in m.values()):
+            target_cfg.setdefault("duel",{})["route_3v3"]="自动识别地图"
 
         s_cfgs_now = target_cfg.get("region", {}).get("seasonal_configs", {})
         s_ev_now = target_cfg.setdefault("region", {}).setdefault("seasonal_events", {})
