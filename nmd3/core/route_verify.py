@@ -366,8 +366,8 @@ def _run_verify_steps(
     if battle_effect:route.battle_effect=battle_effect
     if season_effect:route.season_effect=season_effect
     if battle_effect or season_effect:log(f"录制战场条件：{battle_effect or '未识别'} / {season_effect or '未识别'}")
-    native_pointer=any(e[0]==HOST_POINTER_EVENT for f in route.touch_frames for e in f.events)
-    if native_pointer:adb_client.prepare_host_pointer()
+    try:playback_route=adb_client.prepare_background_route(route)
+    except Exception as exc:log(f"后台触控初始化失败（未抢鼠标）：{exc}");return "background_unavailable"
     nav.capture(handle_interrupts=True, check_drift=False)
 
     # -1: recover Home and locate Duel; -3: open the Duel Training card;
@@ -591,7 +591,6 @@ def _run_verify_steps(
                 return "setup_mismatch"
             if battle_effect and battle_effect not in vision.read_text_concat(img,roi=(580,190,1235,251)):
                 log(f"录制战场效果「{battle_effect}」未核验，拒绝错配。");return "setup_mismatch"
-            if native_pointer:adb_client.prepare_host_pointer(focus=True)
             if tap_text("完成", exact=True):
                 pause_wait(0.2)
                 step = 7
@@ -644,7 +643,7 @@ def _run_verify_steps(
         missing[0]+=1
         if missing[0]>=12:return "hud_unverified"
         return ""
-    player=RoutePlayer(route,
+    player=RoutePlayer(playback_route,
         tap=lambda x,y:adb_client.tap(x,y,jitter=0,delay_after=0),
         swipe=lambda x,y,x2,y2,ms:adb_client.swipe(x,y,x2,y2,duration_ms=max(80,ms),delay_after=0,humanize=False),
         should_stop=stop_check,touch_frame=adb_client.inject_touch_frame,

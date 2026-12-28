@@ -707,6 +707,8 @@ class RankPrestigeTask(BaseTask):
         if route.is_template:
             logger.warning("[跑法] 「%s」还是模板未录制，请先用 record_route.py 录一遍覆盖。", route.name)
             return
+        try:route=self.nav.adb.prepare_background_route(route)
+        except Exception as exc:logger.warning("[跑法] 后台触控不可用，不抢鼠标：%s",exc);return
         # Wait for combat HUD (t=0 alignment), up to 30s of loading/matching.
         import time as _time
 

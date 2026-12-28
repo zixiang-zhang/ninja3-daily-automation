@@ -213,6 +213,8 @@ class AdbClient:
         self._shell_lock = threading.Lock()
         self._shell_seq: int = 0
         self._touch_device: Optional[TouchDevice] = None
+        self._route_touch_stream = None
+        self._route_written_slots=set()
         self._active_touch_slots: set[int] = set()
         self._active_route_keys: set[int] = set()
         self._active_host_keys: set[int] = set()
@@ -310,7 +312,13 @@ class AdbClient:
                 pass
 
     def close_shell(self) -> None:
-        """Close the persistent ADB shell pipe cleanly."""
+        """Close the persistent ADB shell and route input pipes cleanly."""
+        stream=getattr(self,"_route_touch_stream",None)
+        if stream:
+            try:self.release_route_touches()
+            except Exception as exc:logger.warning("后台触控清理失败：%s",exc)
+            finally:
+                stream.close();self._route_touch_stream=None
         with self._shell_lock:
             self._close_shell_unlocked()
 
@@ -681,11 +689,29 @@ class AdbClient:
         self._touch_device = devices[0]
         return self._touch_device
 
+    def route_key_curves(self):
+        from nmd3.core.background_route import load_key_curves
+        return load_key_curves(self.ld_dir,self.game_package,self.actual_w,self.actual_h)
+
+    def prepare_background_route(self, route):
+        """Compile route inputs to guest contacts before timing starts."""
+        from nmd3.core.background_route import compile_background_route, BackgroundTouchStream
+        compiled=compile_background_route(route,self.route_key_curves())
+        if compiled.touch_frames:
+            serial=self.ensure_connected();device=self._get_touch_device()
+            if getattr(compiled,"_background_precise",False) and not device.multitouch:
+                raise RuntimeError("目标模拟器不支持后台多点触控")
+            stream=getattr(self,"_route_touch_stream",None)
+            if stream is None or stream.process is None or stream.process.poll() is not None:
+                if stream:stream.close()
+                self._route_touch_stream=BackgroundTouchStream(self.adb_path,serial,device).open()
+            compiled._background_precise=True
+            self._route_written_slots=set()
+        return compiled
+
     def prepare_host_pointer(self, focus=False) -> None:
-        from nmd3.core.host_pointer import HostPointerPlayer
-        if getattr(self,"_pointer_player",None) is None:
-            self._pointer_player=HostPointerPlayer(self.adb_path,self.serial)
-        if focus:self._pointer_player.focus()
+        """Legacy entry point deliberately refuses foreground injection."""
+        raise RuntimeError("已停用前台鼠标回放，请使用后台路线触控流")
 
     def inject_touch_frame(self, frame) -> None:
         """Inject one recorded multi-touch frame through the emulator input device."""
@@ -696,19 +722,25 @@ class AdbClient:
         host_events = [event for event in events if event[0] == HOST_KEY_EVENT]
         pointer = [event for event in events if event[0] == HOST_POINTER_EVENT]
         touch_events = [event for event in events if event[0] not in (HOST_KEY_EVENT,HOST_POINTER_EVENT)]
-        if pointer:
-            self.prepare_host_pointer()
-            for _,kind,value in pointer:self._pointer_player.send(kind,value)
+        if pointer or host_events:
+            raise RuntimeError("主机鼠标/按键必须先转换为模拟器后台触控，拒绝抢占鼠标或键盘")
         if touch_events:
             self._inject_android_touch_events(touch_events)
-        if host_events:
-            self._inject_host_keyboard_events(host_events)
 
-    def _inject_android_touch_events(self, events) -> None:
+    def _inject_android_touch_events(self, events, force_shell=False) -> None:
         device = self._get_touch_device()
         scaled = [scale_touch_event(tuple(event), device) for event in events]
         if not scaled:
             return
+        stream=getattr(self,"_route_touch_stream",None)
+        if stream and not force_shell:
+            try:
+                stream.send(scaled)
+                self._track_touch_state(scaled,confirmed=True)
+                return
+            except Exception:
+                self._track_touch_state(scaled,confirmed=False)
+                raise
         commands = []
         for event_type, code, value in scaled:
             commands.append(f"sendevent {device.path} {event_type} {code} {value} || __nmd3_touch_failed=1")
@@ -720,26 +752,7 @@ class AdbClient:
         self._track_touch_state(scaled, confirmed=True)
 
     def _inject_host_keyboard_events(self, events, require_focus: bool = True) -> None:
-        if any(
-            not is_host_keyboard_event(event_type, code) or value not in (0, 1)
-            for event_type, code, value in events
-        ):
-            raise ValueError("包含无效的雷电主机键盘事件。")
-        for _, virtual_key, value in events:
-            if value:
-                self._active_host_keys.add(virtual_key)
-        if require_focus:
-            send_host_key_events(events)
-        else:
-            try:
-                send_host_key_events(events, require_focus=False)
-            except TypeError:
-                send_host_key_events(events)
-        for _, virtual_key, value in events:
-            if value:
-                self._active_host_keys.add(virtual_key)
-            else:
-                self._active_host_keys.discard(virtual_key)
+        if events:raise RuntimeError("已停用系统按键回放，必须先转换游戏触控映射")
 
     def _track_touch_state(self, events, confirmed: bool) -> None:
         for event_type, code, value in events:
@@ -751,6 +764,8 @@ class AdbClient:
                         self._active_touch_slots.discard(self._current_touch_slot)
                 else:
                     self._active_touch_slots.add(self._current_touch_slot)
+                    if getattr(self,"_route_touch_stream",None):
+                        self._route_written_slots.add(self._current_touch_slot)
             elif event_type == 1 and code == 330:
                 if value != 0:
                     self._legacy_touch_active = True
@@ -765,8 +780,12 @@ class AdbClient:
 
     def release_route_touches(self) -> None:
         """Release any touch contacts or keyboard keys left down during route replay."""
-        pointer=getattr(self,"_pointer_player",None)
-        if pointer:pointer.release()
+        # Do not send Windows mouse/key releases; guest contacts only.
+        self._active_host_keys.clear()
+        stream=getattr(self,"_route_touch_stream",None)
+        if stream and (stream.process is None or stream.process.poll() is not None):
+            self._active_touch_slots.update(getattr(self,"_route_written_slots",set()))
+            stream.close();self._route_touch_stream=None
         if (
             not self._active_touch_slots
             and not self._active_route_keys
@@ -789,12 +808,16 @@ class AdbClient:
             try:
                 self._inject_android_touch_events(android_events)
             except Exception as exc:
-                android_err = exc
-        if host_events:
-            # Always send host KEYUP even if ADB failed or LDPlayer lost focus on Stop!
-            self._inject_host_keyboard_events(host_events, require_focus=False)
+                stream=getattr(self,"_route_touch_stream",None)
+                if stream:
+                    try:
+                        stream.close();self._route_touch_stream=None
+                        self._inject_android_touch_events(android_events,force_shell=True)
+                    except Exception as release_exc:android_err=release_exc
+                else:android_err=exc
         if android_err is not None:
             raise android_err
+        if hasattr(self,"_route_written_slots"):self._route_written_slots.clear()
 
     def _normalize_frame(self, img: np.ndarray, w: int, h: int) -> np.ndarray:
         self.actual_w, self.actual_h = w, h

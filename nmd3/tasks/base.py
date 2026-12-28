@@ -2526,7 +2526,7 @@ class CombatAdapter:
                 cap_t0=cap_t1=initial_t0 if initial_t0 is not None else time.monotonic()
             else:
                 cap_t0 = time.monotonic()
-                img = self.nav.adb.screencap_fast()
+                img = getattr(self.nav.adb,"screencap_route",self.nav.adb.screencap_fast)()
                 cap_t1 = time.monotonic()
             now = time.time()
 

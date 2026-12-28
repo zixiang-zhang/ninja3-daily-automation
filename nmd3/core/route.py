@@ -113,6 +113,7 @@ class Route:
     season_effect: str = ""
     battle_effect: str = ""
     clock_source: str = "adb"
+    host_key_curves: dict = field(default_factory=dict)
     last_verification_video: str = ""
     last_verification_trace: str = ""
     last_verification_offset: float = 0.0
@@ -302,8 +303,12 @@ class RouteRecorder:
         self._active_slots = set()
         self._legacy_touch_down = False
         self._state_lock = threading.Lock()
-        self._host_keyboard = HostKeyboardRecorder()
         self._host_pointer = HostPointerRecorder(adb_path, serial)
+        def exact_game_focused():
+            from nmd3.core.host_pointer import user32
+            windows=self._host_pointer.windows
+            return bool(windows and user32().GetForegroundWindow()==windows[0])
+        self._host_keyboard = HostKeyboardRecorder(is_focused=exact_game_focused)
         self._end_at = None
 
     def mark_start(self, started_at: Optional[float] = None) -> None:
@@ -340,8 +345,8 @@ class RouteRecorder:
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
         self._thread.start()
         try:
-            self._host_keyboard.start()
             self._host_pointer.start()
+            self._host_keyboard.start()
         except Exception:
             self.stop()
             raise
@@ -665,7 +670,7 @@ class RoutePlayer:
 
         next_stop_check = start
         from nmd3.core.host_pointer import HOST_POINTER_EVENT
-        native=any(e[0]==HOST_POINTER_EVENT for f in self.route.touch_frames for e in f.events)
+        native=bool(getattr(self.route,"_background_precise",False)) or any(e[0]==HOST_POINTER_EVENT for f in self.route.touch_frames for e in f.events)
         dispatch_errors=[]
         last_dispatch=None
         try:

@@ -2640,20 +2640,13 @@ def test_route_verify_navigation_and_replay_actions():
     assert touch_adb._active_route_keys == set()
     assert "sendevent /dev/input/event2 1 17 0" in sent_commands[-1]
     host_sent = []
-    with patch(
-        "nmd3.core.adb_client.send_host_key_events",
-        side_effect=lambda events: host_sent.extend(events),
-    ):
-        touch_adb.inject_touch_frame(
-            RouteTouchFrame(0.0, [(HOST_KEY_EVENT, 0x57, 1)])
-        )
-        assert touch_adb._active_host_keys == {0x57}
+    with patch("nmd3.core.adb_client.send_host_key_events",side_effect=lambda events:host_sent.extend(events)):
+        try:touch_adb.inject_touch_frame(RouteTouchFrame(0.0,[(HOST_KEY_EVENT,0x57,1)]))
+        except RuntimeError:pass
+        else:raise AssertionError("未转换的主机键盘事件不应发送")
         touch_adb.release_route_touches()
-    assert touch_adb._active_host_keys == set()
-    assert host_sent == [
-        (HOST_KEY_EVENT, 0x57, 1),
-        (HOST_KEY_EVENT, 0x57, 0),
-    ]
+    assert not touch_adb._active_host_keys
+    assert host_sent == []
 
     sent_frames = []
     released = []

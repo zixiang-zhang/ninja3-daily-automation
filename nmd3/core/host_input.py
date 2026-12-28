@@ -38,82 +38,11 @@ def is_ldplayer_foreground() -> bool:
 
 
 def focus_ldplayer_window() -> None:
-    if os.name != "nt":
-        raise RuntimeError("雷电键盘回放只支持 Windows。")
-    user32 = ctypes.windll.user32
-    matches = []
-
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    def collect(hwnd, _):
-        title = ctypes.create_unicode_buffer(512)
-        user32.GetWindowTextW(hwnd, title, len(title))
-        lowered = title.value.casefold()
-        if user32.IsWindowVisible(hwnd) and ("雷电" in title.value or "ldplayer" in lowered):
-            matches.append(hwnd)
-        return True
-
-    user32.EnumWindows(collect, 0)
-    if len(matches) != 1:
-        raise RuntimeError("无法唯一定位雷电模拟器窗口，请只保留一个雷电窗口后重试。")
-    user32.SetForegroundWindow(matches[0])
-    if not is_ldplayer_foreground():
-        raise RuntimeError("无法切换雷电模拟器到前台；请手动切到雷电窗口后重试。")
+    raise RuntimeError("已停用自动抢占雷电前台窗口")
 
 
-def send_host_key_events(events: List[Tuple[int, int, int]], require_focus: bool = True) -> None:
-    if not events:
-        return
-    if os.name != "nt":
-        raise RuntimeError("雷电键盘回放只支持 Windows。")
-    if require_focus and not is_ldplayer_foreground():
-        focus_ldplayer_window()
-
-    class KEYBDINPUT(ctypes.Structure):
-        _fields_ = [
-            ("wVk", wintypes.WORD),
-            ("wScan", wintypes.WORD),
-            ("dwFlags", wintypes.DWORD),
-            ("time", wintypes.DWORD),
-            ("dwExtraInfo", ctypes.c_size_t),
-        ]
-
-    class MOUSEINPUT(ctypes.Structure):
-        _fields_ = [
-            ("dx", wintypes.LONG),
-            ("dy", wintypes.LONG),
-            ("mouseData", wintypes.DWORD),
-            ("dwFlags", wintypes.DWORD),
-            ("time", wintypes.DWORD),
-            ("dwExtraInfo", ctypes.c_size_t),
-        ]
-
-    class HARDWAREINPUT(ctypes.Structure):
-        _fields_ = [
-            ("uMsg", wintypes.DWORD),
-            ("wParamL", wintypes.WORD),
-            ("wParamH", wintypes.WORD),
-        ]
-
-    class INPUTUNION(ctypes.Union):
-        _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
-
-    class INPUT(ctypes.Structure):
-        _fields_ = [("type", wintypes.DWORD), ("union", INPUTUNION)]
-
-    inputs = []
-    for event_type, virtual_key, value in events:
-        if not is_host_keyboard_event(event_type, virtual_key):
-            raise ValueError(f"无效的雷电键盘事件: {event_type}/{virtual_key}")
-        flags = 0 if value else 0x0002
-        inputs.append(INPUT(1, INPUTUNION(ki=KEYBDINPUT(virtual_key, 0, flags, 0, 0))))
-    input_array = (INPUT * len(inputs))(*inputs)
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
-    user32.SendInput.restype = wintypes.UINT
-    sent = user32.SendInput(len(inputs), input_array, ctypes.sizeof(INPUT))
-    if sent != len(inputs):
-        raise ctypes.WinError(ctypes.get_last_error())
-
+def send_host_key_events(events, require_focus=True) -> None:
+    if events:raise RuntimeError("系统键盘回放已停用，请转换为游戏后台触控")
 
 class HostKeyboardRecorder:
     def __init__(

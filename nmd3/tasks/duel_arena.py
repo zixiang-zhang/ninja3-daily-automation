@@ -2268,10 +2268,9 @@ class Mode3v3Task(BaseTask):
         from nmd3.core.route import RoutePlayer
         from nmd3.core.host_pointer import HOST_POINTER_EVENT
         from nmd3.tasks.base import read_zones_safe
-        if any(e[0]==HOST_POINTER_EVENT for f in route.touch_frames for e in f.events):
-            try:self.nav.adb.prepare_host_pointer(focus=True)
-            except Exception as exc:
-                logger.warning("[3V3跑法] 雷电原生鼠标不可用，拒绝向其他窗口注入：%s",exc);return False
+        if prepared is None:
+            try:route=self.nav.adb.prepare_background_route(route)
+            except Exception as exc:logger.warning("[3V3跑法] 后台触控失败，不抢鼠标：%s",exc);return False
 
         no_hud_streak = [0]
         full=route.segment=="full"
@@ -2392,6 +2391,9 @@ class Mode3v3Task(BaseTask):
             for seg in ("first","second"):
                 route=self._resolve_route_for_segment(*key[:2],seg,context_text=key[2])
                 sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if route else None
+                if route:
+                    try:route=self.nav.adb.prepare_background_route(route)
+                    except Exception as exc:logger.warning("[3V3跑法] 后台触控无法预备：%s",exc);route=None;sync=None
                 prepared_routes[seg]=(route,sync)
                 if route:logger.info("[3V3跑法] 已准备 %s：%s",seg,route.name)
             prepared_key=key

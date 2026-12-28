@@ -271,6 +271,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_season_effect = ""
         self._route_battle_effect = ""
         self._route_clock_source = "adb"
+        self._route_key_curves = {}
         self._route_start_frame = ""
         self._route_video_thread=None
         self._route_record_error = ""
@@ -289,6 +290,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 self._route_instance_lock=InstanceLock(BASE_DIR).acquire()
                 client = AdbClient(emu_cfg, dict(self.cfg.get("safety", {}) or {}))
                 client.connect()
+                self._route_key_curves=client.route_key_curves()
                 if self._route_cancel_requested:raise RuntimeError("已取消待命")
                 adb = client.adb_path
                 serial = client.serial
@@ -323,7 +325,7 @@ class Nmd3AssistantGUI(tk.Tk):
                     self._route_stop_btn.config(state="normal")
                 if hasattr(self, "_route_status") and self._route_status.winfo_exists():
                     self._route_status.config(
-                        text=f"已连接 {serial}，等待单人训练战斗画面；鼠标和键盘录制时请保持雷电游戏窗口在前台。"
+                        text=f"已连接 {serial}，等待单人训练；手动录制时保持游戏前台，验证回放在后台运行。"
                         "检测到实际开局后自动录制，抵达目标只标记；随时点击停止并保存。"
                     )
 
@@ -543,7 +545,7 @@ class Nmd3AssistantGUI(tk.Tk):
                     end_marker_t=self._route_end_marker_t,
                     stop_on_boss=segment!="full",
                     visual_trace=trace_file, capture_error=self._route_record_error,
-                    setup_frame=self._route_setup_frame, season_effect=self._route_season_effect,battle_effect=self._route_battle_effect,clock_source=self._route_clock_source,
+                    setup_frame=self._route_setup_frame, season_effect=self._route_season_effect,battle_effect=self._route_battle_effect,clock_source=self._route_clock_source,host_key_curves=self._route_key_curves,
                     start_frame=getattr(self,"_route_start_frame", ""),
                     video_alignment_offset=(
                         video_recorder.alignment_offset if video_recorder is not None else 0.0

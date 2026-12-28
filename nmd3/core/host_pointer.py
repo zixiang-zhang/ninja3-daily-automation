@@ -151,63 +151,64 @@ def trim_pointer_events(events,start,end):
     return out
 
 class HostPointerPlayer:
-    def __init__(self, adb_path, serial):
-        self.windows=resolve_ld_windows(adb_path,serial)
-        if not self.windows:raise RuntimeError("unable to identify exact LDPlayer instance for mouse replay")
-        self.u=user32();self.pressed=False;self.started=False
-    def focus(self):
-        """Activate the exact emulator before entering battle, not on the first timed gesture."""
-        u=self.u;root,render=self.windows
-        if not canvas_rect(u,root,render):raise RuntimeError("invalid LDPlayer render window")
-        if u.GetForegroundWindow()==root:return
-        current=ctypes.windll.kernel32.GetCurrentThreadId()
-        foreground=u.GetForegroundWindow()
-        target_tid=u.GetWindowThreadProcessId(root,None)
-        foreground_tid=u.GetWindowThreadProcessId(foreground,None) if foreground else 0
-        attached=[]
-        try:
-            for tid in set((target_tid,foreground_tid)):
-                if tid and tid!=current and u.AttachThreadInput(current,tid,True):attached.append(tid)
-            if u.IsIconic(root):u.ShowWindow(root,9)
-            u.BringWindowToTop(root);u.SetForegroundWindow(root)
-        finally:
-            for tid in attached:u.AttachThreadInput(current,tid,False)
-        if u.GetForegroundWindow()!=root:raise RuntimeError("无法激活对应雷电窗口，请点击游戏窗口后重新验证")
-    def send(self,kind,value):
-        u=self.u;root,render=self.windows
-        if not self.started:
-            if u.GetForegroundWindow()!=root:self.focus()
-            self.started=True
-        rect=canvas_rect(u,root,render)
-        if not rect or u.GetForegroundWindow()!=root:raise RuntimeError("LDPlayer game window is not foreground; replay stopped")
-        x,y=unpack_position(value)
-        u.SetCursorPos(rect.left+round(x*(rect.right-rect.left)/1280),rect.top+round(y*(rect.bottom-rect.top)/720))
-        if kind==DOWN:
-            if self.pressed:raise ValueError("duplicate mouse down")
-            u.mouse_event(2,0,0,0,0);self.pressed=True
-        elif kind==UP:
-            if not self.pressed:raise ValueError("unexpected mouse up")
-            u.mouse_event(4,0,0,0,0);self.pressed=False
-        elif kind!=MOVE or not self.pressed:raise ValueError("invalid pointer move")
-    def release(self):
-        if self.pressed:self.u.mouse_event(4,0,0,0,0);self.pressed=False
-        self.started=False
+    """Removed foreground playback API; kept as an explicit compatibility error."""
+    def __init__(self,*args,**kwargs):
+        raise RuntimeError("前台鼠标回放已停用，请使用Android后台触控路线")
 
 class HostGameCapture:
-    """Fast foreground-only render capture. Never capture another window."""
+    """DPI-aware PrintWindow of exactly the LDPlayer render child.
+
+    Does not activate the window or capture the desktop behind it. Minimized,
+    hung or unavailable windows use the existing ADB framebuffer fallback.
+    """
     def __init__(self,adb_path,serial):
         self.windows=resolve_ld_windows(adb_path,serial)
         self.u=user32() if self.windows else None
+        self._last_signature=None
+        self._repeats=0
     def capture(self):
-        if not self.windows or self.u.GetForegroundWindow()!=self.windows[0]:return None
-        rect=canvas_rect(self.u,*self.windows)
-        if rect is None:return None
+        if not self.windows:return None
+        u=self.u;root,render=self.windows
+        if u.IsIconic(root) or not u.IsWindowVisible(root) or u.IsHungAppWindow(root):return None
+        if canvas_rect(u,root,render) is None:return None
         try:
-            from PIL import ImageGrab
             import numpy as np
             import cv2
-            rgb=np.asarray(ImageGrab.grab(bbox=(rect.left,rect.top,rect.right,rect.bottom)))
-            if self.u.GetForegroundWindow()!=self.windows[0] or rgb.ndim!=3 or rgb.shape[2]!=3:return None
-            if rgb.shape[:2]!=(rect.bottom-rect.top,rect.right-rect.left) or rgb.std()<2:return None
-            return cv2.resize(cv2.cvtColor(rgb,cv2.COLOR_RGB2BGR),(WIDTH,HEIGHT),interpolation=cv2.INTER_AREA)
-        except (OSError,ValueError,ImportError):return None
+            w=wintypes;g=ctypes.windll.gdi32
+            u.GetDC.argtypes=[w.HWND];u.GetDC.restype=w.HDC
+            u.ReleaseDC.argtypes=[w.HWND,w.HDC];u.PrintWindow.argtypes=[w.HWND,w.HDC,w.UINT]
+            g.CreateCompatibleDC.argtypes=[w.HDC];g.CreateCompatibleDC.restype=w.HDC
+            g.CreateCompatibleBitmap.argtypes=[w.HDC,ctypes.c_int,ctypes.c_int];g.CreateCompatibleBitmap.restype=w.HBITMAP
+            g.SelectObject.argtypes=[w.HDC,w.HGDIOBJ];g.SelectObject.restype=w.HGDIOBJ
+            g.DeleteObject.argtypes=[w.HGDIOBJ];g.DeleteDC.argtypes=[w.HDC]
+            g.GetDIBits.argtypes=[w.HDC,w.HBITMAP,w.UINT,w.UINT,ctypes.c_void_p,ctypes.c_void_p,w.UINT]
+            class Header(ctypes.Structure):
+                _fields_=[("size",w.DWORD),("width",w.LONG),("height",w.LONG),("planes",w.WORD),("bits",w.WORD),("compression",w.DWORD),("image",w.DWORD),("xp",w.LONG),("yp",w.LONG),("used",w.DWORD),("important",w.DWORD)]
+            rect=w.RECT()
+            if not u.GetClientRect(render,ctypes.byref(rect)):return None
+            width,height=rect.right,rect.bottom
+            if width<100 or height<100 or abs(width/height-16/9)>.08 or width*height>16_000_000:return None
+            dc=u.GetDC(render);mem=bm=old=None
+            if not dc:return None
+            try:
+                mem=g.CreateCompatibleDC(dc);bm=g.CreateCompatibleBitmap(dc,width,height)
+                if not mem or not bm:return None
+                old=g.SelectObject(mem,bm)
+                if not u.PrintWindow(render,mem,2):return None
+                if old:g.SelectObject(mem,old);old=None
+                data=(ctypes.c_ubyte*(width*height*4))()
+                header=Header(40,width,-height,1,32,0,0,0,0,0,0)
+                if g.GetDIBits(mem,bm,0,height,ctypes.byref(data),ctypes.byref(header),0)!=height:return None
+                bgr=cv2.resize(np.ctypeslib.as_array(data).reshape(height,width,4)[:,:,:3].copy(),(WIDTH,HEIGHT),interpolation=cv2.INTER_AREA)
+                if float(bgr[::16,::16].std())<2:return None
+                sig=bgr[::24,::24].tobytes()
+                self._repeats=self._repeats+1 if sig==self._last_signature else 0
+                self._last_signature=sig
+                if self._repeats>=4:return None
+                return bgr
+            finally:
+                if mem and old:g.SelectObject(mem,old)
+                if bm:g.DeleteObject(bm)
+                if mem:g.DeleteDC(mem)
+                u.ReleaseDC(render,dc)
+        except (OSError,ValueError,ImportError,ctypes.ArgumentError):return None
