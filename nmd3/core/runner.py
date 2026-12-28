@@ -27,7 +27,7 @@ from nmd3.tasks.basic_daily import (
     RedeemCodeTask,
 )
 from nmd3.tasks.cabin_patrol import BeastPatrolTask, NinjaCabinTrainingTask
-from nmd3.tasks.clan import ClanDailyTask
+from nmd3.tasks.clan import ClanDailyTask, clan_war_verified_complete
 from nmd3.tasks.duel_arena import ArenaDailyTask, Mode3v3Task
 from nmd3.tasks.region_hangup import RegionHangupTask
 from nmd3.tasks.shop_summon import (
@@ -166,6 +166,24 @@ def order_task_classes(classes, cfg) -> list:
     return ordered
 
 
+def arena_rank_reward_verified(results):
+    """Rank reward completion is a specific fact, not any non-error Arena result."""
+    return any(r.name==ArenaDailyTask.display_name and any(d in ("已领排行榜奖励","排行榜奖励今日已领(已核验)") for d in (r.details or [])) for r in results)
+
+
+def merge_top_event_tasks(classes, cfg):
+    """One combined hub visit when both enabled tasks are in this run.
+    Explicit standalone 猫太 tests and configurations with top events off remain available.
+    """
+    ids = {cls.task_id for cls in classes}
+    daily = cfg.get("daily", {})
+    if ({"maotai_daily_gift", "limited_event_claim"} <= ids
+            and daily.get("maotai_daily_gift", False)
+            and (daily.get("limited_event_claim", True) or daily.get("cum_recharge_daily", True))):
+        return [cls for cls in classes if cls.task_id != "maotai_daily_gift"]
+    return list(classes)
+
+
 def get_task_registry() -> Dict[str, Type[BaseTask]]:
     reg = {cls.task_id: cls for cls in TASK_CLASSES}
     # Keep standalone CLI debug aliases for backward compatibility
@@ -255,7 +273,7 @@ class DailyRunner:
 
             cn_today = datetime.now(timezone(timedelta(hours=8))).date()
             rec = CheckpointStore(self.log_dir / "checkpoint.json").get_record("_clan_war_done", day=cn_today)
-            if rec is not None:
+            if rec is not None and clan_war_verified_complete(rec.get("summary","")):
                 done_s = cn_today.isoformat()
                 if getattr(self, "nav", None) is not None:
                     setattr(self.nav, "_clan_war_done_date", done_s)
@@ -265,6 +283,9 @@ class DailyRunner:
         return ""
 
     def _mark_clan_war_done_today(self, summary: str = "") -> None:
+        if not clan_war_verified_complete(summary):
+            self._clan_war_retry_after=time.monotonic()+120.0
+            return
         cn_today = datetime.now(timezone(timedelta(hours=8))).date()
         self._clan_war_done_cn_date = cn_today.isoformat()
         if getattr(self, "nav", None) is not None:
@@ -281,6 +302,7 @@ class DailyRunner:
             pass
 
     def _check_clan_war_preempt(self) -> Optional[str]:
+        if time.monotonic()<getattr(self,"_clan_war_retry_after",0.0):return None
         return self.is_clan_war_preempt_due(self.cfg, self._clan_war_done_cn_date)
 
     def _execute_preempted_clan_war(self, reason: str) -> TaskResult:
@@ -513,11 +535,15 @@ class DailyRunner:
                     logger.info("[执行顺序] 自定义顺序生效: %s",
                                 " -> ".join(c.task_id for c in ordered_classes))
 
+            merged_classes = merge_top_event_tasks(ordered_classes,self.cfg)
+            if len(merged_classes) != len(ordered_classes):
+                logger.info("[顶部限时活动] 猫太每周惊喜合并至顶部活动，避免重复进出。")
+            ordered_classes = merged_classes
             task_instances = [cls(self.nav, self.cfg) for cls in ordered_classes]
             force_single = (
                 bool(force)
                 if force is not None
-                else (target_set is not None and len(ordered_classes) == 1)
+                else (target_set is not None and len(target_set) == 1)
             )
             deferred_rice_ball: List[tuple[int, Type[BaseTask]]] = []
             rank_res_idx: Optional[int] = None
@@ -538,7 +564,8 @@ class DailyRunner:
                 self._notify(RankPrestigeTask.task_id, "running", "后续日常完成，正在回忍阶补领奖励...")
                 try:
                     t_ret = time.time()
-                    ret_claimed, rem_after = RankPrestigeTask(self.nav, self.cfg).claim_only_return_pass()
+                    rank_task=RankPrestigeTask(self.nav,self.cfg)
+                    ret_claimed, rem_after = rank_task.claim_only_return_pass()
                     ret_dur = round(time.time() - t_ret, 1)
                 except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                     raise
@@ -560,6 +587,11 @@ class DailyRunner:
                 if add_notes:
                     prev_r.details.extend(add_notes)
                     prev_r.summary = f"{prev_r.summary}；{'；'.join(add_notes)}" if prev_r.summary else "；".join(add_notes)
+                if prev_r.status=="ok" and getattr(rank_task,"_rank_weekly_ok",False) and not rank_task._safety_cfg().get("_disable_checkpoint_write",False):
+                    try:
+                        rank_task._checkpoint_store().mark_completed(RankPrestigeTask.task_id,summary="回领核验忍阶每日任务已全部完成；"+rank_task._rank_weekly_summary,day=rank_task._game_day())
+                    except Exception as exc:
+                        logger.warning("[忍阶回领] 完成记录写入失败: %s",exc)
                 self._notify(RankPrestigeTask.task_id, prev_r.status, prev_r.summary)
                 logger.info(
                     "[忍阶回领] 完成 (%.1fs)：补领 %d 项，状态=%s",
@@ -649,8 +681,9 @@ class DailyRunner:
                     finally:
                         if is_clan_self:
                             setattr(self.nav, "_preempt_inhibited", prev_inh_self)
-                    if is_clan_self and ClanDailyTask._clan_war_schedule_state()[0] == "active" and "家族战" in (res.summary or "") and "跳过" not in (res.summary or ""):
-                        self._mark_clan_war_done_today(res.summary)
+                    if is_clan_self and ClanDailyTask._clan_war_schedule_state()[0] == "active":
+                        war_evidence=next((d for d in res.details if clan_war_verified_complete(d)),"")
+                        if war_evidence:self._mark_clan_war_done_today(war_evidence)
                 except ClanWarPreemptError as cw_exc:
                     cw_res = self._execute_preempted_clan_war(str(cw_exc))
                     results.append(cw_res)
@@ -860,9 +893,8 @@ class DailyRunner:
         by_name = {r.name: r for r in results}
         requested = set(requested_ids) if requested_ids is not None else None
         pending = []
-        for cls in TASK_CLASSES:
-            if requested is not None and cls.task_id not in requested:
-                continue
+        retry_classes=[cls for cls in TASK_CLASSES if requested is None or cls.task_id in requested]
+        for cls in merge_top_event_tasks(retry_classes,self.cfg):
             if not self._safe_is_enabled(cls(self.nav,self.cfg)):
                 continue
             r = by_name.get(cls.display_name)
@@ -900,7 +932,7 @@ class DailyRunner:
                 self.nav.check_control()
                 now = datetime.now()
                 cn_now = datetime.now(cn_tz)
-                effective_day = (now - timedelta(hours=reset_h, minutes=reset_m)).strftime("%Y-%m-%d")
+                effective_day = (cn_now - timedelta(hours=reset_h, minutes=reset_m)).strftime("%Y-%m-%d")
 
                 if last_full_day != effective_day:
                     if retry_day != effective_day:
@@ -916,7 +948,7 @@ class DailyRunner:
                     pending_daily_ids = self._daily_retry_ids(day_results)
                     retry_at = time.time() + poll_min * 60
                     arena_res = [r for r in day_results if name_to_id.get(r.name) == "arena_daily"]
-                    if _is_in_arena_21h_window(started_cn) and arena_res and all(r.status != "error" for r in arena_res):
+                    if _is_in_arena_21h_window(started_cn) and arena_rank_reward_verified(arena_res):
                         arena_21h_claimed_day = effective_day
                     pending_rice_ball_ids = [
                         name_to_id[r.name]
@@ -962,7 +994,7 @@ class DailyRunner:
                             mode_label="24h晚21点领竞技场排行奖励",
                             force=True,
                         )
-                        if all(r.status != "error" for r in r21):
+                        if arena_rank_reward_verified(r21):
                             arena_21h_claimed_day = effective_day
                         home_img = self.nav.capture(check_drift=False)
                     if pending_rice_ball_ids:

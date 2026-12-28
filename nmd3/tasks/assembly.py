@@ -113,6 +113,12 @@ class BountyDailyTask(BaseTask):
         sched = self.cfg.get("schedule", {})
         return float(max(5, int(sched.get("daemon_poll_minutes", 15))) * 60)
 
+    def _checkpoint_can_skip(self,record):
+        if not super()._checkpoint_can_skip(record):return False
+        if self.cfg.get("assembly",{}).get("bounty",{}).get("claim_daily_200_blood",True):
+            return "200龙血任务今日已全领(2/2" in record.get("summary","")
+        return True
+
     def _is_bounty_hall(self, img) -> bool:
         """悬赏令 hall markers: evidence from BOTH scrolls (inside one scroll
         only its own side shows, so a single side never proves the hall).
@@ -831,6 +837,12 @@ class BountyDailyTask(BaseTask):
         # 未领满（任务未完成/点击未核验）不报成功：降级未核验，下次重试。
         return False, (f"200龙血任务未领满(已领{done_count}/2，本次核验领取{claimed}项"
                        + (f"，{unverified_clicks}次点击未核验" if unverified_clicks else "") + ")")
+
+    def _recheck_200_dragon_blood(self) -> Tuple[bool, str]:
+        hall = self._enter_bounty_hall()
+        if hall is None or not self._is_bounty_hall(hall):
+            return False, "200龙血任务未核验大厅，保留待补领"
+        return self._claim_200_dragon_blood((150, 668))
 
     def _is_call_scroll_fast(self, img: np.ndarray) -> bool:
         """~2ms template check for the unique yellow '我的召令悬赏' button (bottom-right) -> we are on the 召令悬赏 board.
@@ -1684,7 +1696,7 @@ class BountyDailyTask(BaseTask):
                             continue
                         # If we exited the scroll onto Hall/unknown without reading Hall, skip filter on wrong page!
                         chk_after_b = self.nav.capture(check_drift=False)
-                        if not self._is_call_board(chk_after_b):
+                        if not self._is_call_scroll_fast(chk_after_b):
                             need_sync = True
                             continue
                     if rs_now is not None and (rem_s is None or rs_now <= rem_s):
@@ -2309,6 +2321,8 @@ class BountyDailyTask(BaseTask):
             or (want_fight and (rem_daily_hall is None or rem_daily_hall > 0))
         )
         daily_final_rem = rem_daily_hall
+        want_200 = bool(b_cfg.get("claim_daily_200_blood", True))
+        ok_200 = not want_200
         if need_enter_daily:
             self.nav.tap(360, 400, wait=2.6)  # Scroll unroll animation
             if want_free:
@@ -2348,8 +2362,6 @@ class BountyDailyTask(BaseTask):
             if b_cfg.get("claim_daily_200_blood", True):
                 ok_200, msg_200 = self._claim_200_dragon_blood((275, 672))
                 details.append(msg_200)
-                if not ok_200:
-                    has_unverified = True
 
             # Exit 每日悬赏 scroll back to 悬赏令 hall
             self.nav.tap(60, 52, wait=1.4)
@@ -2359,8 +2371,6 @@ class BountyDailyTask(BaseTask):
             if b_cfg.get("claim_daily_200_blood", True):
                 ok_200, msg_200 = self._claim_200_dragon_blood((150, 668))
                 details.append(msg_200)
-                if not ok_200:
-                    has_unverified = True
 
         # Step 4: Daily S 召令悬赏 (driven directly by 'S' in target_grades; camps until S==0, 0s fast-exit if already 0!)
         #         Rare weekly SS+ & infinite Helper are handled at tail end (CallBountyCampTask) so easy dailies run first!
@@ -2393,12 +2403,16 @@ class BountyDailyTask(BaseTask):
             elif any(k in own_msg for k in ("未核验", "未满3人", "未能")):
                 has_unverified = True
 
-        # Step 4.8: Re-check 200 Dragon Blood chest after S / Own-S bounties if Step 3 hadn't reached 2/2 yet!
-        if b_cfg.get("claim_200_dragon_blood", True) and not any("200龙血" in d and "已领" in d for d in details):
-            if any("打完" in d or "抢打" in d or "成功" in d or "完成" in d for d in details):
-                blood_msg2 = self._claim_200_dragon_blood_chest()
-                if blood_msg2 and "已领" in blood_msg2:
-                    details.append(f"战后补领:{blood_msg2}")
+        # Step 4.8: A subsequent S/own-S battle may unlock the two daily
+        # blood tasks. Retry from the verified hall, using the actual shared
+        # claimant and the same configuration switch. An earlier incomplete
+        # claim is superseded only by a verified 2/2 recheck.
+        if want_200 and not ok_200:
+            ok_200, blood_msg2 = self._recheck_200_dragon_blood()
+            details = [d for d in details if not ("200龙血" in d)]
+            details.append(f"战后复核:{blood_msg2}")
+        if want_200 and not ok_200:
+            has_unverified = True
 
         self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
         status = "partial" if has_unverified else "ok"

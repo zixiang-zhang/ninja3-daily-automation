@@ -7,7 +7,7 @@ import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -2829,7 +2829,8 @@ class BaseTask(ABC):
     def _game_day(self, now: Optional[datetime] = None) -> date:
         """游戏日日期键：按 schedule.daily_reset_hour/minute（默认 05:05）换算，
         凌晨重置前完成算昨日、重置后自动失效；daemon 跨天无需清理。"""
-        now = now or datetime.now()
+        cn_tz=timezone(timedelta(hours=8))
+        now = datetime.now(cn_tz) if now is None else (now.astimezone(cn_tz) if now.tzinfo is not None else now)
         sched = self.cfg.get("schedule", {}) if isinstance(self.cfg, dict) else {}
         try:
             reset = timedelta(
@@ -2900,6 +2901,36 @@ class BaseTask(ABC):
         else:
             logger.warning("[页面恢复] 未能恢复到主界面，顺现状继续执行「%s」（靠模块入口与偏离守卫兜底）。", self.display_name)
 
+    @staticmethod
+    def _checkpoint_timer_still_running(record, now=None) -> bool:
+        """A verified remaining timer is valid until its expected expiry (minus 2 min)."""
+        summary=record.get("summary","")
+        # Match contiguous Chinese countdown units, not arbitrary resource numbers.
+        timers=list(re.finditer(r"(?:(\d+)天)?\s*(?:(\d+)小时)?\s*(?:(\d+)分(?:钟)?)?\s*(?:(\d+)秒)?",summary))
+        seconds=[]
+        for match in timers:
+            if not any(match.groups()):continue
+            d,h,m,sec=(int(x or 0) for x in match.groups())
+            seconds.append(d*86400+h*3600+m*60+sec)
+        if not seconds:return False
+        try:
+            completed=datetime.fromisoformat(record["completed_at"])
+            elapsed=((now or datetime.now(completed.tzinfo))-completed).total_seconds()
+        except (TypeError,ValueError,KeyError):return False
+        # When dispatch text includes both nominal duration and remaining time,
+        # use the last (actual) timer, not the full nominal duration.
+        return 0<=elapsed<seconds[-1]-120
+
+    def _home_badge_absent(self,roi) -> bool:
+        try:
+            im=self.nav.capture(handle_interrupts=False,check_drift=False)
+            return bool(self.nav.is_home(im) and self.nav.vision.has_red_dot_badge(im,roi,threshold=.58)==False)
+        except Exception:return False
+
+    def _checkpoint_can_skip(self, record) -> bool:
+        # Repeat-by-design modules may override this with stronger evidence.
+        return not self.checkpoint_exempt and self.task_id not in self.CHECKPOINT_EXEMPT_TASK_IDS
+
     def execute(self, force: bool = False) -> TaskResult:
         """抗干扰外壳：checkpoint 跳过已完成 -> 看门狗 -> 偏离/异常自愈执行
         -> ok 写 checkpoint。force=True（单模块调试）绕过 checkpoint 跳过。"""
@@ -2912,8 +2943,6 @@ class BaseTask(ABC):
         game_day = self._game_day()
         checkpoint_skip = (
             not force
-            and not self.checkpoint_exempt
-            and self.task_id not in self.CHECKPOINT_EXEMPT_TASK_IDS
             and self._cfg_bool(safety.get("resume_skip_completed", True), True)
         )
         if checkpoint_skip:
@@ -2923,7 +2952,7 @@ class BaseTask(ABC):
             except Exception as exc:  # checkpoint 读失败绝不阻断任务
                 logger.warning("[checkpoint] 读取完成记录失败(%s)，照常执行「%s」。", exc, self.display_name)
                 record = None
-            if record is not None:
+            if record is not None and self._checkpoint_can_skip(record):
                 logger.info(
                     "[checkpoint] 模块「%s」今日(%s)已于 %s 完成，跳过续做（单模块调试 force 可强制重跑）。",
                     self.display_name,

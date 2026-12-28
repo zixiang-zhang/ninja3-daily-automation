@@ -824,22 +824,24 @@ class AdbClient:
     def _screencap_png(self, serial: str) -> np.ndarray:
         """Fallback PNG capture (for emulators with non-standard raw framebuffer headers)."""
         raw = b""
+        transport_error = None
         for attempt in range(2):
             try:
+                serial = self.ensure_connected()
                 res = self._run_adb(["-s", serial, "exec-out", "screencap", "-p"], check=True, timeout=15.0)
                 raw = res.stdout
+                transport_error = None
                 if raw.startswith(b"\x89PNG"):
                     break
             except Exception as e:
+                transport_error = e
                 logger.warning("screencap PNG attempt %d failed: %s", attempt + 1, e)
                 self._connected = False
-                try:
+                self.close_shell()
+                if attempt == 0:
                     time.sleep(0.4)
-                    serial = self.connect()
-                except Exception as conn_e:
-                    logger.warning("screencap PNG reconnect attempt %d failed: %s", attempt + 1, conn_e)
-                    if attempt == 1:
-                        raise
+        if transport_error is not None:
+            raise RuntimeError(f"ADB 截屏失败（重连后仍无响应，保留现场）: {transport_error}") from transport_error
 
         if not raw.startswith(b"\x89PNG"):
             tmp = Path(tempfile.gettempdir()) / f"_nmd3_cap_{random.randint(1000, 9999)}.png"
@@ -1142,15 +1144,37 @@ class AdbClient:
             self._run_adb(["-s", serial, "shell", "input", "keyevent", str(code)])
 
     def get_foreground_focus(self) -> str:
-        serial = self.ensure_connected()
-        out = self._exec_shell_fast("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", timeout=5.0)
+        """Read-only focus probe; reconnect the same device after a dead shell.
+
+        A persistent-shell timeout invalidates the connection. Never send the
+        fallback against a stale serial without health-checking it first, and
+        never convert a transport error into a successful empty-focus result.
+        """
+        cmd = "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'"
+        try:
+            out = self._exec_shell_fast(cmd, timeout=5.0)
+        except (OSError,RuntimeError,subprocess.SubprocessError):
+            self._connected=False
+            self.close_shell()
+            out=None
         if out is not None:
             return out
-        res = self._run_adb(
-            ["-s", serial, "shell", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'"],
-            check=False,
-        )
-        return res.stdout.decode("utf-8", errors="replace")
+        last_error = None
+        for attempt in range(2):
+            try:
+                serial = self.ensure_connected()
+                res = self._run_adb(["-s", serial, "shell", cmd], check=False, timeout=8.0)
+                if res.returncode != 0:
+                    raise RuntimeError(f"ADB foreground query returned {res.returncode}")
+                return res.stdout.decode("utf-8", errors="replace")
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                last_error = exc
+                self._connected = False
+                self.close_shell()
+                if attempt == 0:
+                    logger.warning("ADB 前台检测失败，尝试重连同一设备: %s", exc)
+                    time.sleep(0.5)
+        raise RuntimeError(f"ADB 前台检测失败（同一模拟器重连仍未恢复）: {last_error}") from last_error
 
     CHANNEL_SDK_FOCUS_TOKENS = (
         "xiaomi.gamecenter", "migamesdk",

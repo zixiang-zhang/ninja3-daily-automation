@@ -490,6 +490,13 @@ class GameNavigator:
         # ===== Layer 1: Fast Visual Templates (<6ms, zero OCR!) =====
         if self._is_home_fast(img):
             return "home"
+        # Real 武道大会 top title: champion/group artwork can imitate combat discs.
+        if self.vision.match_template(img,"wudao_title",roi=(95,0,660,135),threshold=.87) is not None:
+            return "wudao"
+        # Verified card overlay has six slots and a uniquely worded equip button.
+        if self.vision.match_template(img,"abyss_card_equip_btn",roi=(1030,320,1265,413),threshold=.88) is not None:
+            text=self.vision.read_text_concat(img,roi=(160,400,1150,450)) or ""
+            if "深渊卡" in text and "周五" in text:return "abyss_cards"
         # 1b. Call Bounty scroll gold '我的召令悬赏' button template (<2ms)
         if self.vision.match_template(img, "call_my_btn", roi=(960, 610, 1270, 718), threshold=0.82) is not None:
             return "bounty"
@@ -503,6 +510,9 @@ class GameNavigator:
         top_bar = "".join(b.text for b in boxes if b.cy <= 125) if boxes else ""
         bot_bar = "".join(b.text for b in boxes if b.cy >= 585) if boxes else ""
         modal_hdr = "".join(b.text for b in boxes if 115 <= b.cy <= 230 and 300 <= b.cx <= 980) if boxes else ""
+
+        if "深渊冒险" in zone_txt and "深渊卡牌" in zone_txt:
+            return "abyss_home"
 
         # Holiday / Promo / Update gift modal overlaid on dimmed Home (e.g. 万事顺意礼包 / 圣诞礼包 / 限购一次):
         # MUST be classified BEFORE top_left checks, EXCEPT never hijack Chat drawer if Chat top tabs are visible!
@@ -2317,6 +2327,15 @@ class GameNavigator:
             page = self.detect_page(img)
             if page == "home":
                 return True
+            if page == "wudao":
+                self.tap(55,53,wait=1.6,check_drift=False)
+                continue
+            if page == "abyss_cards":
+                self.tap(1215,45,wait=1.0,check_drift=False)
+                continue
+            if page == "abyss_home":
+                self.tap(55,53,wait=1.4,check_drift=False)
+                continue
             if page in ("unknown", "snow_realm", "combat_settle") and dismiss_snow_solo_statistics(self,img):
                 continue
 

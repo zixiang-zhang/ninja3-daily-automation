@@ -157,7 +157,7 @@ class CheckpointStore:
             bucket[str(task_id)] = {
                 "status": "ok",
                 "completed_at": datetime.now().isoformat(timespec="seconds"),
-                "summary": str(summary or "")[:200],
+                "summary": str(summary or "")[:1000],
             }
             if len(data["days"]) > _MAX_DAY_BUCKETS:
                 for old_key in sorted(data["days"])[: len(data["days"]) - _MAX_DAY_BUCKETS]:

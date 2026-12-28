@@ -140,8 +140,13 @@ class SafeEventTask(BaseTask):
         if hub == "top_limited":
             if not self.nav.return_home():
                 return False
-            self.nav.tap(505, 52, wait=1.3, check_drift=False)  # 顶部限时活动横幅（同 LimitedEventTask）
-            img = self.nav.capture(check_drift=False)
+            home=self.nav.capture(check_drift=False)
+            banner=self.nav.vision.find_text(home,["月","刃间","飘雪","限时"],roi=(420,10,660,82))
+            self.nav.tap(banner.cx if banner else 526, max(32,min(62,banner.cy)) if banner else 48,wait=1.8,check_drift=False)
+            img=self.nav.capture(check_drift=False)
+            if self.nav.is_home(img):
+                self.nav.tap(545,52,wait=1.5,check_drift=False)
+                img=self.nav.capture(check_drift=False)
             # 收紧打开判定：非主界面不等于限时活动页（可能误入任意页），
             # 须分类为 limited_event/maotai，或强文案组合（活动时间+剩余/限时/特惠）。
             page = self.nav.detect_page(img)
@@ -2587,6 +2592,41 @@ class WudaoDahuiTask(SafeEventTask):
     hubs = ("duel",)
     hub_key = "duel"
     extra_forbidden = ("报名", "参赛", "开始匹配", "切磋")
+
+    unverified = False  # 2026-12-28 real four-group title and exit verified.
+
+    def _verify_page(self):
+        # Don't match the duel card itself or generic combat.
+        return self.nav.detect_page(self._capture_raw())=="wudao"
+
+    def _group_states(self,img):
+        states=[]
+        for name,x1,x2 in (("天枢",30,304),("天璇",320,601),("天玑",613,895),("天权",910,1185)):
+            text=(self.nav.vision.read_text_concat(img,roi=(x1,410,x2,520)) or "").replace(" ","")
+            if "后开始入" in text:status="countdown"
+            elif "开放时间" in text:status="future"
+            elif any(k in text for k in ("已结束","已结算","冠军")):status="settled"
+            elif any(k in text for k in ("入场","报名","参赛","领取")):status="active"
+            else:status="unknown"
+            states.append((name,status,text))
+        return states
+
+    def _finish(self,status,details):
+        frame=self._capture_raw()
+        if self.nav.detect_page(frame)=="wudao":
+            self._last_wudao_states=self._group_states(frame)
+            details.append("四组状态:"+"、".join(f"{name}:{txt or '未识别'}" for name,_,txt in self._last_wudao_states))
+        return super()._finish(status,details)
+
+    def run(self):
+        self._last_wudao_states=[]
+        result=super().run()
+        if result.status=="ok" and "暂无可领免费奖励" in result.summary:
+            states=self._last_wudao_states
+            safe_closed=bool(states and all(state in ("countdown","future","settled") for _,state,_ in states))
+            result.status="skipped" if safe_closed else "partial"
+            result.summary += "；目前无可领项，不标为全天完成" if safe_closed else "；组别开放/领奖状态仍需核验，不标已完成"
+        return result
 
     @property
     def auto_combat(self) -> bool:

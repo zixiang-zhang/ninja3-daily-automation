@@ -29,6 +29,11 @@ class MailClaimTask(BaseTask):
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("daily", {}).get("mail_claim", True))
 
+    def _checkpoint_can_skip(self,record):
+        summary=record.get("summary","")
+        return (any(k in summary for k in ("邮箱红点已核验清零","已核验邮箱无待领附件与未读红点")) and
+                self._home_badge_absent((1140,10,1188,54)))
+
     def _fast_cap(self) -> np.ndarray:
         fast_fn = getattr(getattr(self.nav, "adb", None), "screencap_fast", None)
         return fast_fn() if fast_fn is not None else self.nav.capture(check_drift=False)
@@ -84,8 +89,7 @@ class MailClaimTask(BaseTask):
 
         self.nav.human_pause(0.4, 0.75)
         # Step 1: Click 一键领取 at (323, 628) for attachment mails
-        if not self.nav.tap_text("一键领取", roi=(220, 580, 430, 680), wait=1.25, img=img):
-            self.nav.tap(323, 628, wait=1.25)
+        self.nav.tap_text("一键领取", roi=(220, 580, 430, 680), wait=1.25, img=img)
         claimed_popups = int(self.nav.dismiss_reward_popups(max_clicks=4) or 0)
 
         # Step 2: Tap any remaining unread pure-text/notice mails (e.g. 来自离的信件 / 恭喜获得称号) to clear their red dots!
@@ -94,15 +98,17 @@ class MailClaimTask(BaseTask):
         self.nav.human_pause(0.35, 0.65)
         # Close mail popup
         self.nav.tap(1170, 92, wait=0.85)
+        if not self._home_badge_absent((1140,10,1188,54)):
+            return TaskResult(self.display_name,"partial",f"邮件附件弹窗{claimed_popups}次，已清除未读{unread_cleared}封；收尾邮箱红点未核验清零")
         if claimed_popups > 0 and unread_cleared > 0:
             logger.info("[邮件一键领] ✓ 已领附件奖励并清零 %d 封未读红点邮件，直接退出！", unread_cleared)
-            return TaskResult(self.display_name, "ok", f"已一键领取邮件附件并清除 {unread_cleared} 封未读红点邮件")
+            return TaskResult(self.display_name, "ok", f"已一键领取邮件附件并清除 {unread_cleared} 封未读红点邮件；邮箱红点已核验清零")
         if claimed_popups > 0:
             logger.info("[邮件一键领] ✓ 已一键领取邮件附件奖励并核验无未读红点，直接退出！")
-            return TaskResult(self.display_name, "ok", "已一键领取邮件附件奖励并核验清空")
+            return TaskResult(self.display_name, "ok", "已一键领取邮件附件奖励并核验清空；邮箱红点已核验清零")
         if unread_cleared > 0:
             logger.info("[邮件一键领] ✓ 已清零 %d 封未读红点邮件，直接退出！", unread_cleared)
-            return TaskResult(self.display_name, "ok", f"已阅读清除 {unread_cleared} 封未读红点邮件")
+            return TaskResult(self.display_name, "ok", f"已阅读清除 {unread_cleared} 封未读红点邮件；邮箱红点已核验清零")
         logger.info("[邮件一键领] ✓ 邮箱已无待领附件与未读红点，直接退出！")
         return TaskResult(self.display_name, "ok", "已核验邮箱无待领附件与未读红点，直接退出")
 
@@ -296,6 +302,7 @@ class FriendRiceBallTask(BaseTask):
             return TaskResult(self.display_name, "error", "无法打开好友界面")
 
         details = []
+        receive_verified = not want_receive
         if want_receive:
             # Step 1: Open 收取饭团 popup at top-right (1216, 70) and verify opened
             popup_ok = False
@@ -315,27 +322,27 @@ class FriendRiceBallTask(BaseTask):
             m_before = re.search(r"(\d+\s*/\s*\d+)", header_before)
             before_str = m_before.group(1).replace(" ", "") if m_before else ""
 
-            # 全部回赠 at (425, 650)
-            if not self.nav.tap_text("全部回赠", roi=(280, 610, 560, 695), wait=1.0, img=img):
-                self.nav.tap(425, 650, wait=1.0)
-            self.nav.dismiss_reward_popups(2)
-            # 全部收取 at (912, 650)
-            if not self.nav.tap_text("全部收取", roi=(770, 610, 1060, 695), wait=1.2, img=img):
-                self.nav.tap(912, 650, wait=1.2)
-            self.nav.dismiss_reward_popups(2)
+            # A visible free action is required, never blind-tap an already exhausted popup.
+            if self.nav.tap_text("全部回赠",roi=(280,610,560,695),wait=1.0,img=img):
+                self.nav.dismiss_reward_popups(2)
+            img=self.nav.capture()
+            before_max=bool(m_before and int(before_str.split('/')[0])>=int(before_str.split('/')[1])>0)
+            if not before_max and self.nav.tap_text("全部收取",roi=(770,610,1060,695),wait=1.2,img=img):
+                self.nav.dismiss_reward_popups(2)
 
             # Re-read header AFTER claiming so history logs real "0/15 → 15/15" proof!
             after_pop = self.nav.capture()
             header_after = self.nav.vision.read_text_concat(after_pop, roi=(500, 20, 1120, 95))
             m_after = re.search(r"(\d+\s*/\s*\d+)", header_after)
-            after_str = m_after.group(1).replace(" ", "") if m_after else before_str
+            after_str = m_after.group(1).replace(" ", "") if m_after else ""
+            receive_verified=bool(m_after and int(after_str.split("/")[0])>=int(after_str.split("/")[1])>0)
 
             if before_str and after_str and before_str != after_str:
                 details.append(f"饭团今日已领取: {before_str} → {after_str}")
             elif after_str:
                 details.append(f"饭团今日已领取: {after_str}")
             else:
-                details.append(f"收取弹窗: {header_after or header_before}")
+                details.append("饭团领取次数未核验")
 
             # Close popup by tapping outside left margin ONLY if popup is still open
             # (tapping (60, 50) when popup already closed hits Friends back-arrow and crashes want_send!)
@@ -369,7 +376,9 @@ class FriendRiceBallTask(BaseTask):
             details.append(f"列表补送: {sent_count}人")
 
         self.nav.return_home()
-        return TaskResult(self.display_name, "ok", "；".join(details) or "已完成饭团互赠", details=details)
+        if not receive_verified:
+            details.append("今日饭团未达领取上限或未核验，待新饭团")
+        return TaskResult(self.display_name, "ok" if receive_verified else "partial", "；".join(details) or "已完成饭团互赠", details=details)
 
 
 class RankPrestigeTask(BaseTask):
@@ -379,10 +388,69 @@ class RankPrestigeTask(BaseTask):
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("daily", {}).get("rank_prestige_claim", True))
 
+    def _checkpoint_can_skip(self, record) -> bool:
+        summary=record.get("summary","")
+        if (not self._weekly_rank_record() or getattr(self.nav,"_pending_rank_quests",[]) or
+                not any(k in summary for k in ("忍阶每日任务已全部完成(已核验)","其余忍阶每日任务与宝箱均已完成","回领核验忍阶每日任务已全部完成"))):
+            return False
+        # A fresh home red dot may announce newly unlocked mainline/box rewards.
+        # No panel visit unless the already verified tasks have new evidence.
+        try:
+            im=self.nav.capture(handle_interrupts=False,check_drift=False)
+            return self.nav.is_home(im) and not self.nav.vision.has_red_dot_badge(im,(0,10,125,112),threshold=.58)
+        except Exception:return False
+
+    def _rank_week_key(self):
+        from datetime import timedelta
+        day=self._game_day()
+        return day-timedelta(days=day.weekday())
+
+    def _weekly_rank_record(self):
+        try:
+            return self._checkpoint_store().get_record("_rank_weekly_random_items",day=self._rank_week_key())
+        except Exception:
+            return None
+
+    def _weekly_rank_state(self,img):
+        if self.nav.detect_page(img)!="rank":return "unknown"
+        text=(self.nav.vision.read_text_concat(img,roi=(540,215,1110,545)) or "").replace(" ","")
+        next_tab=self.nav.vision.has_text(img,["下一忍阶"],roi=(980,640,1275,718))
+        if not next_tab:return "unknown"
+        if "每周随机道具" in text and "领取" in text:return "ready"
+        if "每周随机获得道具" in text and ("得分加成" in text or "忍币加成" in text):return "claimed"
+        return "unknown"
+
+    def _check_weekly_rank_items(self,img):
+        if self._weekly_rank_record():
+            return True,"忍阶每周道具本周已核验领取"
+        state=self._weekly_rank_state(img)
+        if state=="unknown" and self.nav.detect_page(img)=="rank":
+            if self.nav.tap_text("当前忍阶",roi=(980,640,1275,718),wait=1.1,img=img,check_drift=False):
+                img=self.nav.capture(check_drift=False);state=self._weekly_rank_state(img)
+        clicked=False
+        if state=="ready":
+            self.nav.tap(800,365,wait=1.2,check_drift=False)
+            self.nav.dismiss_reward_popups(3)
+            clicked=True
+            for _ in range(3):
+                img=self.nav.capture(check_drift=False);state=self._weekly_rank_state(img)
+                if state=="claimed":break
+                self.nav.sleep(.5)
+        if state!="claimed":return False,"忍阶每周道具状态未核验"
+        msg="忍阶每周随机道具已领取并核验" if clicked else "忍阶每周道具本周已领取(实机核验)"
+        if not self._safety_cfg().get("_disable_checkpoint_write",False):
+            try:self._checkpoint_store().mark_completed("_rank_weekly_random_items",summary=msg,day=self._rank_week_key())
+            except Exception:pass
+        return True,msg
+
     def _open_next_rank_page(self) -> bool:
         if not self.nav.goto_home_entry("rank", wait=1.5, expected_pages={"rank"}):
             return False
         img = self.nav.capture()
+        if not getattr(self,"_rank_weekly_checked",False):
+            self._rank_weekly_ok,self._rank_weekly_summary=self._check_weekly_rank_items(img)
+            self._rank_weekly_checked=True
+            img=self.nav.capture(check_drift=False)
         # IMPORTANT: If a rank reward/daily quest is ready, tapping 绝忍 may open 下一忍阶 directly!
         # Strictly match right-panel quest headers ('忍阶宝箱 / 每日任务 / 主线任务') in (580,100,1265,340)
         # so '当前忍阶' overview screen NEVER fools this check, and NEVER tap (1150, 685) when already on 下一忍阶!
@@ -688,9 +756,14 @@ class RankPrestigeTask(BaseTask):
             self.nav.return_home()
             return claimed, list(getattr(self.nav, "_pending_rank_quests", []))
         remaining_quests = self._read_active_daily_quests(final_img)
+        if not remaining_quests and "每日任务已完成" not in (self.nav.vision.read_text_concat(final_img,roi=(600,215,1245,560)) or ""):
+            self.nav.return_home()
+            return claimed, list(getattr(self.nav,"_pending_rank_quests",[])) or ["忍阶每日任务未核验"]
         rem_names = [q for q, _, _ in remaining_quests]
         pending_non_3v3 = [q for q in rem_names if "3V3" not in q.upper()]
         setattr(self.nav, "_pending_rank_quests", pending_non_3v3)
+        if not getattr(self,"_rank_weekly_ok",False):
+            rem_names.append("忍阶每周随机道具未核验")
         self.nav.return_home()
         return claimed, rem_names
 
@@ -700,7 +773,7 @@ class RankPrestigeTask(BaseTask):
             self.nav.return_home()
             return TaskResult(self.display_name, "error", "无法打开忍阶「下一忍阶」界面")
 
-        details: List[str] = []
+        details: List[str] = [getattr(self,"_rank_weekly_summary","忍阶每周道具状态未核验")]
         claimed = self._claim_all_ready_on_rank_page()
 
         auto_do = bool(self.cfg.get("daily", {}).get("rank_auto_do_daily_quests", True))
@@ -814,17 +887,22 @@ class RankPrestigeTask(BaseTask):
                 needs_rice_ball_retry=rice_ball_shortage,
             )
         remaining_quests = self._read_active_daily_quests(final_img)
-
+        panel=self.nav.vision.read_text_concat(final_img,roi=(600,215,1245,560)) or ""
+        ready_claims=bool(self.find_green_completed_quest_rows(final_img))
+        weekly_ok=bool(getattr(self,"_rank_weekly_ok",False))
         self.nav.return_home()
         if not remaining_quests:
+            if "每日任务已完成" not in panel or ready_claims:
+                details.append("忍阶每日任务或可领取状态未核验，保留待续做")
+                return TaskResult(self.display_name,"partial","；".join(details),details=details)
             setattr(self.nav, "_rank_daily_all_done", True)
             details.append("忍阶每日任务已全部完成(已核验)")
-            return TaskResult(self.display_name, "ok", "；".join(details), details=details)
+            return TaskResult(self.display_name, "ok" if weekly_ok else "partial", "；".join(details), details=details)
 
         rem_names = [q for q, _, _ in remaining_quests]
-        if all("3V3" in q.upper() for q in rem_names):
+        if all("3V3" in q.upper() for q in rem_names) and not ready_claims:
             details.append("其余忍阶每日任务与宝箱均已完成(已按安全策略跳过3V3)")
-            return TaskResult(self.display_name, "ok", "；".join(details), details=details)
+            return TaskResult(self.display_name, "ok" if weekly_ok else "partial", "；".join(details), details=details)
         pending_non_3v3 = [q for q in rem_names if "3V3" not in q.upper()]
         setattr(self.nav, "_pending_rank_quests", pending_non_3v3)
         logger.info(
@@ -974,6 +1052,7 @@ class BattlePassTask(BaseTask):
         daily_state, img, progress_txt = self._open_daily_trial_tab()
 
         m_prog = None
+        claim_unverified = False
         if daily_state == "ready":
             details.append(progress_txt if "进度" in progress_txt else f"今日试炼进度: {progress_txt}")
             m_prog = re.search(r"(\d+)", progress_txt)
@@ -1018,8 +1097,13 @@ class BattlePassTask(BaseTask):
                 if not self._is_bp_chest_claimed(img, cx):
                     self.nav.tap(cx, 615, wait=0.85)
                     self.nav.dismiss_reward_popups(2)
-                    chest_claimed += 1
                     img = self.nav.capture()
+                    if self._read_daily_trial_progress(img) and self._is_bp_chest_claimed(img,cx):
+                        chest_claimed += 1
+                    else:
+                        claim_unverified=True
+                        details.append("每日试炼宝箱点击后未核验领取")
+                        break
             if chest_claimed:
                 logger.info("[战令一站式] ① 每日试炼：%s，已领取活跃宝箱 %d 个！", progress_txt, chest_claimed)
                 details.append(f"领取每日试炼宝箱 {chest_claimed} 次")
@@ -1063,8 +1147,15 @@ class BattlePassTask(BaseTask):
                     has_tab_badge,
                 )
                 self.nav.tap(tx, ty, wait=1.2)
-                self.nav.dismiss_reward_popups(3)
-                details.append("已一键领取试炼奖励")
+                dismissed=int(self.nav.dismiss_reward_popups(3) or 0)
+                after=self.nav.capture()
+                btn_left=self.nav.vision.has_red_dot(after,(665,608,765,675),min_pixels=25)
+                tab_left=self.nav.vision.has_red_dot(after,(720,58,800,112),min_pixels=20)
+                if dismissed>0 or (not btn_left and not tab_left):
+                    details.append("已一键领取试炼奖励")
+                else:
+                    claim_unverified=True
+                    details.append("试炼奖励一键领取后红点仍在(未核验)")
             else:
                 logger.info("[战令一站式] ③ 试炼奖励：当前无可领等级奖励(无红点或无一键领取按钮)，跳过。")
 
@@ -1072,7 +1163,7 @@ class BattlePassTask(BaseTask):
         if not home_ok:
             details.append("未能退出战令回主界面")
             return TaskResult(self.display_name, "partial", "；".join(details), details=details)
-        if not m_prog:
+        if not m_prog or claim_unverified:
             return TaskResult(self.display_name, "partial", "；".join(details), details=details)
         return TaskResult(self.display_name, "ok", "；".join(details), details=details)
 
@@ -1091,6 +1182,12 @@ class LimitedEventTask(BaseTask):
     def is_enabled(self) -> bool:
         d = self.cfg.get("daily", {})
         return bool(d.get("limited_event_claim", True) or d.get("cum_recharge_daily", True))
+
+    def _checkpoint_can_skip(self,record):
+        if not super()._checkpoint_can_skip(record):return False
+        if self.cfg.get("daily",{}).get("maotai_daily_gift",False):
+            return "猫太" in record.get("summary","")
+        return True
 
     @staticmethod
     def _is_weapon_lore_page(page_txt: str) -> bool:
@@ -1413,16 +1510,6 @@ class LimitedEventTask(BaseTask):
             # 2) 「雪原剑客行」等武器秘闻页签主动点开核验4章是否全部领完！
             if not limited_unverified:
                 cur_sb = self.nav.capture()
-                # Same verified implementation as standalone; never scan paid cards.
-                if bool(self.cfg.get("daily", {}).get("maotai_daily_gift", False)):
-                    from nmd3.tasks.shop_summon import MaotaiGiftTask
-                    mt_status, mt_summary = MaotaiGiftTask.claim_weekly_in_hub(self.nav, cur_sb)
-                    details.append(mt_summary)
-                    if mt_status == "ok":
-                        claimed_limited += 1
-                    elif mt_status == "partial":
-                        limited_unverified += 1
-
                 self.nav.swipe(115, 580, 115, 180, ms=450, wait=0.9)
                 bot_sb = self.nav.capture()
                 for b in self.nav.vision.ocr(bot_sb, roi=(10, 95, 245, 705)):
@@ -1469,6 +1556,14 @@ class LimitedEventTask(BaseTask):
             details.append(f"限时活动巡检领取 {claimed_limited} 项（已核验）")
             if limited_unverified:
                 details.append(f"{limited_unverified} 次限时活动领取点击未核验到账")
+        # 猫太 is an independent free weekly check in the SAME open hub.
+        # Always honor its own switch even if another event is incomplete.
+        if bool(d.get("maotai_daily_gift", False)):
+            from nmd3.tasks.shop_summon import MaotaiGiftTask
+            mt_status, mt_summary = MaotaiGiftTask.claim_weekly_in_hub(self.nav,self.nav.capture(check_drift=False))
+            details.append(mt_summary)
+            if mt_status == "partial":
+                limited_unverified += 1
         if want_cum and not cum_checked and not any("累充页未找到" in d for d in details):
             details.append("累充页未找到（未核验）")
 
@@ -2214,6 +2309,7 @@ class RedDotSweepTask(BaseTask):
         clan_opp_runs: List[str] = []
         cap_reached = False
         consecutive_pouch_fails = 0
+        private_verified=False
         max_friends = 180
         max_scrolls_per_dir = 75
 
@@ -2298,6 +2394,7 @@ class RedDotSweepTask(BaseTask):
                     if at_top or not self._has_private_tab_unread(cur_img):
                         break
 
+            private_verified=(self.nav.detect_page(cur_img)=="chat" and (cap_reached or not self._has_private_tab_unread(cur_img)) and not consecutive_pouch_fails)
             # 3. Switch to 家族 tab once: grab unclaimed 忍币/勾玉红包 + opportunistically join live not-full 悬赏/BOSS!
             clan_envelope_notes, clan_opp_runs = self._sweep_clan_chat_opportunistic()
         finally:
@@ -2328,5 +2425,9 @@ class RedDotSweepTask(BaseTask):
             parts.append("家族频道暂无未领红包")
         if clan_opp_runs:
             parts.append(f"顺手打家族未满车 {len(clan_opp_runs)} 场({'、'.join(clan_opp_runs)})")
+        if private_verified:
+            parts.append("私聊领取状态已核验")
+        else:
+            parts.append("私聊仍有未读或钱袋未核验，保留待续做")
         summary = "；".join(parts)
-        return TaskResult(self.display_name, "ok", summary, details=parts)
+        return TaskResult(self.display_name, "ok" if private_verified else "partial", summary, details=parts)

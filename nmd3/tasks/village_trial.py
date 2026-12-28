@@ -180,6 +180,18 @@ class VillageTrialTask(BaseTask):
             vt_cfg.get("resource_priority", ["忍币", "随机纹石", "忍币", "随机纹石", "锤子", "锤子"])
         )
 
+        # Home shows the current rice-ball balance: if insufficient, avoid
+        # opening the entire Assembly/Village sequence. This is temporary, not
+        # a completed daily ledger entry; later recovery can retry normally.
+        try:
+            home=self.nav.capture(handle_interrupts=False,check_drift=False)
+            if self.nav.is_home(home):
+                balance=self.nav.vision.read_rice_balls(home)
+                if balance is not None and balance<5:
+                    return TaskResult(self.display_name,"skipped",f"主界面已核验饭团不足({balance}<5)，暂不进入试炼")
+        except (AttributeError,TypeError):
+            pass
+
         if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "village_trial"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 

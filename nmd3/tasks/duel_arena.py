@@ -26,6 +26,15 @@ class ArenaDailyTask(BaseTask):
     hub_key = "duel"
     idempotent = False
 
+    def _checkpoint_can_skip(self,record):
+        if not super()._checkpoint_can_skip(record):return False
+        a=self.cfg.get("duel",{}).get("arena",{})
+        summary=record.get("summary","")
+        if a.get("cat_lottery_claim_chests",False) and not any(k in summary for k in ("已领累计箱(已核验","累计箱已无待领(按钮已灰置)")):
+            return False
+        if a.get("cat_lottery_enabled",False) and "竞技币已抽完" not in summary:return False
+        return True
+
     def required_squad_slot(self) -> int:
         sq = self.cfg.get("squad", {})
         return int(sq.get("arena_slot", 0)) if bool(sq.get("enabled", False)) else 0
@@ -824,6 +833,24 @@ class ArenaDailyTask(BaseTask):
             return f"今日问答已核验全部答完{chest_note}", True
         return f"问答未核验全部完成(本次答{answered}题{learn_note}{chest_note}{fail_chest_note})", False
 
+    @staticmethod
+    def _cat_chest_button_disabled(img, box, vision) -> bool:
+        """Actual disabled gold button remains saturated (S≈168) but dark (V≈97).
+        Require the verified text/geometry and a dark interior with no red dot.
+        Unknown or bright states are not deemed claimed.
+        """
+        if box is None or not (1100 <= box.cx <= 1260 and 540 <= box.cy <= 610):
+            return False
+        roi = (max(1100, box.x1-15), max(545,box.y1-8), min(1267,box.x2+15), min(603,box.y2+8))
+        patch = img[roi[1]:roi[3],roi[0]:roi[2]]
+        if patch.size == 0:
+            return False
+        hsv = cv2.cvtColor(patch,cv2.COLOR_BGR2HSV)
+        values = hsv[:,:,2]
+        gold=((hsv[:,:,0]>=12)&(hsv[:,:,0]<=40)&(hsv[:,:,1]>=65)&(values>=35))
+        return (float(gold.mean())>.45 and float(np.percentile(values,90))<125
+                and hasattr(vision,"has_red_dot") and not vision.has_red_dot(img,roi))
+
     def _do_cat_lottery(self, claim_chests: bool, draw_enabled: bool = True) -> str:
         """竞技场商店猫猫抽奖: 200币抽1次 / 1000币抽5次；支持仅领累计宝箱(draw_enabled=False)。
         Only spends coins when draw_enabled=True (user explicitly enabled 猫猫抽奖)."""
@@ -901,33 +928,32 @@ class ArenaDailyTask(BaseTask):
         chest_msg = ""
         if claim_chests:
             img = self.nav.capture()
-            claim_btn = self.nav.vision.find_text(img, ["一键领取"], roi=(1050, 520, 1270, 640))
-            if claim_btn:
-                self.nav.tap(claim_btn.cx, claim_btn.cy, wait=1.2)
+            claim_roi = (1050,520,1270,640)
+            claim_btn = self.nav.vision.find_text(img,["一键领取"],roi=claim_roi)
+            if self._cat_chest_button_disabled(img,claim_btn,self.nav.vision):
+                chest_msg = "；累计箱已无待领(按钮已灰置)"
+            elif claim_btn:
+                self.nav.tap(claim_btn.cx,claim_btn.cy,wait=1.2)
                 dismissed_c = int(self.nav.dismiss_reward_popups(2) or 0)
-                after_c = self.nav.capture()
-                still_btn = self.nav.vision.find_text(after_c, ["一键领取"], roi=(1050, 520, 1270, 640))
-                if still_btn is None:
-                    chest_msg = "；已领累计箱(已核验)"
-                elif dismissed_c > 0:
-                    chest_msg = "；已领累计箱(已核验弹窗)"
-                else:
-                    # '一键领取' stays rendered as a gray/dimmed button even when 0 chests are claimable!
-                    b_roi = (
-                        max(1050, still_btn.x1 - 15),
-                        max(520, still_btn.y1 - 12),
-                        min(1275, still_btn.x2 + 15),
-                        min(650, still_btn.y2 + 12),
-                    )
-                    patch = after_c[b_roi[1]:b_roi[3], b_roi[0]:b_roi[2]]
-                    mean_s = float(cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)[:, :, 1].mean()) if patch.size > 0 else 0.0
-                    has_dot = hasattr(self.nav.vision, "has_red_dot") and self.nav.vision.has_red_dot(after_c, b_roi)
-                    if mean_s < 75.0 and not has_dot:
-                        chest_msg = "；累计箱已无待领(按钮已灰置)"
-                    else:
-                        chest_msg = "；累计箱一键领取后按钮仍在(未核验)"
+                for _ in range(3):
+                    after_c = self.nav.capture()
+                    still_btn = self.nav.vision.find_text(after_c,["一键领取"],roi=claim_roi)
+                    if self._cat_chest_button_disabled(after_c,still_btn,self.nav.vision):
+                        chest_msg = "；已领累计箱(已核验灰置)"
+                        break
+                    # Verify the shop page before treating a disappeared button as evidence.
+                    shop_visible = self.nav.vision.has_text(after_c,["抽1次","抽5次"],roi=(860,260,1200,480))
+                    if dismissed_c > 0 and shop_visible:
+                        chest_msg = "；已领累计箱(已核验弹窗)"
+                        break
+                    if still_btn is None and shop_visible:
+                        chest_msg = "；已领累计箱(已核验)"
+                        break
+                    self.nav.sleep(.6)
+                if not chest_msg:
+                    chest_msg = "；累计箱一键领取后按钮仍在(未核验)"
             else:
-                chest_msg = "；累计箱无可领"
+                chest_msg = "；累计箱无可领入口(未核验)"
 
         # Back to Arena lobby and STRICTLY verify we exited 竞技商店 (prevents stale shop/loading frame leaking to Step 5!)
         for _ in range(4):
@@ -1396,8 +1422,10 @@ class ArenaDailyTask(BaseTask):
                     self.nav.dismiss_reward_popups(3)
                     img = self.nav.capture()
                     next_xy = self.find_daily_rank_reward_bar(img, self.nav.vision)
-                    if next_xy is None:
+                    if next_xy is None and self.is_verified_arena_lobby(img,self.nav.vision):
                         claimed_rank = True
+                        break
+                    if next_xy is None:
                         break
                     rank_xy = next_xy
                 if opened_rules_popup:
@@ -1410,7 +1438,10 @@ class ArenaDailyTask(BaseTask):
                     has_unverified = True
                     details.append("排行榜奖励点击后仍在（未核验）")
             else:
-                logger.info("[竞技场一站式] ① 排行榜每日奖励：未到每晚21:00领奖时间或今日已领，跳过。")
+                rank_board=self.nav.vision.read_text_concat(img,roi=(130,185,880,640)) or ""
+                if re.search(r"当前排名奖励.{0,32}(?:今日已领取|已领取)",rank_board):
+                    details.append("排行榜奖励今日已领(已核验)")
+                logger.info("[竞技场一站式] ① 排行榜每日奖励：当前无已核验可领条，跳过。")
 
         # 2. Claim completed Weekly Challenge rewards on right panel (900, 170, 1255, 465)
         weekly_checked = False

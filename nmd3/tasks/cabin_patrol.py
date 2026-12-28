@@ -28,6 +28,11 @@ class NinjaCabinTrainingTask(BaseTask):
     ICON_PORTRAIT_ROI = (292, 632, 338, 676)  # 46x44 inner headshot safely away from top-right red dot!
     NINJA_BAR_ROI = (20, 568, 900, 712)  # Bottom ninja selection bar inside '选择忍者' modal
 
+    def _checkpoint_can_skip(self,record):
+        summary=record.get("summary","")
+        return (any(k in summary for k in ("修炼进行中","继续修炼")) and
+                self._checkpoint_timer_still_running(record) and self._home_badge_absent((130,145,196,215)))
+
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("daily", {}).get("ninja_cabin_training", True))
 
@@ -570,6 +575,11 @@ class BeastPatrolTask(BaseTask):
         "牛奶": (1030, 22, 1115, 62),
     }
     EXTRA_FOOD_PRIORITY = ("鱼子酱", "炭烧牛排", "肥美羊腿", "牛奶")
+
+    def _checkpoint_can_skip(self,record):
+        summary=record.get("summary","")
+        return (any(k in summary for k in ("当前巡逻中","已派遣巡逻并核验")) and
+                self._checkpoint_timer_still_running(record) and self._home_badge_absent((148,224,186,260)))
 
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("daily", {}).get("beast_patrol", {}).get("enabled", True))

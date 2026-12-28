@@ -119,6 +119,10 @@ class ShenlongContractTask(BaseTask):
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("daily", {}).get("shenlong_contract", True))
 
+    def _checkpoint_can_skip(self,record):
+        summary=record.get("summary","")
+        return super()._checkpoint_can_skip(record) and ("未开通神龙契约" in summary or "神龙累计奖励进度" in summary or "神龙累计30次额外奖励已领取" in summary)
+
     def _enter_shop_or_reuse(self) -> bool:
         cur = self.nav.capture(check_drift=False)
         if self.nav.detect_page(cur) == "shop":
@@ -159,6 +163,41 @@ class ShenlongContractTask(BaseTask):
             if "神龙" in b.text and not any(bad in b.text for bad in ("礼包", "之血", "龙血")):
                 return b
         return None
+
+    def _contract_milestone_progress(self, img):
+        text = self.nav.vision.read_text_concat(img, roi=(20,545,220,605)) or ""
+        m = re.search(r"(?:已领取|己领取)\s*(\d+)\s*次", text)
+        return int(m.group(1)) if m else None
+
+    @staticmethod
+    def _contract_milestone_glowing(img) -> bool:
+        # Live 30/30 showed a large white-gold glow, not a small red badge.
+        patch=img[510:605,1150:1268]
+        if patch.size == 0:return False
+        hsv=cv2.cvtColor(patch,cv2.COLOR_BGR2HSV)
+        return float(((hsv[:,:,2]>=245)&(hsv[:,:,1]<=55)).mean()) > .20
+
+    def _claim_contract_milestone(self, img):
+        if not self._is_contract_modal_open(img):
+            return False,"神龙累计30次奖励页面未核验"
+        count=self._contract_milestone_progress(img)
+        if count is None:
+            return False,"神龙累计30次进度未核验"
+        if count < 30:
+            return True,f"神龙累计奖励进度{count}/30(未到领取条件)"
+        marker=(self.nav.vision.read_text_concat(img,roi=(1150,598,1260,640)) or "").replace(" ","")
+        if "30次" not in marker or not self._contract_milestone_glowing(img):
+            return False,f"神龙累计{count}/30但奖励入口未核验，不盲点"
+        self.nav.tap(1210,560,wait=1.2,check_drift=False)
+        self.nav.dismiss_reward_popups(3)
+        for _ in range(3):
+            after=self.nav.capture(check_drift=False)
+            if self._is_contract_modal_open(after):
+                new_count=self._contract_milestone_progress(after)
+                if new_count is not None and new_count <= count-30 and not self._contract_milestone_glowing(after):
+                    return True,f"神龙累计30次额外奖励已领取(进度{count}→{new_count}，已核验)"
+            self.nav.sleep(.5)
+        return False,"神龙累计30次奖励点击后未核验进度归零，禁止重复点击"
 
     def run(self) -> TaskResult:
         if not self._enter_shop_or_reuse():
@@ -228,27 +267,21 @@ class ShenlongContractTask(BaseTask):
                 self.nav.dismiss_reward_popups(2)
                 claimed = True
 
-        # Check 30-day milestone bag at (1210, 560) ONLY when contract is confirmed owned!
-        if owned_strong:
-            if claimed:
-                img = self.nav.capture()
-            if self.nav.vision.has_red_dot_badge(img, (1150, 500, 1265, 610), threshold=0.58) or self.nav.vision.has_red_dot(
-                img, (1150, 500, 1265, 610)
-            ):
-                self.nav.tap(1210, 560, wait=1.2)
-                self.nav.dismiss_reward_popups(2)
-                claimed = True
-
-        # Strict post-check: verify right panel now explicitly says 今日已领取 (reuse img if nothing clicked!)
+        # Daily and cumulative milestone are independent, even when today's daily bag was claimed earlier.
         verify_img = self.nav.capture() if claimed else img
         verify_right = self.nav.vision.read_text_concat(verify_img, roi=right_roi) if claimed else right_txt
+        milestone_ok, milestone_msg = True, ""
+        if owned_strong and not is_unowned_buy:
+            milestone_ok, milestone_msg = self._claim_contract_milestone(verify_img)
+
         if self.stay_in_shop:
             logger.info("[神龙契约] 后续留在商店内继续执行，关闭契约弹窗无缝切换...")
             self._close_contract_popup_stay_in_shop()
         else:
             self.nav.return_home()
         if any(k in verify_right for k in ("今日已领取", "今日已领", "已领取")):
-            return TaskResult(self.display_name, "ok", "已领取神龙契约每日奖励(已核验)" if claimed else "神龙契约今日已领取(已核验)")
+            daily_msg = "已领取神龙契约每日奖励(已核验)" if claimed else "神龙契约今日已领取(已核验)"
+            return TaskResult(self.display_name, "ok" if milestone_ok else "partial", "；".join(x for x in (daily_msg,milestone_msg) if x))
         if "购买" in verify_right or "开通" in verify_right or (not owned and is_unowned_buy):
             return TaskResult(self.display_name, "ok", "当前未开通神龙契约，安全跳过")
         return TaskResult(self.display_name, "error", f"未能核验神龙契约领取状态 (右侧文字={verify_right})")
@@ -1720,6 +1753,13 @@ class ShopAllInOneTask(BaseTask):
         (540, 786),
         (796, 1042),
     )
+
+    def _checkpoint_can_skip(self,record):
+        if not super()._checkpoint_can_skip(record):return False
+        if self.cfg.get("daily",{}).get("shenlong_contract",True):
+            summary=record.get("summary","")
+            return any(k in summary for k in ("未开通神龙契约","神龙累计奖励进度","神龙累计30次额外奖励已领取"))
+        return True
 
     def is_enabled(self) -> bool:
         d = self.cfg.get("daily", {})

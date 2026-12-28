@@ -3607,13 +3607,24 @@ def test_bp_exit_rank_green_return_claim_and_home_gate():
     assert "今日试炼进度: 今日试炼进度" not in bp_res_no.summary, f"Duplicate prefix: {bp_res_no.summary}"
     assert not any(590 <= x <= 700 and 635 <= y <= 680 for x, y in bp_nav_no_dot.taps), f"Tapped dimmed button: {bp_nav_no_dot.taps}"
 
-    # 2b. Red badge present -> tap 一键领取
+    # 2b. Red badge present -> tap; persistent badge is NOT a verified claim.
     bp_nav_dot = _BpTaskNav(has_dot=True)
     bp_task_dot = BattlePassTask(bp_nav_dot, DEFAULT_CONFIG)
     bp_task_dot._is_bp_chest_claimed = lambda img, cx: True
     bp_res_yes = bp_task_dot.run()
-    assert bp_res_yes.status == "ok" and "已一键领取试炼奖励" in bp_res_yes.summary
+    assert bp_res_yes.status == "partial" and "未核验" in bp_res_yes.summary
     assert any(590 <= x <= 700 and 635 <= y <= 680 for x, y in bp_nav_dot.taps)
+    # A real post-click badge disappearance verifies the one-click reward.
+    bp_nav_verified = _BpTaskNav(has_dot=True)
+    oldtap=bp_nav_verified.tap
+    def verified_tap(x,y,**kwargs):
+        oldtap(x,y,**kwargs)
+        if 590<=x<=700 and 635<=y<=680:bp_nav_verified.vision.has_dot=False
+    bp_nav_verified.tap=verified_tap
+    bp_task_verified=BattlePassTask(bp_nav_verified,DEFAULT_CONFIG)
+    bp_task_verified._is_bp_chest_claimed=lambda img,cx:True
+    verified_res=bp_task_verified.run()
+    assert verified_res.status=="ok" and "已一键领取试炼奖励" in verified_res.summary
 
     # 3. RankPrestigeTask.find_green_completed_quest_rows() + immediate first-entry claim (zero re-entry!)
     rank_img = np.full((720, 1280, 3), (60, 40, 25), dtype=np.uint8)
@@ -3677,6 +3688,8 @@ def test_bp_exit_rank_green_return_claim_and_home_gate():
         g_nav.open_count += 1
         return True
     g_task._open_next_rank_page = _count_open
+    g_task._rank_weekly_ok=True
+    g_task._rank_weekly_summary="忍阶每周道具本周已核验领取"
     g_res = g_task.run()
     assert g_res.status == "ok" and "领取忍阶声望/宝箱 1 项" in g_res.summary, f"Expected green card claimed on 1st entry: {g_res}"
     assert g_nav.open_count == 1, f"Must NOT exit & re-enter Rank when claiming in-place! open_count={g_nav.open_count}"

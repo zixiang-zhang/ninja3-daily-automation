@@ -21,6 +21,12 @@ logger = logging.getLogger("nmd3.tasks.clan")
 CN_TZ = timezone(timedelta(hours=8))
 
 
+def clan_war_verified_complete(summary: str) -> bool:
+    """A completed battle or one quiet scan is not proof of all war chests."""
+    return ("家族战领箱完成" in summary and "完整复查" in summary and
+            not any(k in summary for k in ("未核验","未完成","未能","无法","未参加")))
+
+
 class ClanDailyTask(BaseTask):
     task_id = "clan_daily"
     display_name = "家族日常(祈福/首领/备战/家族战)"
@@ -2077,7 +2083,7 @@ class ClanDailyTask(BaseTask):
                 from nmd3.core.resilience import CheckpointStore
 
                 rec = CheckpointStore(log_dir / "checkpoint.json").get_record("_clan_war_done", day=cn_today)
-                if rec is not None:
+                if rec is not None and clan_war_verified_complete(rec.get("summary","")):
                     setattr(self.nav, "_clan_war_done_date", today_str)
                     return True
             except Exception:
@@ -2087,6 +2093,8 @@ class ClanDailyTask(BaseTask):
     def _mark_clan_war_done_local(self, summary: str = "") -> None:
         """记录今日(北京时间)家族战已完整核验无剩余宝箱退出，防止同轮家族日常或受邀续做重复进入。"""
         cn_today = datetime.now(CN_TZ).date()
+        if not clan_war_verified_complete(summary):
+            return
         today_str = cn_today.isoformat()
         setattr(self.nav, "_clan_war_done_date", today_str)
         if bool((self.cfg.get("safety", {}) or {}).get("_disable_checkpoint_write", False)):
@@ -2209,12 +2217,12 @@ class ClanDailyTask(BaseTask):
                     final_flags |= ff
                     if not fsaw or (ff & active_set):
                         break
-                    if fc == 0 and "chest_banner" not in ff and "participation_reward_ready" not in ff:
+                    if fc == 0 and fu == 0 and "summary" in ff and "chest_banner" not in ff and "participation_reward_ready" not in ff:
                         final_ok = True
                         logger.info("[家族战收尾] ✓ 已从顶到底完整检查全部场次与总结区，确认无剩余宝箱可领，立即退出家族战领宝箱环节！")
                         break
                     logger.info("[家族战收尾] 复查中补领了 %d 个遗漏宝箱，立即再做一轮完整复核...", fc)
-                if final_ok or (not (final_flags & active_set) and "summary" in final_flags):
+                if final_ok:
                     waited_min = (_time.time() - t0) / 60.0
                     msg = (
                         f"家族战领箱完成：领箱{total_claimed}个，巡逻{round_no}轮约{waited_min:.0f}分钟，"
@@ -2254,13 +2262,13 @@ class ClanDailyTask(BaseTask):
             if saw_list and idle_rounds >= 2 and "summary" not in flags \
                     and not waiting_for_start:
                 logger.info("[家族战收尾] 连续两轮未见进行中战斗，先从顶到底完整检查一遍再退出...")
-                fc, ff, fu, _ = self._clan_war_patrol_round(try_join_team=False, force_full_top_to_bottom=True)
+                fc, ff, fu, fsaw = self._clan_war_patrol_round(try_join_team=False, force_full_top_to_bottom=True)
                 total_claimed += fc
                 total_unverified += fu
                 if fc > 0 or (ff & active_set):
                     idle_rounds = 0
                     continue
-                if "summary" in ff:
+                if fsaw and fu == 0 and "summary" in ff and "chest_banner" not in ff and "participation_reward_ready" not in ff:
                     msg = f"家族战领箱完成：领箱{total_claimed}个，已从顶到底完整复查无剩余可领宝箱并退出"
                     final_msg = msg + join_note("summary_claimed" in ff)
                     self._mark_clan_war_done_local(final_msg)
@@ -2325,26 +2333,31 @@ class ClanDailyTask(BaseTask):
         if plan["equip_method"] != "one_click":
             return ("深渊卡牌逐张装备TODO：点选确认方式未实机核验，未盲点"
                     "（可改一键装配方式启用自动装配）")
+        if not (plan["equip_normal"] and plan["equip_pct"]):
+            return "深渊一键装配会混装两类卡，当前门槛未同时满足；保留待到时核验"
         img = self.nav.capture(check_drift=False)
         page_txt = read_zones_safe(self.nav.vision, img, ((60, 10, 560, 125), (600, 10, 1265, 125)))
         if "深渊" not in page_txt:
             return "深渊卡牌装配未核验：不在深渊冒险页，跳过装配"
-        if not self.nav.tap_text("深渊卡牌", roi=(680, 10, 850, 125), wait=1.6, img=img, check_drift=False):
-            self.nav.tap(761, 52, wait=1.6, check_drift=False)
-        pop = self.nav.capture(check_drift=False)
-        pop_txt = read_zones_safe(self.nav.vision, pop, ((0, 90, 1280, 430),))
-        if "一键装配" not in pop_txt and "未选择" not in pop_txt:
+        if not self.nav.tap_text("深渊卡牌",roi=(680,10,850,125),wait=1.6,img=img,check_drift=False):
+            return "深渊卡牌入口未核验，禁止盲点"
+        pop=self.nav.capture(check_drift=False)
+        if self.nav.detect_page(pop)!="abyss_cards":
             return "深渊卡牌弹窗未核验打开，跳过装配"
-        empty_before = pop_txt.count("未选择")
-        if empty_before == 0:
-            self.nav.tap(1215, 45, wait=0.8, check_drift=False)
-            return "深渊卡牌6槽位已装配（核验无未选择）"
-        if not self.nav.tap_text("一键装配", roi=(1040, 340, 1265, 430), wait=1.6, img=pop, check_drift=False):
-            self.nav.tap(1145, 385, wait=1.6, check_drift=False)
-        after = self.nav.capture(check_drift=False)
-        after_txt = read_zones_safe(self.nav.vision, after, ((0, 90, 1280, 430),))
-        empty_after = after_txt.count("未选择")
-        self.nav.tap(1215, 45, wait=0.8, check_drift=False)
+        def empty_slots(frame):
+            return sum("未选择" in (self.nav.vision.read_text_concat(frame,roi=(x,170,x+190,260)) or "") for x in (25,234,442,650,858,1067))
+        empty_before=empty_slots(pop)
+        if empty_before==0:
+            self.nav.tap(1215,45,wait=.8,check_drift=False)
+            return "深渊卡牌空槽未检出，未核验已装满，不重复点装配"
+        if not self.nav.tap_text("一键装配",roi=(1040,340,1265,430),wait=1.6,img=pop,check_drift=False):
+            self.nav.tap(1215,45,wait=.8,check_drift=False)
+            return "深渊一键装配按钮未核验，禁止盲点"
+        after=self.nav.capture(check_drift=False)
+        if self.nav.detect_page(after)!="abyss_cards":
+            return "深渊装配后页面未核验，保留现场"
+        empty_after=empty_slots(after)
+        self.nav.tap(1215,45,wait=.8,check_drift=False)
         if empty_after < empty_before:
             return f"深渊卡牌一键装配已核验（空槽{empty_before}->{empty_after}，待周五实机确认）"
         return f"深渊卡牌一键装配未核验（空槽仍{empty_after}），继续深渊流程"
@@ -2445,7 +2458,7 @@ class ClanDailyTask(BaseTask):
                 k in msg_w
                 for k in ("未核验", "未能", "无法", "超时", "未识别", "未进入", "未完成")
             )
-            status = "skipped" if ("跳过" in msg_w and "领箱" not in msg_w) else ("partial" if has_unverified else "ok")
+            status = "skipped" if ("跳过" in msg_w and "领箱" not in msg_w) else ("ok" if clan_war_verified_complete(msg_w) and not has_unverified else "partial")
             return TaskResult(
                 name="家族战(周六/日20:00优先参战领箱)",
                 status=status,
