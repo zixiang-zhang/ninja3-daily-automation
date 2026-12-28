@@ -489,19 +489,35 @@ def _snow_ground_action_pair(img):
 def _snow_scroll_template():
     import cv2
     root = Path(__file__).resolve().parents[2] / "assets" / "templates"
-    return cv2.imread(str(root / "snow_scroll.png"), cv2.IMREAD_GRAYSCALE)
+    return tuple(cv2.imread(str(root / f"snow_{name}.png"), cv2.IMREAD_GRAYSCALE) for name in ("scroll", "book"))
 
 
 def _snow_ground_scroll(img):
     """Find the glowing paper scroll lying on the ground, never a portal label."""
     import cv2
-    t = _snow_scroll_template()
-    if t is None:
-        return None
-    gray = cv2.cvtColor(img[475:675, 40:1240], cv2.COLOR_BGR2GRAY)
-    score = cv2.matchTemplate(gray, t, cv2.TM_CCOEFF_NORMED)
-    _, confidence, _, loc = cv2.minMaxLoc(score)
-    return (loc[0] + t.shape[1]//2 + 40, loc[1] + t.shape[0]//2 + 475) if confidence >= .78 else None
+    gray = cv2.cvtColor(img[465:675, 40:1240], cv2.COLOR_BGR2GRAY)
+    hits = []
+    for t in _snow_scroll_template():
+        if t is None:
+            continue
+        _, confidence, _, loc = cv2.minMaxLoc(cv2.matchTemplate(gray, t, cv2.TM_CCOEFF_NORMED))
+        if confidence >= .78:
+            hits.append((confidence, (loc[0] + t.shape[1]//2 + 40, loc[1] + t.shape[0]//2 + 465)))
+    return max(hits)[1] if hits else None
+
+
+@lru_cache(maxsize=1)
+def _snow_hall_vase_template():
+    import cv2
+    root=Path(__file__).resolve().parents[2]/"assets"/"templates"
+    return cv2.imread(str(root/"snow_hall_vase.png"),cv2.IMREAD_GRAYSCALE)
+
+
+@lru_cache(maxsize=1)
+def _snow_hall_altar_template():
+    import cv2
+    root=Path(__file__).resolve().parents[2]/"assets"/"templates"
+    return cv2.imread(str(root/"snow_hall_altar.png"),cv2.IMREAD_GRAYSCALE)
 
 
 class SnowRealmDailyTask(SafeEventTask):
@@ -642,7 +658,7 @@ class SnowRealmDailyTask(SafeEventTask):
         if "modes" not in p_cfg or p_cfg.get("modes") is None:
             return [("多人", "多人模式"), ("单人", "单人模式")]
         raw = p_cfg.get("modes")
-        wanted = [str(m).strip().lower() for m in raw] if isinstance(raw, (list, tuple)) else []
+        wanted = [str(m).strip().strip("\"'").lower() for m in raw] if isinstance(raw, (list, tuple)) else []
         modes: List[Tuple[str, str]] = []
         # 多人模式优先（已实机核验完整流程，且与后续同类活动通用）
         if any(m in ("multi", "多人", "多人模式") for m in wanted):
@@ -1296,6 +1312,127 @@ class SnowRealmDailyTask(SafeEventTask):
                 logger.info("[雪落多人] 第 %d 局结束，返回多人大厅复核今日累计伤害...", played)
         return played, False, f"多人已结算 {played} 局，伤害及累计奖励未核验完成"
 
+    # Real talent-tree node positions and effects captured in the 2026-12-28
+    # game UI; exact tooltip title and red-soul cost are rechecked before spending.
+    SOLO_TALENT_PRIORITY = (
+        ((762,444),"初级飞剑强化"), ((518,193),"武器强化"), ((518,77),"武器大师"),
+        ((762,318),"飞剑控制专精"), ((762,77),"飞剑控制专精"),
+        ((1080,193),"好运连连"), ((200,318),"中级生命强化"),
+        ((200,77),"高级生命强化"), ((321,77),"防御大师"), ((321,318),"初级防御强化"),
+        ((518,444),"飞镖球强化"), ((958,77),"精炼宗师"),
+        ((958,444),"强效精炼"), ((1202,318),"恢复精炼"),
+        ((200,444),"初级生命强化"), ((1080,318),"聚魂术"),
+    )
+
+    def _talent_soul_balance(self,img):
+        txt=self.nav.vision.read_text_concat(img,roi=(1110,18,1224,68))
+        m=re.search(r"\d+",txt)
+        if not m:
+            # Single red digit on black is too small for full-frame OCR (real 9-red-soul example).
+            import cv2
+            enlarged=cv2.resize(img[18:68,1110:1224],None,fx=3,fy=3,interpolation=cv2.INTER_CUBIC)
+            m=re.search(r"\d+",self.nav.vision.read_text_concat(enlarged))
+        return int(m.group()) if m else None
+
+    def _spend_solo_talents(self,img):
+        """Spend only visible red-soul upgrades, verify balance drops exactly.
+        No talent reset, no account currency, no blindly repeating taps."""
+        import cv2
+        import numpy as np
+        count=0
+        cur=img
+        start=self._talent_soul_balance(cur)
+        if start is None:return False
+        for xy,title in self.SOLO_TALENT_PRIORITY:
+            while True:
+                self.nav.check_control()
+                cur=self._capture_raw();before=self._talent_soul_balance(cur)
+                if before is None:return False
+                if before<=0:break
+                page=self.nav.vision.read_text_concat(cur)
+                if "重置" not in page or not any(k in page for k in ("重新开始","返回主界面")):return False
+                # Dismiss tooltip and skip already-maxed nodes using the actual
+                # level badge before opening the description.
+                self.nav.tap(40,600,wait=.35,check_drift=False)
+                cur=self._capture_raw();x,y=xy
+                lev=self.nav.vision.read_text_concat(cur,roi=(x+8,y+10,min(1280,x+65),min(720,y+60)))
+                lm=re.search(r"(\d+)\s*/\s*(\d+)",lev)
+                if lm and int(lm.group(1))==int(lm.group(2)):break
+                self.nav.tap(*xy,wait=.55,check_drift=False)
+                cur=self._capture_raw();page=self.nav.vision.read_text_concat(cur)
+                if title not in page or "已满级" in page:break
+                btn=self.nav.vision.find_text(cur,"升级",roi=(220,130,1130,645))
+                if btn is None:break
+                cost_roi=(max(0,btn.cx-90),max(0,btn.cy-88),min(1280,btn.cx+90),max(1,btn.cy-22))
+                cost_txt=self.nav.vision.read_text_concat(cur,roi=cost_roi)
+                m=re.search(r"[xX×]\s*(\d+)",cost_txt)
+                if not m:break
+                cost=int(m.group(1));sub=cur[cost_roi[1]:cost_roi[3],cost_roi[0]:cost_roi[2]]
+                h,s,v=cv2.split(cv2.cvtColor(sub,cv2.COLOR_BGR2HSV))
+                red=np.count_nonzero(((h<12)|(h>168))&(s>100)&(v>100))
+                if cost<=0 or cost>before or red<100 or self._text_forbidden(cost_txt):break
+                self.nav.tap(btn.cx,btn.cy,wait=.8,check_drift=False)
+                after=self._capture_raw();after_balance=self._talent_soul_balance(after)
+                if after_balance is None or before-after_balance!=cost:
+                    logger.warning("[雪落单人-天赋] %s升级未核验红魂扣除，停止重试",title)
+                    return False
+                count+=1
+                logger.info("[雪落单人-天赋] %s升级核验成功，红魂 %d→%d",title,before,after_balance)
+            if before==0:break
+        self.nav.tap(40,600,wait=.3,check_drift=False)
+        cur=self._capture_raw();left=self._talent_soul_balance(cur)
+        logger.info("[雪落单人-天赋] 共升级%d次，红魂%s→%s",count,start,left)
+        return left is not None
+
+    @staticmethod
+    def _hall_vase(img):
+        import cv2
+        # Match the distinctive golden lotus and teal vase neck, not brown scenery.
+        t=_snow_hall_vase_template()
+        if t is None:return None
+        gray=cv2.cvtColor(img[275:480,:],cv2.COLOR_BGR2GRAY)
+        _,score,_,loc=cv2.minMaxLoc(cv2.matchTemplate(gray,t,cv2.TM_CCOEFF_NORMED))
+        return (loc[0]+t.shape[1]//2, min(550,loc[1]+275+t.shape[0]+55)) if score>=.74 else None
+
+    @staticmethod
+    def _hall_talent_altar(img):
+        import cv2
+        t=_snow_hall_altar_template()
+        if t is None:return None
+        gray=cv2.cvtColor(img[160:450,:],cv2.COLOR_BGR2GRAY)
+        _,score,_,loc=cv2.minMaxLoc(cv2.matchTemplate(gray,t,cv2.TM_CCOEFF_NORMED))
+        return (loc[0]+t.shape[1]//2,loc[1]+160+t.shape[0]//2) if score>=.80 else None
+
+    def _select_initial_solo_relic(self,img):
+        """The fresh-run 13-item initial relic chooser is not the four-slot
+        compare panel. Evaluate sword-synergy candidates at their verified grid
+        positions; choose one, never pay or reset talents."""
+        candidates=[]
+        for x,y in ((148,145),(580,145),(149,285),(443,286),(580,430),(148,576)):
+            self.nav.tap(x,y,wait=.55,check_drift=False)
+            cur=self._capture_raw();txt=self.nav.vision.read_text_concat(cur)
+            if '选择为初始圣物' not in txt:return False
+            # Right Core tab provides the effect of the initial equipped item.
+            self.nav.tap(770,177,wait=.45,check_drift=False)
+            cur=self._capture_raw();title=self.nav.vision.read_text_concat(cur,roi=(715,252,1150,313)).strip()
+            desc=self.nav.vision.read_text_concat(cur,roi=(725,320,1140,510))
+            if not title or not desc:continue
+            white=desc.split('蓝色')[0]
+            score=self._relic_effect_score(white,0,1.0)
+            if any(k in white for k in ('飞剑','剑气','飞镖球')):score+=20
+            candidates.append((score,x,y,title))
+            logger.info('[雪落单人-佛堂] 初始圣物 %s 核心效果评分 %.1f',title,score)
+        if not candidates:return False
+        score,x,y,title=max(candidates,key=lambda a:a[0]);self.nav.tap(x,y,wait=.55,check_drift=False)
+        cur=self._capture_raw();cur_txt=self.nav.vision.read_text_concat(cur)
+        if '选择为初始圣物' not in cur_txt or title not in cur_txt:return False
+        btn=self.nav.vision.find_text(cur,'选择为初始圣物',roi=(735,490,1140,600))
+        if btn is None or self._text_forbidden(btn.text):return False
+        self.nav.tap(btn.cx,btn.cy,wait=1.3,check_drift=False)
+        after=self._capture_raw();success='选择为初始圣物' not in self.nav.vision.read_text_concat(after)
+        if success:logger.info('[雪落单人-佛堂] 已核验选择初始圣物 %s',title)
+        return success
+
     def _start_fresh_solo_from_buddha_hall(
         self,
         is_push_avatar_mode: bool,
@@ -1318,10 +1455,14 @@ class SnowRealmDailyTask(SafeEventTask):
         gate_taps = 0
         prev_walk_img = None
         last_start_scroll = None
+        hall_ground_decision=None
+        talent_done=False
+        vase_attempted=False
+        prep_seek=0
         target_diff = "狂雪" if is_push_avatar_mode else "细雪"
         sect_names = ("七剑修罗", "无量尊者", "三川苦寒", "神饮明王", "圣威怒雷", "三尸慈")
 
-        for _step in range(36):
+        for _step in range(72):
             if time.time() >= deadline:
                 return False
             self.nav.check_control()
@@ -1333,11 +1474,81 @@ class SnowRealmDailyTask(SafeEventTask):
                 logger.info("[雪落单人-佛堂] 已离开佛堂并进入第一幕战斗！")
                 return True
             txt = self.nav.vision.read_text_concat(img)
+            if "选择为初始圣物" in txt:
+                # Catalog only: do not change the user's persistent initial preference.
+                self.nav.tap(1182,91,wait=.9,check_drift=False)
+                continue
             if "战斗内用时" in txt:
                 logger.info("[雪落单人-佛堂] 已离开佛堂并进入第一幕庭院！")
                 return True
             if "单人模式" in txt and "多人模式" in txt:
                 return False
+
+            # Talent panel before the generic settlement close branch. Restart
+            # returns to the birth point, so pickups/vase must be checked AGAIN.
+            if "重置" in txt and ("重新开始" in txt or "返回主界面" in txt):
+                ok=self._spend_solo_talents(img)
+                if not ok:return False
+                cur=self._capture_raw();exit_txt=self.nav.vision.read_text_concat(cur)
+                if "重新开始" in exit_txt:
+                    if not self.nav.tap_text(["重新开始"],roi=(670,625,925,710),wait=2.0,img=cur,check_drift=False):return False
+                elif "返回主界面" in exit_txt:
+                    if not self.nav.tap_text(["返回主界面"],roi=(670,625,925,710),wait=2.0,img=cur,check_drift=False):return False
+                talent_done=True
+                vase_attempted=False
+                hall_ground_decision=None
+                prep_seek=0
+                walk_dir="left"
+                continue
+            if "已获得秘籍" in txt and "核心" in txt:
+                result=self._choose_solo_relic(img,txt)
+                cur=self._capture_raw()
+                if "已获得秘籍" in self.nav.vision.read_text_concat(cur):self.nav.tap(1160,108,wait=.9,check_drift=False)
+                hall_ground_decision="refine" if result=="refine" else None
+                if result=="unverified":return False
+                continue
+            if "选择精炼圣物的属性" in txt or "放弃精炼" in txt:
+                self.nav.tap(755,380,wait=1.3,check_drift=False)
+                hall_ground_decision=None
+                continue
+            if "尚未开始" in txt:
+                pair=_snow_ground_action_pair(img)
+                if pair:
+                    target=pair[0] if hall_ground_decision=="refine" else pair[1]
+                    logger.info("[雪落单人-佛堂] 出生点地面圣物%s %s", "精炼" if hall_ground_decision=="refine" else "拾取",target)
+                    self.nav.tap(*target,wait=1.3,check_drift=False)
+                    continue
+                scroll=_snow_ground_scroll(img)
+                if scroll and scroll!=last_start_scroll:
+                    last_start_scroll=scroll
+                    self.nav.tap(*scroll,wait=1.4,check_drift=False)
+                    continue
+                if not vase_attempted:
+                    vase=self._hall_vase(img)
+                    if vase:
+                        self.nav.tap(*vase,wait=1.4,check_drift=False)
+                        vase_attempted=True
+                        logger.info("[雪落单人-佛堂] 已点击青金花瓶收取幽冥之魂")
+                        continue
+                if not talent_done:
+                    tb=self.nav.vision.find_text(img,"强化天赋",roi=(0,125,1280,450))
+                    if tb:
+                        self.nav.tap(tb.cx,tb.cy+25,wait=2.0,check_drift=False)
+                        continue
+                    altar=self._hall_talent_altar(img)
+                    if altar:
+                        self.nav.tap(altar[0],580,wait=1.3,check_drift=False)
+                        continue
+                    # Birth bed lies to the right of the talent altar. Walk
+                    # left first; if we've reached the difficulty shrine, seek
+                    # right back toward the birth room, never enter the gate.
+                    if "选择难度" in txt or any(k in txt for k in sect_names):walk_dir="right"
+                    prep_seek+=1
+                    if prep_seek<=18:
+                        self.nav.tap(1130 if walk_dir=="right" else 160,585,wait=1.5,check_drift=False)
+                        continue
+                    logger.warning("[雪落单人-佛堂] 天赋入口尚未核验，本次保留进度")
+                    return False
 
             if "尚未开始" in txt and "已获得秘籍" not in txt and "选择精炼圣物" not in txt:
                 scroll = _snow_ground_scroll(img)
@@ -1345,7 +1556,10 @@ class SnowRealmDailyTask(SafeEventTask):
                     last_start_scroll = scroll
                     self.nav.tap(*scroll, wait=1.5, check_drift=False)
                     continue
-            if any(k in txt for k in ("选择一项增益", "选择秘籍", "选择祝福")):
+            if "选择秘籍" in txt and "确认领悟" in txt:
+                self._select_solo_tome(img)
+                continue
+            if any(k in txt for k in ("选择一项增益", "选择祝福")):
                 xy, desc = self.combat.pick_roguelike_buff(img, self.nav.vision)
                 if not desc.startswith("未渲染"):
                     self.nav.tap(*xy, wait=1.2, check_drift=False)
@@ -1564,6 +1778,55 @@ class SnowRealmDailyTask(SafeEventTask):
         return False
 
     @staticmethod
+    def _solo_tome_confirm_enabled(img):
+        import cv2
+        import numpy as np
+        h, s, v = cv2.split(cv2.cvtColor(img[658:699,680:870],cv2.COLOR_BGR2HSV))
+        return np.count_nonzero((h>=12)&(h<=40)&(s>=40)&(v>=170)) >= 1000
+
+    def _select_solo_tome(self, img):
+        """Solo uses a separate card-select, then 确认领悟. Never click 刷新候选.
+        Confirm completion from a new frame, not by counting taps."""
+        import cv2
+        import numpy as np
+        h,s,v = cv2.split(cv2.cvtColor(img[40:62,110:360],cv2.COLOR_BGR2HSV))
+        hp = float(np.mean(np.any(((h<=8)|(h>=170))&(s>70)&(v>22),axis=0)))
+        scored=[]
+        for x in (313,640,967):
+            txt=self.nav.vision.read_text_concat(img,roi=(x-145,355,x+145,525)).replace(" ", "")
+            if len(re.findall(r"[一-龥]",txt))<5:
+                continue
+            score=0
+            if any(k in txt for k in ("敌人受到的伤害", "使敌人受到", "使其受到的伤害", "易伤", "忍术能量", "忍术伤害", "攻击加成", "所有伤害")): score+=65
+            if any(k in txt for k in ("飞剑", "飞镖球", "剑反")): score+=25
+            if any(k in txt for k in ("回复", "恢复", "吸血", "治疗")): score+=85 if hp<.55 else 22
+            if any(k in txt for k in ("护盾", "减伤")): score+=30 if hp<.55 else 10
+            if any(k in txt for k in ("武器伤害", "攻击", "冷却", "暴击", "固定伤害")): score+=25
+            if any(k in txt for k in ("走火入魔", "扣除生命", "损失生命", "生命上限-")): score-=300
+            if "每少装备" in txt or "裸衣" in txt: score-=80  # 四槽装满的构筑不适合空槽增伤
+            scored.append((score,x,txt))
+        if not scored:
+            return False
+        score,x,txt=max(scored,key=lambda a:a[0])
+        logger.info("[雪落单人] 选择秘籍(%d,380) 分=%d HP约%.0f%%: %s",x,score,hp*100,txt[:50])
+        self.nav.tap(x,380,wait=.8,check_drift=False)
+        cur=self._capture_raw()
+        cur_txt=self.nav.vision.read_text_concat(cur)
+        if "选择秘籍" not in cur_txt or "确认领悟" not in cur_txt:
+            return "选择秘籍" not in cur_txt and "战斗内用时" in cur_txt
+        if not self._solo_tome_confirm_enabled(cur):
+            return False
+        button=self.nav.vision.find_text(cur,"确认领悟",roi=(660,640,900,718))
+        if button is None:
+            return False
+        self.nav.tap(button.cx,button.cy,wait=1.5,check_drift=False)
+        after=self._capture_raw()
+        after_txt=self.nav.vision.read_text_concat(after)
+        success="选择秘籍" not in after_txt and ("战斗内用时" in after_txt or "恭喜获得" in after_txt)
+        if success: logger.info("[雪落单人] 已核验确认领悟完成。")
+        return success
+
+    @staticmethod
     def _relic_rarity(img, x1, x2):
         import cv2
         import numpy as np
@@ -1574,25 +1837,71 @@ class SnowRealmDailyTask(SafeEventTask):
         counts = [int(np.count_nonzero(vivid & mask)) for mask in ranks]
         return 1+int(np.argmax(counts)) if max(counts)>50 else 0
 
-    def _choose_solo_relic(self, img, txt):
-        """Only replace after identifying the comparison and a demonstrably
-        better/empty slot. Same-rarity items are refined unless the new effect
-        clearly improves the flying-sword/energy/attack build."""
-        if not any(k in txt for k in ("替换", "装备", "装配")):
-            return False
-        old_txt = self.nav.vision.read_text_concat(img, roi=(300, 130, 650, 560))
-        new_txt = self.nav.vision.read_text_concat(img, roi=(725, 130, 1080, 560))
-        old_rank = self._relic_rarity(img, 300, 650)
-        new_rank = self._relic_rarity(img, 725, 1080)
-        if "未装备" in old_txt or "未选择" in old_txt:
-            return new_rank > 0
-        if old_rank == 0 or new_rank == 0:
-            return False
-        if new_rank != old_rank:
-            return new_rank > old_rank
-        def score(text):
-            return sum(weight for kw, weight in (("忍术能量", 5), ("怒气", 4), ("飞剑", 4), ("剑反", 3), ("伤害", 3), ("攻击", 3), ("冷却", 2), ("回血", 2), ("回复", 2)) if kw in text)
-        return score(new_txt) >= score(old_txt) + 5
+    @staticmethod
+    def _relic_self_damage_penalty(text):
+        t=re.sub(r"\s+","",text)
+        # Enemy vulnerability is beneficial; the same words applied to self
+        # are dangerous (e.g. 憎恶之心/敏捷 white = +100% damage received).
+        vals=re.findall(r"(?<!敌人)(?<!敌方)(?<!使其)受到(?:的)?伤害(?:提升|提高|增加|\+)(\d+(?:\.\d+)?)%",t)
+        return max([float(v) for v in vals],default=0.)
+
+    @staticmethod
+    def _relic_effect_score(text, rank=0, hp=1.0):
+        text=re.sub(r"\s+","",text)
+        score=rank*12
+        for words, weight in ((('敌人受到的伤害','易伤','全体敌人'),40), (('忍术能量','怒气'),38), (('飞剑','剑反'),28), (('忍术伤害','所有伤害','攻击力','攻击加成','武器伤害'),30), (('冷却','减少CD','冷却时间'),20), (('固定伤害','暴击','额外伤害'),18), (('回复','恢复','回血','吸血'),42 if hp<.55 else 13), (('护盾','减伤','受到的伤害降低'),32 if '飞剑' in text or hp<.55 else 12)):
+            if any(w in text for w in words): score+=weight
+        if "每0.5秒" in text and any(k in text for k in ('每枚','追加','叠加')):score+=20
+        vals=[float(v) for v in re.findall(r"(\d+(?:\.\d+)?)\s*%",text)]
+        if vals: score+=min(25,max(vals)*.2)
+        score-=SnowRealmDailyTask._relic_self_damage_penalty(text)*(1.7 if hp<.55 else 1.2)
+        if any(w in text for w in ('走火入魔','生命上限-','扣除生命','流失生命','每秒损失生命')):score-=100
+        return score
+
+    def _choose_solo_relic(self,img,txt):
+        """Evaluate all four *actual* slot effects; any empty slot outranks refinement.
+        Returns 'equipped', 'refine', or 'unverified'. No slot is ever unloaded."""
+        cur=img
+        hp_match=re.search(r"(\d+)\s*/\s*(\d+)",txt)
+        hp=int(hp_match.group(1))/max(1,int(hp_match.group(2))) if hp_match else 1.
+        slots=[]
+        for name,y in (("核心",164),("力量",285),("敏捷",405),("功效",525)):
+            self.nav.tap(155,y,wait=.65,check_drift=False)
+            cur=self._capture_raw()
+            page=self.nav.vision.read_text_concat(cur)
+            if "已获得秘籍" not in page or "核心" not in page:
+                return "unverified"
+            old_title=self.nav.vision.read_text_concat(cur,roi=(300,135,650,188)).strip()
+            new_title=self.nav.vision.read_text_concat(cur,roi=(725,135,1080,188)).strip()
+            old_txt=self.nav.vision.read_text_concat(cur,roi=(300,130,650,560))
+            new_txt=self.nav.vision.read_text_concat(cur,roi=(725,130,1080,560))
+            if not new_title or "未选择" in new_title or "未装备" in new_title or "卸下" in page:
+                return "unverified"
+            empty="未装备" in old_title or "尚未装备圣物" in old_txt
+            old_score=self._relic_effect_score(old_txt,self._relic_rarity(cur,300,650),hp)
+            new_score=self._relic_effect_score(new_txt,self._relic_rarity(cur,725,1080),hp)
+            danger=self._relic_self_damage_penalty(new_txt)>=50
+            slots.append((empty and not danger,new_score if empty else new_score-old_score,name,y,new_title,old_title))
+            logger.info("[雪落单人] 圣物%s槽: %s → %s，收益 %.1f，空位=%s",name,old_title,new_title,new_score if empty else new_score-old_score,empty)
+        empty,delta,name,y,new_title,old_title=max(slots,key=lambda v:(v[0],v[1]))
+        if not empty and delta<5:
+            return "refine"
+        self.nav.tap(155,y,wait=.65,check_drift=False)
+        cur=self._capture_raw()
+        current_title=self.nav.vision.read_text_concat(cur,roi=(300,135,650,188)).strip()
+        candidate=self.nav.vision.read_text_concat(cur,roi=(725,135,1080,188)).strip()
+        page=self.nav.vision.read_text_concat(cur)
+        if candidate!=new_title or current_title!=old_title or "已获得秘籍" not in page or "卸下" in page:
+            return "unverified"
+        # Actual left-arrow compare panel, verified candidate and chosen slot. Gold circle is equip/replace, never unload.
+        self.nav.tap(1150,547,wait=1.3,check_drift=False)
+        after=self._capture_raw()
+        after_txt=self.nav.vision.read_text_concat(after)
+        after_title=self.nav.vision.read_text_concat(after,roi=(300,135,650,188)).strip()
+        if ("已获得秘籍" in after_txt and after_title==new_title) or ("战斗内用时" in after_txt and "已获得秘籍" not in after_txt and _snow_ground_action_pair(after) is None):
+            logger.info("[雪落单人] 已核验装备 %s 到%s槽（空位=%s）",new_title,name,empty)
+            return "equipped"
+        return "unverified"
 
     @staticmethod
     def _solo_ground_actions(img):
@@ -1655,19 +1964,15 @@ class SnowRealmDailyTask(SafeEventTask):
         portal_transition_until = 0.0
         last_ground = None
         missed_reward = 0
+        tome_failures = 0
         for _step in range(room_budget * 8):
             if rooms_done >= room_budget or time.time() >= deadline:
                 break
-            # Daily mode early exit once BOTH required monster combat rooms and relic gains are satisfied!
+            targets_met=False
             if (not is_push_avatar_mode) and incomplete_daily:
-                monsters_ok = (missing_monsters <= 0) or (combat_rooms_done >= missing_monsters)
-                relics_ok = (missing_relics <= 0) or (relics_got >= missing_relics)
-                if monsters_ok and relics_ok and (combat_rooms_done > 0 or relics_got > 0) and not last_ground:
-                    logger.info(
-                        "[雪落单人] 单人每日目标已满足(清怪房=%d/%d, 圣物=%d/%d)，准备保进度退回领奖...",
-                        combat_rooms_done, missing_monsters, relics_got, missing_relics,
-                    )
-                    break
+                monsters_ok = missing_monsters<=0 or combat_rooms_done>=missing_monsters
+                relics_ok = missing_relics<=0 or relics_got>=missing_relics
+                targets_met=monsters_ok and relics_ok and (combat_rooms_done>0 or relics_got>0)
             self.nav.check_control()
             img = self._capture_raw()
             # Ignore pure black/dark loading transition frames (do NOT burn stagnant budget!)
@@ -1675,6 +1980,10 @@ class SnowRealmDailyTask(SafeEventTask):
                 self.nav.sleep(1.2)
                 continue
             txt = self.nav.vision.read_text_concat(img)
+
+            if "选择为初始圣物" in txt:
+                self.nav.tap(1182,91,wait=.9,check_drift=False)
+                continue
 
             # 0. Reject any stray friend bounty invite popup
             if "拒绝" in txt and "同意" in txt:
@@ -1738,43 +2047,52 @@ class SnowRealmDailyTask(SafeEventTask):
             if "选择精炼圣物的属性" in txt or "放弃精炼" in txt:
                 stagnant = 0
                 chest_taps = 0
-                logger.info("[雪落单人] 精炼圣物选择「攻击」(755, 380)（保留现有装备并+1圣物计数）...")
+                logger.info("[雪落单人] 精炼圣物选择「攻击」(755, 380)（保留现有装备，精炼不计新装备）...")
                 self.nav.tap(755, 380, wait=1.4, check_drift=False)
                 after_refine = self._capture_raw()
                 after_txt = self.nav.vision.read_text_concat(after_refine)
                 if "选择精炼圣物的属性" not in after_txt and "放弃精炼" not in after_txt:
-                    relics_got += 1
-                    rooms_done += 1
                     last_ground = None
                     missed_reward = 0
                 continue
 
-            # 3. Tome / Buff 3-pick screen ('选择一项增益' / '选择秘籍' / '选择祝福')
-            if any(k in txt for k in ("选择一项增益", "选择秘籍", "选择祝福")):
-                stagnant = 0
-                chest_taps = 0
-                pick_xy, pick_desc = self.combat.pick_roguelike_buff(img, self.nav.vision)
-                if pick_desc.startswith("未渲染"):
-                    self.nav.sleep(0.5)
-                    continue
-                logger.info("[雪落单人] 检测到单人增益/秘籍三选一，智能选择 %s -> %s", pick_desc, pick_xy)
-                self.nav.tap(pick_xy[0], pick_xy[1], wait=1.2, check_drift=False)
-                rooms_done += 1
+            # Solo tome screen differs from multiplayer; a card tap just selects it.
+            if "选择秘籍" in txt and "确认领悟" in txt:
+                if self._select_solo_tome(img):
+                    tome_failures=0
+                    missed_reward=0
+                    stagnant=0
+                else:
+                    tome_failures+=1
+                    if tome_failures>=3:
+                        self.nav.save_shot(self._capture_raw(),"snow_solo_tome_unverified",subfolder="errors")
+                        break
+                continue
+            if any(k in txt for k in ("选择一项增益", "选择祝福")):
+                pick_xy,pick_desc=self.combat.pick_roguelike_buff(img,self.nav.vision)
+                if not pick_desc.startswith("未渲染"):
+                    self.nav.tap(*pick_xy,wait=1.2,check_drift=False)
+                else:
+                    self.nav.sleep(.5)
                 continue
 
-            # Relic comparison: equip an empty/improved slot, otherwise refine
-            # the dropped lower-quality relic (never overwrite a higher rarity).
+            # Scan all slots before deciding: fill any empty slot, then optimize actual slot effects.
             if "已获得秘籍" in txt and "核心" in txt:
-                if self._choose_solo_relic(img, txt):
-                    self.nav.tap(1150, 547, wait=1.2, check_drift=False)
-                    after_relic = self._capture_raw()
-                    if "替换" not in self.nav.vision.read_text_concat(after_relic):
-                        relics_got += 1
-                        rooms_done += 1
-                        last_ground = None
-                    continue
-                self.nav.tap(1160, 108, wait=1.0, check_drift=False)
-                last_ground = "refine"
+                result=self._choose_solo_relic(img,txt)
+                after=self._capture_raw()
+                after_txt=self.nav.vision.read_text_concat(after)
+                if "已获得秘籍" in after_txt and "核心" in after_txt:
+                    self.nav.tap(1160,108,wait=1.0,check_drift=False)
+                if result=="equipped":
+                    relics_got+=1
+                    last_ground=None
+                    missed_reward=0
+                elif result=="refine":
+                    last_ground="refine"
+                else:
+                    last_ground=None
+                    stagnant+=1
+                    if stagnant>=4: break
                 continue
 
             # 4b. Explicit Boss / Next-Act / Unclaimed-Reward entry confirmation (MUST run BEFORE '战斗内用时'!)
@@ -1819,7 +2137,7 @@ class SnowRealmDailyTask(SafeEventTask):
                     # Pick up first to inspect actual relic quality, or refine
                     # directly on subsequent sightings of the same drop.
                     refine_xy, pickup_xy = pair
-                    target = refine_xy if last_ground == "refine" or (isinstance(last_ground, tuple) and abs(last_ground[0][0] - refine_xy[0]) <= 35 and abs(last_ground[0][1] - refine_xy[1]) <= 35) else pickup_xy
+                    target = refine_xy if last_ground == "refine" else pickup_xy
                     last_ground = pair
                     logger.info("[雪落单人] 地面奖励双气泡核验，%s %s", "精炼" if target == refine_xy else "拾取", target)
                     self.nav.tap(*target, wait=1.4, check_drift=False)
@@ -1853,6 +2171,10 @@ class SnowRealmDailyTask(SafeEventTask):
                     self.nav.tap(636, 535, wait=3.2, check_drift=False)
                     continue
 
+
+                if targets_met and not last_ground:
+                    logger.info("[雪落单人] 已完成本轮目标并核验当前庭院无待拾取书籍/圣物/宝箱，保进度离开。")
+                    break
 
                 # 6b. Portals visible: inspect ALL portals & detect monster sub-labels directly beneath each portal
                 #     (e.g. '幽冥之魂' + '般若王' in solo_v4_05.png -> has_monster=True, whereas bare '秘籍' is a chest room!).
@@ -2044,9 +2366,11 @@ class SnowRealmDailyTask(SafeEventTask):
                 played, ok_multi, msg = self._run_multi_boss_daily(per_mode, multi_deadline)
                 if played > 0:
                     ran_any = True
-                pending_multi = not ok_multi and getattr(self, "_multi_pending", False)
+                pending_multi = not ok_multi and (getattr(self, "_multi_pending", False) or played > 0)
                 if not pending_multi:
                     details.append(msg)
+                elif not getattr(self,"_multi_pending",False):
+                    logger.info("[雪落多人] 已结束本人对局但大厅未核验，稍后重新进入核对伤害。")
                 if pending_multi:
                     if solo_enabled and (not daily_progress or any(c < g for _, c, g in daily_progress)):
                         logger.info("[雪落忍界] 多人队友未结算，安排未完成的单人日常，随后复核多人。")
@@ -2101,13 +2425,22 @@ class SnowRealmDailyTask(SafeEventTask):
                 all_settled = False
 
         if pending_multi and self._is_snow_entry_home(self._capture_raw()):
+            lobby_misses=0
             while time.time() < multi_deadline:
                 self.nav.check_control()
                 played, ok_multi, msg = self._run_multi_boss_daily(per_mode, multi_deadline)
-                if ok_multi or not getattr(self, "_multi_pending", False):
+                if ok_multi:
                     details.append(msg)
-                    all_settled = all_settled and ok_multi
                     break
+                if not getattr(self,"_multi_pending",False):
+                    if self._is_snow_entry_home(self._capture_raw()) and lobby_misses<2:
+                        lobby_misses+=1
+                    else:
+                        details.append(msg)
+                        all_settled=False
+                        break
+                else:
+                    lobby_misses=0
                 # The previous match can still be running; do not tap every few seconds.
                 self.nav.sleep(45.0)
             else:

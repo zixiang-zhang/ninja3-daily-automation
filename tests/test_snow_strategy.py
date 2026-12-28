@@ -59,4 +59,50 @@ class SnowStrategy(unittest.TestCase):
         task._capture_raw=lambda:a
         self.assertFalse(task._back_to_snow_home())
 
+    def test_bloodshadow_free_stage_parallel_and_manual_finish(self):
+        c=CombatAdapter(SimpleNamespace(adb=SimpleNamespace(),vision=SimpleNamespace(read_text_concat=lambda *a,**kw:'滑动屏幕')))
+        taps=[]; swipes=[]
+        c.nav.adb.tap_burst=lambda pts,**kw:taps.extend(pts)
+        c.nav.adb.swipe=lambda *pts,**kw:swipes.append(pts)
+        frame=np.zeros((720,1280,3),np.uint8); ms={}; last={}
+        with patch.object(c,'bloodshadow_move_status',side_effect=[((True,True),(True,True)),((False,False),(True,True)),((False,False),(False,False))]),patch.object(c,'bloodshadow_cinematic',return_value=True),patch('nmd3.tasks.base.time.time',side_effect=[100.,101.,104.]):
+            self.assertTrue(c._bloodshadow_ult_tick(frame,ms,last,100.,0.)[0])
+            self.assertEqual(taps,[c.BLOODSHADOW_RIGHT_XY,c.BLOODSHADOW_LEFT_XY])
+            self.assertTrue(c._bloodshadow_ult_tick(frame,ms,last,101.,102.)[0]);self.assertEqual(taps[-1],c.BLOODSHADOW_RIGHT_XY)
+            self.assertTrue(c._bloodshadow_ult_tick(frame,ms,last,104.,103.)[0]);self.assertEqual(len(swipes),1)
+    def test_solo_relic_fills_empty_and_chooses_slot_effect(self):
+        state={'slot':0,'equipped':False}; taps=[]; img=np.zeros((720,1280,3),np.uint8)
+        effects=['攻击力增加100%','普通效果','飞剑攻击加成','飞剑命中恢复生命，忍术能量增加']
+        def tap(x,y,**kw):
+            taps.append((x,y))
+            if x==155: state['slot']=(164,285,405,525).index(y)
+            elif x==1150: state['equipped']=True
+        def read(img,roi=None):
+            j=state['slot']; old='黄纸' if state['equipped'] else ('旧圣物' if j==0 else '未装备')
+            if roi==(300,135,650,188):return old
+            if roi==(725,135,1080,188):return '黄纸'
+            if roi==(300,130,650,560):return old
+            if roi==(725,130,1080,560):return '黄纸 '+effects[j]
+            return '已获得秘籍 核心 力量 敏捷 功效 替换 400/1000'
+        t=SnowRealmDailyTask(SimpleNamespace(vision=SimpleNamespace(read_text_concat=read),tap=tap),{});t._capture_raw=lambda:img
+        self.assertEqual(t._choose_solo_relic(img,'400/1000'),'equipped')
+        self.assertEqual(taps[-2:],[(155,525),(1150,547)])
+    def test_solo_tome_select_then_confirm_not_refresh(self):
+        stage={'n':0}; taps=[]; img=np.zeros((720,1280,3),np.uint8)
+        def tap(x,y,**kw):taps.append((x,y));stage['n']+=1
+        def read(img,roi=None):
+            if roi:return '飞剑造成伤害时回复生命' if roi[0]<200 else '攻击加成'
+            return '选择秘籍 确认领悟' if stage['n']<2 else '战斗内用时'
+        v=SimpleNamespace(read_text_concat=read,find_text=lambda *a,**kw:TextBox('确认领悟',.99,700,660,846,695))
+        t=SnowRealmDailyTask(SimpleNamespace(vision=v,tap=tap),{});t._capture_raw=lambda:img
+        with patch.object(t,'_solo_tome_confirm_enabled',return_value=True):self.assertTrue(t._select_solo_tome(img))
+        self.assertEqual(taps,[(313,380),(773,677)])
+
+    def test_relic_self_damage_is_not_enemy_vulnerability(self):
+        self.assertEqual(SnowRealmDailyTask._relic_self_damage_penalty('使敌人受到的伤害提升30%'),0)
+        self.assertEqual(SnowRealmDailyTask._relic_self_damage_penalty('拾取飞镖球视为拾取2枚。受到的伤 害提升100%。'.replace(' ','')),100)
+        safe=SnowRealmDailyTask._relic_effect_score('飞镖球命中造成已损失生命值30%的伤害',0,.4)
+        unsafe=SnowRealmDailyTask._relic_effect_score('拾取飞镖球时视为拾取2枚。受到的伤害提升100%',0,.4)
+        self.assertGreater(safe,unsafe)
+
 if __name__=='__main__': unittest.main()

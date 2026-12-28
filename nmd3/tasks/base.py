@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
@@ -267,20 +268,124 @@ class CombatAdapter:
             return True
         return False
 
+    BLOODSHADOW_LEFT_XY = (95,535)
+    BLOODSHADOW_RIGHT_XY = (1200,545)
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _bloodshadow_move_templates():
+        root=Path(__file__).resolve().parents[2]/"assets"/"templates"
+        return tuple(tuple(cv2.imread(str(root/f"snow_blood_{side}_{state}.png"),cv2.IMREAD_GRAYSCALE) for state in ("ready","cool","dim")) for side in ("left","right"))
+
+    @classmethod
+    def bloodshadow_move_status(cls,img):
+        """Real ready/cooldown/dim samples; a visible countdown is not the end of the free phase."""
+        if img is None or img.shape[0]<600 or img.shape[1]<1250:return ((False,False),(False,False))
+        fallback=cls.bloodshadow_stage_buttons(img)
+        out=[]
+        for i,((x,y),templates) in enumerate(zip((cls.BLOODSHADOW_LEFT_XY,cls.BLOODSHADOW_RIGHT_XY),cls._bloodshadow_move_templates())):
+            if any(t is None for t in templates):out.append((fallback[i],fallback[i]));continue
+            patch=img[y-42:y+42,x-42:x+42];gray=cv2.cvtColor(patch,cv2.COLOR_BGR2GRAY)
+            scores=[cv2.minMaxLoc(cv2.matchTemplate(gray,t,cv2.TM_CCOEFF_NORMED))[1] for t in templates]
+            h,s,v=cv2.split(cv2.cvtColor(img[y-28:y+28,x-28:x+28],cv2.COLOR_BGR2HSV))
+            bright=np.count_nonzero(((h<12)|(h>168))&(s>100)&(v>165))
+            visible=max(scores)>=.63
+            ready=visible and scores[0]>=.70 and scores[1]<scores[0]+.05 and bright>=300 and 70<=v.mean()<=190
+            out.append((visible,ready))
+        return tuple(out)
+
+    @classmethod
+    def bloodshadow_stage_buttons(cls,img):
+        """Bloodshadow's two red circular moves appear on the far sides only
+        during the six-move free phase. Both discs/casings must be present;
+        normal red right active skill alone and WARNING overlay are rejected."""
+        if img is None or img.shape[0]<600 or img.shape[1]<1250: return False,False
+        yy,xx=np.ogrid[-42:42,-42:42]
+        disc=xx*xx+yy*yy<=38**2
+        found=[]
+        for x,y in (cls.BLOODSHADOW_LEFT_XY,cls.BLOODSHADOW_RIGHT_XY):
+            h,s,v=cv2.split(cv2.cvtColor(img[y-42:y+42,x-42:x+42],cv2.COLOR_BGR2HSV))
+            red=np.count_nonzero(disc&((h<12)|(h>168))&(s>100)&(v>45))
+            dark=np.count_nonzero(disc&(v<80))
+            found.append(red>=700 and dark>=1400)
+        return tuple(found)
+
+    @classmethod
+    def bloodshadow_free_stage(cls,img):
+        return all(cls.bloodshadow_stage_buttons(img))
+
+    @staticmethod
+    def bloodshadow_cinematic(img):
+        # Actual Bloodshadow red slashes cover ~18% of the black-and-white scene;
+        # generic monochrome threshold misses it (65% grey vs required 72%).
+        h,s,v=cv2.split(cv2.cvtColor(img[160:520,260:920],cv2.COLOR_BGR2HSV))
+        gray=float(np.mean(s<=32));red=float(np.mean(((h<12)|(h>168))&(s>100)&(v>100)))
+        return gray>=.45 and gray+red>=.77 and red>=.03 and float(v.std())>=18.
+
+    def _bloodshadow_ult_tick(self,img,ms,last_slot_tap,now,ult_burst_until):
+        """自由阶段左右各三次，两个可并行点击，实际按钮消失才转终结。
+        手动终结只在游戏明确显示滑动提示时执行；自动出剑则等待动画结束。
+        Return (handled, burst_until)."""
+        (left,left_ready),(right,right_ready)=self.bloodshadow_move_status(img)
+        cinematic=self.bloodshadow_cinematic(img) or self.is_ult_monochrome_active(img)
+        if (cinematic and left and right) or (ms.get('bloodshadow_stage')=='free' and (left or right)):
+            if not ms.get('bloodshadow_stage'):
+                logger.info('[极刃血影] 核验左右轮斩/狂刃按钮，进入自由阶段，各三次可并行释放。')
+                ms['bloodshadow_stage']='free'
+                ms['bloodshadow_first']=now
+                if hasattr(self.nav,'save_shot'): self.nav.save_shot(img,'bloodshadow_free_stage',subfolder='snow_explore')
+            ms['bloodshadow_last_pair']=now
+            pts=[]
+            for ready,xy,key,tag in ((right_ready,self.BLOODSHADOW_RIGHT_XY,'__bloodshadow_right__','狂刃'),(left_ready,self.BLOODSHADOW_LEFT_XY,'__bloodshadow_left__','轮斩')):
+                if ready and now-last_slot_tap.get(key,0.)>=.65:
+                    pts.append(xy);last_slot_tap[key]=now;logger.info('[极刃血影] %s按钮已就绪，释放。',tag)
+            if pts:
+                if hasattr(self.nav.adb,'tap_burst'):self.nav.adb.tap_burst(pts,jitter=2,gap_sec=.02)
+                else:
+                    for x,y in pts:self.nav.adb.tap(x,y,jitter=2,delay_after=.02)
+            return True,max(ult_burst_until,now+3.0)
+        if not ms.get('bloodshadow_stage'): return False,ult_burst_until
+        mono=self.is_ult_monochrome_active(img) or cinematic
+        since=now-float(ms.get('bloodshadow_last_pair',now))
+        if ms['bloodshadow_stage']=='free' and since<2.8:
+            return True,max(ult_burst_until,now+2.0)
+        if since>=2.8 and ms['bloodshadow_stage']=='free':
+            ms['bloodshadow_stage']='finish'
+            logger.info('[极刃血影] 自由阶段按钮已消失，核验终结式。')
+            if hasattr(self.nav,'save_shot'): self.nav.save_shot(img,'bloodshadow_finish_stage',subfolder='snow_explore')
+        if ms['bloodshadow_stage']=='finish' and since<12.0:
+            if now-last_slot_tap.get('__bloodshadow_finish_ocr__',0.)>=.8:
+                last_slot_tap['__bloodshadow_finish_ocr__']=now
+                txt=self.nav.vision.read_text_concat(img,roi=(200,100,1120,620))
+                if any(k in txt for k in ('滑动屏幕','滑动释放','滑屏','滑动手指')):
+                    ms['bloodshadow_manual_until']=now+1.8
+                    if not ms.get('bloodshadow_manual_logged'):
+                        logger.info('[极刃血影] 核验手动滑动提示，执行终结式剑气。')
+                        ms['bloodshadow_manual_logged']=True
+                        if hasattr(self.nav,'save_shot'): self.nav.save_shot(img,'bloodshadow_manual_finish',subfolder='snow_explore')
+            if now<float(ms.get('bloodshadow_manual_until',0.)) and now-last_slot_tap.get('__bloodshadow_swipe__',0.)>=.25:
+                k=int(ms.get('bloodshadow_swipes',0));ms['bloodshadow_swipes']=k+1
+                x1,y1,x2,y2=((450,230,1010,475) if k%2==0 else (1010,230,450,475))
+                self.nav.adb.swipe(x1,y1,x2,y2,duration_ms=160,delay_after=.02,humanize=False)
+                last_slot_tap['__bloodshadow_swipe__']=time.time()
+            if mono or since<2.0 or now<float(ms.get('bloodshadow_manual_until',0.)):
+                return True,max(ult_burst_until,now+1.5)
+        ms.pop('bloodshadow_stage',None)
+        ms.pop('bloodshadow_manual_until',None)
+        ms.pop('bloodshadow_manual_logged',None)
+        return False,0.0
+
     @classmethod
     def seasonal_ult_ready_xy(cls, img: np.ndarray, solo: bool = False):
         """Locate the actual charged orb. Multiplayer starts with the top-left
         orb on the first boss and moves it to the mid-left later. A bright
         background or a neighboring skill is not an orb."""
-        candidates = [(cls.ULTIMATE_TOP_XY, cls._ULT_TOP_SECTORS)]
-        if not solo:
-            candidates += [(cls.ULTIMATE_MID_LOW_XY, cls._ULT_SECTORS), (cls.ULTIMATE_XY, cls._ULT_SECTORS)]
+        # Solo 血影 also moves its charged orb to the mid-left when fighting.
+        candidates = [(cls.ULTIMATE_TOP_XY, cls._ULT_TOP_SECTORS), (cls.ULTIMATE_MID_LOW_XY, cls._ULT_SECTORS), (cls.ULTIMATE_XY, cls._ULT_SECTORS)]
         scored = []
         for (x,y), sectors in candidates:
             if not cls._check_ult_ring_at(img,x,y,sectors,allow_full_gold=True):
                 continue
-            if solo:
-                return x,y
             patch = cv2.cvtColor(img[y-50:y+50,x-50:x+50],cv2.COLOR_BGR2HSV)
             h,s,v = cv2.split(patch)
             yy,xx = np.ogrid[-50:50,-50:50]
@@ -289,8 +394,13 @@ class CombatAdapter:
             ring = (rr >= 35**2) & (rr <= 49**2)
             vivid = int(np.count_nonzero(inner & (s>=100) & (v>=135)))
             dark_fraction = np.count_nonzero(ring & (v<=60)) / np.count_nonzero(ring)
-            if vivid >= 1200 and dark_fraction >= .24:
-                scored.append((vivid,(x,y)))
+            white_core = int(np.count_nonzero(inner & (s<65) & (v>200)))
+            # Solo 血影's charged icon turns mostly WHITE (real frame: vivid=315,
+            # white=1879, dark casing=0.266); require both colored logo AND white
+            # interior plus the charged ring, not plain white scenery.
+            real_core = vivid>=1200 or (solo and vivid>=200 and white_core>=1000)
+            if real_core and dark_fraction >= .24:
+                scored.append((vivid+white_core,(x,y)))
         return max(scored)[1] if scored else None
 
     @classmethod
@@ -864,6 +974,11 @@ class CombatAdapter:
         #     - ZERO downward FLIP_XY on corridors/cliffs/water! Stay near rope height so 100% of 飞剑 hit Boss!
         if seasonal_event_combat and not is_arena:
             is_solo_room = "单人" in (label or "")
+            # Specialized sword-tech state before generic ult handling: do not consume normal skills or jump while executing it.
+            if is_solo_room:
+                handled,ult_burst_until=self._bloodshadow_ult_tick(img,ms,last_slot_tap,now,ult_burst_until)
+                if handled:
+                    return ult_burst_until,ult_ready_since,last_any_weapon_ts
             if boss_exposed:
                 if not ms.get("boss_visible"):
                     logger.info("[%s] Boss血条已核验，结束跑图保能量阶段，启用飞剑/剑反和武器爆发；大招%s。", label, "已满" if ult_ready else "尚未满")
@@ -1513,7 +1628,7 @@ class CombatAdapter:
 
             # Only detect Dragon Ride in Arena (Bounty permanently displays a flaming Ult orb at top-left (63,67)!)
             dragon_active = self.is_dragon_ride(img) if is_arena else False
-            mono_ult_active = saw_combat_or_settle and (now < ult_burst_until) and self.is_ult_monochrome_active(img)
+            mono_ult_active = saw_combat_or_settle and (now < ult_burst_until) and (self.is_ult_monochrome_active(img) or (snow_solo and mvp_state.get('bloodshadow_stage') and self.bloodshadow_cinematic(img)))
             # In seasonal multiplayer, the post-death 5-player damage board (08_combat_154s.png) STILL displays the
             # Boss HP bar at top with NO bottom Flip/Jump controls! Require Flip/Jump (or monochrome Ult) for HUD!
             if use_seasonal_combat:
@@ -1551,8 +1666,10 @@ class CombatAdapter:
                     cur_page = self.nav.detect_page(img)
                 # A generic snow_realm page may be a loading/cutscene; solo only
                 # finishes when the courtyard/menu or actual result is visible.
-                if snow_solo and cur_page == "snow_realm" and "战斗内用时" not in txt and "尚未开始" not in txt and not ("单人模式" in txt and "多人模式" in txt):
-                    cur_page = "unknown"
+                if snow_solo and cur_page == "snow_realm":
+                    txt += " " + self.nav.vision.read_text_concat(img,roi=(80,70,420,120))
+                    if "战斗内用时" not in txt and "尚未开始" not in txt and not ("单人模式" in txt and "多人模式" in txt):
+                        cur_page = "unknown"
                 if cur_page in self.LOBBY_PAGES or any(
                     rk in txt for rk in ("点击邀请族员", "点击邀请好友", "队伍至少需要", "未就绪")
                 ):
