@@ -474,6 +474,7 @@ class CombatAdapter:
         if stage > previous:
             ms["snow_boss_stage"] = stage
             ms["snow_hp_history"] = []
+            ms["snow_hp_peak"] = 0
         if stage == 3:
             # In live entry the boss HUD briefly shows x1 before x30 appears.
             # Do not throw away the saved ult on the not-yet-vulnerable spawn.
@@ -484,8 +485,12 @@ class CombatAdapter:
             return True, stage, layers, "何罗神持续爆发"
         if stage in ms.get("snow_ult_used_stages", set()):
             return False, stage, layers, "本关已开大，武器蓄能留下一关"
+        reserved = ms.setdefault("snow_ult_reserve_stages", {})
+        if stage in reserved:
+            return False, stage, layers, reserved[stage]
         if layers is None:
             return False, stage, layers, "层数未核验，保留能量"
+        ms["snow_hp_peak"] = max(int(ms.get("snow_hp_peak", 0)), layers)
         history = [(t, hp) for t, hp in ms.get("snow_hp_history", []) if now - t <= 8.0]
         # Layer count can animate from x1 at entry; don't infer huge damage
         # from an increasing counter or a previous boss's health.
@@ -494,13 +499,21 @@ class CombatAdapter:
         if not history or history[-1][1] != layers:
             history.append((now, layers))
         ms["snow_hp_history"] = history
-        if layers <= (4 if stage == 1 else 5):
-            return False, stage, layers, "首领残血，保留能量"
+        if layers <= 5:
+            # Entry health can count upward from x1. Only latch the reserve
+            # after observing a real healthier value in this same encounter.
+            if ms["snow_hp_peak"] > 5:
+                reserved[stage] = "首领残血，锁定留大直到下一关"
+                return False, stage, layers, reserved[stage]
+            return False, stage, layers, "首领低层数/入场初始化，保留能量"
         if history:
             elapsed = now - history[0][0]
             lost = history[0][1] - layers
             if elapsed >= .75 and lost >= 2 and layers * elapsed / lost <= 8.0:
-                return False, stage, layers, "血量下降很快，保留能量"
+                # Once the elite is close to dying, brief damage pauses or
+                # an expired observation window must not reopen its ult.
+                reserved[stage] = "血量下降很快，锁定留大直到下一关"
+                return False, stage, layers, reserved[stage]
         return True, stage, layers, "精英血量充足，开大后武器蓄能"
 
     @classmethod
