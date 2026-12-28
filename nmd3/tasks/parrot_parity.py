@@ -2623,9 +2623,12 @@ class WudaoDahuiTask(SafeEventTask):
         result=super().run()
         if result.status=="ok" and "暂无可领免费奖励" in result.summary:
             states=self._last_wudao_states
-            safe_closed=bool(states and all(state in ("countdown","future","settled") for _,state,_ in states))
-            result.status="skipped" if safe_closed else "partial"
-            result.summary += "；目前无可领项，不标为全天完成" if safe_closed else "；组别开放/领奖状态仍需核验，不标已完成"
+            known=bool(states and all(state in ("countdown","future","settled","active") for _,state,_ in states))
+            result.status="skipped" if known else "partial"
+            opened=any(state=="active" for _,state,_ in states)
+            if known and opened:result.summary += "；已核验有组别开放入场，未报名/参赛且暂无免费可领项，不标全天完成"
+            elif known:result.summary += "；目前无可领项，不标为全天完成"
+            else:result.summary += "；组别开放/领奖状态仍需核验，不标已完成"
         return result
 
     @property
