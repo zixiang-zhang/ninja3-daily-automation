@@ -328,7 +328,13 @@ class CombatAdapter:
         Return (handled, burst_until)."""
         (left,left_ready),(right,right_ready)=self.bloodshadow_move_status(img)
         cinematic=self.bloodshadow_cinematic(img) or self.is_ult_monochrome_active(img)
-        if (cinematic and left and right) or (ms.get('bloodshadow_stage')=='free' and (left or right)):
+        recent_self_cast=0 <= now-float(ms.get('ult_opened_ts',-100.0)) <= 8.0
+        # Hanzo's colored purple arena is NOT monochrome during Bloodshadow's
+        # ult. Both independently matched side buttons are stronger evidence
+        # than the background; a recent own ult tap also covers cooldown frames.
+        verified_pair=left and right and (cinematic or recent_self_cast or
+                                          (left_ready and right_ready and all(self.bloodshadow_stage_buttons(img))))
+        if verified_pair or (ms.get('bloodshadow_stage')=='free' and (left or right)):
             if not ms.get('bloodshadow_stage'):
                 logger.info('[极刃血影] 核验左右轮斩/狂刃按钮，进入自由阶段，各三次可并行释放。')
                 ms['bloodshadow_stage']='free'

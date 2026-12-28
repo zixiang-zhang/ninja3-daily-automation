@@ -70,6 +70,102 @@ class SnowStrategy(unittest.TestCase):
             self.assertEqual(taps,[c.BLOODSHADOW_RIGHT_XY,c.BLOODSHADOW_LEFT_XY])
             self.assertTrue(c._bloodshadow_ult_tick(frame,ms,last,101.,102.)[0]);self.assertEqual(taps[-1],c.BLOODSHADOW_RIGHT_XY)
             self.assertTrue(c._bloodshadow_ult_tick(frame,ms,last,104.,103.)[0]);self.assertEqual(len(swipes),1)
+    def test_bloodshadow_color_arena_live_buttons_confirm_ultimate(self):
+        import cv2
+        from pathlib import Path
+        strip=cv2.imread(str(Path(__file__).parent/'fixtures'/'snow_bloodshadow_color_buttons.png'))
+        frames=[]
+        for i in range(2):
+            # Actual left/right live ROI; colored arena intentionally fails monochrome heuristic.
+            frame=np.full((720,1280,3),(95,40,50),np.uint8)
+            frame[493:577,53:137]=strip[i*84:(i+1)*84,:84]
+            frame[503:587,1158:1242]=strip[i*84:(i+1)*84,84:]
+            frames.append(frame)
+        taps=[]
+        c=CombatAdapter(SimpleNamespace(adb=SimpleNamespace(tap_burst=lambda pts,**kw:taps.extend(pts))))
+        self.assertFalse(c.bloodshadow_cinematic(frames[0]));self.assertFalse(c.is_ult_monochrome_active(frames[0]))
+        self.assertEqual(c.bloodshadow_move_status(frames[0]),((True,True),(True,True)))
+        ms={'ult_opened_ts':100.};last={}
+        self.assertTrue(c._bloodshadow_ult_tick(frames[0],ms,last,102.,0.)[0]);self.assertEqual(taps,[c.BLOODSHADOW_RIGHT_XY,c.BLOODSHADOW_LEFT_XY])
+        self.assertEqual(ms['bloodshadow_stage'],'free')
+        # Right button is on cooldown in the second actual screenshot; left can act.
+        self.assertEqual(c.bloodshadow_move_status(frames[1]),((True,True),(True,False)))
+        self.assertTrue(c._bloodshadow_ult_tick(frames[1],ms,last,103.,105.)[0]);self.assertEqual(taps[-1],c.BLOODSHADOW_LEFT_XY)
+        self.assertEqual(len(taps),3)
+
+    def test_solo_transition_poll_count_never_consumes_room_budget(self):
+        import time
+        from unittest.mock import Mock
+        dark=np.zeros((720,1280,3),np.uint8)
+        live=np.zeros_like(dark);live[:360]=240
+        home=np.zeros_like(dark);home[:,640:]=230
+        # The real regression had >48 UI polls after loot and portal cutscenes,
+        # then entered a genuine active boss. No fixed polling cap may stop it.
+        frames=iter([home]+[dark]*60+[live,home,home])
+        vision=SimpleNamespace(find_text=lambda *a,**kw:TextBox('单人模式',.99,150,200,360,450),
+                           read_text_concat=lambda img,**kw:'Lv.140 x12' if img is live else '单人模式 多人模式')
+        nav=SimpleNamespace(vision=vision,check_control=lambda:None,sleep=lambda _:None,tap=lambda *a,**kw:None)
+        t=SnowRealmDailyTask(nav,{})
+        t._capture_raw=lambda:next(frames)
+        t.combat._has_bottom_run_controls=lambda img:img is live
+        t.combat.run_until_settled=Mock(return_value=True)
+        t._exit_solo_save=Mock(return_value=True)
+        with patch.object(SnowRealmDailyTask,'auto_combat',True):
+            played,ok,_=t._run_solo_roguelike_daily(1,time.time()+600,[('怪物',0,1),('圣物',3,3)])
+        self.assertEqual(played,1);self.assertTrue(ok)
+        t.combat.run_until_settled.assert_called_once();t._exit_solo_save.assert_called_once()
+
+    def test_solo_daily_rows_ratio_and_claim_are_independent(self):
+        frame=np.zeros((720,1280,3),np.uint8)
+        rows={160:'圣物 3/3 已领取',265:'怪物 3/3 已领取'}
+        nav=SimpleNamespace(vision=SimpleNamespace(read_text_concat=lambda img,roi:rows.get(roi[1], '')))
+        task=SnowRealmDailyTask(nav,{})
+        self.assertEqual(task._read_solo_daily_rows(frame), [('圣物',3,3),('怪物',3,3)])
+        self.assertEqual(task._daily_claimed_verified, {'圣物','怪物'})
+        del rows[265]
+        self.assertEqual(task._read_solo_daily_rows(frame), [('圣物',3,3)])
+        self.assertEqual(task._daily_claimed_verified, {'圣物'})
+
+    def test_solo_existing_hall_can_resume_without_lobby_button(self):
+        import time
+        from unittest.mock import Mock
+        frame=np.zeros((720,1280,3),np.uint8); frame[:360]=240
+        nav=SimpleNamespace(vision=SimpleNamespace(find_text=lambda *a,**kw:None,
+                            read_text_concat=lambda *a,**kw:'单局 尚未开始'),
+                            check_control=lambda:None,sleep=lambda _:None,tap=Mock())
+        task=SnowRealmDailyTask(nav,{})
+        task._capture_raw=lambda:frame
+        task._start_fresh_solo_from_buddha_hall=Mock(return_value=False)
+        task.combat._has_bottom_run_controls=lambda img:False
+        task._exit_solo_save=Mock(return_value=True)
+        with patch.object(SnowRealmDailyTask,'auto_combat',True):
+            task._run_solo_roguelike_daily(1,time.time()+60,[('怪物',0,1),('圣物',3,3)])
+        task._start_fresh_solo_from_buddha_hall.assert_called_once()
+        nav.tap.assert_not_called()
+
+    def test_snow_solo_statistics_return_is_verified(self):
+        from nmd3.core.navigator import dismiss_snow_solo_statistics
+        calls=[];frame=np.zeros((720,1280,3),np.uint8)
+        nav=SimpleNamespace(vision=SimpleNamespace(read_text_concat=lambda img,roi:'点击此处返回佛堂' if roi[1]>600 else '关卡用时 圣物装备 累计获得圣物数量'),
+                           tap_text=lambda *a,**kw:False,tap=lambda x,y,**kw:calls.append((x,y)))
+        self.assertTrue(dismiss_snow_solo_statistics(nav,frame));self.assertEqual(calls,[(640,669)])
+        nav.vision.read_text_concat=lambda img,roi:'点击此处返回佛堂' if roi[1]>600 else '普通弹窗'
+        self.assertFalse(dismiss_snow_solo_statistics(nav,frame));self.assertEqual(len(calls),1)
+
+    def test_solo_exit_uses_verified_statistics_return(self):
+        stats=np.zeros((720,1280,3),np.uint8); lobby=np.ones_like(stats)
+        def read(img,roi=None):
+            if img is lobby:return '单人模式 多人模式'
+            if roi==(200,95,1120,620):return '关卡用时 圣物装备'
+            return '点击此处返回佛堂'
+        taps=[]
+        nav=SimpleNamespace(vision=SimpleNamespace(read_text_concat=read),tap_text=lambda *a,**kw:False,
+                            tap=lambda x,y,**kw:taps.append((x,y)))
+        task=SnowRealmDailyTask(nav,{})
+        frames=iter([stats,lobby]); task._capture_raw=lambda:next(frames)
+        self.assertTrue(task._exit_solo_save())
+        self.assertEqual(taps,[(640,669)])
+
     def test_solo_relic_fills_empty_and_chooses_slot_effect(self):
         state={'slot':0,'equipped':False}; taps=[]; img=np.zeros((720,1280,3),np.uint8)
         effects=['攻击力增加100%','普通效果','飞剑攻击加成','飞剑命中恢复生命，忍术能量增加']
@@ -87,6 +183,20 @@ class SnowStrategy(unittest.TestCase):
         t=SnowRealmDailyTask(SimpleNamespace(vision=SimpleNamespace(read_text_concat=read),tap=tap),{});t._capture_raw=lambda:img
         self.assertEqual(t._choose_solo_relic(img,'400/1000'),'equipped')
         self.assertEqual(taps[-2:],[(155,525),(1150,547)])
+    def test_solo_relic_unsafe_effect_never_equips_despite_positive_score(self):
+        taps=[]; img=np.zeros((720,1280,3),np.uint8)
+        def read(img,roi=None):
+            if roi==(300,135,650,188):return '旧圣物'
+            if roi==(725,135,1080,188):return '危险圣物'
+            if roi==(300,130,650,560):return '旧圣物'
+            if roi==(725,130,1080,560):return '危险圣物 受到的伤害提升100%'
+            return '已获得秘籍 核心 力量 敏捷 功效 替换 1000/1000'
+        task=SnowRealmDailyTask(SimpleNamespace(vision=SimpleNamespace(read_text_concat=read),tap=lambda x,y,**kw:taps.append((x,y))),{})
+        task._capture_raw=lambda:img
+        with patch.object(task,'_relic_effect_score',side_effect=lambda txt,*args:1000 if '危险' in txt else 0):
+            self.assertEqual(task._choose_solo_relic(img,'1000/1000'),'refine')
+        self.assertNotIn((1150,547),taps)
+
     def test_solo_tome_select_then_confirm_not_refresh(self):
         stage={'n':0}; taps=[]; img=np.zeros((720,1280,3),np.uint8)
         def tap(x,y,**kw):taps.append((x,y));stage['n']+=1

@@ -106,6 +106,22 @@ def confirm_snow_spectate_leave(nav,img,text="") -> bool:
     return False
 
 
+def dismiss_snow_solo_statistics(nav, img) -> bool:
+    """Actual snow solo death/clear statistics; only return to Buddha Hall
+    through the verified bottom prompt, never a generic X near the equipment.
+    """
+    prompt = re.sub(r"\s+", "", nav.vision.read_text_concat(img, roi=(420,640,860,710)) or "")
+    if "返回佛堂" not in prompt:
+        return False
+    detail = nav.vision.read_text_concat(img, roi=(200,95,1120,620)) or ""
+    if sum(k in detail for k in ("关卡用时", "圣物装备", "累计获得圣物", "累计获得幽冥之魂")) < 2:
+        return False
+    logger.info("[雪落单人] 已核验数据统计与返回佛堂按钮，安全结束当前局。")
+    if not nav.tap_text(["返回佛堂"], roi=(420,640,860,710), wait=1.6, img=img, check_drift=False):
+        nav.tap(640,669,wait=1.6,check_drift=False)
+    return True
+
+
 def dismiss_snow_spectate_board(nav,img) -> bool:
     if not snow_spectate_scoreboard_layout(img):
         return False
@@ -1957,6 +1973,8 @@ class GameNavigator:
             self._last_img = first
             self._last_capture_ts = time.time()
             pg0 = self.detect_page(first)
+            if pg0 == "unknown" and dismiss_snow_solo_statistics(self,first):
+                return self.return_home(max_steps=12)
             if pg0 == "home":
                 logger.info("[启动准备] 忍者必须死3已在前台主界面，无需重新启动。")
                 return True
@@ -2022,6 +2040,8 @@ class GameNavigator:
                     self._last_capture_ts = time.time()
                     continue
             page = "unknown" if focus_is_sdk else self.detect_page(img)
+            if not focus_is_sdk and page == "unknown" and dismiss_snow_solo_statistics(self,img):
+                return self.return_home(max_steps=12)
             if page == "home":
                 if saw_boot_or_login:
                     # Wait 1.8s & re-check once so delayed post-login popups (每日签到/十日签到) never ambush Task 1!
@@ -2297,6 +2317,8 @@ class GameNavigator:
             page = self.detect_page(img)
             if page == "home":
                 return True
+            if page in ("unknown", "snow_realm", "combat_settle") and dismiss_snow_solo_statistics(self,img):
+                continue
 
             # Anti-rank-bounce guard: right after tapping a top-left back arrow (60, 52)/(66, 52),
             # a slow scene unload or fade-to-Home frame briefly classifies as 'unknown'. NEVER blindly tap
