@@ -105,6 +105,28 @@ class SnowStrategy(unittest.TestCase):
         unsafe=SnowRealmDailyTask._relic_effect_score('拾取飞镖球时视为拾取2枚。受到的伤害提升100%',0,.4)
         self.assertGreater(safe,unsafe)
 
+    def test_multi_counts_survive_lobby_reentry_and_preserve_match_limit(self):
+        import time
+        nav=SimpleNamespace(check_control=lambda:None,vision=SimpleNamespace(read_text_concat=lambda *a,**k:'造成伤害454万'))
+        t=SnowRealmDailyTask(nav,{})
+        t._multi_played_this_run=3;t._multi_claimed_this_run=2
+        t._multi_pending=True;t._enter_multi_lobby=lambda:False
+        self.assertEqual(t._run_multi_boss_daily(3,time.time()+600)[0],3)
+        t._enter_multi_lobby=lambda:True;t._capture_raw=lambda:None
+        t._is_multi_lobby=lambda _:True;t._page_text=lambda _:'造成伤害'
+        t._dismiss_multi_settlement=lambda _:False
+        t._claim_multi_milestones=lambda _:1
+        t._locate_multi_milestone_slots=lambda _:[]
+        t.parse_multi_damage_progress=lambda *_:(454,400)
+        played,ok,msg=t._run_multi_boss_daily(3,time.time()+600)
+        self.assertTrue(ok);self.assertEqual(played,3)
+        self.assertIn('共打 3 局',msg);self.assertIn('逐档领奖 3 项',msg)
+        t.parse_multi_damage_progress=lambda *_:(390,400)
+        t._claim_multi_milestones=lambda _:0
+        with patch.object(SnowRealmDailyTask,"auto_combat",True):
+            played,ok,msg=t._run_multi_boss_daily(3,time.time()+600)
+        self.assertFalse(ok);self.assertEqual(played,3);self.assertIn('当前伤害',msg)
+
     def test_pending_multi_retries_after_transient_lobby_miss(self):
         import time
         sleeps=[]

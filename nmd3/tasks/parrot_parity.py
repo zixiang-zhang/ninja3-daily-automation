@@ -1093,16 +1093,17 @@ class SnowRealmDailyTask(SafeEventTask):
 
     def _run_multi_boss_daily(self, max_matches: int, deadline: float) -> Tuple[int, bool, str]:
         """通用多人BOSS日常挑战流程：查伤害进度 -> 已满直接领奖秒退 -> 未满则进队/建房循环打满。"""
+        # Persist verified counts across the pending teammate-settlement reentries.
+        played = getattr(self, "_multi_played_this_run", 0)
+        total_claimed_slots = getattr(self, "_multi_claimed_this_run", 0)
         if not self._enter_multi_lobby():
-            return 0, False, ("队友仍在战斗，等待多人伤害入账" if getattr(self, "_multi_pending", False) else "未能进入多人模式大厅")
+            return played, False, ("队友仍在战斗，等待多人伤害入账" if getattr(self, "_multi_pending", False) else "未能进入多人模式大厅")
 
         # 仅在当前未处于「日常挑战」（即看不到造成伤害进度）时才切左侧页签（OCR定位，不盲点！）
         lob0 = self._capture_raw()
         if "造成伤害" not in self._page_text(lob0):
             if not self.nav.tap_text(["日常挑战"], roi=(10, 120, 240, 520), wait=0.8, img=lob0, check_drift=False):
                 self.nav.tap(*self.MULTI_DAILY_TAB, wait=0.8, check_drift=False)
-        played = 0
-        total_claimed_slots = 0
         max_seconds = self._cfg_int("max_run_seconds", 360, 30, 600)
         room_wait_sec = 40
         while time.time() < deadline:
@@ -1161,6 +1162,7 @@ class SnowRealmDailyTask(SafeEventTask):
             claimed_slots = self._claim_multi_milestones(cur_dmg)
             if claimed_slots > 0:
                 total_claimed_slots += claimed_slots
+                self._multi_claimed_this_run = total_claimed_slots
                 logger.info("[雪落多人] 本次共逐档核验领取 %d 个累计伤害奖励！", claimed_slots)
 
             if cur_dmg is not None and max_target is not None and cur_dmg >= max_target:
@@ -1312,6 +1314,7 @@ class SnowRealmDailyTask(SafeEventTask):
                 post_img = self._capture_raw()
             if settled:
                 played += 1
+                self._multi_played_this_run = played
                 logger.info("[雪落多人] 第 %d 局结束，返回多人大厅复核今日累计伤害...", played)
         return played, False, f"多人已结算 {played} 局，伤害及累计奖励未核验完成"
 
@@ -2381,6 +2384,8 @@ class SnowRealmDailyTask(SafeEventTask):
         claim_unverified = 0
         ran_any = False
         pending_multi = False
+        self._multi_played_this_run = 0
+        self._multi_claimed_this_run = 0
         solo_enabled = any(m == "单人" for m, _ in self._modes())
 
         for mode_label, _mode_kw in self._modes():
