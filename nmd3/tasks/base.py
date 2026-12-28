@@ -995,6 +995,26 @@ class CombatAdapter:
             return True
         return False
 
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _relay_title_template():
+        path=Path(__file__).resolve().parents[2]/"assets"/"templates"/"relay_title.png"
+        return cv2.imread(str(path),cv2.IMREAD_GRAYSCALE) if path.exists() else None
+
+    @classmethod
+    def looks_like_relay_overlay(cls,img):
+        """Live 3V3 training relay keeps background battle art that can fake HUD.
+        The distinctive green 选择忍者接力 header must override run/boss pixels.
+        """
+        if img is None or img.shape[0]<110 or img.shape[1]<800:return False
+        patch=img[30:115,480:800];hsv=cv2.cvtColor(patch,cv2.COLOR_BGR2HSV)
+        green=((hsv[:,:,0]>=35)&(hsv[:,:,0]<=90)&(hsv[:,:,1]>=95)&(hsv[:,:,2]>=190))
+        if green.sum()<900:return False
+        template=cls._relay_title_template()
+        if template is None:return False
+        gray=cv2.cvtColor(patch,cv2.COLOR_BGR2GRAY)
+        return float(cv2.matchTemplate(gray,template,cv2.TM_CCOEFF_NORMED).max())>=.86
+
     @classmethod
     def _looks_like_active_combat_hud(cls, img: np.ndarray) -> bool:
         """Fast <1ms visual check that live run/battle HUD (normal OR dragon ride OR Boss HP bar) is on screen.
@@ -1002,6 +1022,7 @@ class CombatAdapter:
         (especially 角色小技能 (60,200) which overlaps the captain's avatar frame in every team waiting room!)
         as active combat without Flip/Jump controls, Dragon Ride, or a Boss HP bar!
         """
+        if cls.looks_like_relay_overlay(img):return False
         if cls._has_bottom_run_controls(img):
             return True
         if cls.is_dragon_ride(img) or cls.has_boss_hp_bar(img):

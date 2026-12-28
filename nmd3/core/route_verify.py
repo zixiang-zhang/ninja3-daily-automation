@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from typing import Optional
+from pathlib import Path
+from functools import lru_cache
 
 
 def _find_text_box(
@@ -43,12 +45,38 @@ def _perform_route_action(adb_client, action) -> None:
         adb_client.tap(int(action.x), int(action.y), jitter=0, delay_after=0)
 
 
+@lru_cache(maxsize=1)
+def _single_training_title():
+    import cv2
+    path=Path(__file__).resolve().parents[2]/"assets"/"templates"/"single_training_title.png"
+    return cv2.imread(str(path),cv2.IMREAD_GRAYSCALE) if path.exists() else None
+
+
+DIFFICULTIES=("新手","普通","精锐","困难","危险","噩梦","无双","天元")
+
+TRAINING_MAP_ALIASES={"雾隐湖":("雾隐湖","零隐湖")}
+
+def _training_map_matches(text,target):
+    return any(a in text for a in TRAINING_MAP_ALIASES.get(target,(target,)))
+
+def _training_current_difficulty(hits):
+    for b in hits:
+        if 530<=b.cx<=750 and 82<=b.cy<=145 and b.text.strip() in DIFFICULTIES:return b.text.strip()
+    return ""
+
+def _training_difficulty_action(hits,target):
+    """Return verified selection or a one-step arrow, never click map body for a difficulty name."""
+    current=_training_current_difficulty(hits)
+    if target not in DIFFICULTIES or current not in DIFFICULTIES:return None
+    if current==target:return "ready"
+    return (403,110) if DIFFICULTIES.index(target)<DIFFICULTIES.index(current) else (875,110)
+
 def _find_single_training_label(hits, img=None) -> Optional[str]:
     for label in ("单人练习模式", "单人训练模式", "单人练习", "单人训练"):
         box = _find_text_box(
             hits,
             label,
-            x_range=(980, 1270),
+            x_range=(1020, 1225),
             y_range=(200, 720),
         )
         if box is not None:
@@ -68,6 +96,10 @@ def _find_single_training_label(hits, img=None) -> Optional[str]:
         import cv2
         import numpy as np
 
+        title=_single_training_title(); title_roi=cv2.cvtColor(img[235:470,985:1280],cv2.COLOR_BGR2GRAY)
+        if title is not None and title_roi.shape[0]>=title.shape[0] and title_roi.shape[1]>=title.shape[1]:
+            score=float(cv2.matchTemplate(title_roi,title,cv2.TM_CCOEFF_NORMED).max())
+            if score>=.85:return "单人训练(实机标题)"
         panel = img[120:590, 990:1280]
         if panel.size:
             hsv = cv2.cvtColor(panel, cv2.COLOR_BGR2HSV)
@@ -133,13 +165,18 @@ def verify_route(route, cfg, base_dir, log, on_frame, stop_event=None) -> None:
     ).strip():
         log("拒绝验证：跑法未标注难度或地图，无法在单人训练中可靠选图。")
         return
+    if getattr(route,"legacy_menu_preamble",lambda:False)():
+        log("旧录制包含开局菜单/加载操作，时间轴不是战斗首帧；请在单人训练重新录制，保留原文件不盲回放。")
+        return
     import shutil as _sh
     import subprocess as _sp
     import time as _time
     import traceback
 
     try:
-        _verify_route(route, cfg, base_dir, log, on_frame, stop_event, _sp, _sh, _time)
+        from nmd3.core.instance_lock import InstanceLock
+        with InstanceLock(base_dir):
+            _verify_route(route, cfg, base_dir, log, on_frame, stop_event, _sp, _sh, _time)
     except Exception as exc:
         if stop_event is not None and stop_event.is_set():
             log("验证已按请求停止。")
@@ -213,6 +250,8 @@ def _run_verify_steps(
     swipe_blocked = False
     single_tap_retries = 0
     single_wait_frames = 0
+    map_scrolls=0
+    difficulty_tries=0
     combat_started_at: Optional[float] = None
     for _ in range(600):
         if stop_event is not None and stop_event.is_set():
@@ -248,7 +287,7 @@ def _run_verify_steps(
         on_frame(img)
         # Check the final screen before OCR so the replay clock starts at the
         # first observed combat HUD, not after text recognition and logging.
-        if step == 7 and CombatAdapter._looks_like_active_combat_hud(img):
+        if step == 7 and CombatAdapter._has_bottom_run_controls(img) and not CombatAdapter.looks_like_relay_overlay(img):
             combat_started_at = (capture_started_at + time.monotonic()) / 2
             break
         try:
@@ -301,6 +340,12 @@ def _run_verify_steps(
                     return
             elif page == "duel":
                 step = -3
+            elif page == "training_hub":
+                step=-2
+            elif page == "training_detail":
+                step=0
+            elif page == "training_maps":
+                step=1
             else:
                 log(f"当前页面({page})不是训练场或决斗场，尝试安全返回主界面")
                 home_img = _return_home_for_route(nav, stop_event, log)
@@ -343,13 +388,13 @@ def _run_verify_steps(
                 for phrase in ("选择战场", "进入战场", "进入训练场")
             ):
                 step = 0
-            elif single_wait_frames >= 6:
-                retry_label = _find_single_training_label(hits, img) if single_tap_retries < 1 else None
+            elif single_wait_frames >= 16:
+                retry_label = _find_single_training_label(hits, img) if single_tap_retries < 1 and nav.detect_page(img)=="training_hub" else None
                 if retry_label is not None:
                     single_tap_retries += 1
                     tap_single_training_card(retry_label)
                     single_wait_frames = 0
-                elif single_wait_frames >= 12:
+                elif single_wait_frames >= 40:
                     log("点击单人训练卡片后页面未切换，停止验证；没有继续滑动或回放。")
                     return
         elif step == 0:
@@ -362,22 +407,33 @@ def _run_verify_steps(
             else:
                 log("等待训练场战场选择界面")
         elif step == 1:
-            if tap_text(route.difficulty, exact=True):
-                pause_wait(0.8)
-                step = 2
+            difficulty_action=_training_difficulty_action(hits,route.difficulty)
+            if difficulty_action=="ready":step=2
+            elif isinstance(difficulty_action,tuple) and difficulty_tries<9:
+                adb_client.tap(*difficulty_action,jitter=0,delay_after=0);difficulty_tries+=1;pause_wait(.8)
             else:
-                log(f"未找到难度「{route.difficulty}」，继续等待")
+                log(f"难度选择未核验：{route.difficulty}，停止以避免误进地图")
+                return
         elif step == 2:
-            if tap_text(route.map_name):
-                pause_wait(0.8)
-                step = 3
+            if _training_current_difficulty(hits)!=route.difficulty:
+                step=1;continue
+            box=next((m for a in TRAINING_MAP_ALIASES.get(route.map_name,(route.map_name,)) if (m:=_find_text_box(hits,a,x_range=(20,440),y_range=(190,605))) is not None),None)
+            if box:
+                tap_box(box,route.map_name);pause_wait(.8);step=3
+            elif map_scrolls<6:
+                map_scrolls+=1
+                y1,y2=(550,255) if map_scrolls<=3 else (255,550)
+                adb_client.swipe(230,y1,230,y2,duration_ms=420,delay_after=0,humanize=False);pause_wait(.7)
             else:
-                log(f"未找到地图「{route.map_name}」，继续等待")
+                log(f"未在当前难度地图列表定位到{route.map_name}，不盲点")
+                return
         elif step == 3:
             if tap_text("确定", exact=True):
                 pause_wait(1.0)
                 step = 4
         elif step == 4:
+            if not any(_training_map_matches(t,route.map_name) for t in texts) or not any(route.difficulty in t for t in texts):
+                log("选图确认后地图/难度未核验，拒绝开局");return
             if tap_text("进入训练场") or tap_text("进入战场"):
                 pause_wait(1.5)
                 step = 5
@@ -388,9 +444,15 @@ def _run_verify_steps(
                     step = 6
                 elif tap_text("常规训练模式"):
                     pause_wait(0.8)
-            else:
+            elif any("常规训练模式" in text for text in texts):
                 step = 6
+            elif tap_text("从地图第二部分开始"):
+                pause_wait(.5)
+            else:
+                log("前半段训练模式未核验，拒绝开局");return
         elif step == 6:
+            if not any(_training_map_matches(t,route.map_name) for t in texts) or not any(route.difficulty in t for t in texts):
+                log("训练战场配置未核验目标地图/难度，停止");return
             if tap_text("完成", exact=True):
                 pause_wait(0.2)
                 step = 7
@@ -413,24 +475,27 @@ def _run_verify_steps(
     else:
         log(f"检测到单人训练战斗，开始回放旧版跑法「{route.name}」{len(timeline)} 个点按/滑动")
     t0 = combat_started_at if combat_started_at is not None else time.monotonic()
-    try:
-        for event in timeline:
-            if stop_event is not None and stop_event.is_set():
-                log("回放已按请求停止。")
-                return
-            wait = t0 + event.t - time.monotonic()
-            if wait > 0:
-                if stop_event is not None:
-                    if stop_event.wait(wait):
-                        log("回放已按请求停止。")
-                        return
-                else:
-                    pause_wait(wait)
-            if route.touch_frames:
-                adb_client.inject_touch_frame(event)
-            else:
-                _perform_route_action(adb_client, event)
-        log(f"✅ 回放完成「{route.name}」({route.action_count} 个操作)。")
-    finally:
-        if route.touch_frames:
-            adb_client.release_route_touches()
+    from nmd3.core.route import RoutePlayer
+    missing=[0]
+    def stop_check():
+        if stop_event is not None and stop_event.is_set():return "stopped"
+        frame=adb_client.screencap()
+        on_frame(frame)
+        if route.stop_on_boss and CombatAdapter.is_3v3_boss_battle(frame) and CombatAdapter.is_3v3_boss_battle(frame,vision=vision):return "boss"
+        if CombatAdapter._looks_like_active_combat_hud(frame):
+            missing[0]=0;return ""
+        missing[0]+=1
+        text=vision.read_text_concat(frame)
+        if any(k in text for k in ("选择忍者接力","训练结束","单人训练","回到游戏","退出训练","载入中")):
+            return "training_menu_or_settlement"
+        if missing[0]>=5:return "hud_unverified"
+        return ""
+    player=RoutePlayer(route,
+        tap=lambda x,y:adb_client.tap(x,y,jitter=0,delay_after=0),
+        swipe=lambda x,y,x2,y2,ms:adb_client.swipe(x,y,x2,y2,duration_ms=max(80,ms),delay_after=0,humanize=False),
+        should_stop=stop_check,touch_frame=adb_client.inject_touch_frame,
+        release_touches=adb_client.release_route_touches,stop_check_interval=.35)
+    reason=player.play(t0=t0)
+    if reason=="boss":log("跑法到达首领HUD，已安全停止跑图回放。")
+    elif reason=="finished":log("操作时间轴回放结束；尚需实际到达首领/结算核验，不能仅凭回放完毕判定过图。")
+    else:log(f"训练回放已停止：{reason}，不继续向接力/菜单发送录制输入。")

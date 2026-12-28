@@ -2320,6 +2320,9 @@ class Mode3v3Task(BaseTask):
         route = self._resolve_route_for_segment(difficulty, map_name, segment)
         if route is None:
             return False
+        if getattr(route,"legacy_menu_preamble",lambda:False)():
+            logger.warning("[3V3跑法] 旧录制包含非跑图菜单前缀，拒绝错时回放；保留原文件等待重新训练录制。")
+            return False
         from nmd3.core.route import RoutePlayer
         from nmd3.tasks.base import read_zones_safe
 
@@ -2328,6 +2331,7 @@ class Mode3v3Task(BaseTask):
         def should_stop() -> str:
             self.nav.check_control()
             frame = self.nav.adb.screencap_fast()
+            if self.combat.looks_like_relay_overlay(frame):return "relay"
             if route.stop_on_boss and self.combat.is_3v3_boss_battle(frame):
                 # Secondary tight-ROI OCR verification so pitch-black/lava maps NEVER falsely abort a route!
                 if self.combat.is_3v3_boss_battle(frame, vision=self.nav.vision):

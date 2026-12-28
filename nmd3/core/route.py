@@ -125,6 +125,22 @@ class Route:
         known = {f for f in cls.__dataclass_fields__}
         return cls(**{k: v for k, v in data.items() if k in known})
 
+    def legacy_menu_preamble(self) -> bool:
+        """Detect old tap-only recordings contaminated by pre-battle menus.
+
+        The real faulty 2026-12-17 Crow route had four upper-panel clicks
+        before a >30s gap; its first dense running actions began at 47.67s.
+        Do not guess an offset or modify the user's recording silently.
+        """
+        if self.touch_frames or self.mode!="3v3" or len(self.actions)<8:return False
+        actions=sorted(self.actions,key=lambda a:a.t)
+        first=[a for a in actions if a.t<20]
+        upper=[a for a in first if a.y<500]
+        if len(upper)<3:return False
+        post=[a for a in actions if a.t>=20 and a.y>=520 and (a.x<=300 or a.x>=950)]
+        if len(post)<5:return False
+        return post[0].t-max(a.t for a in upper)>20 and post[0].t>=35
+
     @property
     def duration(self) -> float:
         return max(

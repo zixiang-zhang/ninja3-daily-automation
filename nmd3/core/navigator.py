@@ -511,6 +511,14 @@ class GameNavigator:
         bot_bar = "".join(b.text for b in boxes if b.cy >= 585) if boxes else ""
         modal_hdr = "".join(b.text for b in boxes if 115 <= b.cy <= 230 and 300 <= b.cx <= 980) if boxes else ""
 
+        # Actual single-player Training pages: never treat map/lineup selectors as combat.
+        if "选择战场" in zone_txt and ("随机战场" in zone_txt or "地图选择" in zone_txt):
+            return "training_maps"
+        if "单人训练" in zone_txt:
+            if "进入战场" in zone_txt or "进入训练场" in zone_txt:return "training_detail"
+            if "常规训练模式" in zone_txt or "地图第二部分" in zone_txt:return "training_setup"
+        if "训练场" in top_bar and "历史战绩" in top_bar:return "training_hub"
+
         if "深渊冒险" in zone_txt and "深渊卡牌" in zone_txt:
             return "abyss_home"
 
@@ -2335,6 +2343,9 @@ class GameNavigator:
                 continue
             if page == "abyss_home":
                 self.tap(55,53,wait=1.4,check_drift=False)
+                continue
+            if page in ("training_hub","training_detail","training_maps","training_setup"):
+                self.tap(62,53,wait=1.25,check_drift=False)
                 continue
             if page in ("unknown", "snow_realm", "combat_settle") and dismiss_snow_solo_statistics(self,img):
                 continue
