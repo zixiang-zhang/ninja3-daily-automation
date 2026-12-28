@@ -2236,12 +2236,12 @@ class Mode3v3Task(BaseTask):
             try:
                 provided = provider(difficulty, map_name, seg)
                 if isinstance(provided, Route):
-                    return provided if not provided.is_template else None
+                    return provided if not provided.is_template and not provided.legacy_menu_preamble() and provided.difficulty == difficulty and provided.map_name == map_name and provided.segment == seg else None
                 if isinstance(provided, (str, Path)):
                     p = Path(provided)
                     if p.exists():
                         r = Route.load(p)
-                        return r if not r.is_template else None
+                        return r if not r.is_template and not r.legacy_menu_preamble() and r.difficulty == difficulty and r.map_name == map_name and r.segment == seg else None
             except Exception as exc:
                 logger.warning("[3V3跑法] 自定义跑法接口返回异常(%s)，回退默认跑法解析。", exc)
 
@@ -2270,6 +2270,7 @@ class Mode3v3Task(BaseTask):
                     r_seg = str(_r.segment or "").strip().lower() or "first"
                     if (
                         not _r.is_template
+                        and not _r.legacy_menu_preamble()
                         and r_seg == seg
                         and _r.name == _per_map
                         and _r.difficulty == difficulty
@@ -2308,7 +2309,7 @@ class Mode3v3Task(BaseTask):
             logger.warning("[3V3跑法] 路线读取失败(%s): %s", route_cfg, exc)
             return None
         r_seg = str(route.segment or "").strip().lower() or "first"
-        if route.is_template or r_seg != seg:
+        if route.is_template or route.legacy_menu_preamble() or r_seg != seg or route.difficulty != difficulty or route.map_name != map_name:
             return None
         return route
 

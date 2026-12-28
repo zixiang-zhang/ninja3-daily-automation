@@ -1,10 +1,11 @@
 """Real solo Training navigation and safety regressions (2026-12-28)."""
 import unittest
+import tempfile
 from pathlib import Path
 import cv2
 from nmd3.core.navigator import GameNavigator
 from nmd3.core.vision import VisionEngine
-from nmd3.core.route import Route,RouteAction
+from nmd3.core.route import Route,RouteAction,resolve_route
 from nmd3.core.route_verify import _training_difficulty_action,_training_map_matches
 from nmd3.tasks.base import CombatAdapter
 FIX=Path(__file__).parent/'fixtures'
@@ -32,4 +33,18 @@ class TestSoloTraining(unittest.TestCase):
         sample.extend(RouteAction(t=47+i,kind='tap',x=190,y=620) for i in range(8))
         self.assertTrue(Route(name='legacy',actions=sample).legacy_menu_preamble())
         self.assertFalse(Route(name='aligned',actions=[RouteAction(t=i,kind='tap',x=1090,y=620) for i in range(12)]).legacy_menu_preamble())
+    def test_exact_map_difficulty_and_new_recording_priority(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);rd=root/'routes';rd.mkdir()
+            def save(name,difficulty,segment,recorded_at):
+                Route(name=name,map_name='鸦之巢',difficulty=difficulty,segment=segment,recorded_at=recorded_at,actions=[RouteAction(t=1,kind='tap',x=1090,y=620)]).save(rd/(name+'.json'))
+            save('unknown','','first','2026-12-28 18:00')
+            save('hard','困难','first','2026-12-28 18:30')
+            save('danger_old','危险','first','2026-12-17 10:00')
+            save('danger_new','危险','first','2026-12-28 18:30')
+            save('danger_second','危险','second','2026-12-28 18:35')
+            self.assertEqual(resolve_route('3v3','鸦之巢',root=root,difficulty='危险').stem,'danger_new')
+            self.assertEqual(resolve_route('3v3','鸦之巢',root=root,difficulty='困难').stem,'hard')
+            self.assertEqual(resolve_route('3v3','鸦之巢',root=root,difficulty='危险',segment='second').stem,'danger_second')
+            self.assertIsNone(resolve_route('3v3','鸦之巢',root=root,difficulty='精锐'))
 if __name__=='__main__':unittest.main()

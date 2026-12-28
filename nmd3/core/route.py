@@ -732,12 +732,12 @@ def resolve_route(mode: str, map_name: str, style: str = "",
             r = Route.load(path)
         except Exception:
             continue
-        if r.is_template or (map_name and r.map_name != map_name):
+        if r.is_template or r.legacy_menu_preamble() or (map_name and r.map_name != map_name):
             continue
         r_seg = str(r.segment or "").strip().lower() or "first"
         if r_seg != want_seg:
             continue
-        if difficulty and r.difficulty and r.difficulty != difficulty:
+        if difficulty and r.difficulty != difficulty:
             continue
         score = 0
         if owner_pref and r.owner == owner_pref:
@@ -750,10 +750,10 @@ def resolve_route(mode: str, map_name: str, style: str = "",
             score += 2
         if map_name and r.map_name == map_name:
             score += 1
-        candidates.append((score, path))
+        candidates.append((score, r.recorded_at, path))
     if not candidates:
         return None
-    return max(candidates, key=lambda c: c[0])[1]
+    return max(candidates, key=lambda c: (c[0], c[1]))[2]
 
 
 # ---------- Clean External Route Provider Hook (用户跑法接入标准接口) ----------
