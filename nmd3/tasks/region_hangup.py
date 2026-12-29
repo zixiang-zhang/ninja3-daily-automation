@@ -1427,11 +1427,18 @@ class RegionHangupTask(BaseTask):
                         break
                 self.nav.set_expected_pages({"chat"})
 
-                # Infinite monitoring must allow timed maintenance and daily reset.
+                # Infinite monitoring must allow timed maintenance, 3V3 open window, and daily reset.
                 maint = getattr(self.nav, "_timed_maintenance_fn", None)
-                if callable(maint) and time.monotonic() - last_maintenance_ts >= maintenance_interval:
+                m3_chk = getattr(self.nav, "_mode_3v3_due_check", None)
+                due_3v3 = False
+                if callable(m3_chk):
+                    try:
+                        due_3v3 = bool(m3_chk())
+                    except Exception:
+                        due_3v3 = False
+                if callable(maint) and (due_3v3 or time.monotonic() - last_maintenance_ts >= maintenance_interval):
                     self.nav.clear_expected_pages()
-                    maint("地区挂机定时穿插")
+                    maint("3V3匹配开放优先完成" if due_3v3 else "地区挂机定时穿插")
                     last_maintenance_ts = time.monotonic()
                     if not _should_continue():
                         break

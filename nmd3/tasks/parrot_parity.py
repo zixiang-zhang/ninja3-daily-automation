@@ -2944,8 +2944,10 @@ class WudaoDahuiTask(SafeEventTask):
         return "unknown"
 
     def _group_states(self,img):
+        # y=350..520 captures the 「武道会冠军」 badge (y≈361..441) on settled cards as well as
+        # countdown / future / active / knockout labels (y≈425..520)!
         return [(name,self.group_state(t),t) for name,x1,x2 in self.GROUPS
-                for t in [(self.nav.vision.read_text_concat(img,roi=(x1,410,x2,520)) or "").replace(" ","")]]
+                for t in [(self.nav.vision.read_text_concat(img,roi=(x1,350,x2,520)) or "").replace(" ","")]]
 
     @staticmethod
     def is_group_confirmation(text):
@@ -4494,7 +4496,7 @@ class WudaoDahuiTask(SafeEventTask):
         order=sorted(range(len(states)),key=lambda i: states[i][1] not in ("active","knockout"))
         for index in order:
             name,state,_=states[index]
-            if state in ("future","countdown"):continue
+            if state in ("future","countdown","settled"):continue
             if state=="unknown":continue
             frame=self._enter_group(index)
             if frame is None:

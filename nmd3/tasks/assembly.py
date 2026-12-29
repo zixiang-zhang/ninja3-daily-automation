@@ -223,6 +223,19 @@ class BountyDailyTask(BaseTask):
             pass
         return wid
 
+    def _should_interrupt_for_mode_3v3(self) -> bool:
+        """During long-running Bounty/SS+ camping, interrupt promptly when Beijing 11:00 3V3 opens
+        (or before evening close) so 3V3 daily tasks finish early instead of getting pushed past close."""
+        if not callable(getattr(self.nav, "_timed_maintenance_fn", None)):
+            return False
+        chk = getattr(self.nav, "_mode_3v3_due_check", None)
+        if not callable(chk):
+            return False
+        try:
+            return bool(chk())
+        except Exception:
+            return False
+
     def _run_periodic_maintenance_and_reenter_bounty(self, reason: str, reopen_scroll: str = "") -> bool:
         """Step out of Bounty Hall, run one periodic timed-task pass (patrol/cabin/friends/mail/pouches/pass/rank/trial),
         then immediately re-enter 集会所 -> 悬赏令 (and optionally re-unroll daily or call scroll) to keep camping!
@@ -1424,9 +1437,16 @@ class BountyDailyTask(BaseTask):
             self.nav.check_control()
             if max_runs > 0 and completed >= max_runs:
                 break
-            if time.time() - last_maint_ts >= maint_interval:
-                logger.info("[悬赏令] 每日悬赏持续蹲守满 %d 分钟，先穿插一轮定时任务再继续打满...", int(maint_interval // 60))
-                if self._run_periodic_maintenance_and_reenter_bounty("每日悬赏蹲守定时穿插", reopen_scroll="daily"):
+            due_3v3 = self._should_interrupt_for_mode_3v3()
+            if due_3v3 or time.time() - last_maint_ts >= maint_interval:
+                if due_3v3:
+                    logger.info("[悬赏令] 3V3匹配赛已开放且每日未完成，先暂离去完成3V3避免晚间关闭，完成后再回来继续！")
+                else:
+                    logger.info("[悬赏令] 每日悬赏持续蹲守满 %d 分钟，先穿插一轮定时任务再继续打满...", int(maint_interval // 60))
+                if self._run_periodic_maintenance_and_reenter_bounty(
+                    "3V3匹配开放优先完成" if due_3v3 else "每日悬赏蹲守定时穿插",
+                    reopen_scroll="daily",
+                ):
                     last_maint_ts = time.time()
                     consecutive_no_room = 0
                     filter_fail_rounds = 0
@@ -1954,9 +1974,12 @@ class BountyDailyTask(BaseTask):
             self.nav.check_control()
             # Periodically step out during long-running / unlimited camping to run enabled timed tasks, then resume!
             wudao_win = self._should_interrupt_for_wudao_guess()
-            if wudao_win or time.time() - last_maint_ts >= maint_interval:
+            due_3v3 = (not wudao_win) and self._should_interrupt_for_mode_3v3()
+            if wudao_win or due_3v3 or time.time() - last_maint_ts >= maint_interval:
                 if wudao_win:
                     logger.info("[%s] 武道大会竞猜窗口「%s」已开启，立即暂离去跟风投票/领奖后再回来继续蹲！", label, wudao_win)
+                elif due_3v3:
+                    logger.info("[%s] 3V3匹配赛已开放且每日未完成，立即暂离去打完3V3避免晚间关闭后再回来继续蹲！", label)
                 else:
                     logger.info(
                         "[%s] 已持续蹲守 %d 分钟 (累计刷新 %d 次)，暂离穿插一轮定时任务后再回来继续蹲！",
@@ -1965,7 +1988,7 @@ class BountyDailyTask(BaseTask):
                         refreshes,
                     )
                 if self._run_periodic_maintenance_and_reenter_bounty(
-                    f"武道大会竞猜({wudao_win})" if wudao_win else f"{label}定时穿插巡检",
+                    f"武道大会竞猜({wudao_win})" if wudao_win else ("3V3匹配开放优先完成" if due_3v3 else f"{label}定时穿插巡检"),
                     reopen_scroll="call",
                 ):
                     maint_passes += 1
@@ -2311,9 +2334,10 @@ class BountyDailyTask(BaseTask):
                 if max_help > 0 and helped >= max_help:
                     break
                 wudao_win = self._should_interrupt_for_wudao_guess()
-                if wudao_win or time.time() - last_maint_ts >= maint_interval:
+                due_3v3 = (not wudao_win) and self._should_interrupt_for_mode_3v3()
+                if wudao_win or due_3v3 or time.time() - last_maint_ts >= maint_interval:
                     if self._run_periodic_maintenance_and_reenter_bounty(
-                        f"武道大会竞猜({wudao_win})" if wudao_win else "悬赏帮打定时穿插巡检",
+                        f"武道大会竞猜({wudao_win})" if wudao_win else ("3V3匹配开放优先完成" if due_3v3 else "悬赏帮打定时穿插巡检"),
                         reopen_scroll="call",
                     ):
                         last_maint_ts = time.time()
@@ -2360,9 +2384,10 @@ class BountyDailyTask(BaseTask):
             if max_help > 0 and helped >= max_help:
                 break
             wudao_win = self._should_interrupt_for_wudao_guess()
-            if wudao_win or time.time() - last_maint_ts >= maint_interval:
+            due_3v3 = (not wudao_win) and self._should_interrupt_for_mode_3v3()
+            if wudao_win or due_3v3 or time.time() - last_maint_ts >= maint_interval:
                 if self._run_periodic_maintenance_and_reenter_bounty(
-                    f"武道大会竞猜({wudao_win})" if wudao_win else "悬赏帮打定时穿插巡检",
+                    f"武道大会竞猜({wudao_win})" if wudao_win else ("3V3匹配开放优先完成" if due_3v3 else "悬赏帮打定时穿插巡检"),
                     reopen_scroll="daily",
                 ):
                     last_maint_ts = time.time()

@@ -694,4 +694,28 @@ class WudaoTests(unittest.TestCase):
         self.assertIn("无进行中的武道大会淘汰赛", res.summary)
         nav.return_home.assert_called_once()
 
+    def test_live_settled_wudao_overview_detects_champion_badge_and_skips(self):
+        v = VisionEngine(ROOT / "assets/templates")
+        ov = cv2.imread(str(ROOT / "tests/fixtures/wudao_settled_overview.png"))
+        nav = SimpleNamespace(
+            vision=v,
+            detect_page=Mock(return_value="wudao"),
+            tap=Mock(),
+            check_control=Mock(),
+            clear_expected_pages=Mock(),
+            exit_to_hub_or_home=Mock(),
+            return_home=Mock(return_value=True),
+        )
+        task = WudaoDahuiTask(nav, {"parrot": {"duel": {"wudao_dahui": True}}})
+        states = task._group_states(ov)
+        # 天枢 shows 武道会冠军 badge at y=361..441 -> must classify as settled (NOT unknown!)
+        self.assertEqual([s for _, s, _ in states], ["settled", "countdown", "future", "future"])
+        self.assertIn("冠军", states[0][2])
+        # run() skips settled/countdown/future cleanly without tapping the read-only podium or returning partial!
+        task._enter_event = Mock(return_value=("entered", []))
+        task._capture_raw = Mock(return_value=ov)
+        res = task.run()
+        self.assertEqual(res.status, "skipped")
+        nav.tap.assert_not_called()
+
 if __name__=="__main__":unittest.main()

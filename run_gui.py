@@ -2625,6 +2625,16 @@ class Nmd3AssistantGUI(tk.Tk):
         sr5 = tk.Frame(c3.body, bg=t["surface"]); sr5.pack(fill="x", pady=(2, 2))
         c3.register_toggle(CircleToggle(sr5, "阵亡自动接力", self._get_bool_var("duel.mode_3v3.relay_enabled", m3.get("relay_enabled", False)), self.icons, t)).pack(side="left", padx=(8, 24))
         c3.register_toggle(CircleToggle(sr5, "结算自动给队友点赞", self._get_bool_var("duel.mode_3v3.auto_like_teammates", m3.get("auto_like_teammates", False)), self.icons, t)).pack(side="left")
+        tk.Label(
+            c3.body,
+            text="北京时间匹配开放：周一至周五 11:00-23:00，周六至周日 11:00-20:00（关闭前3小时自动提前至队首，24h托管11:00准时开打，关闭前10分钟不新开对局）。",
+            bg=t["surface"],
+            fg=t["accent"],
+            font=(FONT_FAMILY, 8),
+            anchor="w",
+            wraplength=560,
+            justify="left",
+        ).pack(fill="x", padx=8, pady=(2, 0))
 
         c_route = SectionCard(
             page,

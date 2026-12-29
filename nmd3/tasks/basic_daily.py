@@ -1607,12 +1607,15 @@ class LimitedEventTask(BaseTask):
                 return "blocked", img
         return "blocked", img
 
-    def _try_claim_cum_recharge_daily(self, cur) -> tuple[bool, str]:
+    def _try_claim_cum_recharge_daily(self, cur, sidebar_red_dot: Optional[bool] = None) -> tuple[bool, str]:
         """Only the free claim banner on 修罗之剑, never the recharge or paid cards.
 
         Its actual OCR box (707,206,789,239) was calibrated on the 12/28
         screenshot. The wider event introduction includes normal words such
         as 累计充值; they are not evidence of an unavailable daily reward.
+        Live-verified 2026-12-29: after today's free daily gift is claimed,
+        the 「可领取」 button vanishes completely (no 「已领取」 label renders)
+        and the 修罗之剑 sidebar tab has no red dot.
         """
         page_roi = (250, 90, 1180, 430)
         payment_state, cur = self._recover_top_payment_overlay(cur)
@@ -1628,6 +1631,34 @@ class LimitedEventTask(BaseTask):
 
         def button_text(frame):
             return re.sub(r"\s+", "", self.nav.vision.read_text_concat(frame, roi=btn_roi) or "")
+
+        def _is_verified_vanished_claimed(frame) -> bool:
+            """Live-verified 2026-12-29 on 修罗之剑: once claimed, 「可领取」 disappears completely
+            (no text, no red dot on button or sidebar tab, no saturated button patch), while the
+            real cum-recharge bottom bar positively shows 「累计充值」 and 「立即充值」."""
+            if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[0] < 690 or frame.shape[1] < 1220:
+                return False
+            if sidebar_red_dot is True:
+                return False
+            if self.nav.vision.has_red_dot(frame, btn_roi):
+                return False
+            if sidebar_red_dot is None:
+                tab_box = self.nav.vision.find_text(frame, ["修罗", "累充", "充值", "累积"], roi=(10, 95, 245, 695))
+                if tab_box is None:
+                    return False
+                if self.nav.vision.has_red_dot_badge(
+                    frame, (175, max(90, tab_box.cy - 55), 248, min(700, tab_box.cy + 25)), threshold=0.58
+                ):
+                    return False
+            bot_l = re.sub(r"\s+", "", self.nav.vision.read_text_concat(frame, roi=(250, 620, 540, 690)) or "")
+            bot_r = re.sub(r"\s+", "", self.nav.vision.read_text_concat(frame, roi=(960, 580, 1220, 680)) or "")
+            if "累计充值" not in bot_l or "立即充值" not in bot_r:
+                return False
+            import cv2
+            patch = frame[btn_roi[1] : btn_roi[3], btn_roi[0] : btn_roi[2]]
+            hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+            bright_btn_px = int(np.count_nonzero((hsv[:, :, 1] >= 110) & (hsv[:, :, 2] >= 140)))
+            return bright_btn_px < 400
 
         for attempt in range(2):
             frame = cur if attempt == 0 else self.nav.capture()
@@ -1653,7 +1684,10 @@ class LimitedEventTask(BaseTask):
                 receipt = _verified_reward_receipt(self.nav)
                 self.nav.dismiss_reward_popups(3)
                 after = self.nav.capture()
-                if receipt or (self._is_cum_recharge_page(self.nav.vision.read_text_concat(after, roi=page_roi)) and button_text(after) in done_words):
+                if receipt or (
+                    self._is_cum_recharge_page(self.nav.vision.read_text_concat(after, roi=page_roi))
+                    and (button_text(after) in done_words or (button_text(after) == "" and _is_verified_vanished_claimed(after)))
+                ):
                     return True, "已领取累充每日免费奖励(已核验)"
                 logger.warning("[累充每日] 点击后无法核验免费领取，不重复确认。")
                 return True, "累充每日免费奖励点击后未核验"
@@ -1663,6 +1697,8 @@ class LimitedEventTask(BaseTask):
                 return True, "累充每日免费奖励今日已领取"
             if text in pending_words:
                 return True, "累充每日免费奖励当前未达成(已核验)"
+            if text == "" and _is_verified_vanished_claimed(frame):
+                return True, "累充每日免费奖励今日已领取"
             if attempt == 0:
                 self.nav.sleep(0.4)
         return True, "累充每日免费领取按钮或状态未核验"
@@ -1742,14 +1778,19 @@ class LimitedEventTask(BaseTask):
                         ):
                             cand_tabs.append((b.cx, b.cy, bt))
                 for tx, ty, tname in cand_tabs:
+                    tab_has_rd = bool(
+                        self.nav.vision.has_red_dot_badge(
+                            scan_img, (175, max(90, ty - 55), 248, min(700, ty + 25)), threshold=0.58
+                        )
+                    )
                     self.nav.tap(tx, ty, wait=1.3)
                     cur = self.nav.capture()
-                    is_cum_tab, cum_msg = self._try_claim_cum_recharge_daily(cur)
+                    is_cum_tab, cum_msg = self._try_claim_cum_recharge_daily(cur, sidebar_red_dot=tab_has_rd)
                     if not is_cum_tab:
                         # Give heavy animated banner 1 extra beat before concluding not cum-recharge
                         self.nav.sleep(0.8)
                         cur = self.nav.capture()
-                        is_cum_tab, cum_msg = self._try_claim_cum_recharge_daily(cur)
+                        is_cum_tab, cum_msg = self._try_claim_cum_recharge_daily(cur, sidebar_red_dot=tab_has_rd)
                     if is_cum_tab:
                         cum_checked = True
                         cum_unverified = "未核验" in cum_msg

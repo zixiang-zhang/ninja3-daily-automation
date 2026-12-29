@@ -201,6 +201,7 @@ class VillageTrialTask(BaseTask):
             if self.nav.is_home(home):
                 balance=self.nav.vision.read_rice_balls(home)
                 if balance is not None and balance < required_rice:
+                    self.stay_in_hub = False
                     return TaskResult(self.display_name, "partial", "主界面已核验" + self._rice_shortage_note(balance), needs_rice_ball_retry=True)
         except (AttributeError,TypeError):
             pass

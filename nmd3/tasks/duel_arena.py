@@ -35,7 +35,14 @@ class ArenaDailyTask(BaseTask):
 
     @staticmethod
     def rank_reward_claimed_text(text: str) -> bool:
-        return bool(re.search(r"当前排名奖励.{0,32}(?:今日已领取|已领取|己领取)", (text or "").replace(" ", "")))
+        """Recognize either explicit 「已领取」 OR the real post-claim 16~24h countdown to tomorrow's 21:00 grant
+        (live-verified 2026-12-30 on Arena lobby: 「当前排名奖励 x 1330 21小时23分」 right after claiming!).
+        Daytime countdowns (<16h, e.g. 2小时15分) or 「点击领取」 return False."""
+        t = (text or "").replace(" ", "")
+        if re.search(r"当前排名奖励.{0,32}(?:今日已领取|已领取|己领取)", t):
+            return True
+        m = re.search(r"当前排名奖励.{0,32}?(\d{1,2})小时", t)
+        return bool(m and 16 <= int(m.group(1)) <= 24 and not any(w in t for w in ("可领取", "点击领取")))
 
     def _checkpoint_can_skip(self,record):
         if not super()._checkpoint_can_skip(record):return False
@@ -47,7 +54,7 @@ class ArenaDailyTask(BaseTask):
         if a.get("cat_lottery_claim_chests",False) and not any(k in summary for k in ("已领累计箱(已核验","累计箱已无待领(按钮已灰置)")):
             return False
         if a.get("cat_lottery_enabled",False) and "竞技币已抽完" not in summary:return False
-        if a.get("boss_lady_quiz",True) and not any(k in summary for k in ("问答已全部答完", "今日问答已答完", "老板娘问答已全部")):
+        if a.get("boss_lady_quiz",True) and not any(k in summary for k in ("问答已全部答完", "今日问答已答完", "今日问答已核验全部答完", "老板娘问答已全部")):
             return False
         if a.get("weekly_auto_run",True) and not any(k in summary for k in ("3/3", "周常挑战已全完成", "本周周常已满")):
             return False
@@ -2644,7 +2651,25 @@ class Mode3v3Task(BaseTask):
         """Full 3V3 casual match flow:
         匹配模式/返回队伍 -> 难度选择 -> 单人匹配 -> 队列等待(不点头像) -> 决策时间(识图/核验卡组/点完成)
         -> 5-4-3-2-1读条进图 -> run_3v3_until_settled(跑法钩子/卡片商店/真Boss爆发/4步结算)。
+        In-flight matches (after match pop into ban/prep/combat) inhibit ClanWar/Wudao preemption
+        until settlement so a live 3V3 game is never abandoned mid-match (no AFK/escape credit penalty).
         """
+        prev_preempt_inh = bool(getattr(self.nav, "_preempt_inhibited", False))
+        try:
+            return self._play_one_match_inner(
+                m3=m3,
+                card_group_verified=card_group_verified,
+                prev_preempt_inh=prev_preempt_inh,
+            )
+        finally:
+            setattr(self.nav, "_preempt_inhibited", prev_preempt_inh)
+
+    def _play_one_match_inner(
+        self,
+        m3: Optional[dict] = None,
+        card_group_verified: bool = False,
+        prev_preempt_inh: bool = False,
+    ) -> bool:
         m3 = m3 or self.cfg.get("duel", {}).get("mode_3v3", {})
         want_card_group = self.parse_card_group(m3.get("card_group", "卡组4"))
 
@@ -2709,6 +2734,7 @@ class Mode3v3Task(BaseTask):
             # Fast-path: did TRUE 3V3 combat HUD appear after loading bar?
             # STRICT: must have bottom Flip+Jump controls AND zero non-combat text!
             if prep_done_clicked and self.combat.is_3v3_route_start_hud(frame):
+                setattr(self.nav, "_preempt_inhibited", True)
                 initial_frame=frame;initial_t0=(cap_a+cap_b)/2
                 break
             if self.combat._has_bottom_run_controls(frame):
@@ -2717,6 +2743,7 @@ class Mode3v3Task(BaseTask):
                     bad in chk_txt
                     for bad in ("决策时间", "战场信息", "队友卡牌", "个人信息", "搭配", "好友", "最近", "匹配中", "3V3决斗场")
                 ):
+                    setattr(self.nav, "_preempt_inhibited", True)
                     logger.info(
                         "[3V3] ✓ 读条结束，正式进入战斗画面！(地图=%s, 难度=%s)",
                         match_map_name or "未识别", match_difficulty or "未知",
@@ -2762,7 +2789,16 @@ class Mode3v3Task(BaseTask):
                 logger.warning("[3V3] 匹配等待期间已退回主界面，中止本场。")
                 return False
 
+            # Detect closed / off-hours modal or toast immediately (don't stall 210s after 20:00/23:00 close!)
+            if any(k in flat for k in ("不在开放时间", "匹配已关闭", "暂未开放", "未到开放时间", "休赛期")):
+                logger.info("[3V3] 检测到匹配关闭/非开放时段提示，立即取消排队并退出本场。")
+                if "匹配中" in flat:
+                    self.nav.tap(1234, 691, wait=1.0, check_drift=False)
+                return False
+
             if "禁卡时间" in flat or "决策时间" in flat:
+                # Match popped: protect active game from mid-match preemption (avoids escape credit penalty!)
+                setattr(self.nav, "_preempt_inhibited", True)
                 stage="ban" if "禁卡时间" in flat else "prep"
                 timer=re.search(r"\d+",self.nav.vision.read_text_concat(frame,roi=(550,0,730,78)) or "")
                 value=int(timer.group()) if timer else None
@@ -2824,6 +2860,7 @@ class Mode3v3Task(BaseTask):
 
             # Bounced all the way back to 3V3 Main ('返回队伍' / '匹配模式') after room dissolve/dodge? Re-enter Match Lobby!
             if "3V3决斗场" in flat and any(k in flat for k in ("返回队伍", "匹配模式")):
+                setattr(self.nav, "_preempt_inhibited", prev_preempt_inh)
                 logger.info("[3V3] 等待期间退回3V3主界面，重新点击匹配入口返回大厅...")
                 prep_done_clicked = False
                 prep_card_checked = False
@@ -2840,6 +2877,7 @@ class Mode3v3Task(BaseTask):
             # Non-ideal guard: if another player dodged during 决策时间 and bounced us back to Lobby/Queue,
             # reset prep_done_clicked / prep_card_checked / queue_start so re-matched room STILL switches deck & clicks 完成!
             if "单人匹配" in flat and "匹配中" not in flat and "预计时间" not in flat:
+                setattr(self.nav, "_preempt_inhibited", prev_preempt_inh)
                 if prep_done_clicked or prep_card_checked or match_map_name:
                     logger.info("[3V3] 检测到对局流局/退回匹配大厅，重置战前卡组与准备状态后重新匹配。")
                     prep_done_clicked = False
@@ -2856,6 +2894,7 @@ class Mode3v3Task(BaseTask):
 
             # Queued and waiting cleanly — DO NOT tap anything while 匹配中!
             if "匹配中" in flat or "预计时间" in flat:
+                setattr(self.nav, "_preempt_inhibited", prev_preempt_inh)
                 if prep_done_clicked or prep_card_checked or match_map_name:
                     logger.info("[3V3] 检测到战前流局重新回到匹配队列，重置战前卡组与准备状态。")
                     prep_done_clicked = False
@@ -3086,13 +3125,66 @@ class Mode3v3Task(BaseTask):
         return self._is_3v3_main(self.nav.capture(check_drift=False))
 
     @staticmethod
-    def daily_open_window(now=None) -> bool:
-        """11:00 Beijing opening; before 05:00 belongs to the preceding game day.
-        The actual closing time has not been confirmed: trust the game UI for that.
-        """
+    def _cn_now(now=None) -> datetime:
         tz = timezone(timedelta(hours=8))
-        cn = datetime.now(tz) if now is None else (now.astimezone(tz) if now.tzinfo else now.replace(tzinfo=tz))
-        return cn.hour >= 11 or cn.hour < 5
+        return datetime.now(tz) if now is None else (now.astimezone(tz) if now.tzinfo else now.replace(tzinfo=tz))
+
+    @classmethod
+    def close_hour_cn(cls, now=None) -> int:
+        """Official 3V3 matching close hour in Beijing Time: 20:00 on Sat/Sun, 23:00 on Mon~Fri."""
+        cn = cls._cn_now(now)
+        return 20 if cn.weekday() >= 5 else 23
+
+    @classmethod
+    def daily_open_window(cls, now=None) -> bool:
+        """Official 3V3 matching open window in China time (UTC+8, live-verified 2026-12-30 from 3V3「规则说明」):
+        - Mon~Fri (weekday 0..4): 11:00~23:00 Beijing Time
+        - Sat~Sun (weekday 5..6): 11:00~20:00 Beijing Time
+        (Ranked is 11:00~14:00 & 19:00~23:00 Mon~Fri, 11:00~20:00 Sat~Sun; automation only plays matching.)
+        """
+        cn = cls._cn_now(now)
+        return 11 <= cn.hour < cls.close_hour_cn(cn)
+
+    @classmethod
+    def remaining_open_minutes(cls, now=None) -> float:
+        """Minutes remaining before today's Beijing Time 3V3 closing (0.0 when closed)."""
+        cn = cls._cn_now(now)
+        close_h = cls.close_hour_cn(cn)
+        if not (11 <= cn.hour < close_h):
+            return 0.0
+        close_dt = cn.replace(hour=close_h, minute=0, second=0, microsecond=0)
+        return max(0.0, (close_dt - cn).total_seconds() / 60.0)
+
+    @classmethod
+    def can_start_new_match(cls, now=None, min_margin_minutes: int = 10) -> bool:
+        """True only while 3V3 is open AND at least ``min_margin_minutes`` remain before closing,
+        preventing a new queue right before 20:00 (Sat/Sun) or 23:00 (Mon~Fri) from timing out or colliding with Clan War."""
+        cn = cls._cn_now(now)
+        return cls.daily_open_window(cn) and cls.remaining_open_minutes(cn) >= float(min_margin_minutes)
+
+    @classmethod
+    def seconds_until_open(cls, now=None) -> Optional[float]:
+        """When Beijing time is after daily reset (05:00) and before 11:00 open, return seconds until 11:00."""
+        cn = cls._cn_now(now)
+        if 5 <= cn.hour < 11:
+            open_dt = cn.replace(hour=11, minute=0, second=0, microsecond=0)
+            return max(0.0, (open_dt - cn).total_seconds())
+        return None
+
+    @classmethod
+    def should_prioritize_before_close(cls, cfg: dict, now=None, lead_minutes: int = 180) -> bool:
+        """Promote 3V3 to the front of daily runs when 3V3 is enabled, currently open, and closing
+        is within ``lead_minutes`` (default 3h: Sat/Sun 17:00~19:59, Mon~Fri 20:00~22:59 Beijing Time)
+        so non-closing dailies (Mail/Shop/Clan/Arena) never push 3V3 past evening closing time."""
+        m3 = ((cfg.get("duel", {}) or {}).get("mode_3v3", {}) or {}) if isinstance(cfg, dict) else {}
+        if not bool(m3.get("enabled", False)):
+            return False
+        cn = cls._cn_now(now)
+        if not cls.daily_open_window(cn):
+            return False
+        limit_m = cls.parse_time_limit_minutes(m3.get("time_limit", "90分钟"))
+        eff_lead = min(240, max(int(lead_minutes), (limit_m + 60) if limit_m > 0 else int(lead_minutes)))
+        return cls.remaining_open_minutes(cn) <= float(eff_lead)
 
     @staticmethod
     def verified_daily_summary(summary, cfg) -> bool:
@@ -3111,7 +3203,11 @@ class Mode3v3Task(BaseTask):
     def run(self) -> TaskResult:
         m3 = self.cfg.get("duel", {}).get("mode_3v3", {})
         if not self.daily_open_window():
-            return TaskResult(self.display_name, "skipped", "3V3北京时间11:00开放；待开放后定时补做")
+            return TaskResult(
+                self.display_name,
+                "skipped",
+                "3V3匹配赛当前未开放（北京时间：周一至周五11:00-23:00、周六至周日11:00-20:00）；待开放后定时补做",
+            )
         if not self.nav.enter_or_reuse_hub("duel", wait=1.5, expected_pages={"duel", "mode_3v3"}):
             return TaskResult(self.display_name, "error", "无法进入决斗场")
         img = self.nav.capture()
@@ -3209,8 +3305,15 @@ class Mode3v3Task(BaseTask):
                 logger.warning("[3V3每日] 每日任务OCR缺少已知单人条目，无法确定仍需匹配；保留待复核。")
                 claim_unverified = True
                 break
-            if not self.daily_open_window():
-                logger.info("[3V3每日] 已进入新游戏日的11点前等待期，不启动新匹配。")
+            if not self.can_start_new_match():
+                rem_m = self.remaining_open_minutes()
+                if rem_m > 0:
+                    logger.info(
+                        "[3V3每日] 距北京时间3V3匹配关闭仅剩 %.1f 分钟（不足10分钟安全余量，周一至周五23:00、周六至周日20:00关闭），不启动新匹配以防超时或冲突。",
+                        rem_m,
+                    )
+                else:
+                    logger.info("[3V3每日] 已超出北京时间匹配赛开放时段（周一至周五11:00-23:00、周六至周日11:00-20:00），不启动新匹配。")
                 break
             if not self._ensure_on_3v3_main():
                 logger.warning("[3V3每日] 无法回到3V3主界面，停止循环。")

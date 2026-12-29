@@ -188,6 +188,22 @@ def order_task_classes(classes, cfg) -> list:
     return ordered
 
 
+def prioritize_closing_tasks(classes, cfg, *, now=None, mode_3v3_done: bool = False) -> list:
+    """When 3V3 is enabled, still unfinished today, and Beijing closing time is approaching
+    (<= 3h before close: Sat/Sun 17:00~19:59, Mon~Fri 20:00~22:59), move Mode3v3Task to the front
+    of automatic runs so non-closing dailies never push 3V3 past closing time.
+    Respects explicit custom execution_order_enabled."""
+    out = list(classes)
+    settings = ((cfg.get("parrot", {}) or {}).get("settings", {}) or {}) if isinstance(cfg, dict) else {}
+    if settings.get("execution_order_enabled", False):
+        return out
+    if mode_3v3_done or Mode3v3Task not in out:
+        return out
+    if not Mode3v3Task.should_prioritize_before_close(cfg, now=now):
+        return out
+    return [Mode3v3Task] + [c for c in out if c is not Mode3v3Task]
+
+
 def arena_rank_reward_verified(results):
     """Rank reward completion is a specific fact, not any non-error Arena result."""
     return any(r.name==ArenaDailyTask.display_name and any(d in ("已领排行榜奖励","排行榜奖励今日已领(已核验)") for d in (r.details or [])) for r in results)
@@ -285,7 +301,9 @@ class DailyRunner:
         # Wudao knockout (Beijing 19:30 champion / 19:58-21:55 knockout rounds) highest-priority preemption tracker
         self._wudao_champion_done_cn_date: str = self._load_wudao_preempt_done_date("_wudao_champion_done")
         self._wudao_knockout_done_cn_date: str = self._load_wudao_preempt_done_date("_wudao_knockout_done")
+        self._mode_3v3_retry_after: float = 0.0
         self.nav._preempt_check = self._check_clan_war_preempt
+        setattr(self.nav, "_mode_3v3_due_check", self.is_mode_3v3_camp_interrupt_due)
 
     @staticmethod
     def is_clan_war_preempt_due(
@@ -545,6 +563,34 @@ class DailyRunner:
         if event is None or (self.cfg.get("safety",{}) or {}).get("_disable_checkpoint_write",False):return
         self._checkpoint_store().mark_completed("_scheduled_"+event,summary=result.summary,day=NinjaCabinTrainingTask(self.nav,self.cfg)._game_day())
 
+    def _is_mode_3v3_done_today(self, now=None) -> bool:
+        try:
+            store = self._checkpoint_store()
+            game_day = NinjaCabinTrainingTask(self.nav, self.cfg)._game_day(now)
+            rec = store.get_record(Mode3v3Task.task_id, day=game_day)
+            ev = store.get_record("_scheduled_mode_3v3_open", day=game_day)
+            return any(
+                r and Mode3v3Task.verified_daily_summary(r.get("summary", ""), self.cfg)
+                for r in (rec, ev)
+            )
+        except Exception:
+            return False
+
+    def is_mode_3v3_camp_interrupt_due(self, now=None) -> bool:
+        """True during long camping (Bounty/SS+/Region) when 3V3 is enabled, open with safe margin,
+        not yet verified completed today, and past retry cooldown — ensures 3V3 starts right at 11:00
+        and finishes well before evening closing (20:00 Sat/Sun, 23:00 Mon~Fri)."""
+        m3 = ((self.cfg.get("duel", {}) or {}).get("mode_3v3", {}) or {}) if isinstance(self.cfg, dict) else {}
+        if not bool(m3.get("enabled", False)):
+            return False
+        if time.monotonic() < getattr(self, "_mode_3v3_retry_after", 0.0):
+            return False
+        claim_only = bool(m3.get("claim_rewards_only", False)) or not bool(m3.get("auto_match_enabled", False))
+        window_ok = Mode3v3Task.daily_open_window(now) if claim_only else Mode3v3Task.can_start_new_match(now)
+        if not window_ok:
+            return False
+        return not self._is_mode_3v3_done_today(now)
+
     def _run_due_scheduled_game_events(self,now=None,only_prefix: str=""):
         """Service narrow competition events only at a safe Home boundary."""
         due=scheduled_game_event_ids(self.cfg,now)
@@ -582,6 +628,8 @@ class DailyRunner:
                     # reward/task progress before starting any ordinary match.
                     result=task.execute(force=False)
                     verified=(result.status=="ok" and result.write_checkpoint and Mode3v3Task.verified_daily_summary(result.summary,self.cfg))
+                    if not verified:
+                        self._mode_3v3_retry_after = time.monotonic() + 300.0
                 elif event.startswith("wudao_guess_"):
                     task=WudaoDahuiTask(self.nav,self.cfg)
                     self._notify(task.task_id,"running",f"武道大会竞猜窗口({event})自动跟风投票/领奖...")
@@ -808,6 +856,19 @@ class DailyRunner:
                 if ordered_classes != list(TASK_CLASSES):
                     logger.info("[执行顺序] 自定义顺序生效: %s",
                                 " -> ".join(c.task_id for c in ordered_classes))
+                prioritized_classes = prioritize_closing_tasks(
+                    ordered_classes,
+                    self.cfg,
+                    mode_3v3_done=self._is_mode_3v3_done_today(),
+                )
+                if prioritized_classes != ordered_classes:
+                    rem_3v3 = Mode3v3Task.remaining_open_minutes()
+                    logger.info(
+                        "[3V3防关闭优先] 距北京时间3V3匹配关闭仅剩约 %.0f 分钟（周一至周五23:00 / 周六至周日20:00），"
+                        "已将 3V3 提前至队首优先完成，避免太晚关闭完不成每日任务！",
+                        rem_3v3,
+                    )
+                    ordered_classes = prioritized_classes
 
             merged_classes = merge_top_event_tasks(ordered_classes,self.cfg)
             if len(merged_classes) != len(ordered_classes):
@@ -875,6 +936,7 @@ class DailyRunner:
                 )
 
             tail_task_ids = {"red_dot_sweep", "region_hangup", "call_bounty_camp"}
+            mode_3v3_skipped_before_open = False
 
             idx = 0
             while idx < len(ordered_classes):
@@ -885,6 +947,11 @@ class DailyRunner:
                     # 5-minute Wudao knockout voting windows cannot wait behind 10+ minutes of other dailies!
                     if not force_single and cls.task_id != WudaoDahuiTask.task_id:
                         self._run_due_scheduled_game_events(only_prefix="wudao_guess_")
+                    # If 3V3 was skipped earlier in this run before Beijing 11:00 and 11:00 has now arrived,
+                    # pick it up immediately at this safe Home boundary (never wait until night or skip it!).
+                    if mode_3v3_skipped_before_open and not force_single and Mode3v3Task.daily_open_window():
+                        mode_3v3_skipped_before_open = False
+                        self._run_due_scheduled_game_events(only_prefix="mode_3v3_")
                     # Before entering Chat / Region / Infinite SS+ Camp, circle back to 忍阶 to claim any daily quests
                     # completed by Bounty / Village Trial / Workshop / Weekend / Battle Pass!
                     if not rank_return_claimed and cls.task_id in tail_task_ids:
@@ -893,6 +960,8 @@ class DailyRunner:
                     # (e.g. from mail/friends/battlepass/natural regen) to resume paused Arena / Rank tasks right away!
                     if deferred_rice_ball and cls.task_id in ("village_trial", "region_hangup", "call_bounty_camp"):
                         self.nav.return_home(max_steps=6)
+                        setattr(self.nav, "_hub_handoff_key", "")
+                        setattr(self.nav, "_last_task_ended_home", True)
                         pre_img = self.nav.capture(handle_interrupts=False, check_drift=False)
                         pre_rb = self.vision.read_rice_balls(pre_img) if self.nav.is_home(pre_img) else None
                         pre_eligible=ready_rice_retry_ids([c.task_id for _,c in deferred_rice_ball],pre_rb,self.cfg)
@@ -932,12 +1001,16 @@ class DailyRunner:
                             deferred_rice_ball = still_pre
 
                     # Seamless single-entry hub handoff: if the next enabled task shares the exact same hub_key
-                    # (e.g. 集会所 / 决斗场 / 聊天) and doesn't need a Home-screen squad switch, keep the hub open!
+                    # (e.g. 集会所 / 决斗场 / 聊天) and doesn't need a Home-screen squad switch (or rice-ball return!), keep the hub open!
                     task.stay_in_hub = False
                     if task.hub_key and not force_single:
                         for nxt in task_instances[idx + 1 :]:
                             if self._safe_is_enabled(nxt):
-                                if nxt.hub_key == task.hub_key and nxt.required_squad_slot() <= 0:
+                                if (
+                                    nxt.hub_key == task.hub_key
+                                    and nxt.required_squad_slot() <= 0
+                                    and not (deferred_rice_ball and nxt.task_id in ("village_trial", "region_hangup", "call_bounty_camp"))
+                                ):
                                     task.stay_in_hub = True
                                 break
 
@@ -981,6 +1054,8 @@ class DailyRunner:
                 if not force_single:
                     self._remember_safe_daily_retry(cls,res)
                     self._remember_scheduled_event_result(cls.task_id,res)
+                    if cls.task_id == Mode3v3Task.task_id and res.status == "skipped" and "未开放" in (res.summary or ""):
+                        mode_3v3_skipped_before_open = True
 
                 if cls.task_id == RankPrestigeTask.task_id and res.status != "skipped":
                     rank_res_idx = res_idx
@@ -1050,6 +1125,10 @@ class DailyRunner:
             # If Chat/Region/SS+ tail tasks were all disabled (or absent in only_task_ids), still run Rank return-claim!
             if not cascade_aborted and not rank_return_claimed:
                 _maybe_run_rank_return_claim("其余日常模块已执行完毕")
+            # If 3V3 was skipped earlier before 11:00 and opened while the last modules finished, run it before exiting!
+            if mode_3v3_skipped_before_open and not cascade_aborted and not force_single and Mode3v3Task.daily_open_window():
+                mode_3v3_skipped_before_open = False
+                self._run_due_scheduled_game_events(only_prefix="mode_3v3_")
 
             # Automatic rice-ball recovery retry pass: after all other tasks (which may collect rice balls from
             # mail / friends / shop / battlepass / events or let natural regeneration tick!) finish, re-check Home
@@ -1349,6 +1428,27 @@ class DailyRunner:
                         if _to_camp < sleep_sec:
                             sleep_sec = max(20.0, _to_camp)
                             logger.info("[武道大会蹲守调度] 距 19:58 淘汰赛抢占蹲守约 %.0f 秒，缩短休眠精准唤醒！", sleep_sec)
+                m3_d = ((self.cfg.get("duel", {}) or {}).get("mode_3v3", {}) or {}) if isinstance(self.cfg, dict) else {}
+                if m3_d.get("enabled", False):
+                    _now_cn3 = datetime.now(cn_tz)
+                    if not self._is_mode_3v3_done_today(_now_cn3):
+                        _wait_3v3 = Mode3v3Task.seconds_until_open(_now_cn3)
+                        if _wait_3v3 is not None:
+                            _target_3v3 = max(20.0, _wait_3v3 + 15.0)
+                            if _target_3v3 < sleep_sec:
+                                sleep_sec = _target_3v3
+                                logger.info(
+                                    "[3V3开放调度] 距北京时间11:00 3V3开放约 %.0f 秒，缩短休眠至 %.0f 秒准时开打（避免拖到晚间关闭）！",
+                                    _wait_3v3,
+                                    sleep_sec,
+                                )
+                        elif Mode3v3Task.can_start_new_match(_now_cn3) and Mode3v3Task.remaining_open_minutes(_now_cn3) <= 120.0:
+                            if sleep_sec > 300.0:
+                                sleep_sec = 300.0
+                                logger.info(
+                                    "[3V3防关闭调度] 3V3每日任务尚未完成且距关闭仅剩 %.0f 分钟，缩短休眠至 5 分钟及时补完！",
+                                    Mode3v3Task.remaining_open_minutes(_now_cn3),
+                                )
                 logger.info("[定时调度] 本轮完成，等待 %.1f 分钟后再次巡检...", sleep_sec / 60.0)
                 # Idle wait + invite peek MUST remain inside try/except KickedOfflineError/StopRequested!
                 if bool(self.cfg.get("safety", {}).get("auto_accept_clan_bounty_invite", True)):

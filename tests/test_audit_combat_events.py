@@ -83,7 +83,22 @@ class CombatEventAuditTests(unittest.TestCase):
         self.assertTrue(cls.rank_reward_window(datetime(2026,12,29,4,59,tzinfo=cn)))
         self.assertFalse(cls.rank_reward_window(datetime(2026,12,28,21,0,tzinfo=utc))) # 05:00 next day CN
         self.assertTrue(cls.rank_reward_claimed_text("当前排名奖励 今日已领取"))
+        self.assertTrue(cls.rank_reward_claimed_text("当前排名奖励 x 1330 21小时23分"))
+        self.assertFalse(cls.rank_reward_claimed_text("当前排名奖励 x 1330 5小时10分"))
         self.assertFalse(cls.rank_reward_claimed_text("当前排名奖励 现在点击领取"))
+        # Checkpoint skip must match the actual emitted summary string 「今日问答已核验全部答完」!
+        t = cls(None, {"duel": {"arena": {"claim_daily_rank_reward": True, "cat_lottery_enabled": True, "cat_lottery_claim_chests": True, "boss_lady_quiz": True, "weekly_auto_run": True}}})
+        t.rank_reward_window = lambda: True
+        self.assertTrue(t._checkpoint_can_skip({"summary": "已领排行榜奖励；今日问答已核验全部答完；猫猫抽奖共7次，竞技币已抽完(剩余55)；已领累计箱(已核验灰置)；本周已进组；竞技场周常挑战已全完成(3/3)，无需跑图"}))
+        # Real post-claim Arena lobby screenshot must detect already-claimed via 21小时23分 countdown!
+        from pathlib import Path
+        import cv2
+        from nmd3.core.vision import VisionEngine
+        root = Path(__file__).resolve().parents[1]
+        im = cv2.imread(str(root / "tests/fixtures/arena_rank_claimed_countdown.png"))
+        v = VisionEngine(root / "assets/templates")
+        board_txt = v.read_text_concat(im, roi=(130, 185, 880, 640))
+        self.assertTrue(cls.rank_reward_claimed_text(board_txt), board_txt)
 
     def test_rank_reward_only_uses_dedicated_verified_lobby_without_play(self):
         task=ArenaDailyTask.__new__(ArenaDailyTask)

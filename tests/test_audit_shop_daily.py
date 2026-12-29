@@ -180,6 +180,23 @@ class AuditShopDailyTests(unittest.TestCase):
         self.assertTrue(task._checkpoint_can_skip({"summary":"已领取累充每日免费奖励(已核验)"}))
         self.assertTrue(task._checkpoint_can_skip({"summary":"累充每日免费奖励当前未达成(已核验)"}))
 
+    def test_live_cum_recharge_vanished_button_verified_claimed_when_no_red_dot(self):
+        from pathlib import Path
+        import cv2
+        from nmd3.core.vision import VisionEngine
+        root = Path(__file__).resolve().parents[1]
+        im = cv2.imread(str(root / "tests/fixtures/cum_recharge_claimed_live.png"))
+        v = VisionEngine(root / "assets/templates")
+        nav = SimpleNamespace(vision=v, tap=Mock(), capture=Mock(return_value=im), sleep=Mock(), detect_page=Mock(return_value="limited_event"))
+        ok, msg = LimitedEventTask(nav, {})._try_claim_cum_recharge_daily(im, sidebar_red_dot=False)
+        self.assertTrue(ok)
+        self.assertEqual(msg, "累充每日免费奖励今日已领取")
+        nav.tap.assert_not_called()
+        # Still fail-closed if sidebar tab shows a red dot!
+        ok2, msg2 = LimitedEventTask(nav, {})._try_claim_cum_recharge_daily(im, sidebar_red_dot=True)
+        self.assertTrue(ok2)
+        self.assertIn("未核验", msg2)
+
     def test_mystery_custom_fragment_and_refresh_only_switch(self):
         for extra in ({"custom_jade_fragments":["星穹小黑"]},{"jade_refresh_count":1}):
             cfg={"daily":{"mystery_shop":{"enabled":True,"buy_items":{},"jade_buy_items":{},"jade_ninja_fragments":{},**extra}}}
