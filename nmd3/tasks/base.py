@@ -63,6 +63,10 @@ class CombatAdapter:
     ULTIMATE_MID_LOW_XY = (74, 376)  # Seasonal/Multiplayer Boss HUD Ultimate orb (live-verified on snow_07_battle.png!)
     CHARACTER_SKILL_XY = (60, 212)   # Left-side ninja active skill (e.g. 双椒火球/踢击小技能, live-verified on snow_07_battle.png!)
     ULT_SUB_ORBS = ((185, 250), (205, 405))
+    # 双焰小椒：从战斗 HUD 初次出现算开大时间，后两次从实际点击算间隔。
+    BOUNTY_OPEN_SEC = 12.0
+    DAILY_FIRST_UPPER_SEC = 1.60
+    DAILY_SECOND_UPPER_SEC = 2.85
     FLIP_XY = (190, 622)
     PRIMARY_WEAPON_XY = (380, 622)
     SECONDARY_WEAPON_XY = (520, 622) # Also 3V3 Season Active Skill (522, 619)
@@ -767,6 +771,74 @@ class CombatAdapter:
                 hits.append((182, 330))
         return hits
 
+    @classmethod
+    def is_fire_fork_sub_orb1_ready(cls, img: np.ndarray) -> bool:
+        """Fast (<0.5ms) calibrated detector for the dual-fork Ult '1式/2式' orbs ((185,250) & (205,405)).
+        Live-calibrated across 69 frames (boss_11_probe + ult_timing_probe + prod_113_dbg, 100.0% precision & recall):
+        - Orb 1 (185, 250, 上方神炎): steady golden-yellow flame (H=12..36, S>=110, V>=210 >= 1400px) + bright core (>= 900px);
+        - Orb 2 (205, 405, 下方冥焰): steady fiery red-orange ring (H<=34 or >=172, S>=120, V>=200 >= 1100px)
+          + bright white/golden phoenix core (>= 500px);
+        - Works on BOTH the 0.3s golden birth-flash AND the steady-state glow (including over WARNING!! banner),
+          while remaining 100% immune to WARNING!! alone, dark radial-CD sweep, 3式 slash VFX, and (182, 330).
+        """
+        if img is None or img.shape[0] < 450 or img.shape[1] < 250:
+            return False
+        (x1, y1), (x2, y2) = cls.ULT_SUB_ORBS[0], cls.ULT_SUB_ORBS[1]
+        p1 = cv2.cvtColor(img[y1 - 36 : y1 + 36, x1 - 36 : x1 + 36], cv2.COLOR_BGR2HSV)
+        g1 = int(
+            np.count_nonzero(
+                (p1[:, :, 0] >= 12) & (p1[:, :, 0] <= 36) & (p1[:, :, 1] >= 110) & (p1[:, :, 2] >= 210)
+            )
+        )
+        if g1 < 1400:
+            return False
+        c1 = p1[16:56, 16:56]
+        w1 = int(
+            np.count_nonzero(
+                (c1[:, :, 2] >= 230) & ((c1[:, :, 1] <= 90) | ((c1[:, :, 0] >= 14) & (c1[:, :, 0] <= 36)))
+            )
+        )
+        if w1 < 900:
+            return False
+
+        p2 = cv2.cvtColor(img[y2 - 36 : y2 + 36, x2 - 36 : x2 + 36], cv2.COLOR_BGR2HSV)
+        f2 = int(
+            np.count_nonzero(
+                ((p2[:, :, 0] <= 34) | (p2[:, :, 0] >= 172)) & (p2[:, :, 1] >= 120) & (p2[:, :, 2] >= 200)
+            )
+        )
+        if f2 < 1100:
+            return False
+        c2 = p2[16:56, 16:56]
+        w2 = int(
+            np.count_nonzero(
+                (c2[:, :, 2] >= 230) & ((c2[:, :, 1] <= 110) | ((c2[:, :, 0] >= 14) & (c2[:, :, 0] <= 36)))
+            )
+        )
+        return w2 >= 500
+
+    @classmethod
+    def is_3rd_ult_finisher_ready(cls, img: np.ndarray) -> bool:
+        """Fast (<0.4ms) calibrated detector for the glowing golden 3式 (11 路线为神凤破) at (76, 330).
+        Live-calibrated across 58 frames (100% precision & recall):
+        - Runway / 1式 / 2式 red flame orb: gold_px <= 2704
+        - 3式 golden Tiger Head READY:      gold_px = 4754..4843 (>= 3400 threshold)
+        - Immediately after 3式 fires:      gold_px = 33..2160
+        """
+        if img is None or img.shape[0] < 380 or img.shape[1] < 130:
+            return False
+        cx, cy = cls.ULTIMATE_XY
+        patch = img[cy - 45 : cy + 45, cx - 45 : cx + 45]
+        if patch.size == 0:
+            return False
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        gold = int(
+            np.count_nonzero(
+                (hsv[:, :, 0] >= 12) & (hsv[:, :, 0] <= 36) & (hsv[:, :, 1] >= 140) & (hsv[:, :, 2] >= 190)
+            )
+        )
+        return gold >= 3400
+
     @staticmethod
     def has_danger_ahead(img: np.ndarray) -> bool:
         """Fast <0.3ms front-corridor hazard detector (x=620..1040, y=170..560) for red fireballs, shuriken walls,
@@ -1053,6 +1125,63 @@ class CombatAdapter:
             # Release ~380ms -> dragon swoops DOWN into lower obstacles/spiders/coin rows
             self.nav.sleep(0.38)
 
+    def _advance_daily_11(
+        self, img: np.ndarray, ms: Dict[str, Any], now: float, hud_elapsed: float,
+        label: str, ult_xy: Optional[Tuple[int, int]], gold_ready: bool, boss_exposed: bool,
+    ) -> bool:
+        """每日悬赏只选两次上方神炎。返回 True 时，本帧在武器之后点一次三式。"""
+        stage = int(ms.get("sub_stage", 0))
+        if ms.get("burst_3rd_logged"):
+            return False
+        if stage == 2:
+            if not gold_ready:
+                return False
+            ms["sub_2nd_consumed"] = True
+            if not ms.get("finisher_3rd_seen"):
+                ms["finisher_3rd_seen"] = True
+                logger.info("[%s] 双焰11 三式就绪 t=%.2fs，等待 Boss 血条。", label, hud_elapsed)
+            # 仅认当前帧。预警、上一次看到的血条和等待超时都不能触发三式。
+            return boss_exposed
+        if gold_ready:
+            return False
+
+        fork_ready = self.is_fire_fork_sub_orb1_ready(img)
+        ring = self.active_ult_ring_sectors_81_338(img) >= 8
+        if stage == 0:
+            opened = ms["ult_opened_ts"]
+            if ring:
+                ms["ult_ring_confirmed"] = True
+            # 开大动画约 1.6s，动画中主按钮会暗掉，不能反复点主键重置计时。
+            if not fork_ready and not (ring and now >= opened + self.DAILY_FIRST_UPPER_SEC):
+                # 满能键还在且没有出现白环时，最多补一次开大。
+                if (
+                    not ms.get("ult_ring_confirmed")
+                    and ult_xy == self.ULTIMATE_MID_LOW_XY
+                    and opened == ms.get("ult_first_attempt_ts")
+                    and now >= opened + self.DAILY_FIRST_UPPER_SEC
+                ):
+                    self.nav.adb.tap(*ult_xy, jitter=3, delay_after=0.02)
+                    ms["ult_opened_ts"] = now
+                    logger.info("[%s] 双焰11 满能键仍在，重试开大 t=%.2fs。", label, hud_elapsed)
+                return False
+        else:
+            last = ms["last_sub_tap_ts"]
+            if not fork_ready:
+                ms["sub_orb_cooldown_seen"] = True
+            # 短暂闪烁不算第二段。冷却结束重新亮起可稍早按，漏帧则看计时和大招白环。
+            relit = fork_ready and ms.get("sub_orb_cooldown_seen") and now >= last + 2.5
+            timed = now >= last + self.DAILY_SECOND_UPPER_SEC and (fork_ready or ring)
+            if not (relit or timed):
+                return False
+
+        self.nav.adb.tap(*self.ULT_SUB_ORBS[0], jitter=3, delay_after=0.02)
+        ms["sub_stage"] = stage + 1
+        ms["last_sub_tap_ts"] = now
+        logger.info("[%s] 双焰11 第%d段选上方神炎 t=%.2fs，开大后 %.2fs（%s）。",
+                    label, stage + 1, hud_elapsed, now - ms["ult_opened_ts"],
+                    "按键亮起" if fork_ready else "计时+白环")
+        return False
+
     def _perform_auto_combat_tick(
         self,
         img: np.ndarray,
@@ -1073,10 +1202,9 @@ class CombatAdapter:
     ) -> Tuple[float, float, float]:
         """Execute 1 low-latency combat cycle tailored for Bounty MVP Burst, General Boss, OR Arena:
         - Bounty MVP (`bounty_mvp_burst=True`, e.g. 每日悬赏/召令悬赏/受邀悬赏):
-          1. Run flat on opening coin runway until Boss WARNING!! banner (`red_px >= 12000`).
-          2. Early-Ult at `WARNING + 2.2s` (while Boss is STILL entering/invulnerable!), tap 1式 → 1式 (`11` fastest combo),
-             HOLD golden 3式 until the EXACT first frame Boss HP bar appears, then unleash 3式/4式 + all ready weapons
-             for maximum instant MVP burst!
+          Open a charged Ult at 12s or on an earlier Boss warning. In 每日悬赏 choose the upper
+          branch twice, then tap the golden third skill once when the Boss HP bar is visible.
+          双焰小椒 automatically performs the final attack after the third skill.
         - Other Boss modes (`is_arena=False, bounty_mvp_burst=False`, e.g. 雪落忍界/家族首领/地区):
           Standard Boss-exposed Ult + high-damage `22` combo + active dodging for maximum total DPS.
         - Arena (`is_arena=True`):
@@ -1100,21 +1228,22 @@ class CombatAdapter:
         ult_ready = ult_xy is not None
 
         #    Bounty / Boss opening coin runway BEFORE trigger:
-        #    - For Bounty MVP burst: detect crimson 'WARNING!!' banner and trigger early Ult once Ult is
-        #      ready (or 2.0s after WARNING as fallback) so 1式 -> 1式 finishes right as Boss becomes hittable!
+        #    - 每日悬赏满能后，跑图到 12s 或提前看到 WARNING 就开大。
         #    - For non-Boss minigames (家族备战副本 / 工坊 / 家族战团队战), hold_opening_runway=False so they
         #      NEVER freeze for 18s waiting for a non-existent Boss HP bar!
+        daily_11 = bounty_mvp_burst and not is_arena and (label or "").startswith("每日悬赏")
         early_ult_window = False
         if bounty_mvp_burst and not is_arena:
             if ms.get("warning_ts", 0.0) == 0.0 and self.has_boss_warning_banner(img):
                 ms["warning_ts"] = now
                 logger.info(
-                    "[%s] [悬赏抢MVP] 检测到 Boss WARNING!! 预警(t=%.2fs)，待大招满能后提前开大打11连招并留3式等露血！",
+                    "[%s] [悬赏抢MVP] 检测到 Boss WARNING!! 预警(t=%.2fs)。",
                     label, hud_elapsed,
                 )
             warn_ts = float(ms.get("warning_ts", 0.0))
-            early_ult_window = (warn_ts > 0.0) and ((now - warn_ts) >= 0.3) and (
-                ult_ready or (now - warn_ts) >= 2.0
+            pre_ult_runway = hud_elapsed >= self.BOUNTY_OPEN_SEC and ult_ready
+            early_ult_window = pre_ult_runway or (
+                warn_ts > 0.0 and (ult_ready or (not daily_11 and now - warn_ts >= 1.5))
             )
 
         # 0b. Dedicated High-DPS Seasonal / Warm-Snow Boss & Roguelike Combat (雪落忍界多人/单人 & 未来同类肉鸽活动):
@@ -1353,11 +1482,155 @@ class CombatAdapter:
         if ult_xy is not None and not locked_ult_xy:
             ms["ult_xy"] = ult_xy
 
-        if ult_ready:
+        # 2a. Priority fast-path for active Bounty MVP 1-1-3 combo!
+        #     MUST run BEFORE `if ult_ready:` because the main Ult orb stays glowing (or flickers at (76,330))
+        #     for 1~2s right after opening Ult and during 1式 animations — previously `if ult_ready:` blocked
+        #     1式 detection for 1.4~2.9s!
+        #     Live-calibrated rhythm: 开大(t≈12s/WARNING) -> 1式亮起(+1.6s)秒点1式 -> CD结束(+2.85s)秒点1式
+        #     -> 3式黄金虎头亮起(+2.5s)留手等Boss -> Boss露血瞬间 副/主武器+3式 同步瞬发抢MVP！
+        in_mvp_burst_active = bounty_mvp_burst and (not is_arena) and (now < ult_burst_until)
+        # 三式也会被满能检测识别。即便超过爆发计时，也不能把它当新一轮大招点掉。
+        daily_gold = daily_11 and self.is_3rd_ult_finisher_ready(img)
+        fire_daily_third = False
+        if daily_11 and (in_mvp_burst_active or daily_gold):
+            fire_daily_third = self._advance_daily_11(
+                img, ms, now, hud_elapsed, label, ult_xy, daily_gold, boss_exposed,
+            )
+        elif in_mvp_burst_active:
+            sub_stage = int(ms.get("sub_stage", 0))
+            last_sub_ts = float(ms.get("last_sub_tap_ts", 0.0))
+            ult_opened_ts = float(ms.get("ult_opened_ts", now))
+            orb1_ready = self.is_fire_fork_sub_orb1_ready(img)
+            finisher_ready = self.is_3rd_ult_finisher_ready(img)
+            sub1_xy = self.ULT_SUB_ORBS[0]
+            # Live-calibrated (f015/f026/f029): active-Ult 3式 golden Tiger orb sits dead-center at (76, 330),
+            # unless this ninja uses the top-left (63, 67) Ult slot!
+            finisher_xy = self.ULTIMATE_TOP_XY if active_ult_xy == self.ULTIMATE_TOP_XY else self.ULTIMATE_XY
+
+            # Direct visual lock-on: if the golden 3式 Tiger Head is already glowing, promote straight to Stage 2!
+            if finisher_ready and sub_stage < 2:
+                sub_stage = 2
+                ms["sub_stage"] = 2
+                ms["sub_2nd_consumed"] = True
+
+            if sub_stage == 0:
+                ring_sec = self.active_ult_ring_sectors_81_338(img)
+                if ring_sec >= 8:
+                    ms["ult_ring_confirmed"] = True
+                if orb1_ready:
+                    ms["sub_stage"] = 1
+                    ms["last_sub_tap_ts"] = now
+                    ms["sub_orb_cooldown_seen"] = False
+                    ms["ult_ring_confirmed"] = True
+                    logger.info(
+                        "[%s] [悬赏11爆发] 第1/2次极速点击「1式」(%d,%d) (开大+%.2fs, Boss露血=%s)！",
+                        label, sub1_xy[0], sub1_xy[1], now - ult_opened_ts, boss_active,
+                    )
+                    self.nav.adb.tap(sub1_xy[0], sub1_xy[1], jitter=3, delay_after=0.02)
+                elif (
+                    (not ms.get("ult_ring_confirmed", False))
+                    and active_ult_xy != self.ULTIMATE_TOP_XY
+                    and (now - ult_opened_ts) >= 0.45
+                    and (now - last_slot_tap.get("__ult_retry__", 0.0)) >= 0.45
+                    and (now - float(ms.get("ult_first_attempt_ts", ult_opened_ts))) <= 12.0
+                ):
+                    # Active Ult white ring (sec338 >= 8) NOT yet visible: either Ult was ~95% charged on runway
+                    # (picking up final coins) or opening tap got dropped! Re-tap main Ult orb every 0.45s until
+                    # the active Ult ring or 1式/2式 fork orbs confirm Ult genuinely opened!
+                    self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=3, delay_after=0.02)
+                    last_slot_tap["__ult_retry__"] = now
+                    ms["ult_opened_ts"] = now
+                    ult_burst_until = max(ult_burst_until, now + 13.5)
+                elif boss_active and (now - ult_opened_ts) >= 2.2:
+                    # Non-fork single/continuous Ult fallback once Boss HP bar is exposed
+                    self.nav.adb.tap(finisher_xy[0], finisher_xy[1], jitter=3, delay_after=0.02)
+            elif sub_stage == 1:
+                if not orb1_ready:
+                    ms["sub_orb_cooldown_seen"] = True
+                elif ms.get("sub_orb_cooldown_seen", False):
+                    # 1st 1式 finished CD and 2nd 1式 JUST lit up ("好了") -> tap IMMEDIATELY (0ms artificial delay)!
+                    ms["sub_stage"] = 2
+                    ms["last_sub_tap_ts"] = now
+                    ms["sub_2nd_consumed"] = False
+                    logger.info(
+                        "[%s] [悬赏11爆发] 第2/2次极速点击「1式」(%d,%d) (距1式+%.2fs, Boss露血=%s)！",
+                        label, sub1_xy[0], sub1_xy[1], now - last_sub_ts, boss_active,
+                    )
+                    self.nav.adb.tap(sub1_xy[0], sub1_xy[1], jitter=3, delay_after=0.02)
+                elif (now - last_sub_ts) >= 0.90:
+                    # Screencap stepped over a brief CD gap -> fire 2nd 1式 now!
+                    ms["sub_stage"] = 2
+                    ms["last_sub_tap_ts"] = now
+                    ms["sub_2nd_consumed"] = False
+                    logger.info(
+                        "[%s] [悬赏11爆发] 第2/2次极速点击「1式」(%d,%d) (距1式+%.2fs, Boss露血=%s)！",
+                        label, sub1_xy[0], sub1_xy[1], now - last_sub_ts, boss_active,
+                    )
+                    self.nav.adb.tap(sub1_xy[0], sub1_xy[1], jitter=3, delay_after=0.02)
+                elif (now - last_sub_ts) >= 0.28:
+                    # 1st tap hit cut-in lock and didn't consume the orb yet -> re-tap 1st 1式 without advancing stage!
+                    ms["last_sub_tap_ts"] = now
+                    self.nav.adb.tap(sub1_xy[0], sub1_xy[1], jitter=3, delay_after=0.02)
+            else:
+                # Stage >= 2: 2nd 1式 tapped -> ensure it consumed, then fire ready weapons + 3式 on Frame 1 of Boss!
+                if not orb1_ready:
+                    ms["sub_2nd_consumed"] = True
+                elif not ms.get("sub_2nd_consumed", False):
+                    if (now - last_sub_ts) >= 0.90:
+                        ms["sub_2nd_consumed"] = True
+                    elif (now - last_sub_ts) >= 0.28:
+                        ms["last_sub_tap_ts"] = now
+                        self.nav.adb.tap(sub1_xy[0], sub1_xy[1], jitter=3, delay_after=0.02)
+                if ms.get("sub_2nd_consumed", False):
+                    if finisher_ready:
+                        ms["finisher_3rd_seen"] = True
+                    can_cast_3rd = finisher_ready or bool(ms.get("finisher_3rd_seen", False)) or ((now - last_sub_ts) >= 1.8)
+                    if boss_active:
+                        if can_cast_3rd:
+                            if not ms.get("burst_3rd_logged", False):
+                                ms["burst_3rd_logged"] = True
+                                # Launch ready weapons IMMEDIATELY right before 3式 (since 3式 cinematic hides the
+                                # bottom weapon bar for ~2.6s -> casting weapon+3式 together deals BOTH bursts at once!)
+                                for w_name, (wx, wy) in ready_slots:
+                                    logger.info("[%s] [悬赏11爆发] Boss露血，先秒切「%s」再接3式同步爆发！", label, w_name)
+                                    self.nav.adb.tap(wx, wy, jitter=3, delay_after=0.02)
+                                    ts_w = time.time()
+                                    last_slot_tap[w_name] = ts_w
+                                    last_any_weapon_ts = ts_w
+                                ready_slots = []
+                                logger.info(
+                                    "[%s] [悬赏11爆发] Boss血条已露！瞬间点击3式/4式(%d,%d)高爆发抢MVP！",
+                                    label, finisher_xy[0], finisher_xy[1],
+                                )
+                            self.nav.adb.tap(finisher_xy[0], finisher_xy[1], jitter=3, delay_after=0.02)
+                    else:
+                        # HOLD 3式 cleanly until Boss HP bar appears; only start safety timer once 3式 is actually ready!
+                        if finisher_ready or (now - last_sub_ts) >= 2.6:
+                            hold_since = float(ms.get("hold_3rd_since", 0.0))
+                            if hold_since == 0.0:
+                                ms["hold_3rd_since"] = now
+                                logger.info("[%s] [悬赏11爆发] 11连招已完成，3式就绪！留手等待Boss露血瞬间爆发...", label)
+                            elif (now - hold_since) >= 4.5:
+                                if not ms.get("burst_3rd_logged", False):
+                                    ms["burst_3rd_logged"] = True
+                                    logger.info(
+                                        "[%s] [悬赏11爆发] 3式留手4.5s兜底释放(%d,%d)！",
+                                        label, finisher_xy[0], finisher_xy[1],
+                                    )
+                                self.nav.adb.tap(finisher_xy[0], finisher_xy[1], jitter=3, delay_after=0.02)
+        elif ult_ready:
             if ult_ready_since == 0.0:
                 ult_ready_since = now
             should_fire_ult = True
-            ult_reason = "Boss已露血条，" if boss_active else ("WARNING提前开大(11极速爆发)，" if early_ult_window else "")
+            ult_reason = (
+                "Boss已露血条，"
+                if boss_active
+                else (
+                    "WARNING提前开大(11极速爆发)，"
+                    if (early_ult_window and float(ms.get("warning_ts", 0.0)) > 0.0)
+                    else ("跑图12s提前开大(11极速爆发)，" if early_ult_window else "")
+                )
+            )
             if is_arena and now >= ult_burst_until:
                 held_sec = now - ult_ready_since
                 since_weapon = now - last_any_weapon_ts
@@ -1377,94 +1650,84 @@ class CombatAdapter:
             if should_fire_ult:
                 if now >= ult_burst_until:
                     logger.info(
-                        "[%s] %s忍术大招就绪(%d,%d)，立即开大并进入分段忍术！",
+                        "[%s] %s忍术大招就绪(%d,%d)，立即开大并进入分段忍术！t=%.2fs",
                         label,
                         ult_reason,
                         active_ult_xy[0],
                         active_ult_xy[1],
+                        hud_elapsed,
                     )
-                    ult_burst_until = now + (13.0 if bounty_mvp_burst else 12.5)
+                    ult_burst_until = now + (14.5 if bounty_mvp_burst else 12.5)
                     ms["ult_opened_ts"] = now
+                    ms["ult_first_attempt_ts"] = now
+                    ms["ult_ring_confirmed"] = False
                     ms["sub_stage"] = 0
                     ms["last_sub_tap_ts"] = 0.0
+                    ms["sub_orb_cooldown_seen"] = False
+                    ms["sub_2nd_consumed"] = False
+                    ms["finisher_3rd_seen"] = False
                     ms["hold_3rd_since"] = 0.0
                     ms["burst_3rd_logged"] = False
-                self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.05)
+                self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=(0.02 if bounty_mvp_burst else 0.05))
                 if not bounty_mvp_burst:
-                    sub_hits = self.detect_ult_sub_orbs(img)
-                    if sub_hits:
-                        sx_u, sy_u = sub_hits[-1] if (not is_arena and len(sub_hits) >= 2) else sub_hits[tick % len(sub_hits)]
+                    if (not is_arena) and self.is_fire_fork_sub_orb1_ready(img):
+                        sx_u, sy_u = self.ULT_SUB_ORBS[1]  # 非悬赏Boss优先高总伤 2式 (205, 405)
                         self.nav.adb.tap(sx_u, sy_u, jitter=5, delay_after=0.04)
+                    else:
+                        sub_hits = self.detect_ult_sub_orbs(img)
+                        if sub_hits:
+                            sx_u, sy_u = sub_hits[-1] if (not is_arena and len(sub_hits) >= 2) else sub_hits[tick % len(sub_hits)]
+                            self.nav.adb.tap(sx_u, sy_u, jitter=5, delay_after=0.04)
                 last_slot_tap["__ult_probe__"] = now
         else:
             ult_ready_since = 0.0
             if now < ult_burst_until:
-                sub_hits = self.detect_ult_sub_orbs(img)
-                if bounty_mvp_burst and not is_arena:
-                    sub_stage = int(ms.get("sub_stage", 0))
-                    last_sub_ts = float(ms.get("last_sub_tap_ts", 0.0))
-                    ult_opened_ts = float(ms.get("ult_opened_ts", now))
-                    if sub_hits:
-                        # 悬赏抢MVP专用 11 极速连招：两次分叉球均点上方 1式 (185, 250)！
-                        if (now - last_sub_ts) >= 0.95:
-                            sx_u, sy_u = sub_hits[0]
-                            sub_stage += 1
-                            ms["sub_stage"] = sub_stage
-                            ms["last_sub_tap_ts"] = now
-                            logger.info(
-                                "[%s] [悬赏11爆发] 第%d/2次点击「1式」(%d,%d) (Boss露血=%s)！",
-                                label, sub_stage, sx_u, sy_u, boss_active,
-                            )
-                            self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.04)
-                    else:
-                        # No sub-orbs visible: either between choices, OR 11 locked in & 3式 ready!
-                        if sub_stage >= 2:
-                            if boss_active:
-                                if not ms.get("burst_3rd_logged", False):
-                                    ms["burst_3rd_logged"] = True
-                                    logger.info(
-                                        "[%s] [悬赏11爆发] Boss血条已露！瞬间点击3式/4式(%d,%d)高爆发抢MVP！",
-                                        label, active_ult_xy[0], active_ult_xy[1],
-                                    )
-                                self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.04)
-                            else:
-                                # HOLD 3式 until Boss HP bar appears (safety release after 4.5s so 3式 never expires!)
-                                hold_since = float(ms.get("hold_3rd_since", 0.0))
-                                if hold_since == 0.0:
-                                    ms["hold_3rd_since"] = now
-                                    logger.info("[%s] [悬赏11爆发] 11连招已完成，3式就绪！等待Boss露血条瞬间爆发...", label)
-                                elif (now - hold_since) >= 4.5:
-                                    logger.info("[%s] [悬赏11爆发] 3式等待4.5s兜底释放(%d,%d)！", label, active_ult_xy[0], active_ult_xy[1])
-                                    self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.04)
-                        elif boss_active and sub_stage < 2 and (now - ult_opened_ts) >= 2.2:
-                            # Non-Shuangjiao single/continuous Ult or missed 2nd fork orb fallback once Boss HP bar is visible
-                            self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.04)
+                # General Boss / Arena multi-stage Ult: other Boss activities prefer high-damage 2式 (22连招)
+                if (not is_arena) and self.is_fire_fork_sub_orb1_ready(img):
+                    sx_u, sy_u = self.ULT_SUB_ORBS[1]  # 严格点下方 2式 (205, 405)，防误触 (182, 330)
+                    self.nav.adb.tap(sx_u, sy_u, jitter=5, delay_after=0.05)
                 else:
-                    # General Boss / Arena multi-stage Ult: other Boss activities prefer high-damage 2式 (22连招)
+                    sub_hits = self.detect_ult_sub_orbs(img)
                     if sub_hits:
                         sx_u, sy_u = sub_hits[-1] if (not is_arena and len(sub_hits) >= 2) else sub_hits[tick % len(sub_hits)]
                         self.nav.adb.tap(sx_u, sy_u, jitter=5, delay_after=0.05)
                     else:
-                        self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.05)
+                        fin_xy = self.ULTIMATE_TOP_XY if active_ult_xy == self.ULTIMATE_TOP_XY else self.ULTIMATE_XY
+                        self.nav.adb.tap(fin_xy[0], fin_xy[1], jitter=4, delay_after=0.05)
             elif not is_arena and (boss_active or early_ult_window or (hold_opening_runway and hud_elapsed >= 18.0)):
                 # Foolproof Boss DPS safeguard (works for BOTH 悬赏11爆发 AND 家族首领/地区首领 22高伤爆发!):
                 # probe-tap real Ult orb every 0.9s once Boss/WARNING triggers, and enter burst lock as soon as
                 # Ult actually activates (monochrome ink or fork sub-orbs visible)!
-                sub_probe = self.detect_ult_sub_orbs(img)
+                fork_probe = self.is_fire_fork_sub_orb1_ready(img)
+                sub_probe = (
+                    [self.ULT_SUB_ORBS[0] if bounty_mvp_burst else self.ULT_SUB_ORBS[1]]
+                    if fork_probe
+                    else ([] if bounty_mvp_burst else self.detect_ult_sub_orbs(img))
+                )
                 ult_activated_now = bool(sub_probe) or self.is_ult_monochrome_active(img)
                 if ult_activated_now:
-                    ult_burst_until = now + (13.0 if bounty_mvp_burst else 12.5)
+                    ult_burst_until = now + (14.5 if bounty_mvp_burst else 12.5)
                     ms["ult_opened_ts"] = now
+                    ms["ult_first_attempt_ts"] = now
+                    ms["ult_ring_confirmed"] = False
                     ms["sub_stage"] = 0
                     ms["last_sub_tap_ts"] = 0.0
+                    ms["sub_orb_cooldown_seen"] = False
+                    ms["sub_2nd_consumed"] = False
+                    ms["finisher_3rd_seen"] = False
                     ms["hold_3rd_since"] = 0.0
                     ms["burst_3rd_logged"] = False
                     if sub_probe:
                         sx_u, sy_u = sub_probe[0] if bounty_mvp_burst else (sub_probe[-1] if len(sub_probe) >= 2 else sub_probe[0])
                         ms["sub_stage"] = 1
                         ms["last_sub_tap_ts"] = now
-                        self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.04)
-                elif (now - last_slot_tap.get("__ult_probe__", 0.0)) >= 0.9:
+                        if bounty_mvp_burst:
+                            logger.info(
+                                "[%s] [悬赏11爆发] 第1/2次极速点击「1式」(%d,%d) (Boss露血=%s)！",
+                                label, sx_u, sy_u, boss_active,
+                            )
+                        self.nav.adb.tap(sx_u, sy_u, jitter=3, delay_after=0.02)
+                elif not daily_11 and (now - last_slot_tap.get("__ult_probe__", 0.0)) >= 0.9:
                     if last_slot_tap.get("__ult_probe__", 0.0) == 0.0:
                         logger.info(
                             "[%s] %s尝试释放忍术大招(%d,%d)抢伤害/MVP！",
@@ -1473,15 +1736,23 @@ class CombatAdapter:
                             active_ult_xy[0],
                             active_ult_xy[1],
                         )
-                    self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.04)
+                    self.nav.adb.tap(active_ult_xy[0], active_ult_xy[1], jitter=4, delay_after=0.02)
                     last_slot_tap["__ult_probe__"] = now
 
         # 3. Weapon / Beast / Charge Skill firing:
         #    - Arena: STRICTLY conserve skills to survive farther! NEVER dump weapons during active Ult;
         #      fire AT MOST 1 skill at a time with spaced pacing.
-        #    - Bounty MVP / Boss fights: once Boss HP bar is exposed (`boss_active`), unleash ALL ready
-        #      主武器 / 副武器 / 流派秘卷 / 通灵宝珠 / 连携技 for maximum Boss DPS!
+        #    - Bounty MVP: while executing the 1式 -> 1式 setup (`in_mvp_11_setup`), dedicate 100% of ticks to
+        #      finishing 1-1 at maximum speed; the INSTANT 2nd 1式 is consumed and Boss HP bar is exposed,
+        #      unleash 3式 + ALL ready 主武器 / 副武器 / 流派秘卷 / 通灵宝珠 / 连携技 together!
         in_ult_window = now < ult_burst_until
+        in_mvp_11_setup = (
+            bounty_mvp_burst
+            and (not is_arena)
+            and in_ult_window
+            and not (int(ms.get("sub_stage", 0)) >= 2 and bool(ms.get("sub_2nd_consumed", False)))
+            and (now - float(ms.get("ult_opened_ts", now))) < 4.5
+        )
         if is_arena:
             if not in_ult_window and ready_slots:
                 since_weapon = now - last_any_weapon_ts
@@ -1503,7 +1774,7 @@ class CombatAdapter:
                     ts = time.time()
                     last_slot_tap[name] = ts
                     last_any_weapon_ts = ts
-        elif boss_active or not bounty_mvp_burst:
+        elif (boss_active or not bounty_mvp_burst) and not in_mvp_11_setup:
             for name, (sx, sy) in ready_slots:
                 if name == "连携技" and not boss_active:
                     # 非Boss战阶段连携优先配合大招/刚放的武器或密集弹幕；Boss血条出现时直接全技能爆发！
@@ -1516,17 +1787,24 @@ class CombatAdapter:
                 last_slot_tap[name] = ts
                 last_any_weapon_ts = ts
 
+        if fire_daily_third:
+            self.nav.adb.tap(*self.ULTIMATE_XY, jitter=3, delay_after=0.02)
+            ms["burst_3rd_logged"] = True
+            logger.info("[%s] 双焰11 Boss 血条已出现，点三式神凤破 t=%.2fs，终结技由游戏自动释放。",
+                        label, hud_elapsed)
+
         # 4. Movement rhythm:
         #    - Arena: pure fixed-frequency Jump (alternating double-jump / single-jump, ZERO blind downward pit-flips!)
-        #    - Bounty MVP pre-boss setup (before Boss HP bar): stay flat on rope so 1式/1式 casts smoothly without falling off!
+        #    - Bounty MVP 1-1-3 burst: stay flat on rope with ZERO jump/flip delays until 3式 fires!
         #    - Active Boss fight: active dodge (single-jump / double-jump / flip)
+        in_mvp_pre_3rd = bounty_mvp_burst and (not is_arena) and in_ult_window and (not ms.get("burst_3rd_logged", False))
         if is_arena:
             if tick % 2 == 0:
                 self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.13)
                 self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
             else:
                 self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
-        elif boss_exposed or not bounty_mvp_burst:
+        elif (boss_exposed or not bounty_mvp_burst) and not in_mvp_pre_3rd:
             # Boss战主动走位躲弹幕（开局前2秒稳吃忍币，之后高频单跳/二段跳/翻绳交替，绝不站绳发呆）
             if hud_elapsed >= 2.0:
                 if self.has_danger_ahead(img) or tick % 3 == 0:
@@ -1851,9 +2129,13 @@ class CombatAdapter:
                             break
 
             # Fast-path combat loop: check tight settlement/relay ROIs every 1.1s (Arena) / 1.6s (Bounty),
-            # or immediately whenever HUD disappears (NEVER run full-screen OCR while actively fighting!)
+            # or immediately whenever HUD disappears (NEVER run full-screen OCR while actively fighting!).
+            # During active Bounty MVP 1-1-3 Ult burst (`use_mvp_burst and hud_active and now < ult_burst_until`),
+            # suppress periodic CPU OCR (~1.5s freeze!) so 1式 -> 1式 -> 3式 fires at raw screencap speed!
+            # If battle finishes early and HUD vanishes (`not hud_active`), OCR still runs immediately.
             cur_page = "unknown"
-            need_ocr = (not hud_active) or (now - last_ocr_ts >= ocr_interval)
+            suppress_periodic_ocr = use_mvp_burst and hud_active and (now < ult_burst_until)
+            need_ocr = (not hud_active) or ((not suppress_periodic_ocr) and (now - last_ocr_ts >= ocr_interval))
             if need_ocr:
                 last_ocr_ts = now
                 if hud_active:
@@ -2082,7 +2364,7 @@ class CombatAdapter:
                 self.nav.sleep(
                     0.04 if use_seasonal_combat
                     else (
-                        0.10 if (now < ult_burst_until and use_mvp_burst)
+                        0.02 if (now < ult_burst_until and use_mvp_burst)
                         else (0.12 if now < ult_burst_until else (0.15 if use_mvp_burst else (0.18 if is_arena else 0.25)))
                     )
                 )
