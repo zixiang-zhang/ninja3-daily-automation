@@ -284,7 +284,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
             from nmd3.tasks.base import CombatAdapter
             from nmd3.core.vision import VisionEngine
-            from nmd3.core.route_verify import _training_map_matches
+            from nmd3.core.route_verify import recording_setup_status
             from nmd3.core.route_sync import observed_marker,effect_name,BATTLE_EFFECTS,SEASON_EFFECTS
 
             try:
@@ -361,8 +361,10 @@ class Nmd3AssistantGUI(tk.Tk):
                 if self._route_saving:return
                 if img is not None and CombatAdapter.is_3v3_route_start_hud(img):
                     if not map_verified:
-                        self._route_record_error="未核验所选单人训练地图/难度；请在选关页面开启录制。"
-                        self.after(0,lambda:self._route_status.config(text=self._route_record_error+" 请停止并保存后重新录制。"));return
+                        # Never throw away a manually played run merely because setup OCR was late.
+                        # This fallback is a diagnostic draft, not an eligible automatic route.
+                        self._route_record_error="开局前未核验地图/难度/段落；输入将保存为草稿，不会用于自动匹配。"
+                        self._route_log(self._route_record_error)
                     try:
                         with self._route_record_lock:
                             if self._route_recorder is recorder:
@@ -395,7 +397,7 @@ class Nmd3AssistantGUI(tk.Tk):
                         self.after(0, lambda message=str(exc): self._route_record_start_failed(message))
                         return
                     self.after(0, lambda: self._route_status.winfo_exists() and self._route_status.config(
-                        text="已对齐实际开局，持续录制中；随时点击停止并保存。"))
+                        text=("录制中（选图未核验，仅保存草稿）；随时停止保存。" if self._route_record_error else "录制中，随时停止并保存。")))
                     # Stop only when explicitly requested. Landmarks never disable the save button.
                     full=self._record_metadata[-1]=="全程"
                     last_marker=""
@@ -444,23 +446,22 @@ class Nmd3AssistantGUI(tk.Tk):
                     last_ocr=time.perf_counter()
                     txt=vision.read_text_concat(img,roi=(0,0,1280,720))
                     _,_,target_map,target_diff,seg=self._record_metadata
-                    if "单人训练" in txt and "完成" in txt:
+                    setup_status=recording_setup_status(vision,img,txt,target_map,target_diff,seg)
+                    if setup_status=="ready":
                         before=map_verified
-                        selected_mode=vision.read_text_concat(img,roi=(700,635,965,705))
-                        target_ok=_training_map_matches(txt,target_map) and target_diff in txt
-                        if seg=="后半段":map_verified=target_ok and "地图第二部分" in selected_mode
-                        elif seg=="全程":map_verified=target_ok and "常规训练模式" in selected_mode
-                        else:map_verified=target_ok and ("常规训练模式" in selected_mode or "开启秒杀BOSS模式" in selected_mode)
+                        map_verified=True
                         if map_verified:
                             self._route_battle_effect=effect_name(vision.read_text_concat(img,roi=(580,190,1235,248)),BATTLE_EFFECTS)
                             effect=vision.read_text_concat(img,roi=(835,248,1235,315)).strip()
                             if effect:self._route_season_effect=effect_name(effect,SEASON_EFFECTS)
                             setup_file=BASE_DIR/"routes"/"recordings"/f"{video_id}_setup.jpg"
-                            if not setup_file.exists():
+                            if not before or not setup_file.exists():
                                 setup_file.parent.mkdir(parents=True,exist_ok=True)
                                 if cv2.imwrite(str(setup_file),img):self._route_setup_frame=setup_file.relative_to(BASE_DIR).as_posix()
-                            if not before:self.after(0,lambda:self._route_status.config(text="地图、难度、阶段已核验，现在点游戏内「完成」开始跑图。"))
-                    elif "单人训练" in txt and "进入战场" in txt:map_verified=False
+                            if not before:self._route_log("选图已核验，请点游戏内「完成」开始跑图。")
+                    elif setup_status in ("selection","mismatch"):
+                        map_verified=False
+                        if setup_status=="mismatch":self.after(0,lambda:self._route_status.config(text="选图或段落不匹配，请调整游戏内选项。"))
                 _th.Event().wait(0.02)
 
         _th.Thread(target=_connect_and_wait_hud, daemon=True).start()
@@ -521,7 +522,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 if not touch_frames:
                     capture_error = getattr(self, "_route_record_error", "")
                     if capture_error:
-                        message = f"触控采集连接中断：{capture_error}。"
+                        message = f"未录到有效操作：{capture_error}"
                     elif video_file:
                         message = (
                             "同步视频已保存，但战斗开始后没有检测到键盘按键或触控输入，"
@@ -565,7 +566,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 label = (
                     f"{route.difficulty}-{route.map_name}-"
                     f"{segment_display(route.segment)}-"
-                    f"{route.name} ({route.action_count}操作) [待验证]"
+                    f"{route.name} ({route.action_count}操作) [{'未核验草稿' if route.capture_error else '待验证'}]"
                 )
                 message = (
                     f"已保存「{route.name}」：{route.action_count} 个操作，"
@@ -647,7 +648,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 continue
             if r.is_template or r.owner=="default":
                 continue
-            state={"draft":"待验证","verified":"已验证"}.get(r.validation_state,"旧版")
+            state="未核验草稿" if r.capture_error else {"draft":"待验证","verified":"已验证"}.get(r.validation_state,"旧版")
             if r.comparison.get("total"):state+=f" {r.comparison.get('percent',0):.1f}%"
             label = f"{r.difficulty}-{r.map_name}-{segment_label(r.segment)}-{r.name} ({r.action_count}操作) [{state}]"
             if label in self._route_verify_files:
@@ -758,21 +759,23 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_update_actions(r)
         result=r.comparison if r else {}
         timing=getattr(r,"last_input_timing",{}) or {}
-        if not result and not timing:
-            self._route_comparison_label.config(text="操作时序：尚未验证",fg="#999999")
+        if r and r.capture_error:
+            self._route_comparison_label.config(text="未核验草稿：不用于自动匹配；建议重新录制",fg="#d33c3c")
             return
-        bad=result.get("first_mismatch");end="实际终点通过" if result.get("endpoint_ok") else "终点未通过"
+        if not result and not timing:
+            self._route_comparison_label.config(text="尚未验证",fg="#999999")
+            return
+        end="实际终点通过" if result.get("endpoint_ok") else "终点未通过"
         percent=result.get("percent",0);passed=bool(result.get("endpoint_ok"))
         if not result.get("total") and timing.get("aligned_percent") is None:
             self._route_comparison_label.config(text=f"{'✓' if passed else '✗'} {end}（无画面对比，终点为准）",fg="#16804a" if passed else "#d33c3c");return
         if timing.get("aligned_percent") is not None:
-            score=timing["aligned_percent"];p95=timing.get("p95_abs_error_ms");hold=timing.get("hold_max_abs_error_ms")
-            arrival=timing.get("endpoint_error_ms")
+            score=timing["aligned_percent"]
             if timing.get("verification_result") and timing["verification_result"]!="shop":end="上次终点通过" if passed else "本次终点未通过"
             timing_note="（本次终点未核验）" if timing.get("verification_result") not in (None,"shop") else ""
-            note=f"操作时序对齐率{timing_note} {score:.1f}% （≤{timing.get('tolerance_ms',20):.0f}ms，{timing.get('aligned',0)}/{timing.get('expected',0)}帧） | 按住时差最大 {hold if hold is not None else '暂无'}ms | {end}\n画面参考 {percent:.1f}% | 发送时差P95 {p95 if p95 is not None else '暂无'}ms | 到店时间差 {arrival if arrival is not None else '暂无'}ms"
+            note=f"{'✓' if passed else '✗'} {end} | 操作对齐率 {score:.1f}%{timing_note} | 画面参考 {percent:.1f}%"
             self._route_comparison_label.config(text=note,fg="#16804a" if passed else "#d33c3c");return
-        self._route_comparison_label.config(text=f"{'✓' if passed else '✗'} 有效画面对齐率 {percent:.1f}% ({result.get('matched',0)}/{result.get('total',0)}) | {end} | 最早偏差：{bad if bad is not None else '无'}秒 | 以真实终点为准",fg="#16804a" if passed else "#d33c3c")
+        self._route_comparison_label.config(text=f"{'✓' if passed else '✗'} {end} | 画面参考 {percent:.1f}%",fg="#16804a" if passed else "#d33c3c")
 
     def _route_verify_replay(self) -> None:
         """Thin GUI wrapper: logic lives in nmd3.core.route_verify."""
@@ -2624,7 +2627,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         c_route = SectionCard(
             page,
-            "跑法录制与验证 (独立模块，不用开3V3开关)",
+            "自定义跑法（可选，录制与验证）",
             self.icons, t,
             tooltip="开始录制后自动检测战斗画面，同时录制视频和多指触控；停止保存后可直接验证回放。",
         )
@@ -2638,7 +2641,6 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_map_var = tk.StringVar(value=MAPS_BY_DIFFICULTY["危险"][0])
         self._route_map_combo = _labeled(rr2, "地图:", self._make_combo(rr2, self._route_map_var, list(MAPS_BY_DIFFICULTY["危险"]), width=8))
         self._route_style_var = tk.StringVar(value="无伤跑法")
-        _labeled(rr2, "录制风格:", self._make_combo(rr2, self._route_style_var, ["无伤跑法", "一速跑法", "金币跑法", "自定义"], width=10))
         self._route_segment_var = tk.StringVar(value="前半段")
         _labeled(rr2, "段落:", self._make_combo(rr2, self._route_segment_var, ["前半段", "后半段"], width=6))
 
@@ -2649,8 +2651,12 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_rec_btn.pack(side="left", padx=(0, 6))
         self._route_stop_btn = tk.Button(rr2b, text="停止并保存", font=(FONT_FAMILY, 9), state="disabled", command=self._route_record_stop)
         self._route_stop_btn.pack(side="left", padx=(0, 6))
-        self._route_import_btn = tk.Button(rr2b, text="导入跑法文件", font=(FONT_FAMILY, 9), command=self._route_import)
-        self._route_import_btn.pack(side="left")
+        # Advanced functions are preserved, but do not crowd the basic recording workflow.
+        advanced = tk.Frame(c_route.body,bg=t["surface"])
+        advanced_style=tk.Frame(advanced,bg=t["surface"]);advanced_style.pack(fill="x",pady=2)
+        _labeled(advanced_style,"录制风格:",self._make_combo(advanced_style,self._route_style_var,["无伤跑法","一速跑法","金币跑法","自定义"],width=10))
+        self._route_import_btn = tk.Button(advanced_style,text="导入跑法文件",font=(FONT_FAMILY,9),command=self._route_import)
+        self._route_import_btn.pack(side="left",padx=(0,6))
 
         # Per-map style table: pick a style per map; unpicked = author default.
         self._route_map_rows = tk.Frame(c_route.body, bg=t["surface"])
@@ -2667,7 +2673,7 @@ class Nmd3AssistantGUI(tk.Tk):
             maps = list(MAPS_BY_DIFFICULTY.get(diff, ()))
             saved = self.cfg.get("duel", {}).get("route_map_segments", {}) or {}
             header=tk.Frame(self._route_map_rows,bg=t["surface"]);header.pack(fill="x",padx=8)
-            tk.Label(header,text="⑤ 真人匹配跑法设置：",bg=t["surface"],fg=t["text_sub"],font=(FONT_FAMILY,9)).pack(side="left")
+            tk.Label(header,text="真人匹配跑法设置：",bg=t["surface"],fg=t["text_sub"],font=(FONT_FAMILY,9)).pack(side="left")
             match_combo=_labeled(header,"查看难度:",self._make_combo(header,self._route_match_diff_var,list(MAPS_BY_DIFFICULTY),width=6))
             match_combo.bind("<<ComboboxSelected>>",_rebuild_map_rows)
             tk.Label(self._route_map_rows,text="前半段：开局→商店1；后半段：Boss1结束→商店2。",bg=t["surface"],fg=t["text_sub"],font=(FONT_FAMILY,9)).pack(anchor="w",padx=8)
@@ -2712,19 +2718,20 @@ class Nmd3AssistantGUI(tk.Tk):
                 if route.difficulty in MAPS_BY_DIFFICULTY:self._route_match_diff_var.set(route.difficulty);_rebuild_map_rows()
             self._route_show_comparison()
         self._route_verify_combo.bind("<<ComboboxSelected>>",_show_selected_route)
-        tk.Button(vr, text="刷新跑法列表", font=(FONT_FAMILY, 9), command=self._route_verify_refresh).pack(side="left", padx=(0, 6))
+        tk.Button(advanced_style,text="刷新列表",font=(FONT_FAMILY,9),command=self._route_verify_refresh).pack(side="left",padx=(0,6))
         self._route_delete_btn=tk.Button(vr,text="删除跑法",font=(FONT_FAMILY,9),state="disabled",command=self._route_archive_selected)
         self._route_delete_btn.pack(side="left",padx=(0,6))
-        self._route_restore_btn=tk.Button(vr,text="恢复删除",font=(FONT_FAMILY,9),state="disabled",command=self._route_restore_latest)
-        self._route_restore_btn.pack(side="left")
+        advanced_actions=tk.Frame(advanced,bg=t["surface"]);advanced_actions.pack(fill="x",padx=8,pady=2)
+        self._route_restore_btn=tk.Button(advanced_actions,text="恢复删除",font=(FONT_FAMILY,9),state="disabled",command=self._route_restore_latest)
+        self._route_restore_btn.pack(side="left",padx=(0,6))
         vr_actions=tk.Frame(c_route.body,bg=t["surface"]);vr_actions.pack(fill="x",pady=(2,2),padx=8)
         self._route_original_video_btn=tk.Button(vr_actions,text="原录像",font=(FONT_FAMILY,9),state="disabled",command=self._route_open_video)
         self._route_original_video_btn.pack(side="left",padx=(0,6))
         self._route_verification_video_btn=tk.Button(vr_actions,text="验证录像",font=(FONT_FAMILY,9),state="disabled",command=lambda:self._route_open_video(True))
         self._route_verification_video_btn.pack(side="left",padx=(0,6))
-        self._route_default_btn=tk.Button(vr_actions,text="设为作者默认",font=(FONT_FAMILY,9),state="disabled",command=self._route_set_author_default)
+        self._route_default_btn=tk.Button(advanced_actions,text="设为作者默认",font=(FONT_FAMILY,9),state="disabled",command=self._route_set_author_default)
         self._route_default_btn.pack(side="left",padx=(0,6))
-        self._route_input_timing_btn=tk.Button(vr_actions,text="操作时序",font=(FONT_FAMILY,9),state="disabled",command=self._route_open_input_timing)
+        self._route_input_timing_btn=tk.Button(advanced_actions,text="操作时序",font=(FONT_FAMILY,9),state="disabled",command=self._route_open_input_timing)
         self._route_input_timing_btn.pack(side="left",padx=(0,6))
         self._route_verify_btn = tk.Button(vr_actions, text="验证回放(单人训练)", font=(FONT_FAMILY, 9), state="disabled",command=self._route_verify_replay)
         self._route_verify_btn.pack(side="left")
@@ -2734,9 +2741,20 @@ class Nmd3AssistantGUI(tk.Tk):
         self._route_verify_stop_btn.pack(side="left", padx=(6, 0))
         self._route_comparison_label=tk.Label(c_route.body,text="画面对齐率：尚未验证",bg=t["surface"],fg=t["text_sub"],font=(FONT_FAMILY,9),wraplength=640,justify="left")
         self._route_comparison_label.pack(fill="x",padx=8)
-        self._route_status = tk.Label(c_route.body, text="① 选难度/地图/段落；② 开始录制，在单人训练亲自跑图（雷电窗口保持前台）；③ 识别实际开局，随时按停止并保存；④ 点验证回放；⑤ 在下方真人匹配设置选择已验证跑法。角色、武器、卡组与速度须一致。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
+        self._route_status = tk.Label(c_route.body, text="选好地图 → 开始录制 → 等待选图核验后点游戏内完成 → 跑到商店并保存 → 验证回放。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9), wraplength=640, justify="left")
         self._route_status.pack(fill="x", padx=8, pady=(2, 4))
-        self._route_map_rows.pack(fill="x",pady=(2,2))
+        # Two optional areas can be expanded independently; values and route management remain intact.
+        def _fold(parent,panel,caption):
+            button=tk.Button(parent,text="▸ "+caption,font=(FONT_FAMILY,9),anchor="w")
+            def toggle():
+                if panel.winfo_manager():
+                    panel.pack_forget();button.config(text="▸ "+caption)
+                else:
+                    panel.pack(fill="x",after=button,pady=(2,2));button.config(text="▾ "+caption)
+            button.config(command=toggle);button.pack(fill="x",padx=8,pady=2)
+            return button
+        self._route_advanced_btn=_fold(c_route.body,advanced,"高级管理（导入 / 作者默认 / 操作时序）")
+        self._route_match_options_btn=_fold(c_route.body,self._route_map_rows,"真人匹配跑法设置（默认无需修改）")
         self._make_note(c_route.body, "⚠ 账号曾被警告/禁赛过禁止使用；只打匹配模式绝不排位；只能在当前雷电模拟器和手机本体登录，禁止其他模拟器/云机。", danger=True).pack(fill="x", padx=8)
         self.after(300, self._route_verify_refresh)
         self._make_note(c_route.body, "携带宝物: 煌昼、忍宗。禁用卡牌: 力量代价、能量代价、两败、破斧、贪婪之壶、诅咒盾、奔袭、疾风步、通灵号角、断波锁澜。禁用忍者: 隼白、二段跳+飘的忍者。").pack(fill="x", padx=8, pady=(0, 4))

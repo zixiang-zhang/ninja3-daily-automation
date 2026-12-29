@@ -14,6 +14,15 @@ class TestSoloTraining(unittest.TestCase):
         im=cv2.imread(str(FIX/'training_flame_setup.jpg'))
         self.assertFalse(CombatAdapter._has_bottom_run_controls(im))
         self.assertFalse(CombatAdapter.is_3v3_boss_battle(im))
+    def test_record_setup_before_complete_button_is_visible(self):
+        # Real prep screenshot has a loading spinner, not a 完成 button yet.
+        from nmd3.core.route_verify import recording_setup_status
+        im=cv2.imread(str(FIX/'training_flame_setup.jpg'))
+        v=VisionEngine(Path(__file__).resolve().parents[1]/'assets'/'templates')
+        self.assertEqual(recording_setup_status(v,im,'单人训练','炎之窟','困难','前半段'),'ready')
+        self.assertEqual(recording_setup_status(v,im,'单人训练','炎之窟','危险','前半段'),'mismatch')
+        self.assertEqual(recording_setup_status(v,im,'单人训练','炎之窟','困难','后半段'),'mismatch')
+        self.assertEqual(recording_setup_status(v,im,'单人训练 进入战场','炎之窟','困难','前半段'),'selection')
     def test_real_training_relay_overrides_background_false_hud(self):
         im=cv2.imread(str(FIX/'training_relay.jpg'))
         self.assertTrue(CombatAdapter.looks_like_relay_overlay(im))

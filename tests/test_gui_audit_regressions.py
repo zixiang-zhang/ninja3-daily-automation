@@ -117,6 +117,55 @@ class GuiAuditTests(unittest.TestCase):
             app._route_connecting=False
             app._route_show_comparison()
 
+    def test_route_basic_panel_and_optional_actions(self):
+        app=self.app
+        self.assertTrue(app._route_rec_btn.winfo_manager())
+        self.assertTrue(app._route_stop_btn.winfo_manager())
+        self.assertTrue(app._route_verify_btn.winfo_manager())
+        self.assertFalse(app._route_import_btn.master.master.winfo_manager())
+        self.assertFalse(app._route_map_rows.winfo_manager())
+        app._route_advanced_btn.invoke()
+        try:
+            self.assertTrue(app._route_import_btn.master.master.winfo_manager())
+        finally:app._route_advanced_btn.invoke()
+        app._route_match_options_btn.invoke()
+        try:self.assertTrue(app._route_map_rows.winfo_manager())
+        finally:app._route_match_options_btn.invoke()
+
+    def test_unverified_hud_retains_recorded_input_as_draft(self):
+        import cv2
+        from nmd3.core.route import Route,RouteTouchFrame,eligible_match_route,list_routes
+        app=self.app
+        im=cv2.imread(str(Path(__file__).parent/'fixtures'/'training_early_hud.jpg'))
+        recorder=Mock();recorder.stop.return_value=[RouteTouchFrame(0.25,[(3,47,0),(3,57,1)]),RouteTouchFrame(0.4,[(3,57,-1)])]
+        video=Mock();video.process=None;video.alignment_offset=0.0
+        client=Mock();client.adb_path='adb';client.serial='mock';client.route_key_curves.return_value={};client.last_route_capture_source='adb';client.screencap_route.return_value=im
+        class DoneThread:
+            def __init__(self,target,daemon):self.target=target
+            def start(self):self.target()
+            def join(self,timeout=None):pass
+        app._route_name_var.set('未核验录制回归')
+        def immediate(delay,fn=None,*args):
+            if fn is not None and delay==0:fn(*args)
+        try:
+            with patch('nmd3.core.adb_client.AdbClient',return_value=client),patch('nmd3.core.instance_lock.InstanceLock'),patch('nmd3.core.route.RouteRecorder',return_value=recorder),patch('nmd3.core.route.RouteVideoRecorder',return_value=video),patch('nmd3.core.vision.VisionEngine'),patch('nmd3.tasks.base.CombatAdapter.is_3v3_route_start_hud',return_value=True),patch('nmd3.core.route_sync.observed_marker',return_value='shop'),patch.object(run_gui.threading,'Thread',DoneThread),patch.object(app,'after',side_effect=immediate),patch.object(app,'_update_preview'):
+                app._route_record_start()
+                recorder.mark_start.assert_called_once()
+                self.assertIs(app._route_recorder,recorder)
+                app._route_record_stop()
+            paths=[p for p in list_routes('3v3',self.base) if '未核验录制回归' in p.name]
+            self.assertEqual(len(paths),1)
+            route=Route.load(paths[0]);self.assertEqual(len(route.touch_frames),2)
+            self.assertEqual(route.validation_state,'draft');self.assertTrue(route.capture_error)
+            self.assertFalse(eligible_match_route(route,route.difficulty,route.map_name,route.segment))
+            self.assertIn('未核验草稿',app._route_verify_var.get())
+        finally:
+            app._route_recorder=None;app._route_saving=False;app._route_connecting=False
+            app._route_release_instance();app._route_name_var.set('我的跑法')
+            for p in list_routes('3v3',self.base):
+                if '未核验录制回归' in p.name:p.unlink()
+            app._route_verify_refresh()
+
     def test_cancelled_verification_preserves_previous_metadata_and_video(self):
         from nmd3.core.route import Route
         app=self.app

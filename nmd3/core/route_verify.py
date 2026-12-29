@@ -59,6 +59,33 @@ TRAINING_MAP_ALIASES={"雾隐湖":("雾隐湖","零隐湖")}
 def _training_map_matches(text,target):
     return any(a in text for a in TRAINING_MAP_ALIASES.get(target,(target,)))
 
+def recording_setup_status(vision, img, full_text, target_map, target_diff, segment):
+    """Verify the actual setup header and selected mode, even while 完成 is loading.
+
+    Missing OCR is unknown (not a conflicting selection). Explicitly different
+    map, difficulty or segment invalidates any previously verified context.
+    """
+    from nmd3.core.route import KNOWN_3V3_MAPS, detect_difficulty, detect_map_name
+    compact=lambda value: ''.join((value or '').split())
+    text=compact(full_text)
+    if "单人训练" not in text and "单人训练" not in compact(vision.read_text_concat(img,roi=(490,0,790,80))):
+        return "unknown"
+    if "进入战场" in text or "进入训练场" in text or "选择战场" in text:
+        return "selection"
+    # The real title row is independent of the OCR on cards/instructions.
+    header=compact(vision.read_text_concat(img,roi=(760,140,1050,190)))
+    selected=compact(vision.read_text_concat(img,roi=(700,635,965,705)))
+    actual_map=detect_map_name(header,KNOWN_3V3_MAPS)
+    if not actual_map and _training_map_matches(header,target_map):actual_map=target_map
+    actual_diff=detect_difficulty(header)
+    wanted_modes=("地图第二部分",) if segment=="后半段" else (("常规训练模式",) if segment=="全程" else ("常规训练模式","开启秒杀BOSS模式"))
+    known_modes=("地图第二部分","常规训练模式","开启秒杀BOSS模式")
+    if (actual_map and actual_map!=target_map) or (actual_diff and actual_diff!=target_diff):return "mismatch"
+    if any(x in selected for x in known_modes) and not any(x in selected for x in wanted_modes):return "mismatch"
+    if actual_map==target_map and actual_diff==target_diff and any(x in selected for x in wanted_modes):return "ready"
+    return "unknown"
+
+
 def _training_current_difficulty(hits):
     for b in hits:
         if 530<=b.cx<=750 and 82<=b.cy<=145 and b.text.strip() in DIFFICULTIES:return b.text.strip()
