@@ -874,6 +874,11 @@ class BountyDailyTask(BaseTask):
         """~2ms template check for the unique yellow '我的召令悬赏' button (bottom-right) -> we are on the 召令悬赏 board.
         Verified: 0.96~1.0 on call boards, no match on daily board / hall / home / settlement / rooms.
         """
+        # 弹窗后面的按钮仍有模板轮廓。正常金色按钮区域亮度约 230，遮罩下不能点。
+        if img is None or img.shape[0] < 690 or img.shape[1] < 1210:
+            return False
+        if img[639:689, 1020:1210].max(axis=2).mean() < 150:
+            return False
         return self.nav.vision.match_template(img, "call_my_btn", roi=(960, 610, 1270, 718), threshold=0.80) is not None
 
     def _is_call_refresh_ready(self, img: np.ndarray) -> bool:
@@ -889,7 +894,7 @@ class BountyDailyTask(BaseTask):
         txt = read_zones_safe(self.nav.vision, img, ((40, 10, 560, 145), (20, 535, 1265, 718)))
         if any(k in txt for k in ("快捷加入", "创建队伍", "当前没有队伍", "我的召令悬赏")):
             return False
-        if any(k in txt for k in ("离开队伍", "取消准备", "开始挑战", "开始战斗", "等待房主", "等待队长", "房间号", "踢出", "邀请好友", "世界招募")) or (
+        if any(k in txt for k in ("离开队伍", "取消准备", "开始挑战", "开始战斗", "等待房主", "等待队长", "房间号", "邀请好友", "世界招募")) or (
             "准备" in txt
         ):
             return True
@@ -1055,19 +1060,32 @@ class BountyDailyTask(BaseTask):
                 img = self._fast_cap()
             txt = read_zones_safe(self.nav.vision, img, ((40, 10, 560, 145), (20, 535, 1265, 718)))
 
-            # Kicked back / room disbanded -> back on the bounty board
-            if any(k in txt for k in ("快捷加入", "创建队伍", "当前没有队伍", "我的召令悬赏")) or self._is_call_scroll_fast(img):
+            # Kicked back / room disbanded -> back on a positively visible board.
+            is_call = "召令" in label
+            if self._is_call_scroll_fast(img) or (not is_call and any(k in txt for k in ("快捷加入", "创建队伍", "当前没有队伍", "我的召令悬赏"))):
                 logger.info("[%s] 队伍已解散或回到悬赏列表。", label)
                 return False
+            if is_call and self._find_green_ready_button(img) is None and not self.combat._looks_like_active_combat_hud(img):
+                notice = self._call_join_modal(img)
+                if notice in ("closed", "blocked"):
+                    logger.info("[%s] 队伍离开/额度提示，回到列表后重新核验。", label)
+                    return False
 
             in_room = self._is_in_bounty_team_room(img) or self._find_green_ready_button(img) is not None
             if in_room:
                 seen_room = True
-            elif not seen_room and time.time() - start_wait < 6.0:
+            elif not seen_room and time.time() - start_wait < 6.0 and not self.combat._looks_like_active_combat_hud(img):
                 # Still transitioning into the room -> wait, tap NOTHING
                 self.nav.sleep(0.15)
                 img = None
                 continue
+            # 召令抢进房后先核验自己右下角的绿色准备键，跳过耗时的全页分类。
+            if (in_room and "召令" in label and not self._room_ready_taps
+                    and self._find_green_ready_button(img) is not None):
+                if self._tap_ready_immediately(img, label):
+                    self.nav.sleep(0.15)
+                    img = None
+                    continue
             p1 = self.nav.detect_page(img)
             in_combat_candidate = (
                 p1 in ("unknown", "combat_relay", "combat_settle", "combat_result", "combat_pause")
@@ -1075,7 +1093,7 @@ class BountyDailyTask(BaseTask):
             )
             # Non-ideal center modal guard: kicked / team dissolved / rice-ball shortage / daily cap!
             modal_txt = self.nav.vision.read_text_concat(img, roi=(240, 180, 1040, 560))
-            if any(k in modal_txt for k in ("踢出", "请离", "已解散", "队伍解散", "房主已离开", "饭团不足", "购买饭团", "已达上限", "次数不足", "无法加入")):
+            if any(k in modal_txt for k in ("踢出", "踢离", "请离", "被移出", "被请出", "已解散", "队伍解散", "房主已离开", "饭团不足", "购买饭团", "已达上限", "次数不足", "无法加入")):
                 logger.warning("[%s] 队内检测到异常提示(%s)，立即关闭并退出等待！", label, modal_txt[:35])
                 if any(p in modal_txt for p in ("购买", "饭团不足", "消耗", "勾玉")):
                     self.nav.tap_text(["取消", "关闭", "返回"], roi=(260, 420, 960, 640), wait=0.9, img=img, check_drift=False)
@@ -1599,44 +1617,128 @@ class BountyDailyTask(BaseTask):
         logger.warning("[悬赏结算] 未核验回到召令悬赏页，保留现场待恢复。")
         return False
 
-    def _join_call_room(self, px: int, py: int, label: str, combat_mode: str) -> Tuple[bool, bool]:
-        """Tap the gold '+' ONCE, then touch NOTHING while joining (no refresh / no avatar taps!).
-        Fast-fails (~0.8s) if a failure toast ('已满'/'解散'/'已开始'/'不存在') appears; waits patiently up to 5s
-        when '加入队伍成功' is shown so we never misfire during room transition.
-        Returns (entered_room, fought_to_settlement).
+    @staticmethod
+    def _call_slot(px: int, py: int) -> Tuple[int, int]:
+        # 用最近的列/行标识卡位，避免同一个加号在 399 和 400 之间抖动时被算成两队。
+        return round((px - 400) / 375), round((py - 306) / 190)
+
+    @staticmethod
+    def _call_join_notice(text: str) -> str:
+        """满员是临时竞争状态；只有明确不可加入的回执才能跳过该队。"""
+        text = re.sub(r"\s+", "", text or "")
+        if any(k in text for k in ("饭团不足", "购买饭团", "需要勾玉", "次数不足", "已达上限", "次数已满")):
+            return "blocked"
+        if any(k in text for k in ("已经开始战斗", "已开始战斗", "已经战斗", "已进入战斗", "已开战",
+            "队伍已解散", "队伍已经解散", "房主已离开", "队伍不存在", "队伍已结束", "队伍已关闭", "密码错误", "需要密码",
+            "条件不符", "不满足", "被踢", "被请离", "被移出", "被请出", "踢离")):
+            return "closed"
+        if any(k in text for k in ("人数已满", "队伍已满", "满员", "人满", "没有空位")):
+            return "full"
+        if "失败" not in text and any(k in text for k in ("加入队伍成功", "加入成功", "成功加入", "已加入队伍")):
+            return "success"
+        return "unknown"
+
+    def _call_join_modal(self, img) -> str:
+        """只关闭已读到明确原因且无付费风险的弹窗。"""
+        txt = self.nav.vision.read_text_concat(img, roi=(240,180,1040,560)) or ""
+        status = self._call_join_notice(txt)
+        if self.nav.looks_like_purchase_dialog(txt):
+            status = "blocked"
+        if status not in ("closed", "blocked", "full"):
+            return "unknown"
+        choices = ["取消", "关闭", "返回"] if status == "blocked" else ["确定", "确认", "我知道了", "关闭", "取消"]
+        btn = self.nav.vision.find_text(img, choices, roi=(260,420,1020,640), exact=True)
+        if btn is not None:
+            guard = (max(0,btn.x1-50),max(0,btn.y1-25),min(1280,btn.x2+50),min(720,btn.y2+25))
+            if self.nav.vision.is_safe_non_jade_roi(img,guard,strict_no_jade=True):
+                self.nav.tap(btn.cx,btn.cy,wait=.35,check_drift=False)
+                logger.info("[召令悬赏] 关闭已核验提示「%s」",txt[:40])
+        return status
+
+    def _join_call_room(self, px: int, py: int, label: str, combat_mode: str) -> Tuple[str, bool]:
+        """一次请求、逐帧核验，满员/无回执继续抢，开战/解散/踢出换队。
+
+        实机失败文字通常在点击后0.56–0.86s读到。不能在0.30s首个空OCR就退出，
+        更不能在成功、黑屏、遮罩、房间/战斗期间补点旧加号。
         """
         self._reset_room_ready_state()
+        self.nav.check_control()
         self.nav.adb.tap(px, py, jitter=2, delay_after=0.0)
-        t_tap = time.time()
-        logger.info("[%s] 刷出队伍！立即点击金色「+」(%d, %d) 加入！", label, px, py)
-        img = None
-        saw_success_toast = False
-        toast_checked = False
-        while time.time() - t_tap < (5.0 if saw_success_toast else 2.4):
+        t_tap = time.monotonic()
+        slot = self._call_slot(px, py)
+        logger.debug("[%s] 点击召令加号 (%d, %d)。", label, px, py)
+        joining = False
+        transition = False
+        while time.monotonic() - t_tap < (5.0 if joining or transition else 2.4):
             img = self._fast_cap()
+            elapsed = time.monotonic() - t_tap
             if not self._is_call_scroll_fast(img):
-                logger.info("[%s] 已进入队伍房间 (+%.2fs)，立即准备！", label, time.time() - t_tap)
-                fought = self._wait_and_fight_in_team_room(combat_mode, label, wait_team_sec=60, first_img=img)
-                if fought:
-                    self._clear_call_settlement()
-                return True, fought
+                transition = True
+                room = self._find_green_ready_button(img) is not None and self._is_in_bounty_team_room(img)
+                if not room:
+                    notice = self._call_join_modal(img)
+                    if notice == "blocked":
+                        return "blocked", False
+                    if notice in ("closed", "full"):
+                        return ("resync" if notice == "closed" else "retry"), False
+                    room = self._is_in_bounty_team_room(img)
+                if room or self.combat._looks_like_active_combat_hud(img):
+                    logger.info("[%s] 已核验组队房间/战斗，停止抢队并准备。", label)
+                    fought = self._wait_and_fight_in_team_room(combat_mode, label, wait_team_sec=60, first_img=img)
+                    if fought:
+                        self._clear_call_settlement()
+                    else:
+                        logger.info("[%s] 离队或未开战，返回列表继续蹲守。", label)
+                    return "entered", fought
+                self.nav.sleep(0.08)
+                continue
+            if joining or transition:
+                if transition and not joining and elapsed >= 1.2:
+                    return "resync", False
+                self.nav.sleep(0.08)
+                continue
+            if elapsed < 0.42:
+                self.nav.sleep(0.04)
+                continue
+            toast = self.nav.vision.read_text_concat(img, roi=(320,225,960,295)) or ""
+            notice = self._call_join_notice(toast)
+            # 上一队的浮动提示可能尚未消失，不能把旧回执算到新卡位。
+            prior = getattr(self, "_last_call_notice", None)
+            stale = (prior is not None and prior[0] != slot and prior[1] == toast and t_tap - prior[2] < 1.5)
+            if stale and elapsed < 1.25:
+                self.nav.sleep(.08)
+                continue
+            if stale:
+                return "retry", False
+            if notice != "unknown":
+                self._last_call_notice = (slot, toast, time.monotonic())
+            if notice == "success":
+                joining = True
+                logger.info("[%s] 加入成功，等待房间打开。", label)
+            elif notice == "blocked":
+                logger.warning("[%s] 「%s」，停止抢队并保留待核验状态。",label,toast[:40])
+                return "blocked", False
+            elif notice == "closed":
+                logger.info("[%s] 「%s」，停止点本队，继续找队。", label, toast[:32])
+                return "closed", False
+            elif notice == "full":
+                logger.info("[%s] 队伍暂满，继续尝试仍有加号的队伍。", label)
+                return "retry", False
+            elif elapsed >= 1.10:
+                logger.debug("[%s] 未收到明确回执，重新定位加号继续尝试。", label)
+                return "retry", False
+            self.nav.sleep(.08)
+        logger.info("[%s] 切页后未核验进房，重新检查召令列表。", label)
+        return "resync", False
 
-            elapsed = time.time() - t_tap
-            # Inspect the small center toast strip once after 0.55s to distinguish '加入队伍成功' vs '队伍已满'
-            if elapsed >= 0.55 and not saw_success_toast and not toast_checked:
-                toast = self.nav.vision.read_text_concat(img, roi=(320, 225, 960, 295))
-                if "成功" in toast or "加入队伍" in toast:
-                    saw_success_toast = True
-                    logger.info("[%s] 检测到「%s」，等待房间打开(期间不乱点)...", label, toast[:20])
-                elif any(k in toast for k in ("已满", "满员", "解散", "开始", "不存在", "条件", "密码", "无法", "上限", "次数")):
-                    logger.info("[%s] 进房失败提示「%s」(+%.2fs)，立即继续刷新！", label, toast[:24], elapsed)
-                    return False, False
-                elif toast.strip():
-                    toast_checked = True
-        if img is not None:
-            self.nav.save_shot(img, "call_plus_after_fail")
-        logger.info("[%s] 点「+」后仍停留在召令列表 (+%.2fs, 队伍已满/已开)，继续刷新。", label, time.time() - t_tap)
-        return False, False
+    @classmethod
+    def _call_retry_order(cls, points, last_slot):
+        """循环尝试所有仍可加入的房间，只有一队时继续点同一加号。"""
+        points = list(points)
+        for i, pt in enumerate(points):
+            if cls._call_slot(*pt) == last_slot:
+                return points[i+1:] + points[:i+1]
+        return points
 
     def _wait_call_scroll_unrolled(self, timeout: float = 6.0) -> None:
         """Wait until BOTH bottom-right '我的召令悬赏' AND right-side '刷新/秒' are rendered (scroll fully unrolled)."""
@@ -1802,8 +1904,9 @@ class BountyDailyTask(BaseTask):
         label = "召令悬赏"
         cur_only_ss = False
         skipped_star_cards = 0
-        # Track failed (full / already-started / rejected) card slots until next 刷新 clears the scroll!
+        # 仅跳过已开战、已解散、明确不符合条件或星级不匹配的卡位。满员时留在列表继续抢。
         dead_slots: set = set()
+        last_retry_slot = None
         filter_failed: Optional[Tuple[bool, bool, bool, bool]] = None
 
         while (hunt_budget_sec <= 0 or (time.time() - hunt_start < hunt_budget_sec)) and self._current_game_day() == start_day:
@@ -1835,8 +1938,8 @@ class BountyDailyTask(BaseTask):
                     pts = self._find_bounty_join_plus_buttons(img)
                     if pts:
                         chosen_pt: Optional[Tuple[int, int]] = None
-                        for px, py in pts:
-                            slot_key = (px // 80, py // 80)
+                        for px, py in self._call_retry_order(pts, last_retry_slot):
+                            slot_key = self._call_slot(px, py)
                             if slot_key in dead_slots:
                                 continue
                             if cur_only_ss and need_star_filter:
@@ -1866,17 +1969,22 @@ class BountyDailyTask(BaseTask):
                             break
 
                         if chosen_pt is not None:
-                            entered, fought = self._join_call_room(chosen_pt[0], chosen_pt[1], label, combat_mode)
+                            status, fought = self._join_call_room(*chosen_pt, label, combat_mode)
                             if fought:
                                 snatched += 1
                                 just_fought = True
                                 hunt_start = time.time()
-                            if entered:
-                                need_sync = True  # re-read remaining count & re-sync checkboxes
+                            if status == "blocked":
+                                break
+                            last_retry_slot = self._call_slot(*chosen_pt) if status == "retry" else None
+                            if status in ("entered", "resync"):
+                                need_sync = True
                                 dead_slots.clear()
-                            else:
-                                # Card is full or already started -> mark slot dead so loop proceeds to 5s 刷新!
-                                dead_slots.add((chosen_pt[0] // 80, chosen_pt[1] // 80))
+                                if status == "entered" and not fought:
+                                    # 被踢或队伍解散后不要立刻反复进原房；刷新后可重新识别新房。
+                                    dead_slots.add(self._call_slot(*chosen_pt))
+                            elif status == "closed":
+                                dead_slots.add(self._call_slot(*chosen_pt))
                             continue
 
                 # 2. Sync pass: read remaining quota + set checkboxes (entry / after a fight / every ~50s)
@@ -1964,18 +2072,29 @@ class BountyDailyTask(BaseTask):
 
                 # 3. Exact 5s frame-locked refresh: tap (1148, 174) on the VERY FRAME '刷新' appears (<1ms template)!
                 now = time.time()
-                if (self._is_call_refresh_ready(img) and now - last_refresh_ts >= 1.2) or (now - last_refresh_ts >= 6.5):
+                if self._is_call_refresh_ready(img) and now - last_refresh_ts >= 1.2:
+                    self.nav.check_control()
                     self.nav.adb.tap(1148, 174, jitter=2, delay_after=0.0)
                     last_refresh_ts = now
                     refreshes += 1
                     refreshes_since_sync += 1
                     dead_slots.clear()  # Fresh scroll loaded -> allow snatching any newly spawned cards!
+                    last_retry_slot = None
                 continue  # no sleep: each RAW capture already takes ~0.27s
 
             # ---- Not on the 召令 board ----
             misses += 1
             if misses == 1:
                 continue  # transient animation / toast
+            if self._find_green_ready_button(img) is None:
+                notice = self._call_join_modal(img)
+                if notice == "blocked":
+                    break
+                if notice in ("closed", "full"):
+                    need_sync = True
+                    dead_slots.clear()
+                    self.nav.sleep(.25)
+                    continue
             if self._is_in_bounty_team_room(img) or self._find_green_ready_button(img) is not None:
                 self._reset_room_ready_state()
                 fought = self._wait_and_fight_in_team_room(combat_mode, label, wait_team_sec=60, first_img=img)
@@ -2052,15 +2171,19 @@ class BountyDailyTask(BaseTask):
         refreshes = 0
         last_refresh_ts = 0.0
         dead_slots: set = set()
-        while refreshes < max_refreshes:
+        last_retry_slot = None
+        start_day = self._current_game_day()
+        maintenance_due = time.monotonic() + self._maintenance_interval_sec()
+        while (refreshes < max_refreshes and time.monotonic() < maintenance_due
+               and self._current_game_day() == start_day):
             self.nav.check_control()
             s_img = self._fast_cap()
             if not self._is_call_scroll_fast(s_img):
                 break
             pts = self._find_bounty_join_plus_buttons(s_img)
             chosen_pt: Optional[Tuple[int, int]] = None
-            for px, py in pts:
-                sk = (px // 80, py // 80)
+            for px, py in self._call_retry_order(pts, last_retry_slot):
+                sk = self._call_slot(px, py)
                 if sk in dead_slots:
                     continue
                 if need_star_filter:
@@ -2076,22 +2199,29 @@ class BountyDailyTask(BaseTask):
                 chosen_pt = (px, py)
                 break
             if chosen_pt is not None:
-                entered, fought = self._join_call_room(chosen_pt[0], chosen_pt[1], lbl, combat_mode)
+                status, fought = self._join_call_room(*chosen_pt, lbl, combat_mode)
                 if fought:
-                    helped_now += 1
-                    self._clear_call_settlement()
-                    return helped_now
-                if entered:
+                    return helped_now + 1  # _join_call_room 已清理结算
+                if status == "blocked":
+                    break
+                last_retry_slot = self._call_slot(*chosen_pt) if status == "retry" else None
+                if status in ("entered", "resync"):
                     dead_slots.clear()
-                else:
-                    dead_slots.add((chosen_pt[0] // 80, chosen_pt[1] // 80))
+                    if status == "entered":
+                        dead_slots.add(self._call_slot(*chosen_pt))
+                    if self._set_call_filter(want_s, want_ss) != (want_s, want_ss):
+                        break
+                elif status == "closed":
+                    dead_slots.add(self._call_slot(*chosen_pt))
                 continue
             now = time.time()
-            if (self._is_call_refresh_ready(s_img) and now - last_refresh_ts >= 1.2) or (now - last_refresh_ts >= 6.5):
+            if self._is_call_refresh_ready(s_img) and now - last_refresh_ts >= 1.2:
+                self.nav.check_control()
                 self.nav.adb.tap(1148, 174, jitter=2, delay_after=0.0)
                 last_refresh_ts = now
                 refreshes += 1
                 dead_slots.clear()
+                last_retry_slot = None
         return helped_now
 
     def _run_helper_bounties(self, b_cfg: dict) -> int:
