@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timezone, timedelta
 from typing import List, Tuple
 
+from nmd3.core.navigator import GameNavigator
 from nmd3.tasks.base import BaseTask, TaskResult
 
 logger = logging.getLogger("nmd3.tasks.weekend")
@@ -80,7 +81,7 @@ class WeekendEventTask(BaseTask):
                 self.nav.tap(b.cx, b.cy, wait=1.1, check_drift=False)
                 raw = self.nav.capture(handle_interrupts=False, check_drift=False)
                 modal = self.nav.vision.read_text_concat(raw, roi=(250, 120, 1030, 620)) or ""
-                if any(k in modal for k in ("确认购买", "是否消耗", "购买饭团", "饭团不足", "充值确认")):
+                if GameNavigator.looks_like_payment_request_text(modal) or any(k in modal for k in ("饭团不足", "体力不足", "是否消耗")):
                     self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160,420,900,718), img=raw, wait=.8, check_drift=False)
                     return claimed, unverified + 1
                 self.nav.dismiss_reward_popups(3)
@@ -198,10 +199,11 @@ class WeekendEventTask(BaseTask):
                     sub_img = self.nav.capture(check_drift=False)
                     sub_pg = self.nav.detect_page(sub_img)
                     sub_txt = self.nav.vision.read_text_concat(sub_img, roi=(140, 40, 1140, 660))
-                    sub_ok = self._verify_event_frame(label, sub_img) or (
-                        sub_pg in ("unknown", "reward_modal")
-                        and any(k in sub_txt for k in (sub_kw, "任务", "奖励", "宝箱", "排行", "领取"))
-                        and not any(bad in sub_txt for bad in ("充值", "龙玉", "购买礼包"))
+                    sub_ok = not GameNavigator.looks_like_payment_request_text(sub_txt) and (
+                        self._verify_event_frame(label, sub_img) or (
+                            sub_pg in ("unknown", "reward_modal")
+                            and any(k in sub_txt for k in (sub_kw, "任务", "奖励", "宝箱", "排行", "领取"))
+                        )
                     )
                     if not sub_ok:
                         logger.warning("[周末活动] 点「%s」子页后页面复核不符(page=%s)，尝试关闭子弹窗后跳过", sub_kw, sub_pg)
@@ -279,7 +281,7 @@ class WeekendEventTask(BaseTask):
                 # 点开始后、进战斗前再查排位确认弹窗：有则取消，绝不确认。
                 post = self.nav.capture(handle_interrupts=False, check_drift=False)
                 modal = self.nav.vision.read_text_concat(post, roi=(250, 120, 1030, 620)) or ""
-                if any(k in modal for k in ("确认购买", "是否消耗", "购买饭团", "饭团不足", "充值确认")):
+                if GameNavigator.looks_like_payment_request_text(modal) or any(k in modal for k in ("饭团不足", "体力不足", "是否消耗")):
                     self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160,420,900,718), img=post, wait=.8, check_drift=False)
                     details.append("开始后出现付费/不足确认，安全取消")
                     claim_unverified += 1

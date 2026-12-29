@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from nmd3.tasks.base import BaseTask, BossRoomHelper, TaskResult, read_zones_safe
+from nmd3.core.navigator import GameNavigator
 
 logger = logging.getLogger("nmd3.tasks.clan")
 CN_TZ = timezone(timedelta(hours=8))
@@ -542,10 +543,13 @@ class ClanDailyTask(BaseTask):
                 return "fought"
             if "家族首领" in t and "创建队伍" in t:
                 return "未能进入房间"
-            if any(k in t for k in ("购买", "消耗勾玉", "饭团不足", "确认购买")):
+            if GameNavigator.looks_like_payment_request_text(t):
                 self.nav.save_shot(img, "clan_boss_room_purchase_guard", subfolder="errors")
-                self.nav.tap_text(["取消", "关闭", "返回"], roi=(160, 420, 1120, 718),
-                                  wait=1.2, img=img, check_drift=False)
+                if GameNavigator.looks_like_recharge_shop_text(t):
+                    self.nav.close_verified_recharge_page(img,t)
+                else:
+                    self.nav.tap_text(["取消", "关闭", "返回"], roi=(260, 390, 1020, 650),
+                                      wait=1.2, img=img, exact=True, check_drift=False)
                 return "遇购买/消耗弹窗已拒绝"
             if BossRoomHelper.is_settlement_screen("", t):
                 fought = True
@@ -1875,11 +1879,14 @@ class ClanDailyTask(BaseTask):
                 unknown_streak = 0
                 self.nav.sleep(1.5)
                 continue
-            if any(k in t for k in ("购买", "消耗勾玉", "饭团不足", "确认购买")):
+            if GameNavigator.looks_like_payment_request_text(t):
                 logger.warning("[家族战] 场内出现购买/消耗弹窗，拒绝确认，改点取消/关闭。")
                 self.nav.save_shot(img, "clan_war_team_purchase_guard", subfolder="errors")
-                self.nav.tap_text(["取消", "关闭", "返回"], roi=(160, 420, 1120, 718),
-                                  wait=1.2, img=img, check_drift=False)
+                if GameNavigator.looks_like_recharge_shop_text(t):
+                    self.nav.close_verified_recharge_page(img,t)
+                else:
+                    self.nav.tap_text(["取消", "关闭", "返回"], roi=(260, 390, 1020, 650),
+                                      wait=1.2, img=img, exact=True, check_drift=False)
                 return "unknown"
             # 团队战结算页（2026-12-26 实测 0a2969bb：挑战结束 / 本局贡献 / 点击任意位置继续(641,662)）：
             # 绝不点再来一次/再次挑战，点击底部继续回到团队战积分页！

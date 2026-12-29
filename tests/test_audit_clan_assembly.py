@@ -16,7 +16,8 @@ from nmd3.tasks.village_trial import VillageTrialTask
 def _nav():
     return SimpleNamespace(
         vision=Mock(), strict_no_jade=True, adb=Mock(),
-        capture=Mock(return_value="frame"), tap=Mock(), return_home=Mock(return_value=True),
+        capture=Mock(return_value="frame"), tap=Mock(), tap_text=Mock(return_value=True), return_home=Mock(return_value=True),
+        save_shot=Mock(), close_verified_recharge_page=Mock(return_value=True),
         exit_to_hub_or_home=Mock(return_value=True), enter_or_reuse_hub=Mock(return_value=True),
         is_home=Mock(return_value=False), detect_page=Mock(return_value="village_trial"),
         set_expected_pages=Mock(), dismiss_reward_popups=Mock(), swipe=Mock(), sleep=Mock(),
@@ -50,10 +51,10 @@ class VillageAuditTests(unittest.TestCase):
         self.assertEqual(result.status, "error")  # mocked unavailable hub, not low rice
         self.assertFalse(result.needs_rice_ball_retry)
 
-    def _sweep_case(self, before, after, rem_before, rem_after):
+    def _sweep_case(self, before, after, rem_before, rem_after, text="恭喜获得", jade=False):
         nav = _nav()
-        nav.vision.read_text_concat.return_value = "恭喜获得"
-        nav.vision.has_jade_icon.return_value = False
+        nav.vision.read_text_concat.return_value = text
+        nav.vision.has_jade_icon.return_value = jade
         task = VillageTrialTask(nav, {"daily":{"ninja_cabin_training":True,"village_trial":{"resource_priority":["忍币", "锤子"]}}})
         task._read_rice_balls = Mock(side_effect=[before,before,before,after])
         task._find_visible_cards = Mock(return_value=[(900,800,1000,.95)])
@@ -65,6 +66,23 @@ class VillageAuditTests(unittest.TestCase):
             result = task.run()
         sweep_taps = [c for c in nav.tap.call_args_list if c.args[:2] == (879,649)]
         return result, sweep_taps, nav
+
+    def test_green_trial_resource_or_generic_purchase_label_not_payment(self):
+        result,taps,nav = self._sweep_case(10,5,2,1,text="忍村试炼 随机纹石 购买 勾玉",jade=True)
+        self.assertEqual(len(taps),1)
+        self.assertIn("第43关(忍币)×1",result.summary)
+        nav.tap_text.assert_not_called()
+
+    def test_actual_paid_sweep_request_stops_without_confirm_or_retry(self):
+        result,taps,nav = self._sweep_case(10,5,2,1,text="是否消耗30勾玉 确认购买")
+        self.assertEqual(len(taps),1)
+        self.assertEqual(result.status,"partial")
+        self.assertFalse(result.needs_rice_ball_retry)
+        self.assertIn("未授权付费提示",result.summary)
+        nav.dismiss_reward_popups.assert_not_called()
+        nav.tap_text.assert_called_once()
+        self.assertEqual(nav.tap_text.call_args.args[0],["取消","关闭","返回"])
+        self.assertTrue(nav.tap_text.call_args.kwargs["exact"])
 
     def test_reserve_checked_after_real_sweep(self):
         result, taps, nav = self._sweep_case(10,5,2,1)
@@ -137,6 +155,47 @@ class ClanAssemblyAuditTests(unittest.TestCase):
         msg=task._do_clan_pray()
         self.assertIn("按钮未核验",msg)
         self.assertEqual(nav.tap.call_count,1)
+
+    def test_clan_war_lobby_with_commerce_labels_continues_real_battle_flow(self):
+        nav=_nav(); task=ClanDailyTask(nav,{})
+        task.combat=SimpleNamespace(_looks_like_active_combat_hud=lambda img:False)
+        frame=np.zeros((720,1280,3),dtype=np.uint8)
+        task._capture_clan_war_clean=Mock(return_value=frame)
+        frames=[
+            "胜方将获得5积分 团队战 剩余可参战时间55秒 加入战斗 充值 购买 勾玉",
+            "挑战结束 本局贡献120个 点击任意位置继续 获得勾玉",
+            "胜方将获得5积分 团队战 成绩总和 再次挑战",
+            "本场积分 团队战 查看战报 先锋战1",
+        ]
+        nav.vision.read_text_zones.side_effect=frames
+        nav.vision.ocr.return_value=[TextBox("加入战斗",.99,823,658,941,691)]
+        nav.vision.is_safe_non_jade_roi.return_value=True
+        self.assertEqual(task._handle_team_battle_inside(),"joined")
+        self.assertIn((882,674),[c.args[:2] for c in nav.tap.call_args_list])
+        self.assertIn((60,52),[c.args[:2] for c in nav.tap.call_args_list])
+        nav.tap_text.assert_not_called()
+
+    def test_clan_war_actual_charge_request_only_cancels(self):
+        nav=_nav(); task=ClanDailyTask(nav,{})
+        frame=np.zeros((720,1280,3),dtype=np.uint8)
+        task._capture_clan_war_clean=Mock(return_value=frame)
+        nav.vision.read_text_zones.return_value="是否消耗30勾玉 确认购买 取消"
+        self.assertEqual(task._handle_team_battle_inside(),"unknown")
+        nav.tap.assert_not_called()
+        nav.tap_text.assert_called_once()
+        self.assertEqual(nav.tap_text.call_args.args[0],["取消","关闭","返回"])
+        self.assertTrue(nav.tap_text.call_args.kwargs["exact"])
+
+    def test_clan_war_actual_recharge_shop_uses_verified_exit(self):
+        nav=_nav();task=ClanDailyTask(nav,{})
+        frame=np.zeros((720,1280,3),dtype=np.uint8)
+        task._capture_clan_war_clean=Mock(return_value=frame)
+        txt="龙玉充值 一个龙玉 一箱龙玉"
+        nav.vision.read_text_zones.return_value=txt
+        self.assertEqual(task._handle_team_battle_inside(),"unknown")
+        nav.close_verified_recharge_page.assert_called_once()
+        nav.tap.assert_not_called()
+        nav.tap_text.assert_not_called()
 
     def test_abyss_window_is_beijing_not_host_japan(self):
         jst=timezone(timedelta(hours=9))
@@ -451,13 +510,30 @@ class ClanAssemblyAuditTests(unittest.TestCase):
         task._is_on_call_bounty_scroll=Mock(return_value=False)
         nav.vision.read_text_concat.return_value=""
         nav.vision.read_text_zones.return_value=""
-        nav.looks_like_purchase_dialog=Mock(return_value=False)
         self.assertFalse(task._clear_call_settlement())
         nav.tap.assert_not_called()
         nav.dismiss_reward_popups.assert_not_called()
-        nav.looks_like_purchase_dialog.return_value=True
+        nav.vision.read_text_concat.return_value="是否消耗30勾玉购买次数"
         self.assertFalse(task._clear_call_settlement())
         nav.tap.assert_not_called()
+        nav.tap_text.assert_called_once()
+        self.assertEqual(nav.tap_text.call_args.args[0],["取消","关闭","返回"])
+
+    def test_call_join_normal_currency_label_or_shop_link_not_blocked(self):
+        nav=_nav(); task=BountyDailyTask(nav,{})
+        nav.vision.read_text_concat.return_value="召令悬赏 当前队伍 勾玉 龙玉 充值 购买"
+        self.assertEqual(task._call_join_modal("normal"),"unknown")
+        nav.tap.assert_not_called()
+        self.assertEqual(task._call_join_notice("充值 勾玉 购买饭团"),"unknown")
+
+    def test_call_settlement_with_jade_reward_not_rejected(self):
+        nav=_nav();task=BountyDailyTask(nav,{})
+        task._is_on_call_bounty_scroll=Mock(side_effect=[False,True])
+        nav.vision.read_text_zones.return_value="恭喜获得"
+        nav.vision.read_text_concat.return_value="勾玉×10"
+        self.assertTrue(task._clear_call_settlement())
+        nav.dismiss_reward_popups.assert_called_once_with(2)
+        nav.tap_text.assert_not_called()
 
     def test_paid_only_bounty_modal_is_verified_without_confirmation(self):
         nav=_nav(); task=BountyDailyTask(nav,{})

@@ -12,6 +12,7 @@ import numpy as np
 
 from nmd3.tasks.base import BaseTask, BossRoomHelper, TaskResult, read_zones_safe
 from nmd3.core.vision import TextBox
+from nmd3.core.navigator import GameNavigator
 
 logger = logging.getLogger("nmd3.tasks.assembly")
 
@@ -723,7 +724,7 @@ class BountyDailyTask(BaseTask):
 
         def _is_buy_modal_open(txt: str) -> bool:
             # 严格匹配弹窗本体文案（roi y1=155 已避开顶部 y=99..125 背景「每日首次免费」气泡，绝不误判已弹窗！）
-            return any(k in txt for k in ("购买奖励次数", "首次购买免费", "今日剩余", "消耗勾玉"))
+            return "购买奖励次数" in (txt or "") or "首次购买免费" in (txt or "")
 
         get_xy = _locate_get_xy(img)
         if get_xy is None:
@@ -1093,12 +1094,12 @@ class BountyDailyTask(BaseTask):
             )
             # Non-ideal center modal guard: kicked / team dissolved / rice-ball shortage / daily cap!
             modal_txt = self.nav.vision.read_text_concat(img, roi=(240, 180, 1040, 560))
-            if any(k in modal_txt for k in ("踢出", "踢离", "请离", "被移出", "被请出", "已解散", "队伍解散", "房主已离开", "饭团不足", "购买饭团", "已达上限", "次数不足", "无法加入")):
+            if any(k in modal_txt for k in ("踢出", "踢离", "请离", "被移出", "被请出", "已解散", "队伍解散", "房主已离开", "饭团不足", "已达上限", "次数不足", "无法加入")) or GameNavigator.looks_like_payment_request_text(modal_txt):
                 logger.warning("[%s] 队内检测到异常提示(%s)，立即关闭并退出等待！", label, modal_txt[:35])
-                if any(p in modal_txt for p in ("购买", "饭团不足", "消耗", "勾玉")):
-                    self.nav.tap_text(["取消", "关闭", "返回"], roi=(260, 420, 960, 640), wait=0.9, img=img, check_drift=False)
+                if GameNavigator.looks_like_payment_request_text(modal_txt):
+                    self.nav.tap_text(["取消", "关闭", "返回"], roi=(260, 420, 960, 640), wait=0.9, img=img, exact=True, check_drift=False)
                 else:
-                    self.nav.tap_text(["确定", "确认", "我知道了", "取消", "关闭"], roi=(260, 420, 1020, 640), wait=0.9, img=img, check_drift=False)
+                    self.nav.tap_text(["确定", "确认", "我知道了", "取消", "关闭"], roi=(260, 420, 1020, 640), wait=0.9, img=img, exact=True, check_drift=False)
                 return False
 
             if not in_room and in_combat_candidate:
@@ -1159,9 +1160,15 @@ class BountyDailyTask(BaseTask):
         if not self.nav.tap_text(["离开队伍", "退出队伍"], roi=(20, 0, 420, 710), wait=1.0, img=img, check_drift=False):
             self.nav.tap(60, 52, wait=1.0, check_drift=False)
         confirm = self.nav.capture(check_drift=False)
-        if self.nav.vision.has_text(confirm, ["离开队伍", "确定退出", "确认离开", "解散队伍", "退出队伍", "确定", "确认"], roi=(280, 200, 1000, 620)):
-            if not self.nav.vision.has_text(confirm, ["购买", "勾玉", "龙玉", "充值"], roi=(280, 200, 1000, 620)):
-                self.nav.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1000, 620), wait=1.0, img=confirm, check_drift=False)
+        leave_text = self.nav.vision.read_text_concat(confirm, roi=(280,200,1000,620)) or ""
+        if GameNavigator.looks_like_payment_request_text(leave_text):
+            self.nav.tap_text(["取消", "关闭", "返回"], roi=(260,420,960,640), wait=.8, img=confirm, exact=True, check_drift=False)
+        elif any(k in leave_text for k in ("离开队伍", "确定退出", "确认离开", "解散队伍", "退出队伍")):
+            btn=self.nav.vision.find_text(confirm,["确定","确认","离开"],roi=(560,420,1000,620),exact=True)
+            if btn is not None:
+                guard=(max(0,btn.x1-40),max(0,btn.y1-20),min(1280,btn.x2+40),min(720,btn.y2+20))
+                if self.nav.vision.is_safe_non_jade_roi(confirm,guard,strict_no_jade=True):
+                    self.nav.tap(btn.cx,btn.cy,wait=1.0,check_drift=False)
         return False
 
     def _is_daily_board(self, img: np.ndarray) -> bool:
@@ -1596,8 +1603,12 @@ class BountyDailyTask(BaseTask):
                 return True
             c_txt=read_zones_safe(self.nav.vision,c_img,((240,20,1040,195),(120,560,1265,718))) or ""
             center=self.nav.vision.read_text_concat(c_img,roi=(250,160,1030,640)) or ""
-            if self.nav.looks_like_purchase_dialog(c_txt+center):
-                logger.warning("[悬赏结算] 检测到异常付费提示，未点击确认")
+            if GameNavigator.looks_like_payment_request_text(c_txt+center):
+                logger.warning("[悬赏结算] 检测到明确付费提示，仅尝试关闭，不点击确认")
+                if GameNavigator.looks_like_recharge_shop_text(c_txt+center):
+                    self.nav.close_verified_recharge_page(c_img,c_txt+center)
+                else:
+                    self.nav.tap_text(["取消","关闭","返回"],roi=(260,420,1020,650),wait=.8,img=c_img,exact=True,check_drift=False)
                 return False
             if any(k in c_txt for k in ("恭喜获得","领取奖励","点击空白处","点击屏幕继续")):
                 # Existing shared popups guard handles free reward overlays,
@@ -1626,7 +1637,7 @@ class BountyDailyTask(BaseTask):
     def _call_join_notice(text: str) -> str:
         """满员是临时竞争状态；只有明确不可加入的回执才能跳过该队。"""
         text = re.sub(r"\s+", "", text or "")
-        if any(k in text for k in ("饭团不足", "购买饭团", "需要勾玉", "次数不足", "已达上限", "次数已满")):
+        if any(k in text for k in ("饭团不足", "需要勾玉", "次数不足", "已达上限", "次数已满")) or GameNavigator.looks_like_payment_request_text(text):
             return "blocked"
         if any(k in text for k in ("已经开始战斗", "已开始战斗", "已经战斗", "已进入战斗", "已开战",
             "队伍已解散", "队伍已经解散", "房主已离开", "队伍不存在", "队伍已结束", "队伍已关闭", "密码错误", "需要密码",
@@ -1642,7 +1653,10 @@ class BountyDailyTask(BaseTask):
         """只关闭已读到明确原因且无付费风险的弹窗。"""
         txt = self.nav.vision.read_text_concat(img, roi=(240,180,1040,560)) or ""
         status = self._call_join_notice(txt)
-        if self.nav.looks_like_purchase_dialog(txt):
+        if GameNavigator.looks_like_recharge_shop_text(txt):
+            self.nav.close_verified_recharge_page(img,txt)
+            return "blocked"
+        if GameNavigator.looks_like_payment_request_text(txt):
             status = "blocked"
         if status not in ("closed", "blocked", "full"):
             return "unknown"
@@ -2536,18 +2550,22 @@ class BountyDailyTask(BaseTask):
                 # generic room-entry failure, and never auto-purchase rice.
                 for _poll in range(8):
                     room = self.nav.capture(check_drift=False)
+                    # Inspect the central notification before accepting the room
+                    # behind it. Mere generic purchase words do not stop a room.
+                    pop_txt = self.nav.vision.read_text_concat(room, roi=(300, 200, 980, 560)) or ""
+                    rice_shortage = any(k in pop_txt for k in ("饭团不足","体力不足","饭团不够"))
+                    if rice_shortage or GameNavigator.looks_like_payment_request_text(pop_txt):
+                        insufficient = pop_txt[:60]
+                        self.nav.save_shot(room, "own_s_rice_insufficient" if rice_shortage else "own_s_payment_request", subfolder="errors")
+                        logger.warning("[自持S] 实际不足/付费请求，拒绝确认：%s", insufficient)
+                        if GameNavigator.looks_like_recharge_shop_text(pop_txt):
+                            self.nav.close_verified_recharge_page(room,pop_txt)
+                        else:
+                            self.nav.tap_text(["取消", "关闭", "返回"], roi=(260,420,960,640), wait=.8, img=room, exact=True, check_drift=False)
+                        break
                     if (self._is_in_bounty_team_room(room)
                             or self.nav.vision.has_text(room, ["点击邀请好友", "至少需要", "队长"], roi=(40, 40, 1270, 718))):
                         entered_room = True
-                        break
-                    # Fast center-toast scan: 饭团不足 toast is brief and small.
-                    pop_txt = self.nav.vision.read_text_concat(room, roi=(300, 200, 980, 560))
-                    if any(k in pop_txt for k in ("饭团不足", "体力不足", "数量不足", "补充饭团", "购买饭团", "饭团不够")):
-                        insufficient = pop_txt[:60]
-                        self.nav.save_shot(room, "own_s_rice_insufficient", subfolder="errors")
-                        logger.warning("[自持S] 游戏提示饭团不足，未开战（弹窗文本: %s）。", insufficient)
-                        if not self.nav.tap_text(["取消", "关闭"], roi=(220, 420, 720, 640), wait=0.8, img=room, check_drift=False):
-                            self.nav.tap(470, 528, wait=0.8, check_drift=False)
                         break
                     self.nav.sleep(0.45)
                 if entered_room or insufficient:
@@ -2568,7 +2586,7 @@ class BountyDailyTask(BaseTask):
             if "二次核验" in last_note and not entered_room:
                 break
             if insufficient:
-                last_note = "自持S因饭团不足未开战(悬赏令未消耗)"
+                last_note = ("自持S因饭团不足未开战(悬赏令未消耗)" if rice_shortage else "自持S出现未授权付费提示(未核验)")
                 break
             if not entered_room:
                 room = self.nav.capture(check_drift=False)
@@ -3191,6 +3209,10 @@ class SnowRealmEventTask(BaseTask):
                 else:
                     verified_claimed_rows |= any(k in last_modal_txt for k in ("已领取", "己领取"))
                     pending_rows |= any(k in last_modal_txt for k in ("前往", "未完成", "未领取", "未达成", "不可领取"))
+                    # Daily rows can display 0/3 with a plain progress bar (no 前往 text).
+                    # Do not report all event rewards claimed just because an achievement
+                    # below them shows 已领取, as happened in the 12/29 log.
+                    pending_rows |= any(int(cur) < int(goal) for cur,goal in re.findall(r"(?<!\d)(\d{1,3})\s*/\s*(\d{1,3})(?!\d)",last_modal_txt) if 0<int(goal)<=50)
                     pending_rows |= any(re.sub(r"\s+", "", b.text or "") in ("一键领取", "领取", "领取奖励")
                                         for b in self.nav.vision.find_all_text(latest,["领取"],roi=(200,140,1180,660)))
             if claim_unverified or scroll_pass == 1:

@@ -2928,6 +2928,9 @@ def test_bounty_combat_settlement_200blood_refresh_cap_and_log_fixes():
         def has_longyu_icon(self, img, roi=None, check_gold_pixels=False):
             return False
 
+        def has_rmb_symbol(self, img, roi=None):
+            return False
+
         def has_jade_icon(self, img, roi=None, min_pixels=60):
             return roi is not None and roi[0] >= 1000
 

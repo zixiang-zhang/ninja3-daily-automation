@@ -541,7 +541,7 @@ class GameNavigator:
             return "snow_realm"
         if (
             any(k in zone_txt for k in ("确定返回", "回到主界面", "放弃本次", "退出本局", "退出战斗", "结束本局", "返回主界面", "确认退出"))
-            and not self.looks_like_purchase_dialog(zone_txt)
+            and not self.looks_like_payment_request_text(zone_txt)
         ):
             return "combat_confirm_exit"
         if any(k in zone_txt for k in ("回到游戏", "继续游戏")) and "暂时离开" not in zone_txt and any(
@@ -574,9 +574,7 @@ class GameNavigator:
             "恭喜获得" in zone_txt and "确定" in zone_txt
         ):
             return "reward_modal"
-        if ("外观券" in zone_txt and "龙玉" in zone_txt) or any(
-            k in zone_txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉", "一大串龙玉")
-        ):
+        if self.looks_like_recharge_shop_text(zone_txt):
             return "recharge_popup"
         if any(k in zone_txt for k in ("本周累计答对", "全部答完了")) or (
             any(k in top_bar for k in ("老板娘问答", "娘问答"))
@@ -587,7 +585,8 @@ class GameNavigator:
             return "mail"
 
         # Spatial Header / Tab / Bottom-Bar Zone Anchors (immune to body-text collisions & skips dense middle body!)
-        has_modal_hdr_cue = any(k in modal_hdr for k in ("龙玉", "充值", "恭喜获得", "外观券", "提示", "下线", "断开"))
+        has_modal_hdr_cue = (self.looks_like_payment_request_text(modal_hdr) or self.looks_like_recharge_shop_text(zone_txt)
+                             or any(k in modal_hdr for k in ("恭喜获得", "提示", "下线", "断开")))
         if boxes and not has_modal_hdr_cue:
             # Chat drawer top tabs (世界/家族/竞技场/地区/私聊) — never fooled by player messages in chat body!
             if "私聊" in top_bar and any(k in top_bar for k in ("家族", "竞技场", "世界", "综合")):
@@ -650,7 +649,7 @@ class GameNavigator:
             return "snow_realm"
         if (
             any(k in txt for k in ("确定返回", "回到主界面", "放弃本次", "退出本局", "退出战斗", "结束本局", "返回主界面", "确认退出"))
-            and not self.looks_like_purchase_dialog(txt)
+            and not self.looks_like_payment_request_text(txt)
         ):
             return "combat_confirm_exit"
         if any(k in txt for k in ("回到游戏", "继续游戏")) and "暂时离开" not in txt and any(
@@ -683,7 +682,7 @@ class GameNavigator:
             "恭喜获得" in txt and "确定" in txt
         ):
             return "reward_modal"
-        if ("外观券" in txt and "龙玉" in txt) or any(k in txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉", "一大串龙玉")):
+        if self.looks_like_recharge_shop_text(txt):
             return "recharge_popup"
         if any(k in txt for k in ("本周累计答对", "全部答完了")) or (
             any(k in txt for k in ("老板娘问答", "娘问答"))
@@ -1684,7 +1683,7 @@ class GameNavigator:
                 if (
                     not top_failed
                     and any(k in top_txt for k in self.REWARD_TITLE_KEYWORDS)
-                    and not self.looks_like_purchase_dialog(top_txt)
+                    and not self.looks_like_payment_request_text(top_txt)
                 ):
                     # The same yellow 确定 confirms purchases; check full modal body + button strip
                     # (fail closed on OCR failure). Pure reward popups (e.g. '恭喜获得 ×10 勾玉') carry
@@ -1754,19 +1753,14 @@ class GameNavigator:
                 continue
 
             # Recharge / 龙玉充值 (RMB top-up) popup guard (NEVER trigger real-money top-up!)
-            if self.strict_no_rmb:
-                if any(k in full_txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉", "一大串龙玉")):
-                    logger.warning("[安全护栏] 检测到「龙玉充值」弹窗，立即拦截关闭！")
-                    self.tap(1186, 136, wait=0.8)
+            if self.strict_no_rmb and self.looks_like_recharge_shop_text(full_txt):
+                if self.close_verified_recharge_page(img,full_txt):
+                    logger.info("[充值恢复] 已操作明确退出入口，重新核验原任务页面。")
                     img = self.adb.screencap()
                     handled = True
                     continue
-                if "外观券" in full_txt and "龙玉" in full_txt:
-                    logger.warning("[安全护栏] 检测到充值/勾玉购买弹窗，立即关闭！")
-                    self.tap(1144, 148, wait=0.8)
-                    img = self.adb.screencap()
-                    handled = True
-                    continue
+                # Do not fall through to any generic 确定 handler in a verified recharge page.
+                return img
 
             # Optional channel SDK update prompts:
             # 1) 小米游戏服务「升级提示 · 游戏服务新版本来啦！」(无取消按钮，右上角 X)
@@ -2649,11 +2643,9 @@ class GameNavigator:
                     self.tap(fb_xy[0], fb_xy[1], wait=1.0)
                 continue
             if page == "recharge_popup":
-                if any(k in full_txt for k in ("龙玉充值", "一个龙玉", "一小串龙玉")):
-                    self.tap(1186, 136, wait=0.8)
-                else:
-                    self.tap(1144, 148, wait=0.8)
-                continue
+                if self.close_verified_recharge_page(img,full_txt):
+                    continue
+                return False
             if page == "chat":
                 # Switch to 家族 tab (OCR-located) first so 私聊 avatar strip & 地区 筛选 panel collapse,
                 # then tap safe sky OUTSIDE the chat drawer at (1100, 460) (775 was inside chat cards!).
@@ -2840,11 +2832,70 @@ class GameNavigator:
         t_all = f"{t_top} {modal_txt or ''}"
         if not any(k in t_top for k in cls.REWARD_TITLE_KEYWORDS):
             return False
-        if any(k in t_all for k in cls.STRICT_SPEND_OR_CANCEL_KEYWORDS):
+        # Once the actual modal title proves a reward, a normal event name
+        # such as 累计充值奖励 or 获得勾玉 is not a paid confirmation. Preserve
+        # explicit spend, cancellation/uncertain modal prompts and real prices.
+        if cls.looks_like_payment_request_text(t_all) or any(k in t_all for k in ("取消", "是否", "¥", "￥", "续费")):
             return False
         if re.search(r"\d+\s*元|元\s*购", t_all):
             return False
         return True
+
+    @classmethod
+    def looks_like_payment_request_text(cls, txt: str) -> bool:
+        """Wide-page evidence of a real action request, not a single commerce noun.
+
+        For a specific yellow confirmation or price/button ROI keep using the
+        conservative looks_like_purchase_dialog and visible currency checks.
+        This predicate is for broad page OCR where activity descriptions,
+        reward names and currency balances are normal and must not stop tasks.
+        """
+        t = re.sub(r"\s+", "", txt or "")
+        if any(k in t for k in (
+            "确认购买", "是否购买", "购买确认", "确定购买", "确认充值", "是否充值", "充值确认",
+            "确认支付", "支付订单", "选择支付方式", "立即支付", "确认消费", "确认消耗", "是否消耗",
+            "勾玉不足", "龙玉不足", "饭团不足", "忍币不足", "余额不足", "支付失败", "订单支付",
+            "取消修炼", "放弃修炼", "中断修炼",
+        )):
+            return True
+        # Negative statements ('不消耗勾玉/无需消耗') are not a purchase request.
+        t = re.sub(r"(?:不|无需|无须|不会|未|免)(?:再)?(?:消耗|花费|扣除|支付)(?:[0-9,，]+)?(?:个|枚|点)?(?:勾玉|龙玉|人民币|饭团|忍币)", "", t)
+        if re.search(r"(?:消耗|花费|扣除|支付)(?:[0-9,，.]+)?(?:个|枚|点)?(?:勾玉|龙玉|人民币|[¥￥])",t):
+            return True
+        if re.search(r"(?:是否|确认|确定)(?:花费|消费|使用)[0-9,，.]+(?:勾玉|龙玉|人民币|元)",t):
+            return True
+        return cls.looks_like_recharge_shop_text(t)
+
+    @staticmethod
+    def looks_like_recharge_shop_text(txt: str) -> bool:
+        """Actual top-up storefront or explicit paid coupon confirmation.
+        Ordinary activities may explain 累计充值 and list 龙玉/外观券 rewards.
+        """
+        t=re.sub(r"\s+","",txt or "")
+        packs=("一个龙玉","一小串龙玉","一大串龙玉","一袋龙玉","一箱龙玉","一堆龙玉","首充双倍")
+        found=sum(k in t for k in packs)
+        if ("龙玉充值" in t and found>=1) or found>=2:
+            return True
+        return "外观券" in t and "龙玉" in t and any(k in t for k in ("确认购买","是否购买","确认支付","龙玉不足"))
+
+    def close_verified_recharge_page(self,img,txt=None) -> bool:
+        """Exit an actual recharge page via visible cancel/back/X, never a payment button.
+
+        An unverified exit remains pending; do not tap a hard-coded coordinate
+        on a normal activity page simply because its description says 充值.
+        """
+        evidence=txt if txt is not None else self._read_zones(img,(self.TOP_ZONE_ROI,self.BOT_ZONE_ROI,self.MODAL_TITLE_ROI,self.DIALOG_MSG_ROI))
+        if not self.looks_like_recharge_shop_text(evidence):
+            # Tight zone OCR may omit the product list; recheck a real page once.
+            body=self.vision.read_text_concat(img,roi=(200,100,1230,680))
+            if not self.looks_like_recharge_shop_text(f"{evidence} {body}"):return False
+        if self.tap_text(["取消","返回","关闭"],roi=(200,400,1180,720),wait=.8,img=img,exact=True,check_drift=False):return True
+        close=self._find_close_x(img,roi=(850,35,1275,245),threshold=.82)
+        if close is not None:
+            self.tap(*close,wait=.8,check_drift=False)
+            return True
+        logger.warning("[充值恢复] 确认进入充值页，但未核验退出按钮，保留现场待恢复。")
+        return False
 
     @classmethod
     def looks_like_purchase_dialog(cls, txt: str) -> bool:
@@ -2928,10 +2979,11 @@ class GameNavigator:
                 if not top_ocr_failed and any(k in top for k in self.REWARD_TITLE_KEYWORDS):
                     modal_body = self.vision.read_text_concat(img, roi=(250, 120, 1030, 620))
                     body_ocr_failed = bool(getattr(self.vision, "last_ocr_failed", False))
-                    if body_ocr_failed or self.looks_like_purchase_dialog(modal_body) or (
-                        not self.is_pure_reward_modal(top, f"{modal_body} {bot_all}")
-                        and self.vision.has_paid_currency(img, (250, 120, 1030, 620), is_price_strip=False)
-                    ):
+                    pure = self.is_pure_reward_modal(top,f"{modal_body} {bot_all}")
+                    if body_ocr_failed or (not pure and (
+                        self.looks_like_purchase_dialog(modal_body)
+                        or self.vision.has_paid_currency(img,(250,120,1030,620),is_price_strip=False)
+                    )):
                         logger.warning("[安全拦截] 疑似含消耗/购买文案或OCR失败(%s)，拒绝自动点击确定。", modal_body[:40])
                         break
                     if not self.tap_text(["确定", "确认"], roi=(100, 560, 1180, 718), wait=0.75, img=img, check_drift=False):

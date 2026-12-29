@@ -199,6 +199,9 @@ def scheduled_game_event_ids(cfg,now=None):
         due.append("abyss_friday")
     if arena.get("enabled",True) and arena.get("claim_daily_rank_reward",True) and (cn.hour>=21 or cn.hour<5):
         due.append("arena_rank_reward")
+    mode_3v3 = (cfg.get("duel",{}) or {}).get("mode_3v3",{}) or {}
+    if mode_3v3.get("enabled",False) and Mode3v3Task.daily_open_window(cn):
+        due.append("mode_3v3_open")
     return due
 
 
@@ -416,6 +419,9 @@ class DailyRunner:
         elif task_id=="clan_daily" and "abyss_friday" in due:
             import re
             if re.search(r"深渊挑战完成\s+[1-9]\d*\s*场（已结算）",result.summary or ""):event="abyss_friday"
+        elif task_id == "mode_3v3" and "mode_3v3_open" in due:
+            if result.status == "ok" and result.write_checkpoint and Mode3v3Task.verified_daily_summary(result.summary, self.cfg):
+                event = "mode_3v3_open"
         if event is None or (self.cfg.get("safety",{}) or {}).get("_disable_checkpoint_write",False):return
         self._checkpoint_store().mark_completed("_scheduled_"+event,summary=result.summary,day=NinjaCabinTrainingTask(self.nav,self.cfg)._game_day())
 
@@ -428,7 +434,16 @@ class DailyRunner:
         ran=0
         for event in due:
             key="_scheduled_"+event
-            if store.get_record(key,day=game_day):continue
+            event_record = store.get_record(key,day=game_day)
+            if event == "mode_3v3_open":
+                # Normal module execution and the scheduled hook share the same
+                # verified game-day evidence; changing claim-only to auto-match
+                # invalidates a claim-only record rather than skipping matches.
+                record = store.get_record(Mode3v3Task.task_id,day=game_day)
+                if any(r and Mode3v3Task.verified_daily_summary(r.get("summary",""),self.cfg) for r in (record,event_record)):
+                    continue
+            elif event_record:
+                continue
             self.nav.check_control()
             if not self.nav.return_home(max_steps=8):
                 logger.warning("[定时赛事] 未核验回主页，保留%s待下轮",event);continue
@@ -438,6 +453,13 @@ class DailyRunner:
                     self._notify(task.task_id,"running","北京时间21点排行领奖...")
                     result=task.run_rank_reward_only()
                     verified=arena_rank_reward_verified([result])
+                elif event == "mode_3v3_open":
+                    task=Mode3v3Task(self.nav,self.cfg)
+                    self._notify(task.task_id,"running","北京时间11点开放，按已配置3V3功能补做...")
+                    # Non-forced, current configuration only; run() verifies live
+                    # reward/task progress before starting any ordinary match.
+                    result=task.execute(force=False)
+                    verified=(result.status=="ok" and result.write_checkpoint and Mode3v3Task.verified_daily_summary(result.summary,self.cfg))
                 else:
                     task=ClanDailyTask(self.nav,self.cfg)
                     self._notify(task.task_id,"running","周五北京时间20点深渊...")

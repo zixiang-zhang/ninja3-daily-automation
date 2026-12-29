@@ -134,5 +134,31 @@ class RegionAuditTest(unittest.TestCase):
             helper.clear_post_battle_and_exit.assert_not_called()
 
 
+    def test_patrol_reward_currency_and_purchase_are_distinct(self):
+        from nmd3.tasks.cabin_patrol import BeastPatrolTask
+        for txt in ("通灵兽巡逻奖励 勾玉 龙玉 充值", "购买记录 奖励 勾玉", "奖励不足以领取说明"):
+            self.assertFalse(BeastPatrolTask._patrol_payment_request(txt), txt)
+        for txt in ("是否购买兽粮", "确认购买 30勾玉", "兽粮不足", "龙玉不足"):
+            self.assertTrue(BeastPatrolTask._patrol_payment_request(txt), txt)
+
+    def test_region_payment_preempts_cap_and_no_blind_confirm(self):
+        task = RegionHangupTask.__new__(RegionHangupTask)
+        task.cfg = {}
+        task.nav = Mock()
+        task.nav.adb.screencap_fast.return_value = np.zeros((720, 1280, 3), np.uint8)
+        task.nav.vision.read_text_zones.return_value = ""
+        task.nav.vision.read_text_concat.return_value = "今日奖励次数已用完 是否购买次数 30勾玉"
+        task.nav.detect_page.return_value = "unknown"
+        task.nav.tap_text.return_value = False
+        with patch("nmd3.tasks.region_hangup.BossRoomHelper") as helper:
+            helper.check_abort_reason.return_value = "cap_reached"
+            self.assertEqual(task._ready_and_fight_room("家族BOSS", {})[0], "unsettled")
+            helper.ensure_ready.assert_not_called()
+            helper.check_abort_reason.assert_not_called()
+            task.nav.tap.assert_not_called()
+            task.nav.tap_text.assert_called_once()
+            self.assertEqual(task.nav.tap_text.call_args.args[0], ["取消", "关闭"])
+
+
 if __name__ == "__main__":
     unittest.main()

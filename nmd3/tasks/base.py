@@ -386,12 +386,56 @@ class CombatAdapter:
         ms.pop('bloodshadow_manual_logged',None)
         return False,0.0
 
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _bloodshadow_ult_templates():
+        root=Path(__file__).resolve().parents[2]/"assets"/"templates"
+        t=cv2.imread(str(root/"snow_bloodshadow_ult_core.png"),cv2.IMREAD_GRAYSCALE)
+        if t is None:return ()
+        return tuple((scale,cv2.resize(t,None,fx=scale,fy=scale)) for scale in (.90,1.0,1.10))
+
+    @classmethod
+    def bloodshadow_ult_orb(cls,img):
+        """Identify the actual Bloodshadow mask and 360-degree pink/white charge ring.
+
+        Live full frames (83,340, radius57–69) have all 72 five-degree sectors;
+        the old 44–58px white/gold detector missed them. A 5% depleted frame
+        loses 3 adjacent sectors. Require the hero-specific core to reject scenery.
+        Return (center, full); a recognized depleted orb must not fall back to
+        the generic white/gold detector at an overlapping wrong center.
+        """
+        if img is None or img.shape[0]<440 or img.shape[1]<165:return None,False
+        gray=cv2.cvtColor(img[240:440,:165],cv2.COLOR_BGR2GRAY)
+        best=(0.,None,1.)
+        for scale,t in cls._bloodshadow_ult_templates():
+            _,score,_,xy=cv2.minMaxLoc(cv2.matchTemplate(gray,t,cv2.TM_CCOEFF_NORMED))
+            if score>best[0]:best=(score,(xy[0]+t.shape[1]//2,240+xy[1]+t.shape[0]//2),scale)
+        score,center,scale=best
+        if center is None or score<.82:return None,False
+        x,y=center;r=int(round(71*scale))
+        if x-r<0 or y-r<0 or x+r>=img.shape[1] or y+r>=img.shape[0]:return center,False
+        h,s,v=cv2.split(cv2.cvtColor(img[y-r:y+r+1,x-r:x+r+1],cv2.COLOR_BGR2HSV))
+        yy,xx=np.ogrid[-r:r+1,-r:r+1];rr=xx*xx+yy*yy
+        ann=(rr>=(57*scale)**2)&(rr<=(69*scale)**2)
+        angle=(np.degrees(np.arctan2(yy,xx))+360)%360
+        bins=(angle//5).astype(np.int32)
+        bright=(v>=205)&((s<80)|(h<14)|(h>165))
+        totals=np.bincount(bins[ann],minlength=72)
+        hits=np.bincount(bins[ann&bright],minlength=72)
+        covered=hits/np.maximum(1,totals)>=.45
+        # Allow one very small seam from animation/antialiasing, never a real depleted arc.
+        return center,bool(np.count_nonzero(covered)>=71)
+
     @classmethod
     def seasonal_ult_ready_xy(cls, img: np.ndarray, solo: bool = False):
         """Locate the actual charged orb. Multiplayer starts with the top-left
         orb on the first boss and moves it to the mid-left later. A bright
         background or a neighboring skill is not an orb."""
-        # Solo 血影 also moves its charged orb to the mid-left when fighting.
+        if solo:
+            blood_center, blood_full = cls.bloodshadow_ult_orb(img)
+            if blood_center is not None:
+                return blood_center if blood_full else None
+        # Other solo heroes and multiplayer retain their existing detector.
         candidates = [(cls.ULTIMATE_TOP_XY, cls._ULT_TOP_SECTORS), (cls.ULTIMATE_MID_LOW_XY, cls._ULT_SECTORS), (cls.ULTIMATE_XY, cls._ULT_SECTORS)]
         scored = []
         for (x,y), sectors in candidates:
@@ -1218,13 +1262,11 @@ class CombatAdapter:
         #    In seasonal Multiplayer (雪落多人), forbid top-left (63,67) so bright snow/sky NEVER false-triggers;
         #    in seasonal Solo (雪落单人, single ninja e.g. 极刃·血影), top-left (63,67) IS the actual Ult orb!
         is_solo_seasonal = seasonal_event_combat and ("单人" in (label or ""))
-        ult_xy = self.detect_ultimate_ready_xy(
-            img,
-            is_bounty=(not is_arena),
-            allow_top=((not seasonal_event_combat) or is_solo_seasonal),
-        )
+        blood_center, blood_full = self.bloodshadow_ult_orb(img) if is_solo_seasonal else (None, False)
         if seasonal_event_combat:
-            ult_xy = self.seasonal_ult_ready_xy(img, solo=is_solo_seasonal)
+            ult_xy = (blood_center if blood_full else None) if blood_center is not None else self.seasonal_ult_ready_xy(img, solo=is_solo_seasonal)
+        else:
+            ult_xy = self.detect_ultimate_ready_xy(img, is_bounty=(not is_arena), allow_top=True)
         ult_ready = ult_xy is not None
 
         #    Bounty / Boss opening coin runway BEFORE trigger:
@@ -1273,6 +1315,21 @@ class CombatAdapter:
                 ms.get("last_boss_seen_ts", 0.0) > 0.0 and now < ult_burst_until
                 and (now - float(ms.get("last_boss_seen_ts", 0.0))) <= 5.5
             )
+            if blood_center is not None:
+                ms["bloodshadow_orb_seen"] = True
+            if is_solo_room and blood_full and boss_exposed and not ms.get("bloodshadow_stage"):
+                last_probe = float(last_slot_tap.get("__seasonal_ult_probe__", -100.0))
+                if now - last_probe >= .80:
+                    logger.info("[%s] 极刃血影红白圆环满能(%d,%d)，优先释放忍术！", label, *blood_center)
+                    ms["ult_xy"] = blood_center
+                    ms["ult_opened_ts"] = now
+                    ms["bloodshadow_cast_probe_ts"] = now
+                    self.nav.adb.tap(*blood_center, jitter=2, delay_after=.02)
+                    last_slot_tap["__seasonal_ult_probe__"] = time.time()
+                    # Do not issue a batch of sword/weapon taps on a frame that just started the ult.
+                    return ult_burst_until, ult_ready_since, last_any_weapon_ts
+                if now - last_probe < .45:
+                    return ult_burst_until, ult_ready_since, last_any_weapon_ts
             band_u, band_l = self.seasonal_barrage_bands(img)
             direct_hit = self.seasonal_direct_hit_px(img)
             lower_threat = band_l >= 700 or direct_hit >= 280
@@ -1362,6 +1419,10 @@ class CombatAdapter:
                     ms.pop("snow_ult_hold_key", None)
             if is_solo_room:
                 mono_now = mono_now and (now - float(ms.get("ult_opened_ts", 0.0))) <= 12.0
+                if ms.get("bloodshadow_orb_seen"):
+                    mono_now = False
+                    if blood_center is not None:
+                        allow_new_ult = False  # this hero uses the exact red/white ring and priority tap above
             active_subs = [p for p in sub_hits if p != (182, 330)] if (not mono_now and now >= ult_burst_until) else sub_hits
 
             if mono_now:
@@ -1892,7 +1953,7 @@ class CombatAdapter:
 
                 # Mid-settlement network lag / reconnect modal (non-ideal WiFi jitter)
                 if any(k in s_txt for k in ("网络异常", "重新连接", "连接断开", "连接超时", "连接失败")):
-                    if not any(paid in s_txt for paid in ("勾玉", "龙玉", "购买", "充值", "¥", "￥")):
+                    if not GameNavigator.looks_like_payment_request_text(s_txt):
                         unrecognized_streak = 0
                         logger.warning("[%s] 结算期间检测到网络异常提示，尝试安全重连...", label)
                         self.nav.tap_text(["重新连接", "重连", "重试", "确定"], roi=(320, 380, 960, 640), wait=1.5, img=s_img, check_drift=False)
@@ -1905,6 +1966,18 @@ class CombatAdapter:
                         logger.warning("[%s] 接力跳过按钮未核验，禁止坐标盲点。", label)
                         self.nav.sleep(0.6)
                     continue
+
+                # A real payment request must be recovered before any generic
+                # reward/settlement confirm. Ordinary task/reward text is not enough.
+                if cur_page == "recharge_popup" or GameNavigator.looks_like_payment_request_text(s_txt):
+                    logger.warning("[结算] 核验到真实购买/充值请求，取消后重新识别结算。")
+                    if cur_page == "recharge_popup" and hasattr(self.nav,"close_verified_recharge_page"):
+                        recovered=self.nav.close_verified_recharge_page(s_img,s_txt)
+                    else:
+                        recovered=self.nav.tap_text(["取消", "返回", "关闭"],roi=(160,420,1120,718),wait=1.0,img=s_img,exact=True,check_drift=False)
+                    if recovered:
+                        continue
+                    return False
 
                 # Arena post-run chest popup ('本局获得宝箱' -> '确定' at 640, 595)
                 if "本局获得宝箱" in s_txt:
@@ -1965,26 +2038,17 @@ class CombatAdapter:
                     self.nav.tap(640, 665, wait=1.2, check_drift=False)
                     continue
 
-                is_pure_reward = (
-                    hasattr(self.nav, "is_pure_reward_modal")
-                    and self.nav.is_pure_reward_modal(s_txt, s_txt)
-                )
-                is_paid_settle = (not is_pure_reward) and (
-                    (hasattr(self.nav, "looks_like_purchase_dialog") and self.nav.looks_like_purchase_dialog(s_txt))
-                    or any(k in s_txt for k in ("购买饭团", "饭团不足", "是否消耗", "消耗勾玉", "消耗龙玉", "补签", "确认购买", "立即购买", "购买", "充值", "¥", "￥"))
-                    or (
-                        any(c in s_txt for c in ("勾玉", "龙玉"))
-                        and any(w in s_txt for w in ("不足", "消耗", "花费", "支付", "使用", "复活", "接力", "确认"))
-                    )
-                )
-                if is_paid_settle:
-                    logger.warning("[结算] 检测到购买/消耗确认框，拒绝点确定，改点取消/返回。")
-                    self.nav.tap_text(["取消", "返回", "离开"], roi=(160, 460, 900, 718), wait=1.3, img=s_img, check_drift=False)
-                    # 付费弹窗未确认已退出结算层，不得恒报清理成功。
-                    return False
-                if self.nav.tap_text(["返回大厅", "返回", "确定", "离开", "退出", "继续"], roi=(160, 460, 1240, 718), wait=1.3, img=s_img, check_drift=False):
+                if self.nav.tap_text(["返回大厅", "返回", "离开", "退出", "继续"], roi=(160, 460, 1240, 718), wait=1.3, img=s_img, exact=True, check_drift=False):
                     unrecognized_streak = 0
                     continue
+                if cur_page in ("combat_settle","combat_result","reward_modal"):
+                    btn=self.nav.vision.find_text(s_img,["确定","确认"],roi=(160,460,1240,718),exact=True)
+                    if btn is not None:
+                        local=(max(0,btn.x1-50),max(0,btn.y1-35),min(1280,btn.x2+50),min(720,btn.y2+35))
+                        if self.nav.vision.is_safe_non_jade_roi(s_img,local,strict_no_jade=True):
+                            self.nav.tap(btn.cx,btn.cy,wait=1.3,check_drift=False)
+                            unrecognized_streak=0
+                            continue
 
                 if any(k in s_txt for k in ("伤害排行", "胜利", "失败", "挑战成功", "挑战失败", "每日悬赏", "召令悬赏", "悬赏成功", "悬赏失败", "分享和收藏")):
                     unrecognized_streak = 0
@@ -2104,8 +2168,13 @@ class CombatAdapter:
             mono_ult_active = saw_combat_or_settle and (now < ult_burst_until) and (self.is_ult_monochrome_active(img) or (snow_solo and mvp_state.get('bloodshadow_stage') and self.bloodshadow_cinematic(img)))
             # In seasonal multiplayer, the post-death 5-player damage board (08_combat_154s.png) STILL displays the
             # Boss HP bar at top with NO bottom Flip/Jump controls! Require Flip/Jump (or monochrome Ult) for HUD!
+            blood_recent = snow_solo and 0 <= now-float(mvp_state.get("bloodshadow_cast_probe_ts",-1000.0)) <= 8.0
+            blood_controls = False
+            if snow_solo and (blood_recent or mvp_state.get("bloodshadow_stage")):
+                (left,_),(right,_)=self.bloodshadow_move_status(img)
+                blood_controls = (left and right) or (bool(mvp_state.get("bloodshadow_stage")) and (left or right))
             if use_seasonal_combat:
-                hud_active = self._has_bottom_run_controls(img) or mono_ult_active
+                hud_active = self._has_bottom_run_controls(img) or mono_ult_active or blood_controls
             else:
                 hud_active = dragon_active or self._looks_like_active_combat_hud(img) or mono_ult_active
             boss_exposed = False if (dragon_active or not hud_active) else self.has_boss_hp_bar(img)
@@ -2135,6 +2204,12 @@ class CombatAdapter:
             # If battle finishes early and HUD vanishes (`not hud_active`), OCR still runs immediately.
             cur_page = "unknown"
             suppress_periodic_ocr = use_mvp_burst and hud_active and (now < ult_burst_until)
+            if snow_solo and hud_active:
+                # A verified cast/free phase must not wait behind multi-second OCR, but retain
+                # independent popup handling when HUD vanishes and timer checks after the burst.
+                _,blood_full_now=self.bloodshadow_ult_orb(img) if boss_exposed else (None,False)
+                ready_to_cast = blood_full_now and now-last_slot_tap.get("__seasonal_ult_probe__",-100.0)>=.80
+                suppress_periodic_ocr = suppress_periodic_ocr or blood_controls or ready_to_cast or (blood_recent and now-float(mvp_state.get("bloodshadow_cast_probe_ts",0.0))<.8)
             need_ocr = (not hud_active) or ((not suppress_periodic_ocr) and (now - last_ocr_ts >= ocr_interval))
             if need_ocr:
                 last_ocr_ts = now
@@ -2404,11 +2479,16 @@ class CombatAdapter:
             return False
         img = self.nav.adb.screencap()
         confirm_txt = self.nav.vision.read_text_concat(img, roi=(260, 180, 1020, 640))
-        if any(k in confirm_txt for k in ("购买", "消耗勾玉", "饭团不足", "补签", "龙玉")):
-            logger.warning("[%s] 退出确认框疑似购买弹窗(%s)，拒绝确认。", label, confirm_txt[:40])
+        if GameNavigator.looks_like_payment_request_text(confirm_txt):
+            logger.warning("[%s] 退出时实际出现购买请求，取消后保留待恢复。",label)
+            self.nav.tap_text(["取消","返回","关闭"],roi=(260,400,980,690),wait=.8,img=img,exact=True,check_drift=False)
             return False
-        if any(k in confirm_txt for k in ("退出", "放弃", "离开", "返回", "是否", "确定")):
-            self.nav.tap_text(["确定", "确认"], roi=(520, 440, 1020, 640), wait=2.0, img=img, check_drift=False)
+        if any(k in confirm_txt for k in ("退出", "放弃", "离开", "返回")):
+            btn=self.nav.vision.find_text(img,["确定","确认"],roi=(520,440,1020,640),exact=True)
+            if btn is not None:
+                local=(max(0,btn.x1-50),max(0,btn.y1-35),min(1280,btn.x2+50),min(720,btn.y2+35))
+                if self.nav.vision.is_safe_non_jade_roi(img,local,strict_no_jade=True):
+                    self.nav.tap(btn.cx,btn.cy,wait=2.0,check_drift=False)
         # Clear any post-quit settlement/chest screen cleanly so the next module never starts stuck!
         after_quit = self.nav.adb.screencap()
         after_q_txt = read_zones_safe(self.nav.vision, after_quit, (self.SETTLE_TOP_ROI, self.SETTLE_BOT_ROI))
@@ -2957,7 +3037,7 @@ class CombatAdapter:
 
                 # Mid-match network reconnect popup (non-ideal WiFi jitter): tap safe reconnect button!
                 if any(k in top_mid_txt for k in ("重新连接", "网络异常", "连接断开", "连接失败")):
-                    if not any(paid in top_mid_txt for paid in ("勾玉", "龙玉", "购买", "充值", "¥", "￥")):
+                    if not GameNavigator.looks_like_payment_request_text(top_mid_txt):
                         logger.warning("[%s] 检测到局内网络波动提示(%s)，尝试重连...", label, top_mid_txt[:30])
                         self.nav.tap_text(["重新连接", "重连", "确定", "重试"], roi=(340, 380, 940, 620), wait=1.5, img=img, check_drift=False)
                         continue
@@ -3757,10 +3837,17 @@ class BossRoomHelper:
         nav.tap(64, 48, wait=1.2, check_drift=False)
         pop = nav.capture(handle_interrupts=False, check_drift=False)
         pop_t = re.sub(r"\s+", "", read_zones_safe(nav.vision, pop, ((220, 140, 1060, 620),)))
-        if any(bad in pop_t for bad in ("购买", "消耗", "勾玉", "龙玉", "充值", "不会获得奖励", "次数已用完")):
+        if GameNavigator.looks_like_payment_request_text(pop_t):
+            nav.tap_text(["取消","返回","关闭"],roi=(200,400,1050,680),wait=.8,img=pop,exact=True,check_drift=False)
             return
-        if any(k in pop_t for k in ("离开队伍", "解散队伍", "退出队伍", "确定退出", "确认离开", "确定", "确认")):
-            nav.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1040, 640), wait=1.2, img=pop, check_drift=False)
+        if any(bad in pop_t for bad in ("不会获得奖励", "次数已用完")):
+            return
+        if any(k in pop_t for k in ("离开队伍", "解散队伍", "退出队伍", "确定退出", "确认离开")):
+            btn=nav.vision.find_text(pop,["确定","确认","离开"],roi=(560,420,1040,640),exact=True)
+            if btn is not None:
+                local=(max(0,btn.x1-50),max(0,btn.y1-35),min(1280,btn.x2+50),min(720,btn.y2+35))
+                if nav.vision.is_safe_non_jade_roi(pop,local,strict_no_jade=True):
+                    nav.tap(btn.cx,btn.cy,wait=1.2,check_drift=False)
 
     @classmethod
     def clear_post_battle_and_exit(

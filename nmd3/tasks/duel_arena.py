@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 
 from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
-from nmd3.core.navigator import arena_rank_rise_text, handle_arena_rank_rise
+from nmd3.core.navigator import GameNavigator, arena_rank_rise_text, handle_arena_rank_rise
 
 logger = logging.getLogger("nmd3.tasks.duel")
 
@@ -2219,7 +2219,12 @@ class Mode3v3Task(BaseTask):
                 # Read the modal before generic popup dismissal can hide a refusal.
                 raw = self.nav.capture(handle_interrupts=False, check_drift=False)
                 modal = self.nav.vision.read_text_concat(raw, roi=(250, 120, 1030, 620)) or ""
-                if any(k in modal for k in ("确认购买", "是否消耗", "购买饭团", "饭团不足", "充值确认")):
+                detector=getattr(self.nav,"detect_page",None)
+                if callable(detector) and detector(raw)=="recharge_popup":
+                    self.nav.handle_global_popups(raw)
+                    self._claim_scan_unverified=True
+                    break
+                if GameNavigator.looks_like_payment_request_text(modal):
                     self._claim_scan_unverified = True
                     self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160, 420, 900, 718), wait=.8, img=raw, check_drift=False)
                     break
@@ -2446,6 +2451,24 @@ class Mode3v3Task(BaseTask):
         """Confirmed inside casual 匹配模式 lobby / queue (as opposed to 3V3 main screen)."""
         txt = self.nav.vision.read_text_concat(img)
         return any(k in txt for k in ("单人匹配", "创建队伍", "匹配中", "取消匹配", "取消准备", "预计时间", "已选难度"))
+
+    def _tap_queue_reconnect(self, img) -> bool:
+        """Reconnect only on the actual prompt; ordinary wallet labels are fine."""
+        v=self.nav.vision
+        center=v.read_text_concat(img,roi=(300,180,1000,640)) or ""
+        if not any(k in center for k in ("重新连接","网络异常","连接断开")):
+            return False
+        if GameNavigator.looks_like_payment_request_text(center):
+            return False
+        for box in v.find_all_text(img,["重新连接","重连","确定","重试"],roi=(340,380,940,620)):
+            if (box.text or "").strip() not in ("重新连接","重连","确定","重试"):
+                continue
+            roi=(max(340,box.x1-35),max(380,box.y1-20),min(940,box.x2+35),min(620,box.y2+20))
+            if v.has_paid_currency(img,roi,is_price_strip=False) or not v.is_safe_non_jade_roi(img,roi,strict_no_jade=True):
+                continue
+            self.nav.tap(box.cx,box.cy,wait=1.5,check_drift=False)
+            return True
+        return False
 
     def _tap_match_loop_button(self, img) -> bool:
         """Tap one match-flow button (单人匹配 / 接受 / 确认 / 准备), strictly excluding 取消/已准备/排位."""
@@ -2711,8 +2734,24 @@ class Mode3v3Task(BaseTask):
                 self.nav.tap(1165, 92, wait=0.8, check_drift=False)
                 continue
 
+            # A confirmed recharge screen is an interruption, not a failure of
+            # an ordinary page merely showing a wallet balance.
+            page = self.nav.detect_page(frame)
+            if page == "recharge_popup":
+                recovered = self.nav.handle_global_popups(frame)
+                if self.nav.detect_page(recovered) == "recharge_popup":
+                    return False
+                continue
+            if GameNavigator.looks_like_payment_request_text(self.nav.vision.read_text_concat(frame, roi=(300,180,1000,640)) or ""):
+                self.nav.tap_text(["取消","关闭","放弃"], roi=(160,420,900,718), wait=.8, img=frame, check_drift=False)
+                return False
+            # Handle a genuine reconnect prompt even with the underlying queue
+            # or preparation text still visible.
+            if self._tap_queue_reconnect(frame):
+                continue
+
             # Back on Home unexpectedly?
-            if self.nav.detect_page(frame) == "home":
+            if page == "home":
                 logger.warning("[3V3] 匹配等待期间已退回主界面，中止本场。")
                 return False
 
@@ -2819,14 +2858,6 @@ class Mode3v3Task(BaseTask):
                     match_map_name = "";match_context="";prepared_key=None;prepared_routes={}
                     queue_start = time.time()
                 self.nav.sleep(1.0)
-                continue
-
-            # Non-ideal network reconnect popup while queuing/loading
-            if any(k in flat for k in ("重新连接", "网络异常", "连接断开")) and not any(
-                paid in flat for paid in ("勾玉", "龙玉", "购买", "充值", "¥", "￥")
-            ):
-                logger.warning("[3V3] 匹配/读条期间检测到网络重连提示，点击安全重连...")
-                self.nav.tap_text(["重新连接", "重连", "确定", "重试"], roi=(340, 380, 940, 620), wait=1.5, img=frame, check_drift=False)
                 continue
 
             # Match-found confirm / accept popup (strictly NEVER 取消 / 拒绝 / 排位!)
@@ -3047,17 +3078,33 @@ class Mode3v3Task(BaseTask):
                 self.nav.tap(56, 46, wait=1.2, check_drift=False)
         return self._is_3v3_main(self.nav.capture(check_drift=False))
 
+    @staticmethod
+    def daily_open_window(now=None) -> bool:
+        """11:00 Beijing opening; before 05:00 belongs to the preceding game day.
+        The actual closing time has not been confirmed: trust the game UI for that.
+        """
+        tz = timezone(timedelta(hours=8))
+        cn = datetime.now(tz) if now is None else (now.astimezone(tz) if now.tzinfo else now.replace(tzinfo=tz))
+        return cn.hour >= 11 or cn.hour < 5
+
+    @staticmethod
+    def verified_daily_summary(summary, cfg) -> bool:
+        """A claim-only result must not seal matching if the user later enables it."""
+        m3 = cfg.get("duel", {}).get("mode_3v3", {})
+        text = str(summary or "")
+        if "每日任务已全部完成" in text and text.startswith("3V3打了"):
+            return True
+        if m3.get("auto_match_enabled", False) and not m3.get("claim_rewards_only", False):
+            return False
+        return text.startswith("3V3奖励/宝箱领取 ") and any(k in text for k in ("仅领奖模式", "未开启自动匹配")) and "未核验" not in text
+
     def _checkpoint_can_skip(self, record) -> bool:
-        if not super()._checkpoint_can_skip(record):
-            return False
-        m3 = self.cfg.get("duel", {}).get("mode_3v3", {})
-        summary = str(record.get("summary", ""))
-        if bool(m3.get("auto_play", False)) and not any(k in summary for k in ("每日任务已清", "匹配完成", "已完成 3V3")):
-            return False
-        return True
+        return super()._checkpoint_can_skip(record) and self.verified_daily_summary(record.get("summary", ""), self.cfg)
 
     def run(self) -> TaskResult:
         m3 = self.cfg.get("duel", {}).get("mode_3v3", {})
+        if not self.daily_open_window():
+            return TaskResult(self.display_name, "skipped", "3V3北京时间11:00开放；待开放后定时补做")
         if not self.nav.enter_or_reuse_hub("duel", wait=1.5, expected_pages={"duel", "mode_3v3"}):
             return TaskResult(self.display_name, "error", "无法进入决斗场")
         img = self.nav.capture()
@@ -3122,7 +3169,7 @@ class Mode3v3Task(BaseTask):
             self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
             status = "partial" if claim_unverified else "ok"
             suffix = "（部分领奖面板未核验打开）" if claim_unverified else ""
-            why = "仅领奖模式" if claim_only and m3.get("auto_match_enabled", False) else "未开启自动匹配"
+            why = "仅领奖模式" if claim_only else "未开启自动匹配"
             return TaskResult(self.display_name, status, f"3V3奖励/宝箱领取 {claimed} 项（{why}）{suffix}")
 
         want_cg = self.parse_card_group(m3.get("card_group", "卡组4"))
@@ -3154,6 +3201,9 @@ class Mode3v3Task(BaseTask):
             if not {"参加3场", "击杀", "金鱼币", "伤害"}.issubset(progress):
                 logger.warning("[3V3每日] 每日任务OCR缺少已知单人条目，无法确定仍需匹配；保留待复核。")
                 claim_unverified = True
+                break
+            if not self.daily_open_window():
+                logger.info("[3V3每日] 已进入新游戏日的11点前等待期，不启动新匹配。")
                 break
             if not self._ensure_on_3v3_main():
                 logger.warning("[3V3每日] 无法回到3V3主界面，停止循环。")

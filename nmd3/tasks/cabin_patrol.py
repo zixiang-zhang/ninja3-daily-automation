@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
+from nmd3.core.navigator import GameNavigator
 from nmd3.core.vision import imread_unicode, imwrite_unicode
 from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
 
@@ -625,6 +626,12 @@ class NinjaCabinTrainingTask(BaseTask):
 
 
 class BeastPatrolTask(BaseTask):
+    @staticmethod
+    def _patrol_payment_request(txt: str) -> bool:
+        return GameNavigator.looks_like_payment_request_text(txt) or any(
+            k in (txt or "") for k in ("兽粮不足", "食物不足", "库存不足")
+        )
+
     task_id = "beast_patrol"
     display_name = "通灵兽巡逻(喂龙)"
 
@@ -943,11 +950,13 @@ class BeastPatrolTask(BaseTask):
 
         # Safety guard: NEVER spend jade if an unexpected purchase/insufficient prompt appeared
         guard_txt = self.nav.vision.read_text_concat(after_pick, roi=(220, 200, 1060, 560))
-        if any(k in guard_txt for k in ("勾玉", "购买", "不足", "充值", "龙玉")):
+        if self._patrol_payment_request(guard_txt):
             logger.warning("[安全保护] 选择额外食物触发购买/不足弹窗 (%s)，立即取消！", guard_txt[:40])
             cancel_b = self.nav.vision.find_text(after_pick, ["取消"], roi=(280, 380, 650, 640))
-            self.nav.tap(cancel_b.cx if cancel_b else 470, cancel_b.cy if cancel_b else 528, wait=0.7, check_drift=False)
-            return None, f"额外食物「{fname}」库存不足已取消", self.nav.capture()
+            if cancel_b is None or (cancel_b.text or "").strip() != "取消":
+                return None, "额外食物出现购买确认，未核验取消", after_pick
+            self.nav.tap(cancel_b.cx, cancel_b.cy, wait=0.7, check_drift=False)
+            return None, f"额外食物「{fname}」库存不足已尝试取消", self.nav.capture(handle_interrupts=False)
 
         # Verify the '+' square changed (icon placed) and ensure popover is dismissed so 开始巡逻 isn't obscured
         slot_after = after_pick[slot_roi[1]:slot_roi[3], slot_roi[0]:slot_roi[2]]
@@ -1044,6 +1053,10 @@ class BeastPatrolTask(BaseTask):
             _, ef_note, pop = self._select_extra_food(pop)
             if ef_note:
                 details.append(ef_note)
+            if "未核验取消" in (ef_note or "") or self._patrol_payment_request(
+                self.nav.vision.read_text_concat(pop, roi=(220, 200, 1060, 560))
+            ):
+                return TaskResult(self.display_name, "partial", "；".join(details + ["购买确认未核验关闭，停止派遣"]), details=details)
 
         # Require OCR 「开始巡逻」 before tapping (never blind-tap greyed-out/locked button!)
         if not self.nav.tap_text("开始巡逻", roi=(950, 595, 1265, 705), wait=1.6, img=pop):
@@ -1053,13 +1066,16 @@ class BeastPatrolTask(BaseTask):
         # Guard against insufficient-food jade purchase prompt before dismissing rewards
         chk_disp = self.nav.capture(handle_interrupts=False, check_drift=False)
         chk_disp_txt = self.nav.vision.read_text_concat(chk_disp, roi=(220, 200, 1060, 560))
-        if any(k in chk_disp_txt for k in ("不足", "购买", "勾玉", "龙玉", "充值")):
+        if self._patrol_payment_request(chk_disp_txt):
             logger.warning("[安全保护] 派遣巡逻触发兽粮不足/购买弹窗 (%s)，立即取消！", chk_disp_txt[:40])
             cancel_d = self.nav.vision.find_text(chk_disp, ["取消"], roi=(280, 380, 650, 640))
-            self.nav.tap(cancel_d.cx if cancel_d else 470, cancel_d.cy if cancel_d else 528, wait=0.7, check_drift=False)
-            self.nav.return_home()
-            details.append("普通兽粮不足，已取消派遣(绝不花勾玉)")
-            return TaskResult(self.display_name, "ok", "；".join(details), details=details)
+            if cancel_d is not None and (cancel_d.text or "").strip() == "取消":
+                self.nav.tap(cancel_d.cx, cancel_d.cy, wait=0.7, check_drift=False)
+                after_cancel = self.nav.capture(handle_interrupts=False, check_drift=False)
+                if not self._patrol_payment_request(self.nav.vision.read_text_concat(after_cancel, roi=(220,200,1060,560))):
+                    self.nav.return_home()
+            details.append("兽粮不足或购买确认，未继续派遣(绝不花勾玉)")
+            return TaskResult(self.display_name, "partial", "；".join(details), details=details)
         self.nav.dismiss_reward_popups(2)
 
         # 4. Strict post-check: verify we exited selection list AND patrol timer matches expected duration!

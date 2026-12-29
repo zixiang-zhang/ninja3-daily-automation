@@ -143,6 +143,44 @@ class CombatEventAuditTests(unittest.TestCase):
                 if not paid:
                     self.assertEqual(task.nav.tap.call_args_list[1].args,(660,580))
 
+    def test_3v3_reconnect_ignores_normal_wallet_words_but_rejects_payment(self):
+        task=Mode3v3Task.__new__(Mode3v3Task)
+        normal="网络异常 重新连接 赛季充值奖励 购买记录 勾玉 龙玉"
+        state={"text":normal,"paid":False}
+        v=N(read_text_concat=lambda *a,**kw:state["text"],find_all_text=lambda *a,**kw:[button("重新连接")],has_paid_currency=lambda *a,**kw:state["paid"],is_safe_non_jade_roi=lambda *a,**kw:True)
+        task.nav=N(vision=v,tap=Mock())
+        self.assertTrue(task._tap_queue_reconnect("frame"))
+        task.nav.tap.assert_called_once()
+        task.nav.tap.reset_mock()
+        state["text"]="网络异常 重新连接 确认购买"
+        self.assertFalse(task._tap_queue_reconnect("frame"))
+        state["text"]=normal
+        state["paid"]=True
+        self.assertFalse(task._tap_queue_reconnect("frame"))
+        task.nav.tap.assert_not_called()
+
+    def test_event_recharge_recovery_claims_on_original_panel_not_wallet(self):
+        task=JueshengXialuTask.__new__(JueshengXialuTask)
+        state={"stage":"recharge_popup","claimed":False}
+        def close(img):
+            self.assertEqual(img,"recharge_popup")
+            state["stage"]="event"
+            return "event"
+        def tap(*args,**kwargs):
+            self.assertEqual(state["stage"],"event")
+            state["claimed"]=True
+        v=N(find_all_text=lambda *a,**kw:[] if state["claimed"] else [button()],read_text_concat=lambda img,roi=None:"决胜狭路 充值奖励 购买记录 勾玉 龙玉" if img=="event" else "龙玉充值",has_paid_currency=lambda *a,**kw:False,is_safe_non_jade_roi=lambda *a,**kw:True)
+        task.nav=N(vision=v,check_control=Mock(),capture=lambda **kw:state["stage"],detect_page=lambda img:img,tap=tap,handle_global_popups=Mock(side_effect=close),dismiss_reward_popups=Mock(),tap_text=Mock())
+        self.assertEqual(task._claim_free_rewards(),(1,False,0))
+        task.nav.handle_global_popups.assert_called_once_with("recharge_popup")
+        task.nav.tap_text.assert_not_called()
+
+    def test_wudao_group_confirmation_with_normal_currency_labels(self):
+        from nmd3.tasks.parrot_parity import WudaoDahuiTask
+        self.assertTrue(WudaoDahuiTask.is_group_confirmation("所属甲组 确认分组 勾玉 龙玉 充值奖励"))
+        self.assertFalse(WudaoDahuiTask.is_group_confirmation("所属甲组 确认分组 确认消耗勾玉"))
+        self.assertFalse(WudaoDahuiTask.is_group_confirmation("所属甲组 确认分组 排位赛"))
+
     def test_reputation_tracks_game_day_across_midnight_and_year(self):
         rows="匹配赛 今天01:32 +0 +1 正常比赛结算 匹配赛 12-31 22:10 +0 +1 正常比赛结算 匹配赛 12-31 04:59 +0 +1 正常比赛结算"
         cn=timezone(timedelta(hours=8)); cls=Mode3v3Task

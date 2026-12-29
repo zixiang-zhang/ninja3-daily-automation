@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
+from nmd3.core.navigator import GameNavigator
 
 logger = logging.getLogger("nmd3.tasks.village_trial")
 
@@ -334,19 +335,20 @@ class VillageTrialTask(BaseTask):
                         )
                         self.nav.tap(sweep_xy[0], sweep_xy[1], wait=1.3)
                         after_tap = self.nav.adb.screencap()
-                        after_txt = self.nav.vision.read_text_concat(after_tap, roi=(260, 210, 1020, 540))
+                        after_txt = self.nav.vision.read_text_concat(after_tap, roi=(260, 210, 1020, 540)) or ""
 
-                        # CRITICAL JADE SAFETY GUARD: if rice balls insufficient popup appears, CANCEL immediately!
-                        # Exclude '恭喜获得' reward drops (green 风纹石/风锤 items can trigger green jade pixel detector!).
-                        is_reward_drop = any(r in after_txt for r in ("恭喜获得", "获得奖励", "点击空白处"))
-                        if any(k in after_txt for k in ("饭团不足", "购买饭团", "体力不足")) or (
-                            (not is_reward_drop)
-                            and self.nav.vision.has_jade_icon(after_tap, (480, 460, 960, 600), min_pixels=60)
-                        ):
-                            logger.warning("[安全保护] 饭团不足，取消购买并停止忍村试炼扫荡！")
-                            self.nav.tap(470, 528, wait=0.8, check_drift=False)  # 取消
-                            stop_out_of_rice = True
-                            stop_note = self._rice_shortage_note(None)
+                        # A green resource icon or generic purchase label is NOT a paid popup.
+                        # Require actual shortage/payment text; never press a guessed cancel XY.
+                        rice_shortage = any(k in after_txt for k in ("饭团不足", "体力不足", "饭团不够"))
+                        if rice_shortage or GameNavigator.looks_like_payment_request_text(after_txt):
+                            logger.warning("[安全保护] 忍村试炼实际资源不足或付费请求，只取消/关闭，不确认。")
+                            if GameNavigator.looks_like_recharge_shop_text(after_txt):
+                                self.nav.close_verified_recharge_page(after_tap,after_txt)
+                            else:
+                                self.nav.tap_text(["取消", "关闭", "返回"],roi=(260,420,960,640),wait=.8,img=after_tap,exact=True,check_drift=False)
+                            stop_out_of_rice = rice_shortage
+                            progress_unverified = not rice_shortage
+                            stop_note = self._rice_shortage_note(None) if rice_shortage else "扫荡出现未授权付费提示，已停止确认(未核验)"
                             break
 
                         # Dismiss sweep reward dialog cleanly (strictly centered, never near '出发')
@@ -395,9 +397,10 @@ class VillageTrialTask(BaseTask):
                                 rem_after,
                                 stagnant_tries,
                             )
-                            rew_chk = read_zones_safe(self.nav.vision, sel_img, ((340, 25, 940, 195), (360, 560, 920, 715)))
-                            if any(k in rew_chk for k in ("恭喜获得", "点击", "确定", "奖励")):
-                                self.nav.tap(640, 645, wait=0.8)
+                            reward_title = self.nav.vision.read_text_concat(sel_img,roi=(340,25,940,195)) or ""
+                            reward_body = self.nav.vision.read_text_concat(sel_img,roi=(250,195,1030,715)) or ""
+                            if GameNavigator.is_pure_reward_modal(reward_title,reward_body):
+                                self.nav.dismiss_reward_popups(2)
                                 sel_img = self.nav.capture()
                             if stagnant_tries >= 2:
                                 progress_unverified = True

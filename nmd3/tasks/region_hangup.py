@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import cv2
 import numpy as np
 
-from nmd3.core.navigator import ClanWarPreemptError, KickedOfflineError, StopRequested
+from nmd3.core.navigator import ClanWarPreemptError, GameNavigator, KickedOfflineError, StopRequested
 from nmd3.tasks.base import BaseTask, BossRoomHelper, CombatAdapter, TaskResult, read_zones_safe
 
 logger = logging.getLogger("nmd3.tasks.region")
@@ -1188,6 +1188,17 @@ class RegionHangupTask(BaseTask):
             hdr = read_zones_safe(self.nav.vision, cur, ((20, 10, 560, 145), (20, 520, 1265, 718)))
             mid = self.nav.vision.read_text_concat(cur, roi=(220, 160, 1060, 520)) or ""
             txt = hdr + "\n" + mid
+            if GameNavigator.looks_like_payment_request_text(mid):
+                if not self.nav.tap_text(["取消", "关闭"], roi=(220, 400, 760, 640), wait=0.7, img=cur, check_drift=False):
+                    return "unsettled", f"{label} 出现消费确认，未核验取消，停止盲点"
+                after_cancel = self.nav.capture(handle_interrupts=False, check_drift=False)
+                after_mid = self.nav.vision.read_text_concat(after_cancel, roi=(220,160,1060,520))
+                if GameNavigator.looks_like_payment_request_text(after_mid):
+                    return "unsettled", f"{label} 消费确认仍存在，停止盲点"
+                if saw_room and BossRoomHelper.is_team_room(after_mid, read_zones_safe(self.nav.vision, after_cancel, ((20, 10, 560, 145), (20, 520, 1265, 718)))):
+                    BossRoomHelper.leave_room(self.nav)
+                return "blocked", f"{label} 出现消费确认，禁止继续"
+
             reason = BossRoomHelper.check_abort_reason(mid)
             if reason == "cap_reached":
                 # Dismiss zero-quota confirmation modal & exit room cleanly before returning so we aren't stranded!
@@ -1202,13 +1213,6 @@ class RegionHangupTask(BaseTask):
                 return "full_or_closed", "房间已满或已失效"
             if page in ("home", "chat"):
                 return "full_or_closed", "卡片未进房或队伍已解散"
-            if any(k in mid for k in ("购买饭团", "购买次数", "购买挑战", "消耗勾玉", "消耗龙玉", "确认购买")):
-                if not self.nav.tap_text(["取消", "关闭"], roi=(220, 400, 760, 640), wait=0.7, img=cur, check_drift=False):
-                    self.nav.tap(470, 528, wait=0.7, check_drift=False)
-                if saw_room:
-                    BossRoomHelper.leave_room(self.nav)
-                return "blocked", f"{label} 出现消费确认，禁止继续"
-
             # Never promote an unrelated reward-modal to a completed match.
             if page in ("combat_settle", "combat_result") and (saw_room or loading):
                 if save_settle:

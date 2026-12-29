@@ -9,7 +9,7 @@ import numpy as np
 
 from nmd3.core.vision import TextBox
 from nmd3.tasks.basic_daily import DailySignInTask, BattlePassTask, LimitedEventTask, RankPrestigeTask, FriendRiceBallTask
-from nmd3.tasks.shop_summon import MysteryShopTask, ShopAllInOneTask
+from nmd3.tasks.shop_summon import MysteryShopTask, ShopAllInOneTask, SummonFreeTask, _unexpected_shop_payment
 
 
 class AuditShopDailyTests(unittest.TestCase):
@@ -106,8 +106,79 @@ class AuditShopDailyTests(unittest.TestCase):
         for text in ("不可领取","已领取","购买 ¥6",""):
             nav=Mock();nav.vision.read_text_concat.side_effect=lambda im,roi: "累计充值" if roi==(250,90,1180,430) else text
             nav.vision.has_red_dot.return_value=True
+            nav.vision.find_text.return_value=None
             res=LimitedEventTask(nav,{})._try_claim_cum_recharge_daily("frame")
             self.assertTrue(res[0]);nav.tap.assert_not_called()
+            if text in ("购买 ¥6", ""):
+                self.assertIn("未核验", res[1])
+
+    def test_cum_recharge_intro_does_not_mask_exact_free_button(self):
+        nav=Mock(); nav.capture.return_value="after"
+        nav.vision.read_text_concat.side_effect=lambda frame,roi: (
+            "活动期间，累计充值达到一定额度，专属福利！可领取 ￥100" if roi==(250,90,1180,430) else
+            ("累计充值 专属福利 可领取" if frame=="before" else "已领取") if roi==(650,185,840,270) else ""
+        )
+        nav.vision.find_text.return_value=TextBox("可领取",.99,707,206,789,239)
+        nav.vision.is_safe_non_jade_roi.return_value=True
+        ok,msg=LimitedEventTask(nav,{})._try_claim_cum_recharge_daily("before")
+        self.assertTrue(ok);self.assertIn("已领取累充每日免费奖励(已核验)",msg)
+        nav.tap.assert_called_once_with(748,222,wait=1.3)
+
+    def test_cum_recharge_click_without_receipt_does_not_repeat(self):
+        nav=Mock(); nav.capture.return_value="after"
+        nav.vision.read_text_concat.side_effect=lambda frame,roi: "累计充值 可领取" if roi==(250,90,1180,430) else "可领取" if roi==(650,185,840,270) else ""
+        nav.vision.find_text.return_value=TextBox("可领取",.99,707,206,789,239)
+        nav.vision.is_safe_non_jade_roi.return_value=True
+        ok,msg=LimitedEventTask(nav,{})._try_claim_cum_recharge_daily("before")
+        self.assertTrue(ok);self.assertIn("未核验",msg);nav.tap.assert_called_once()
+        nav.reset_mock();nav.vision.is_safe_non_jade_roi.return_value=False
+        ok,msg=LimitedEventTask(nav,{})._try_claim_cum_recharge_daily("before")
+        self.assertTrue(ok);self.assertIn("未核验",msg);nav.tap.assert_not_called()
+
+    def test_cum_event_description_is_not_payment_overlay(self):
+        nav=Mock();nav.vision.read_text_concat.return_value="活动期间，累计充值达到一定额度，就可以获得包括最新皮肤在内的专属福利哦！立即充值"
+        task=LimitedEventTask(nav,{})
+        state,img=task._recover_top_payment_overlay("event")
+        self.assertEqual((state,img),("clear","event"));nav.tap.assert_not_called()
+
+    def test_cum_payment_overlay_cancels_then_verifies_event(self):
+        nav=Mock();nav.capture.return_value="restored";nav.detect_page.return_value="limited_event"
+        nav.vision.read_text_concat.side_effect=lambda frame,roi: "确认购买 需要龙玉 取消 确定" if frame=="payment" else "累计充值 免费福利"
+        nav.vision.find_text.return_value=TextBox("取消",.99,415,500,485,535)
+        state,img=LimitedEventTask(nav,{})._recover_top_payment_overlay("payment")
+        self.assertEqual((state,img),("restored","restored"))
+        nav.tap.assert_called_once_with(450,517,wait=.8,jitter=0,check_drift=False)
+        nav._find_close_x.assert_not_called()
+
+    def test_cum_payment_overlay_missing_verified_exit_does_not_guess(self):
+        nav=Mock();nav.vision.read_text_concat.side_effect=lambda frame,roi: "龙玉充值" if roi==(245,35,1200,190) else "一小串龙玉 购买"
+        nav.vision.find_text.return_value=None;nav._find_close_x.return_value=None
+        state,img=LimitedEventTask(nav,{})._recover_top_payment_overlay("payment")
+        self.assertEqual((state,img),("blocked","payment"));nav.tap.assert_not_called()
+
+    def test_cum_claim_accidental_payment_cancels_without_false_receipt(self):
+        nav=Mock();nav.capture.side_effect=["payment","event"]
+        nav.detect_page.return_value="limited_event"
+        def read(frame,roi):
+            if frame=="payment":return "是否购买 龙玉 取消 确定"
+            if roi==(250,90,1180,430):return "累计充值 可领取"
+            if roi==(650,185,840,270):return "可领取"
+            return ""
+        nav.vision.read_text_concat.side_effect=read
+        nav.vision.find_text.side_effect=[TextBox("可领取",.99,707,206,789,239),TextBox("取消",.99,415,500,485,535)]
+        nav.vision.is_safe_non_jade_roi.return_value=True
+        ok,msg=LimitedEventTask(nav,{})._try_claim_cum_recharge_daily("event")
+        self.assertTrue(ok);self.assertIn("未核验",msg)
+        self.assertEqual([call.args[:2] for call in nav.tap.call_args_list],[(748,222),(450,517)])
+        nav.dismiss_reward_popups.assert_not_called()
+
+    def test_cum_recharge_ambiguous_checkpoint_invalid(self):
+        task=LimitedEventTask(None,{"daily":{"cum_recharge_daily":True,"limited_event_claim":False}})
+        self.assertFalse(task._checkpoint_can_skip({"summary":"累充页今日无可领免费奖励"}))
+        self.assertFalse(task._checkpoint_can_skip({"summary":"累充每日免费奖励点击后未核验"}))
+        self.assertTrue(task._checkpoint_can_skip({"summary":"累充每日免费奖励今日已领取"}))
+        self.assertTrue(task._checkpoint_can_skip({"summary":"已领取累充每日免费奖励(已核验)"}))
+        self.assertTrue(task._checkpoint_can_skip({"summary":"累充每日免费奖励当前未达成(已核验)"}))
 
     def test_mystery_custom_fragment_and_refresh_only_switch(self):
         for extra in ({"custom_jade_fragments":["星穹小黑"]},{"jade_refresh_count":1}):
@@ -174,6 +245,34 @@ class AuditShopDailyTests(unittest.TestCase):
         self.assertEqual(r.status,"partial")
         self.assertIn("MAX后购买按钮未核验",r.summary)
         nav.tap.assert_called_once()  # card only, never old buy coordinate
+
+    def test_normal_currency_description_is_not_a_payment_request(self):
+        for text in ("累计充值专属福利", "勾玉余额100 龙玉0", "本周勾玉炼化 不消耗勾玉", "恭喜获得30勾玉"):
+            self.assertFalse(_unexpected_shop_payment(text),text)
+        for text in ("忍币不足，是否消耗50勾玉继续召唤？", "确认支付订单", "龙玉充值 一小串龙玉", "是否购买", "消耗勾玉20"):
+            self.assertTrue(_unexpected_shop_payment(text),text)
+
+    def test_summon_result_normal_main_screen_with_recharge_words(self):
+        nav=Mock();nav.capture.return_value="summon"
+        nav.vision.read_text_concat.return_value="白银武库 召唤一次 累计充值赠礼 本周勾玉炼化"
+        nav.vision.has_text.side_effect=lambda im,kw,roi:any(k in ("白银武库","召唤一次") for k in kw)
+        self.assertTrue(SummonFreeTask(nav,{})._dismiss_summon_result())
+        nav.tap.assert_not_called();nav.tap_text.assert_not_called()
+
+    def test_configured_jade_confirmation_requires_item_price_and_no_longyu(self):
+        nav=self._mock_mystery_shop();task=MysteryShopTask(nav,{})
+        box=TextBox("购买",.99,714,521,775,556)
+        nav.vision.read_text_concat.side_effect=None
+        nav.vision.read_text_concat.return_value="20勾玉 购买"
+        self.assertEqual(task._purchase_button_status("dialog",box,"金钥匙 累计充值福利", "金钥匙","20",1,True),"")
+        self.assertTrue(task._purchase_button_status("dialog",box,"金钥匙 是否消耗30勾玉", "金钥匙","20",1,True))
+        self.assertEqual(task._purchase_button_status("dialog",box,"金钥匙 是否消耗20勾玉", "金钥匙","20",1,True),"")
+        self.assertTrue(task._purchase_button_status("dialog",box,"另一商品 是否消耗20勾玉", "金钥匙","20",1,True))
+        self.assertTrue(task._purchase_button_status("dialog",box,"金钥匙 是否消耗20勾玉", "金钥匙","20",1,False))
+        nav.vision.read_text_concat.return_value="20龙玉 购买"
+        self.assertTrue(task._purchase_button_status("dialog",box,"金钥匙", "金钥匙","20",1,True))
+        nav.vision.read_text_concat.return_value="30勾玉 购买"
+        self.assertTrue(task._purchase_button_status("dialog",box,"金钥匙", "金钥匙","20",1,True))
 
     def test_mystery_merged_price_requires_matching_item_total_and_currency(self):
         nav = self._mock_mystery_shop()

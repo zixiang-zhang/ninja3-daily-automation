@@ -12,6 +12,7 @@ import numpy as np
 
 from nmd3.core.gift_codes import GiftCodeLedger, classify_redeem_toast, collect_candidate_codes
 from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
+from nmd3.core.navigator import GameNavigator
 
 logger = logging.getLogger("nmd3.tasks.basic")
 
@@ -21,9 +22,7 @@ def _verified_reward_receipt(nav) -> bool:
     raw=nav.capture(handle_interrupts=False,check_drift=False)
     text=nav.vision.read_text_concat(raw,roi=(260,20,1040,205))
     if not isinstance(text,str):return False
-    return any(k in text for k in ("恭喜获得","领取成功","签到成功")) and not any(
-        k in text for k in ("充值","购买","消耗","是否","取消")
-    )
+    return any(k in text for k in ("恭喜获得","领取成功","签到成功")) and GameNavigator.is_pure_reward_modal(text, "")
 
 
 class MailClaimTask(BaseTask):
@@ -1329,7 +1328,10 @@ class LimitedEventTask(BaseTask):
         if not super()._checkpoint_can_skip(record):return False
         summary=record.get("summary","")
         daily=self.cfg.get("daily",{})
-        if daily.get("cum_recharge_daily",True) and "累充" not in summary:return False
+        if daily.get("cum_recharge_daily",True) and not any(evidence in summary for evidence in (
+            "累充每日免费奖励今日已领取", "已领取累充每日免费奖励(已核验)",
+            "累充每日免费奖励当前未达成(已核验)",
+        )):return False
         if daily.get("limited_event_claim",True) and "顶部武道大会" not in summary:return False
         if daily.get("maotai_daily_gift",False) and "猫太" not in summary:return False
         return True
@@ -1561,43 +1563,109 @@ class LimitedEventTask(BaseTask):
         # 修罗之剑-style layout: claimable banner + 立即充值 + ¥ milestones
         return "立即充值" in t and ("可领取" in t or "修罗之剑" in t)
 
+    @staticmethod
+    def _top_payment_overlay_kind(img, vision) -> str:
+        """Distinguish actual payment screens from ordinary event descriptions.
+
+        Never use the generic word 充值 alone: it appears on the normal
+        修罗之剑 activity page. Real confirmation requires explicit request
+        wording; the top-up shop requires its title AND product evidence.
+        """
+        heading = re.sub(r"\s+", "", vision.read_text_concat(img, roi=(245, 35, 1200, 190)) or "")
+        body = re.sub(r"\s+", "", vision.read_text_concat(img, roi=(245, 160, 1200, 660)) or "")
+        if any(k in heading + body for k in ("确认购买", "是否购买", "购买确认", "确认充值", "是否充值", "龙玉不足", "确认支付", "支付订单")):
+            return "confirm"
+        if "龙玉充值" in heading and any(k in body for k in ("一个龙玉", "一小串龙玉", "一大串龙玉", "一袋龙玉", "一箱龙玉", "首充双倍")):
+            return "topup"
+        return ""
+
+    def _recover_top_payment_overlay(self, img):
+        """Return (state, frame). Only positively identified cancel/back/X is used.
+
+        If a payment page cannot safely be closed or the activity is no longer
+        visible, abort rather than click anything inside that payment page.
+        """
+        state = self._top_payment_overlay_kind(img, self.nav.vision)
+        if not state:
+            return "clear", img
+        logger.warning("[顶部活动] 识别到真实充值/购买弹窗(%s)，尝试取消返回原活动", state)
+        for _ in range(2):
+            cancel = self.nav.vision.find_text(img, ("取消", "返回", "关闭"), roi=(200, 420, 1150, 705), exact=True)
+            if cancel is not None and getattr(cancel, "text", None) in ("取消", "返回", "关闭"):
+                xy = (cancel.cx, cancel.cy)
+            else:
+                xy = self.nav._find_close_x(img, roi=(850, 35, 1275, 245), threshold=0.82)
+            if not isinstance(xy, tuple) or len(xy)!=2 or not all(isinstance(n, (int,float)) for n in xy):
+                return "blocked", img
+            self.nav.tap(int(xy[0]), int(xy[1]), wait=.8, jitter=0, check_drift=False)
+            img = self.nav.capture(handle_interrupts=False,check_drift=False)
+            state = self._top_payment_overlay_kind(img, self.nav.vision)
+            if not state:
+                if self.nav.detect_page(img) in ("limited_event", "maotai") or self._is_cum_recharge_page(self.nav.vision.read_text_concat(img, roi=(250,90,1180,430))):
+                    logger.info("[顶部活动] 已退出充值/购买弹窗并重新核验活动页面")
+                    return "restored", img
+                return "blocked", img
+        return "blocked", img
+
     def _try_claim_cum_recharge_daily(self, cur) -> tuple[bool, str]:
-        """On a Cumulative Recharge tab, safely claim ONLY the top-center free
-        '可领取' banner at (745, 240) — NEVER touches '立即充值' or any ¥
-        milestone cards! (Verified layout: exp_d5_xiuluo.png + 2026-12-17 shot:
-        banner center ~(745,240), red dot at its top-right ~(820,225).)"""
-        page_txt = self.nav.vision.read_text_concat(cur, roi=(250, 90, 1180, 430))
+        """Only the free claim banner on 修罗之剑, never the recharge or paid cards.
+
+        Its actual OCR box (707,206,789,239) was calibrated on the 12/28
+        screenshot. The wider event introduction includes normal words such
+        as 累计充值; they are not evidence of an unavailable daily reward.
+        """
+        page_roi = (250, 90, 1180, 430)
+        payment_state, cur = self._recover_top_payment_overlay(cur)
+        if payment_state == "blocked":
+            return True, "累充误入充值/购买页面后原活动未核验"
+        page_txt = self.nav.vision.read_text_concat(cur, roi=page_roi)
         if not self._is_cum_recharge_page(page_txt):
             return False, ""
-        btn_roi = (560, 165, 900, 300)
-        dot_roi = (790, 185, 855, 250)
+        btn_roi = (650, 185, 840, 270)
+        claim_words = ("可领取", "免费领取", "领取")
+        done_words = ("已领取", "己领取", "已领完")
+        pending_words = ("不可领取", "未达成", "未完成")
+
+        def button_text(frame):
+            return re.sub(r"\s+", "", self.nav.vision.read_text_concat(frame, roi=btn_roi) or "")
+
         for attempt in range(2):
             frame = cur if attempt == 0 else self.nav.capture()
-            btn_txt = re.sub(r"\s+", "", self.nav.vision.read_text_concat(frame, roi=btn_roi))
-            has_dot = self.nav.vision.has_red_dot(frame, dot_roi, min_pixels=25)
-            if "已领取" in btn_txt or "已领完" in btn_txt:
+            if not self._is_cum_recharge_page(self.nav.vision.read_text_concat(frame, roi=page_roi)):
+                continue
+            text = button_text(frame)
+            box = self.nav.vision.find_text(frame, claim_words, roi=btn_roi, exact=True)
+            # Only an exact standalone action is clickable. Prefer positive
+            # action evidence even if the wider description mentions recharge.
+            if box is not None and re.sub(r"\s+", "", box.text or "") in claim_words and 680 <= box.cx <= 815 and 190 <= box.cy <= 255:
+                local = (max(0, box.x1-25), max(0, box.y1-12), min(1280, box.x2+25), min(720, box.y2+12))
+                if text in done_words + pending_words or not self.nav.vision.is_safe_non_jade_roi(frame, local, strict_no_jade=True):
+                    return True, "累充每日免费领取按钮安全性未核验"
+                self.nav.tap(box.cx, box.cy, wait=1.3)
+                # Observe the actual post-click state before the generic reward
+                # closer. Never treat a payment cancellation as a reward.
+                raw = self.nav.capture(handle_interrupts=False,check_drift=False)
+                payment_state, raw = self._recover_top_payment_overlay(raw)
+                if payment_state != "clear":
+                    if payment_state == "restored" and button_text(raw) in done_words:
+                        return True, "已领取累充每日免费奖励(已核验)"
+                    return True, "累充误入购买/充值页面后领取未核验"
+                receipt = _verified_reward_receipt(self.nav)
+                self.nav.dismiss_reward_popups(3)
+                after = self.nav.capture()
+                if receipt or (self._is_cum_recharge_page(self.nav.vision.read_text_concat(after, roi=page_roi)) and button_text(after) in done_words):
+                    return True, "已领取累充每日免费奖励(已核验)"
+                logger.warning("[累充每日] 点击后无法核验免费领取，不重复确认。")
+                return True, "累充每日免费奖励点击后未核验"
+            # Only exact state in the calibrated banner is conclusive. A
+            # paid label, missing OCR, or normal intro is never a success.
+            if text in done_words:
                 return True, "累充每日免费奖励今日已领取"
-            if any(bad in btn_txt for bad in ("不可领取","未达成","立即充值","充值","购买","¥","￥")) or re.search(r"\d+\s*元",btn_txt):
-                return True, "累充页今日无可领免费奖励"
-            if not btn_txt:
-                return True,"累充每日免费领取按钮未核验"
-            box = self.nav.vision.find_text(frame, ["可领取", "免费领取", "领取"], roi=btn_roi)
-            if box is None or re.sub(r"\s+","",box.text) not in ("可领取","免费领取","领取"):
-                return True, "累充每日免费奖励未定位到安全按钮(未核验)" if has_dot else "累充页领取状态未核验"
-            local=(max(0,box.x1-30),max(0,box.y1-15),min(1280,box.x2+30),min(720,box.y2+15))
-            if not self.nav.vision.is_safe_non_jade_roi(frame,local,strict_no_jade=True):
-                return True,"累充每日免费领取按钮安全性未核验"
-            tap_xy=(box.cx,box.cy)
-            self.nav.tap(tap_xy[0], tap_xy[1], wait=1.3)
-            receipt=_verified_reward_receipt(self.nav)
-            self.nav.dismiss_reward_popups(3)
-            after = self.nav.capture()
-            after_txt = re.sub(r"\s+", "", self.nav.vision.read_text_concat(after, roi=btn_roi))
-            if "已领取" in after_txt or receipt:
-                return True, "已领取累充每日免费奖励(已核验)"
-            logger.warning("[累充每日] 点击后无法核验免费领取，不重复确认。")
-            break
-        return True, "累充每日免费奖励点击后仍显示可领取(未核验)"
+            if text in pending_words:
+                return True, "累充每日免费奖励当前未达成(已核验)"
+            if attempt == 0:
+                self.nav.sleep(0.4)
+        return True, "累充每日免费领取按钮或状态未核验"
 
     def run(self) -> TaskResult:
         d = self.cfg.get("daily", {})
@@ -1695,6 +1763,13 @@ class LimitedEventTask(BaseTask):
                 logger.warning("[累充每日] 未识别到累计充值页（want_cum=%s，页签=%s）。", want_cum, seen_labels)
                 details.append("累充页未找到（未核验）")
 
+        # If a payment overlay is still open, do not scan its reward-like
+        # labels or swipe it. Existing global recovery will return to Home.
+        payment_state, payment_frame = self._recover_top_payment_overlay(self.nav.capture(handle_interrupts=False,check_drift=False))
+        if payment_state == "blocked":
+            self.nav.return_home()
+            details.append("充值/购买页面仍未核验退出")
+            return TaskResult(self.display_name,"partial","；".join(details),details=details)
         # Step 2: General safe free claim scan on top limited-event screen (only when limited_event_claim=True!)
         limited_unverified = 0
         if want_limited:
@@ -1742,6 +1817,15 @@ class LimitedEventTask(BaseTask):
                     if not self.nav.vision.is_safe_non_jade_roi(cur, roi, strict_no_jade=self.nav.strict_no_jade):
                         continue
                     self.nav.tap(b.cx, b.cy, wait=1.1)
+                    payment_state, _ = self._recover_top_payment_overlay(self.nav.capture(handle_interrupts=False,check_drift=False))
+                    if payment_state == "blocked":
+                        self.nav.return_home()
+                        details.append("限时活动误入充值/购买页面后未核验退出")
+                        return TaskResult(self.display_name,"partial","；".join(details),details=details)
+                    if payment_state == "restored":
+                        limited_unverified += 1
+                        clicked = True
+                        break
                     receipt=_verified_reward_receipt(self.nav)
                     self.nav.dismiss_reward_popups(2)
                     # 领取计数加核验：只在被点按钮局部区域检查按钮消失或变为已领取/已签到，不被同页其他行"已领取"欺骗！
@@ -1815,6 +1899,14 @@ class LimitedEventTask(BaseTask):
                             b_roi = (max(0, b_c.x1 - 90), max(0, b_c.y1 - 35), min(1280, b_c.x2 + 90), min(720, b_c.y2 + 35))
                             if self.nav.vision.is_safe_non_jade_roi(pg_img, b_roi, strict_no_jade=self.nav.strict_no_jade):
                                 self.nav.tap(b_c.cx, b_c.cy, wait=1.1)
+                                payment_state, _ = self._recover_top_payment_overlay(self.nav.capture(handle_interrupts=False,check_drift=False))
+                                if payment_state == "blocked":
+                                    self.nav.return_home()
+                                    details.append("限时活动误入充值/购买页面后未核验退出")
+                                    return TaskResult(self.display_name,"partial","；".join(details),details=details)
+                                if payment_state == "restored":
+                                    limited_unverified += 1
+                                    break
                                 receipt=_verified_reward_receipt(self.nav)
                                 self.nav.dismiss_reward_popups(2)
                                 after_lim = self.nav.capture()
@@ -2323,8 +2415,7 @@ class RedDotSweepTask(BaseTask):
                     cap_reached = True
                     break
                 if (
-                    any(k in pop_top for k in ("恭喜获得", "获得奖励", "领取成功"))
-                    and not self.nav.looks_like_purchase_dialog(pop_all)
+                    GameNavigator.is_pure_reward_modal(pop_top,pop_mid)
                 ):
                     # CRITICAL: check_drift=False prevents drift guard closing modal first and clicking through onto '发送'!
                     self.nav.tap(m_confirm[0], m_confirm[1], wait=0.45, jitter=6, check_drift=False)

@@ -268,7 +268,8 @@ class LiveAuditTaskFixesTests(unittest.TestCase):
     def test_limited_event_checkpoint_requires_cum_recharge_when_enabled(self):
         task = LimitedEventTask(Mock(), {"daily": {"cum_recharge_daily": True, "limited_event_claim": True}})
         self.assertFalse(task._checkpoint_can_skip({"summary": "顶部武道大会:天枢已领取；限时活动巡检领取 0 项"}))
-        self.assertTrue(task._checkpoint_can_skip({"summary": "累充页今日无可领免费奖励；顶部武道大会:天枢已领取"}))
+        self.assertFalse(task._checkpoint_can_skip({"summary": "累充页今日无可领免费奖励；顶部武道大会:天枢已领取"}))
+        self.assertTrue(task._checkpoint_can_skip({"summary": "累充每日免费奖励今日已领取；顶部武道大会:天枢已领取"}))
 
     def test_settings_screen_not_closed_as_login_ad(self):
         nav = object.__new__(GameNavigator)
