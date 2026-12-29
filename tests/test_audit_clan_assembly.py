@@ -210,24 +210,168 @@ class ClanAssemblyAuditTests(unittest.TestCase):
             self.assertEqual(task._daily_card_grade(img, 404, 304), grade)
         task.nav.vision.ocr.assert_called_with(img, roi=(102, 184, 176, 264), min_score=.90)
 
-    def test_daily_unreadable_guard_resets_on_empty_and_known_cards(self):
+    def test_daily_quick_join_selects_checked_grade_and_aborts_on_unverified_filter(self):
         nav = _nav()
         task = BountyDailyTask(nav, {})
         nav.vision.read_text_zones.return_value = "创建队伍 快捷加入"
         task._is_daily_board = Mock(return_value=True)
         task._read_daily_remaining = Mock(return_value=3)
-        # Six scans per round. A known non-target card and an empty board
-        # must each reset the consecutive recognition failure counter.
-        scans = "????B????-?????"
-        task._find_bounty_join_plus_buttons = Mock(side_effect=[
-            [] if c == "-" else [(404, 304)] for c in scans for _ in range(6)
-        ])
-        task._daily_card_grade = Mock(side_effect=[
-            "B" if c == "B" else None for c in scans if c != "-" for _ in range(6)
-        ])
-        self.assertEqual(task._run_daily_bounties({"target_grades": ["A"]}), (0, 3))
-        self.assertEqual(task._find_bounty_join_plus_buttons.call_count, 6 * len(scans))
+        # If ⚙ difficulty modal fails to verify 3 rounds in a row, MUST abort and NEVER tap 快捷加入!
+        task._ensure_daily_difficulty = Mock(return_value=False)
+        self.assertEqual(task._run_daily_bounties({"target_grades": ["A", "S", "SS+"]}), (0, 3))
+        self.assertEqual(task._ensure_daily_difficulty.call_count, 3)
+        task._ensure_daily_difficulty.assert_called_with("A", board_img=None)
         nav.adb.tap.assert_not_called()
+
+    def test_daily_bounty_difficulty_modal_selection_and_quick_join(self):
+        def _make_diff_modal(selected_grade: str) -> np.ndarray:
+            hsv = np.zeros((720, 1280, 3), dtype=np.uint8)
+            for g, y in BountyDailyTask.DAILY_DIFFICULTY_ROW_Y.items():
+                hsv[y - 16 : y + 16, 440:580] = (23, 160, 255) if g == selected_grade else (15, 182, 206)
+            return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+
+        self.assertEqual(BountyDailyTask._detect_selected_daily_difficulty(_make_diff_modal("A")), "A")
+        self.assertEqual(BountyDailyTask._detect_selected_daily_difficulty(_make_diff_modal("D")), "D")
+
+        board_img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        board_img[640:690, 785:1210] = 220
+        modal_b = _make_diff_modal("B")
+        modal_a = _make_diff_modal("A")
+        room_img = np.ones((720, 1280, 3), dtype=np.uint8) * 120
+
+        state = {"screen": "board", "grade": "B", "taps": []}
+
+        class _MockVis:
+            def has_text(self, img, kws, roi=None):
+                ks = kws if isinstance(kws, (list, tuple)) else [kws]
+                if state["screen"] == "board":
+                    return any(k in ("快捷加入", "创建队伍") for k in ks)
+                if state["screen"] == "modal":
+                    return any("选择每日悬赏难度" in k or "每日悬赏难度" in k for k in ks)
+                return False
+
+            def find_text(self, img, kws, roi=None):
+                ks = kws if isinstance(kws, (list, tuple)) else [kws]
+                if state["screen"] == "board":
+                    if "创建队伍" in ks:
+                        return TextBox("创建队伍", 0.99, 821, 652, 932, 685)
+                    if "快捷加入" in ks:
+                        return TextBox("快捷加入", 0.99, 1064, 650, 1173, 683)
+                if state["screen"] == "modal" and "确定" in ks:
+                    return TextBox("确定", 0.99, 611, 474, 667, 508)
+                return None
+
+            def read_text_concat(self, img, roi=None):
+                return "等待房主 取消准备" if img is room_img else ""
+
+        class _MockAdb:
+            def screencap_fast(self):
+                if state["screen"] == "board":
+                    return board_img
+                if state["screen"] == "modal":
+                    return modal_a if state["grade"] == "A" else modal_b
+                return room_img
+
+            def tap(self, x, y, jitter=0, delay_after=0.0):
+                state["taps"].append((x, y))
+                if state["screen"] == "board" and 700 <= x <= 760 and 635 <= y <= 700:
+                    state["screen"] = "modal"
+                elif state["screen"] == "modal" and abs(y - 422) <= 20:
+                    state["grade"] = "A"
+                elif state["screen"] == "modal" and abs(y - 491) <= 25:
+                    state["screen"] = "board"
+                elif state["screen"] == "board" and x >= 1040 and y >= 620:
+                    state["screen"] = "room"
+
+        nav = SimpleNamespace(
+            adb=_MockAdb(),
+            vision=_MockVis(),
+            sleep=lambda s: None,
+            check_control=lambda: None,
+        )
+        task = BountyDailyTask(nav, {})
+        got_room, status = task._try_quick_join_daily("A")
+        self.assertEqual(status, "joined")
+        self.assertIs(got_room, room_img)
+        self.assertEqual(state["grade"], "A")
+        # A later board visit must verify the grade again, even after a successful join.
+        self.assertIsNone(task._verified_daily_grade)
+        # Taps: 1) gear (733,668), 2) A row (636,422), 3) 确定 (639,491), 4) 快捷加入 (1118,666)
+        self.assertEqual(len(state["taps"]), 4)
+        self.assertEqual(state["taps"][-1], (1118, 666))
+
+    def test_daily_board_rejects_dimmed_buttons_even_when_ocr_reads_quick_join(self):
+        task = BountyDailyTask(_nav(), {})
+        task.nav.vision.has_text.return_value = True
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        img[640:690, 785:1210] = 90
+        self.assertFalse(task._is_daily_board(img))
+        img[640:690, 785:1210] = 220
+        self.assertTrue(task._is_daily_board(img))
+
+    def test_grade_picker_disappears_after_row_tap_no_repeat_or_blind_close(self):
+        task = BountyDailyTask(_nav(), {})
+        task._verified_daily_grade = "A"
+        task._is_daily_board = Mock(return_value=True)
+        task._locate_daily_difficulty_gear_xy = Mock(return_value=(732, 667))
+        task._fast_cap = Mock(side_effect=["modal", "home"])
+        task._is_daily_difficulty_modal = Mock(side_effect=lambda img: img == "modal")
+        task._detect_selected_daily_difficulty = Mock(return_value="A")
+        self.assertFalse(task._ensure_daily_difficulty("B", board_img="board"))
+        self.assertIsNone(task._verified_daily_grade)
+        self.assertEqual([c.args for c in task.nav.adb.tap.call_args_list], [(732, 667), (636, 364)])
+
+    def test_cached_grade_must_not_authorize_join_from_home(self):
+        task = BountyDailyTask(_nav(), {})
+        task._verified_daily_grade = "A"
+        task._is_daily_board = Mock(return_value=False)
+        task._is_daily_difficulty_modal = Mock(return_value=False)
+        self.assertEqual(task._try_quick_join_daily("A", board_img="home"), (None, "filter_failed"))
+        self.assertIsNone(task._verified_daily_grade)
+        task.nav.adb.tap.assert_not_called()
+
+    def test_quick_join_does_not_count_a_home_screen_or_fade_as_a_room(self):
+        task = BountyDailyTask(_nav(), {})
+        task._verified_daily_grade = "A"
+        task._is_daily_board = Mock(side_effect=lambda img: img == "board")
+        task.nav.vision.find_text.return_value = TextBox("快捷加入", .99, 1064, 650, 1173, 683)
+        task._fast_cap = Mock(side_effect=["board", "fade", "home"])
+        task._is_in_bounty_team_room = Mock(return_value=False)
+        with patch("nmd3.tasks.assembly.time.time", side_effect=[100., 100.1, 100.2, 103.]):
+            self.assertEqual(task._try_quick_join_daily("A", "board"), (None, "no_btn"))
+        self.assertIsNone(task._verified_daily_grade)
+        self.assertEqual(task.nav.adb.tap.call_count, 1)
+
+    def test_create_room_failure_stops_without_quick_join_or_inviting(self):
+        task = BountyDailyTask(_nav(), {})
+        task.nav.vision.read_text_zones.return_value = "创建队伍"
+        task.nav.tap_text = Mock(side_effect=[True] * 3)
+        task._is_daily_board = Mock(return_value=True)
+        task._read_daily_remaining = Mock(return_value=3)
+        task._ensure_daily_difficulty = Mock(return_value=True)
+        task._wait_for_daily_room = Mock(return_value=(None, "no_btn"))
+        task._try_quick_join_daily = Mock()
+        task._invite_clan_and_friends_in_room = Mock()
+        cfg = {"target_grades": ["A"], "team_mode": "create_room"}
+        self.assertEqual(task._run_daily_bounties(cfg), (0, 3))
+        self.assertEqual(task._wait_for_daily_room.call_count, 3)
+        task._try_quick_join_daily.assert_not_called()
+        task._invite_clan_and_friends_in_room.assert_not_called()
+
+    def test_missing_join_button_is_bounded_for_daily_and_helper(self):
+        for helping in (False, True):
+            with self.subTest(helping=helping):
+                task = BountyDailyTask(_nav(), {})
+                task.nav.vision.read_text_zones.return_value = "创建队伍"
+                task._is_daily_board = Mock(return_value=True)
+                task._read_daily_remaining = Mock(return_value=3)
+                task._try_quick_join_daily = Mock(side_effect=[(None, "no_btn")] * 3)
+                if helping:
+                    self.assertEqual(task._run_helper_bounties({"helper_grades": ["A"]}), 0)
+                else:
+                    self.assertEqual(task._run_daily_bounties({"target_grades": ["A"]}), (0, 3))
+                self.assertEqual(task._try_quick_join_daily.call_count, 3)
+                task.nav.adb.tap.assert_not_called()
 
     def test_free_bounty_full_label_requires_safe_button_and_an_actual_claim(self):
         for safe, after, success in [(True, 4, True), (True, 3, False), (False, 3, False)]:

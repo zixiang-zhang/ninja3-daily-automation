@@ -1147,16 +1147,151 @@ class BountyDailyTask(BaseTask):
         return False
 
     def _is_daily_board(self, img: np.ndarray) -> bool:
+        # 弹窗后的两个按钮仍可 OCR。实机按钮区平均亮度约 220，遮罩下仅 90。
+        if img is None or img.shape[0] < 690 or img.shape[1] < 1210:
+            return False
+        buttons = img[640:690, 785:1210]
+        if np.max(buttons, axis=2).mean() < 145:
+            return False
         return self.nav.vision.has_text(img, ["快捷加入", "创建队伍"], roi=(600, 620, 1270, 718))
 
-    def _wait_leave_daily_board(self, timeout: float) -> Optional[np.ndarray]:
-        """After a join tap, poll fast frames (tapping nothing) until the 每日悬赏 board disappears; return that frame."""
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            img = self._fast_cap()
-            if not self._is_daily_board(img):
-                return img
+    # Live-calibrated 2026-12-29 (1280x720):
+    # - 每日悬赏 bottom gear pill [⚙A] sits left of blue 「创建队伍」 at (732, 667) (`create_box.x1 - 88, cy`).
+    # - Tapping ⚙ opens modal 「选择每日悬赏难度」 (single-select D/C/B/A bars + 「确定」 at (639, 491)).
+    # - Selected bar HSV: H≈23.5, V≈254.9 vs unselected bar HSV: H≈14.6, V≈206.6 (clean 48-unit brightness gap!).
+    # - 「快捷加入」 strictly honors the difficulty selected in ⚙ (live-verified: ⚙D refuses A rooms!).
+    DAILY_DIFFICULTY_PRIORITY = ("A", "B", "C", "D")
+    DAILY_DIFFICULTY_ROW_Y = {"D": 248, "C": 306, "B": 364, "A": 422}
+    DAILY_DIFFICULTY_GEAR_XY = (732, 667)
+    DAILY_DIFFICULTY_CONFIRM_XY = (639, 491)
+    DAILY_DIFFICULTY_CLOSE_XY = (895, 160)
+
+    def _is_daily_difficulty_modal(self, img: np.ndarray) -> bool:
+        return self.nav.vision.has_text(img, ["选择每日悬赏难度", "每日悬赏难度"], roi=(420, 155, 860, 240))
+
+    @classmethod
+    def _detect_selected_daily_difficulty(cls, img: np.ndarray) -> Optional[str]:
+        """Identify which D/C/B/A row is bright-yellow selected inside 「选择每日悬赏难度」."""
+        if img is None or img.shape[0] < 450 or img.shape[1] < 600:
+            return None
+        scores: List[Tuple[float, float, str]] = []
+        for grade, y in cls.DAILY_DIFFICULTY_ROW_Y.items():
+            patch = img[y - 14 : y + 14, 460:560]
+            if patch.size == 0:
+                continue
+            hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+            scores.append((float(hsv[:, :, 2].mean()), float(hsv[:, :, 0].mean()), grade))
+        if len(scores) < 2:
+            return None
+        scores.sort(reverse=True)
+        best_v, best_h, best_g = scores[0]
+        second_v = scores[1][0]
+        if best_v >= 235.0 and best_h >= 19.0 and (best_v - second_v) >= 25.0:
+            return best_g
         return None
+
+    def _locate_daily_difficulty_gear_xy(self, img: np.ndarray) -> Tuple[int, int]:
+        box = self.nav.vision.find_text(img, ["创建队伍"], roi=(740, 615, 1030, 718))
+        if box is not None:
+            return max(700, min(758, int(box.x1) - 88)), max(638, min(695, int(box.cy)))
+        return self.DAILY_DIFFICULTY_GEAR_XY
+
+    def _ensure_daily_difficulty(self, target_grade: str, board_img: Optional[np.ndarray] = None) -> bool:
+        """同一次列表停留可以复用已确认难度。切换难度或离开列表后必须重新核验。"""
+        want = str(target_grade or "").strip().upper()
+        if want not in self.DAILY_DIFFICULTY_ROW_Y:
+            return False
+        cur = board_img if board_img is not None else self._fast_cap()
+        on_board = self._is_daily_board(cur)
+        if on_board and getattr(self, "_verified_daily_grade", None) == want:
+            return True
+        self._verified_daily_grade = None
+        if on_board:
+            gx, gy = self._locate_daily_difficulty_gear_xy(cur)
+            self.nav.adb.tap(gx, gy, jitter=2, delay_after=0.0)
+            self.nav.sleep(0.75)
+            pop = self._fast_cap()
+        else:
+            pop = cur
+        if not self._is_daily_difficulty_modal(pop):
+            logger.warning("[悬赏令] 未核验「选择每日悬赏难度」弹窗，跳过本次加入。")
+            return False
+
+        selected = self._detect_selected_daily_difficulty(pop)
+        if selected != want:
+            row_y = self.DAILY_DIFFICULTY_ROW_Y[want]
+            for _sel_try in range(2):
+                self.nav.adb.tap(636, row_y, jitter=4, delay_after=0.0)
+                self.nav.sleep(0.45)
+                pop = self._fast_cap()
+                if not self._is_daily_difficulty_modal(pop):
+                    logger.warning("[悬赏令] 选级时弹窗已消失，停止点选。")
+                    return False
+                selected = self._detect_selected_daily_difficulty(pop)
+                if selected == want:
+                    break
+            if selected != want:
+                logger.warning("[悬赏令] 切换每日悬赏难度至 %s 级未核验(当前=%s)，关闭弹窗中止本次加入。", want, selected)
+                self.nav.adb.tap(self.DAILY_DIFFICULTY_CLOSE_XY[0], self.DAILY_DIFFICULTY_CLOSE_XY[1], jitter=2, delay_after=0.0)
+                self.nav.sleep(0.6)
+                return False
+
+        ok_box = self.nav.vision.find_text(pop, ["确定"], roi=(520, 450, 760, 535))
+        ok_x, ok_y = (ok_box.cx, ok_box.cy) if ok_box is not None else self.DAILY_DIFFICULTY_CONFIRM_XY
+        self.nav.adb.tap(ok_x, ok_y, jitter=2, delay_after=0.0)
+        self.nav.sleep(0.85)
+        after = self._fast_cap()
+        if self._is_daily_difficulty_modal(after):
+            if self._detect_selected_daily_difficulty(after) != want:
+                return False
+            self.nav.adb.tap(ok_x, ok_y, jitter=2, delay_after=0.0)
+            self.nav.sleep(0.85)
+            after = self._fast_cap()
+        if not self._is_daily_board(after):
+            logger.warning("[悬赏令] 确认难度后未返回每日悬赏列表，中止本次加入。")
+            return False
+
+        self._verified_daily_grade = want
+        logger.info("[悬赏令] 已核验并锁定每日悬赏难度 = %s 级。", want)
+        return True
+
+    def _try_quick_join_daily(self, target_grade: str, board_img: Optional[np.ndarray] = None) -> Tuple[Optional[np.ndarray], str]:
+        """Select `target_grade` via ⚙ -> 「选择每日悬赏难度」, then tap 「快捷加入」 directly (no '+' card clicks!).
+        Returns (room_frame_or_None, status_tag) where status_tag is 'joined' | 'no_team' | 'filter_failed' | 'no_btn'.
+        """
+        if not self._ensure_daily_difficulty(target_grade, board_img=board_img):
+            return None, "filter_failed"
+        after = self._fast_cap()
+        if not self._is_daily_board(after):
+            self._verified_daily_grade = None
+            return None, "no_btn"
+        quick = self.nav.vision.find_text(after, "快捷加入", roi=(980, 600, 1265, 718))
+        if quick is None or "快捷加入" not in quick.text:
+            self._verified_daily_grade = None
+            return None, "no_btn"
+        logger.info("[悬赏令] 已锁定 %s 级，点击「快捷加入」(%d, %d) 极速进队...", target_grade, quick.cx, quick.cy)
+        self.nav.adb.tap(quick.cx, quick.cy, jitter=2, delay_after=0.0)
+        return self._wait_for_daily_room(timeout=2.6)
+
+    def _wait_for_daily_room(self, timeout: float) -> Tuple[Optional[np.ndarray], str]:
+        """快捷加入和自己建队都要看到房间标志。列表消失也可能是黑屏或弹窗。"""
+        t0 = time.time()
+        toast_checked = False
+        on_board = False
+        while time.time() - t0 < timeout:
+            cur = self._fast_cap()
+            on_board = self._is_daily_board(cur)
+            if not on_board:
+                self._verified_daily_grade = None
+                if self._is_in_bounty_team_room(cur):
+                    return cur, "joined"
+            elif not toast_checked and time.time() - t0 >= 0.45:
+                toast_checked = True
+                toast = self.nav.vision.read_text_concat(cur, roi=(280, 220, 1000, 320))
+                if any(k in toast for k in ("暂未找到", "当前没有队伍", "加入队伍失败", "未找到队伍")):
+                    return None, "no_team"
+            self.nav.sleep(0.1)
+        return None, "no_team" if on_board else "no_btn"
 
     def _daily_card_grade(self, img: np.ndarray, px: int, py: int) -> Optional[str]:
         """Read only the badge above and left of this card's join button (1280×720)."""
@@ -1214,7 +1349,8 @@ class BountyDailyTask(BaseTask):
         Returns (bounties_completed, final_remaining).
         """
         target_grades = [str(g).upper() for g in b_cfg.get("target_grades", ["A", "S", "SS+"])]
-        daily_grades = [g for g in target_grades if g in ("D", "C", "B", "A")]
+        # Order user-selected daily grades highest-first (A -> B -> C -> D) for ⚙ difficulty selection + 快捷加入
+        daily_grades = [g for g in self.DAILY_DIFFICULTY_PRIORITY if g in target_grades]
         team_mode = str(b_cfg.get("team_mode", "quick_join"))
         if team_mode == "call_only" or not daily_grades:
             logger.info("[悬赏令] 当前配置跳过普通每日悬赏(team_mode=%s, daily_grades=%s)。", team_mode, daily_grades)
@@ -1228,7 +1364,9 @@ class BountyDailyTask(BaseTask):
 
         completed = 0
         consecutive_no_room = 0
-        unreadable_rounds = 0
+        filter_fail_rounds = 0
+        grade_cursor = 0
+        self._verified_daily_grade = None
 
         while self._current_game_day() == start_day:
             self.nav.check_control()
@@ -1239,7 +1377,8 @@ class BountyDailyTask(BaseTask):
                 if self._run_periodic_maintenance_and_reenter_bounty("每日悬赏蹲守定时穿插", reopen_scroll="daily"):
                     last_maint_ts = time.time()
                     consecutive_no_room = 0
-                    unreadable_rounds = 0
+                    filter_fail_rounds = 0
+                    self._verified_daily_grade = None
                 elif callable(getattr(self.nav, "_timed_maintenance_fn", None)):
                     logger.warning("[悬赏令] 定时穿插后未核验回到悬赏令大厅，中止每日悬赏盲点。")
                     break
@@ -1253,6 +1392,7 @@ class BountyDailyTask(BaseTask):
                 if any(k in board_txt for k in ("每日悬赏", "召令悬赏")) or self.nav.vision.has_text(
                     img, ["每日悬赏", "召令悬赏"], roi=(160, 160, 1120, 580)
                 ):
+                    self._verified_daily_grade = None
                     self.nav.tap(360, 400, wait=3.2)
                     img = self.nav.capture()
                 else:
@@ -1265,73 +1405,74 @@ class BountyDailyTask(BaseTask):
 
             logger.info("[悬赏令] 每日悬赏剩余 %s 次，尝试「%s」组队(目标=%s)...", rem_before, team_mode, "/".join(daily_grades))
             joined = False
-            observed: set[str] = set()
+            round_filter_failed = False
             first_room_img: Optional[np.ndarray] = None
             for _ref in range(6):
                 self.nav.check_control()
                 self._reset_room_ready_state()
+                active_grade = daily_grades[grade_cursor % len(daily_grades)]
                 if team_mode == "create_room":
-                    # Create own team room & invite clanmates + friends (for 200 Dragon Blood task) + world call
+                    # Lock the user's checked difficulty via ⚙ before creating own team room!
                     cur_board = self._fast_cap()
+                    if not self._ensure_daily_difficulty(active_grade, board_img=cur_board):
+                        round_filter_failed = True
+                        break
+                    cur_board = self._fast_cap()
+                    if not self._is_daily_board(cur_board):
+                        self._verified_daily_grade = None
+                        round_filter_failed = True
+                        break
                     if self.nav.tap_text("创建队伍", roi=(740, 600, 1020, 718), wait=0.4, img=cur_board, check_drift=False):
-                        first_room_img = self._wait_leave_daily_board(3.5)
-                        if first_room_img is not None and (
-                            self._is_in_bounty_team_room(first_room_img)
-                            or self._find_green_ready_button(first_room_img) is not None
-                        ):
+                        first_room_img, _ = self._wait_for_daily_room(timeout=3.5)
+                        if first_room_img is not None:
                             self._invite_clan_and_friends_in_room(first_room_img)
                             joined = True
                             break
-                        first_room_img = None
-                    # The user selected 自己创建队伍, not a fallback to
-                    # joining strangers. Retry only while clearly on this board.
-                    if not self._is_daily_board(self._fast_cap()):
-                        break
-                    self.nav.sleep(0.6)
-                    continue
-                # The global 快捷加入 button may join ANY ordinary grade, so
-                # only use it when D/C/B/A are all explicitly selected.
-                # For a selected subset, use the grade-OCR verified visible
-                # cards directly; never silently disregard the GUI grade picks.
-                after = self._fast_cap()
-                if self._quick_join_matches_all_grades(daily_grades):
-                    quick = self.nav.vision.find_text(after, "快捷加入", roi=(1040, 600, 1230, 718))
-                    if quick is not None and "快捷加入" in quick.text and self._is_daily_board(after):
-                        self.nav.adb.tap(quick.cx, quick.cy, jitter=2, delay_after=0.0)
-                        first_room_img = self._wait_leave_daily_board(3.0)
-                        if first_room_img is not None:
-                            joined = True
-                            break
-                        after = self._fast_cap()
-                # Still on board -> only tap a visible grade-matching card '+'.
-                if self._is_daily_board(after) and self._try_join_visible_card(after, daily_grades, observed=observed):
-                    first_room_img = self._wait_leave_daily_board(4.0)
-                    if first_room_img is not None:
-                        joined = True
-                        break
-                # 3. Only refresh when we are CONFIRMED still on the board (never tap (1148,174) inside a room = avatar!)
+                    # 建队失败时只重试建队，不转为快捷加入。
+                    round_filter_failed = True
+                    break
+
+                # Direct ⚙ difficulty lock + 「快捷加入」 (no '+' card clicking needed!):
+                # Game's 快捷加入 strictly joins only the difficulty selected in 「选择每日悬赏难度」.
+                room_img, q_status = self._try_quick_join_daily(active_grade)
+                if q_status == "joined" and room_img is not None:
+                    first_room_img = room_img
+                    joined = True
+                    break
+                if q_status in ("filter_failed", "no_btn"):
+                    round_filter_failed = True
+                    break
+                # Rotate across checked daily grades if multiple are selected (e.g. A -> B -> C -> D)
+                if len(daily_grades) > 1 and (_ref % 2 == 1):
+                    grade_cursor = (grade_cursor + 1) % len(daily_grades)
+                # Refresh only while confirmed on the daily board (never tap (1148,174) inside a room!)
                 if self._is_daily_board(self._fast_cap()):
-                    self.nav.tap(1148, 174, wait=1.1)
+                    self.nav.tap(1148, 174, wait=1.0)
 
             if not joined:
+                if round_filter_failed:
+                    filter_fail_rounds += 1
+                    if filter_fail_rounds >= 3:
+                        logger.warning(
+                            "[悬赏令] 连续 %d 轮未能核验难度或加入按钮(%s)，中止每日悬赏以防加入错误等级，剩余 %s 次。",
+                            filter_fail_rounds, "/".join(daily_grades), rem_before,
+                        )
+                        return completed, rem_before
+                    self.nav.sleep(1.5)
+                    continue
+                filter_fail_rounds = 0
                 consecutive_no_room += 1
-                # Empty boards and known non-target grades are normal. Only
-                # stop when every visible card repeatedly fails recognition.
-                unreadable_rounds = unreadable_rounds + 1 if observed == {"?"} else 0
-                if unreadable_rounds >= 5:
-                    logger.warning("[悬赏令] 连续 %d 轮发现队伍但无法识别等级，本次暂停每日悬赏，剩余 %s 次。",
-                                   unreadable_rounds, rem_before)
-                    return completed, rem_before
-                status = "/".join(sorted(observed)) or ("未进入房间" if team_mode == "create_room" else "无卡片")
-                logger.info("[悬赏令] 暂未抢到匹配队伍 (第 %d 轮，%s)，稍候继续蹲守直至打满...",
-                            consecutive_no_room, status)
-                self.nav.sleep(4.0 if consecutive_no_room >= 5 else 2.0)
+                logger.info(
+                    "[悬赏令] 快捷加入(%s)暂未匹配到队伍 (第 %d 轮)，稍候继续蹲守直至打满...",
+                    "/".join(daily_grades), consecutive_no_room,
+                )
+                self.nav.sleep(3.5 if consecutive_no_room >= 5 else 1.8)
                 continue
 
             consecutive_no_room = 0
-            unreadable_rounds = 0
+            filter_fail_rounds = 0
             fought = self._wait_and_fight_in_team_room(
-                combat_mode, f"每日悬赏({'/'.join(daily_grades)})", wait_team_sec=60, first_img=first_room_img
+                combat_mode, f"每日悬赏({active_grade})", wait_team_sec=60, first_img=first_room_img
             )
             if fought:
                 # Thoroughly clear BOTH '恭喜获得(点击空白处关闭)' AND 'A级每日悬赏(确定)' screens until back on 每日悬赏!
@@ -1961,7 +2102,7 @@ class BountyDailyTask(BaseTask):
         helper_grades = self.parse_helper_grades(b_cfg)
         if not helper_grades:
             return 0
-        daily_help = [g for g in helper_grades if g in ("D", "C", "B", "A")]
+        daily_help = [g for g in self.DAILY_DIFFICULTY_PRIORITY if g in helper_grades]
         want_help_s = "S" in helper_grades
         want_help_ss = "SS+" in helper_grades
         want_call_help = want_help_s or want_help_ss
@@ -2026,10 +2167,12 @@ class BountyDailyTask(BaseTask):
             return helped
 
         # Case 2: Daily grades checked (D/C/B/A), optionally mixed with S / SS+ call passes!
-        all_daily_selected = set(daily_help) == {"D", "C", "B", "A"}
         self.nav.tap(360, 400, wait=2.6)
         rounds_since_call = 0
         board_misses = 0
+        help_grade_cursor = 0
+        filter_fail_rounds = 0
+        self._verified_daily_grade = None
         while self._current_game_day() == start_day:
             self.nav.check_control()
             if max_help > 0 and helped >= max_help:
@@ -2038,6 +2181,7 @@ class BountyDailyTask(BaseTask):
                 if self._run_periodic_maintenance_and_reenter_bounty("悬赏帮打定时穿插巡检", reopen_scroll="daily"):
                     last_maint_ts = time.time()
                     board_misses = 0
+                    self._verified_daily_grade = None
                 elif callable(getattr(self.nav, "_timed_maintenance_fn", None)):
                     logger.warning("[悬赏帮打] 定时穿插后未核验回到悬赏令大厅，中止帮打盲点。")
                     break
@@ -2046,7 +2190,8 @@ class BountyDailyTask(BaseTask):
 
             # Ensure we are genuinely on 每日悬赏 board before tapping Quick Join / Refresh!
             pre_img = self._fast_cap()
-            if not self._is_daily_board(pre_img):
+            if not self._is_daily_board(pre_img) and not self._is_daily_difficulty_modal(pre_img):
+                self._verified_daily_grade = None
                 if self.nav.vision.has_text(pre_img, ["每日悬赏", "召令悬赏"], roi=(150, 380, 1100, 620)):
                     self.nav.tap(360, 400, wait=2.4)
                 else:
@@ -2077,25 +2222,32 @@ class BountyDailyTask(BaseTask):
                     if self._is_call_scroll_fast(self._fast_cap()):
                         self.nav.tap(60, 52, wait=1.3)
                     self.nav.tap(360, 400, wait=2.4)
+                    self._verified_daily_grade = None
                 continue
 
             joined_img = None
             for _ref in range(6):
                 self.nav.check_control()
                 self._reset_room_ready_state()
-                # When user selected specific daily grade(s) (e.g. only A or B/A), match exact card first!
-                if all_daily_selected:
-                    self.nav.adb.tap(1115, 668, jitter=2, delay_after=0.0)
-                    joined_img = self._wait_leave_daily_board(3.0)
-                    if joined_img is not None:
-                        break
-                cur = self._fast_cap()
-                if self._is_daily_board(cur) and self._try_join_visible_card(cur, daily_help):
-                    joined_img = self._wait_leave_daily_board(4.0)
-                    if joined_img is not None:
-                        break
+                cur_help_grade = daily_help[help_grade_cursor % len(daily_help)]
+                room_img, q_status = self._try_quick_join_daily(cur_help_grade)
+                if q_status == "joined" and room_img is not None:
+                    joined_img = room_img
+                    break
+                if q_status in ("filter_failed", "no_btn"):
+                    break
+                if len(daily_help) > 1 and (_ref % 2 == 1):
+                    help_grade_cursor = (help_grade_cursor + 1) % len(daily_help)
                 if self._is_daily_board(self._fast_cap()):
-                    self.nav.tap(1148, 174, wait=1.1)
+                    self.nav.tap(1148, 174, wait=1.0)
+            if q_status in ("filter_failed", "no_btn"):
+                filter_fail_rounds += 1
+                if filter_fail_rounds >= 3:
+                    logger.warning("[悬赏帮打] 连续三轮未能核验每日悬赏难度或加入按钮，停止帮打。")
+                    break
+                self.nav.sleep(1.5)
+                continue
+            filter_fail_rounds = 0
             rounds_since_call += 1
             if joined_img is None:
                 self.nav.sleep(3.0)
