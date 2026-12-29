@@ -3978,7 +3978,7 @@ def test_2026_12_17_log_regressions():
         "以下哪个宝物的套装效果是苍牙专属的？", ["A.苍之神铃", "B.玉狐折扇", "C.天狗之牙"])
     assert (idx, tag) == (2, "题库命中"), (idx, tag)
 
-    # 3) Gift codes: BWIKI network failure fails fast (one request, not three).
+    # 3) Gift codes: BWIKI transient network failure has ONE shared retry, then defer.
     from nmd3.core import gift_codes as _gc
     calls = {"n": 0}
     def _boom(url, timeout=6.0):
@@ -3990,7 +3990,7 @@ def test_2026_12_17_log_regressions():
         assert _gc.fetch_bwiki_gift_codes(timeout=6.0) == []
     finally:
         _gc._http_get_text = orig
-    assert calls["n"] == 1, calls
+    assert calls["n"] == 2, calls
 
     # 4) Quiz feedback (real layout, 2026-12-17 screenshot): wrong pick =
     #    orange-red filled bar + red X; correct option stays beige with only

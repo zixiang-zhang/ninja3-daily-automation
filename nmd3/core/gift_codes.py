@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import socket
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -132,63 +134,102 @@ def parse_bwiki_usable_html(html: str, source: str = "bwiki_html") -> List[GiftC
     return entries
 
 
-def fetch_bwiki_gift_codes(
+def _is_bwiki_retryable(exc: Exception) -> bool:
+    """Transient transport failures only. Never bypass certificate or HTTP access checks."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 500, 502, 503, 504) and not (exc.headers and exc.headers.get("Retry-After"))
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, (ssl.SSLCertVerificationError, ssl.CertificateError)):
+        return False
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError, socket.timeout, OSError))
+
+
+def _fetch_bwiki_with_status(
     timeout: float = 6.0,
     grace_hours: int = 24,
     now_ts: Optional[float] = None,
-) -> List[GiftCodeEntry]:
-    """Fetch currently active (non-expired weekly/special/event + active long-term) gift codes from BWIKI."""
+) -> Tuple[List[GiftCodeEntry], bool]:
+    """Read BWIKI over the existing network, with one shared retry per scan.
+
+    A healthy request is not repeated. A partial result remains usable, but must
+    not mark today's scan complete if a second query could not be checked.
+    No system DNS, proxies, SSL settings, or other HTTP clients are changed.
+    """
     now = time.time() if now_ts is None else now_ts
-    # BWIKI stores `过期时间戳` in Beijing time (UTC+8); subtract grace window so same-day 23:59 codes are kept
     cutoff_bj = int(now) + 28800 - max(0, grace_hours) * 3600
+    request_timeout = min(6.0, max(0.5, float(timeout)))
+    retry_available = True
+
+    def get_json(url: str, label: str):
+        nonlocal retry_available
+        while True:
+            try:
+                return json.loads(_http_get_text(url, timeout=request_timeout))
+            except Exception as exc:
+                if retry_available and _is_bwiki_retryable(exc):
+                    retry_available = False
+                    logger.warning("[兑换码] BWIKI %s 暂时连接失败(%s)，0.8秒后仅重试一次。", label, exc)
+                    time.sleep(0.8)
+                    continue
+                raise
 
     queries = [
         f"[[分类:兑换码]][[过期时间戳::>{cutoff_bj}]]|?标签|?兑换码|?时间|?过期时间戳|sort=时间|order=desc|limit=50",
         "[[分类:兑换码]][[分类:可用]]|?标签|?兑换码|?时间|?过期时间戳|sort=时间|order=desc|limit=50",
     ]
-
     merged: List[GiftCodeEntry] = []
     seen: set[str] = set()
-    ask_succeeded = False
+    ask_successes = 0
 
     for q in queries:
         url = f"{BWIKI_API_BASE}?action=ask&format=json&query={urllib.parse.quote(q)}"
         try:
-            raw = _http_get_text(url, timeout=timeout)
-            obj = json.loads(raw)
-            if isinstance(obj.get("query", {}).get("results"), dict):
-                ask_succeeded = True
+            obj = get_json(url, "ask")
+            if not isinstance(obj, dict) or not isinstance(obj.get("query", {}).get("results"), dict):
+                logger.warning("[兑换码] BWIKI ask 返回格式未核验。")
+                continue
+            ask_successes += 1
             for entry in parse_bwiki_ask_json(obj, source="bwiki"):
                 if entry.expire_ts and entry.expire_ts <= cutoff_bj:
-                    continue  # second (可用) query must not resurrect expired codes
+                    continue
                 if entry.code not in seen:
                     seen.add(entry.code)
                     merged.append(entry)
-        except Exception as e:
-            logger.warning("[兑换码] BWIKI ask 接口拉取失败: %s", e)
-            # Python 3.9: socket.timeout is NOT a subclass of TimeoutError/URLError — include socket.timeout & OSError!
-            import socket as _socket
-            if isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError, _socket.timeout, OSError)):
-                logger.warning("[兑换码] BWIKI 网络不可达，跳过其余 BWIKI 请求（本地台账去重继续）。")
-                return merged
+        except Exception as exc:
+            logger.warning("[兑换码] BWIKI ask 接口拉取失败: %s", exc)
+            if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError, socket.timeout, OSError)):
+                logger.warning("[兑换码] BWIKI 网络暂不可达，保留已获取码及本地台账，下轮再试。")
+                return merged, False
 
-    # Fallback to rendered HTML `可用` tab only if `action=ask` failed completely
-    if not ask_succeeded:
-        try:
-            url = (
-                f"{BWIKI_API_BASE}?action=parse&page={urllib.parse.quote('兑换码')}"
-                "&prop=text&format=json"
-            )
-            obj = json.loads(_http_get_text(url, timeout=timeout))
-            html = obj.get("parse", {}).get("text", {}).get("*", "")
-            for entry in parse_bwiki_usable_html(html, source="bwiki_html"):
-                if entry.code not in seen:
-                    seen.add(entry.code)
-                    merged.append(entry)
-        except Exception as e:
-            logger.warning("[兑换码] BWIKI HTML 备用解析失败: %s", e)
+    if ask_successes == len(queries):
+        return merged, True
+    if ask_successes:
+        return merged, False
 
-    return merged
+    # Only if both ASK responses lacked a verified format, try the official HTML usable tab.
+    try:
+        url = (f"{BWIKI_API_BASE}?action=parse&page={urllib.parse.quote('兑换码')}"
+               "&prop=text&format=json")
+        obj = get_json(url, "HTML")
+        html = obj.get("parse", {}).get("text", {}).get("*", "")
+        for entry in parse_bwiki_usable_html(html, source="bwiki_html"):
+            if entry.code not in seen:
+                seen.add(entry.code)
+                merged.append(entry)
+        return merged, bool(merged)
+    except Exception as exc:
+        logger.warning("[兑换码] BWIKI HTML 备用解析失败: %s", exc)
+        return merged, False
+
+
+def fetch_bwiki_gift_codes(
+    timeout: float = 6.0,
+    grace_hours: int = 24,
+    now_ts: Optional[float] = None,
+) -> List[GiftCodeEntry]:
+    """Backward-compatible list-only helper for callers that do not need scan status."""
+    entries, _ = _fetch_bwiki_with_status(timeout, grace_hours, now_ts)
+    return entries
 
 
 def parse_custom_codes_payload(text: str, source: str = "custom_url") -> List[GiftCodeEntry]:
@@ -295,9 +336,8 @@ def collect_candidate_codes(
     # 3. Live BWIKI Semantic MediaWiki API (weekly + special + active long-term)
     stats["bwiki_ok"] = 1
     if auto_fetch:
-        bwiki_entries = fetch_bwiki_gift_codes(timeout=timeout)
-        if not bwiki_entries:
-            stats["bwiki_ok"] = 0
+        bwiki_entries, bwiki_complete = _fetch_bwiki_with_status(timeout=timeout)
+        stats["bwiki_ok"] = int(bwiki_complete)
         for entry in bwiki_entries:
             _add(entry, "bwiki")
 

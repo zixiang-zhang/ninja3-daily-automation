@@ -1982,8 +1982,13 @@ class RedeemCodeTask(BaseTask):
             custom_url=custom_url,
             include_permanent=include_permanent,
         )
+        bwiki_incomplete = auto_fetch and not src_stats.get("bwiki_ok", True)
         if not candidates:
-            return TaskResult(self.display_name, "skipped", "未获取到任何可用兑换码（网络不可达或未配置）")
+            if bwiki_incomplete:
+                return TaskResult(self.display_name, "partial", "BWIKI 暂未完整核验，待网络恢复自动重试（无待兑码）")
+            if auto_fetch:
+                return TaskResult(self.display_name, "ok", "已核验 BWIKI 当前暂无可用兑换码")
+            return TaskResult(self.display_name, "skipped", "未配置可用兑换码")
 
         pending = [e for e in candidates if not ledger.is_handled(e.code)]
         skipped_cnt = len(candidates) - len(pending)
@@ -1998,7 +2003,7 @@ class RedeemCodeTask(BaseTask):
             len(pending),
         )
         if not pending:
-            if auto_fetch and not src_stats.get("bwiki_ok", True):
+            if bwiki_incomplete:
                 return TaskResult(
                     self.display_name,
                     "partial",
@@ -2123,9 +2128,10 @@ class RedeemCodeTask(BaseTask):
             return TaskResult(self.display_name, "error", "；".join(details), details=details)
         if modal_failed:
             details.append("中途无法再次打开兑换码弹窗")
+        if bwiki_incomplete:
+            details.append("BWIKI 未完整核验，已记录本次到账，待下轮重试")
         summary = "；".join(details) if details else f"已处理 {attempted} 个兑换码"
-        all_unknown = attempted > 0 and len(unknown_codes) == attempted and not ok_codes
-        final_st = "partial" if (modal_failed or all_unknown) else "ok"
+        final_st = "partial" if (modal_failed or unknown_codes or bwiki_incomplete) else "ok"
         return TaskResult(self.display_name, final_st, summary, details=details)
 
 
