@@ -155,6 +155,15 @@ class ClanWarPreemptError(Exception):
     """Raised at Sat/Sun 20:00 (China Time) to preempt all running tasks and jump straight into Clan War."""
 
 
+class WudaoKnockoutPreemptError(ClanWarPreemptError):
+    """Raised at Beijing 19:30 (champion guess) / 19:58-21:55 (knockout rounds) to preempt all tasks
+    and jump straight into 武道大会 to camp voting & winning gift-box claims until finals finish."""
+
+    def __init__(self, message: str = "", phase: str = "knockout"):
+        super().__init__(message)
+        self.phase = phase
+
+
 class TaskTimeoutError(Exception):
     """Raised when a task has no new verified progress for safety.task_timeout_sec.
 
@@ -358,6 +367,8 @@ class GameNavigator:
         if (not getattr(self, "_preempt_inhibited", False)) and getattr(self, "_preempt_check", None) is not None:
             preempt_reason = self._preempt_check()
             if preempt_reason:
+                if isinstance(preempt_reason, ClanWarPreemptError):
+                    raise preempt_reason
                 raise ClanWarPreemptError(preempt_reason)
         if self._task_deadline is not None and time.time() >= self._task_deadline:
             raise TaskTimeoutError(self._task_deadline_label, self._task_timeout_sec)
@@ -531,6 +542,13 @@ class GameNavigator:
 
         if "深渊冒险" in zone_txt and "深渊卡牌" in zone_txt:
             return "abyss_home"
+
+        # Wudao knockout per-round voting/match list (16强赛/8强赛/4强赛/季军赛/决赛, live-verified 2026-12-29).
+        if (
+            any(k in top_bar for k in ("16强赛", "8强赛", "4强赛", "季军赛", "决赛", "冠军赛"))
+            and any(k in f"{top_bar} {bot_bar}" for k in ("赛事对阵", "赛事流程", "查看竞猜规则", "赛事直播"))
+        ):
+            return "wudao_knockout"
 
         # Holiday / Promo / Update gift modal overlaid on dimmed Home (e.g. 万事顺意礼包 / 圣诞礼包 / 限购一次):
         # MUST be classified BEFORE top_left checks, EXCEPT never hijack Chat drawer if Chat top tabs are visible!
@@ -2373,7 +2391,7 @@ class GameNavigator:
             prev_img = img
             prev_page = page
 
-            if page in ("wudao", "wudao_detail", "wudao_bracket") and stuck_count < 3:
+            if page in ("wudao", "wudao_detail", "wudao_bracket", "wudao_knockout") and stuck_count < 3:
                 self.tap(55,53,wait=1.6,check_drift=False)
                 continue
             if page == "abyss_cards" and stuck_count < 3:

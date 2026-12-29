@@ -12,7 +12,13 @@ import numpy as np
 
 from nmd3.core.adb_client import AdbClient
 from nmd3.core.history import HistoryStore
-from nmd3.core.navigator import ClanWarPreemptError, GameNavigator, KickedOfflineError, StopRequested
+from nmd3.core.navigator import (
+    ClanWarPreemptError,
+    GameNavigator,
+    KickedOfflineError,
+    StopRequested,
+    WudaoKnockoutPreemptError,
+)
 from nmd3.core.vision import VisionEngine
 from nmd3.tasks.assembly import BountyDailyTask, CallBountyCampTask, SnowRealmEventTask, WorkshopDailyTask
 from nmd3.tasks.base import BaseTask, TaskResult
@@ -202,6 +208,11 @@ def scheduled_game_event_ids(cfg,now=None):
     mode_3v3 = (cfg.get("duel",{}) or {}).get("mode_3v3",{}) or {}
     if mode_3v3.get("enabled",False) and Mode3v3Task.daily_open_window(cn):
         due.append("mode_3v3_open")
+    w_duel = ((cfg.get("parrot",{}) or {}).get("duel",{}) or {}) if isinstance(cfg,dict) else {}
+    if w_duel.get("wudao_dahui",False) and (w_duel.get("wudao_guess",True) or w_duel.get("wudao_claim_rewards",True)):
+        w_win = WudaoDahuiTask.knockout_guess_window_id(cn)
+        if w_win is not None:
+            due.append(w_win)
     return due
 
 
@@ -271,6 +282,9 @@ class DailyRunner:
         self._pending_daily_retry_ids: List[str] = []
         # Sat/Sun 20:00 (China Time) highest-priority Clan War preemption tracker (persisted in checkpoint.json)
         self._clan_war_done_cn_date: str = self._load_clan_war_done_date()
+        # Wudao knockout (Beijing 19:30 champion / 19:58-21:55 knockout rounds) highest-priority preemption tracker
+        self._wudao_champion_done_cn_date: str = self._load_wudao_preempt_done_date("_wudao_champion_done")
+        self._wudao_knockout_done_cn_date: str = self._load_wudao_preempt_done_date("_wudao_knockout_done")
         self.nav._preempt_check = self._check_clan_war_preempt
 
     @staticmethod
@@ -300,6 +314,31 @@ class DailyRunner:
             return None
         day_name = "周六" if cn.weekday() == 5 else "周日"
         return f"{day_name} 20:00(北京时间)家族战已开启，停下当前任务优先前往家族战"
+
+    @staticmethod
+    def is_wudao_knockout_preempt_due(
+        cfg: dict,
+        champion_done_date: str = "",
+        knockout_done_date: str = "",
+        now_utc: Optional[datetime] = None,
+    ) -> Optional[tuple]:
+        """Return (phase, reason) when Beijing 19:30~19:55 (champion guess) or 19:58~21:55 (knockout camp)
+        is open, Wudao Dahui + guess/claim is enabled, and today's phase has not yet completed!"""
+        w_duel = ((cfg.get("parrot", {}) or {}).get("duel", {}) or {}) if isinstance(cfg, dict) else {}
+        if not (bool(w_duel.get("wudao_dahui", False)) and (bool(w_duel.get("wudao_guess", True)) or bool(w_duel.get("wudao_claim_rewards", True)))):
+            return None
+        cn_tz = timezone(timedelta(hours=8))
+        dt = datetime.now(timezone.utc) if now_utc is None else (
+            now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc
+        )
+        cn = dt.astimezone(cn_tz)
+        today_str = cn.strftime("%Y-%m-%d")
+        mins = cn.hour * 60 + cn.minute
+        if 19 * 60 + 30 <= mins < 19 * 60 + 55 and champion_done_date != today_str:
+            return ("champion", "北京时间19:30武道大会冠军竞猜已开启，停下当前任务优先前往竞猜")
+        if 19 * 60 + 58 <= mins < 21 * 60 + 55 and knockout_done_date != today_str:
+            return ("knockout", "北京时间20:00武道大会淘汰赛时段已开启，停下当前任务优先前往武道大会蹲守竞猜与领奖")
+        return None
 
     def _checkpoint_store(self):
         from nmd3.core.resilience import CheckpointStore
@@ -341,9 +380,90 @@ class DailyRunner:
         except Exception:
             pass
 
-    def _check_clan_war_preempt(self) -> Optional[str]:
-        if time.monotonic()<getattr(self,"_clan_war_retry_after",0.0):return None
-        return self.is_clan_war_preempt_due(self.cfg, self._clan_war_done_cn_date)
+    def _load_wudao_preempt_done_date(self, key: str) -> str:
+        try:
+            cn_today = datetime.now(timezone(timedelta(hours=8))).date()
+            rec = self._checkpoint_store().get_record(key, day=cn_today)
+            if rec is not None:
+                return cn_today.isoformat()
+        except Exception:
+            pass
+        return ""
+
+    def _mark_wudao_preempt_done_today(self, phase: str, ok: bool, summary: str = "") -> None:
+        if not ok:
+            self._wudao_preempt_retry_after = time.monotonic() + 120.0
+            return
+        cn_today = datetime.now(timezone(timedelta(hours=8))).date()
+        done_s = cn_today.isoformat()
+        key = "_wudao_champion_done" if phase == "champion" else "_wudao_knockout_done"
+        if phase == "champion":
+            self._wudao_champion_done_cn_date = done_s
+        else:
+            self._wudao_knockout_done_cn_date = done_s
+            self._wudao_champion_done_cn_date = done_s
+        if bool((self.cfg.get("safety", {}) or {}).get("_disable_checkpoint_write", False)):
+            return
+        try:
+            self._checkpoint_store().mark_completed(key, summary=summary, day=cn_today)
+        except Exception:
+            pass
+
+    def _check_clan_war_preempt(self):
+        if time.monotonic() >= getattr(self, "_clan_war_retry_after", 0.0):
+            cw_reason = self.is_clan_war_preempt_due(self.cfg, self._clan_war_done_cn_date)
+            if cw_reason:
+                return cw_reason
+        if time.monotonic() >= getattr(self, "_wudao_preempt_retry_after", 0.0):
+            w_due = self.is_wudao_knockout_preempt_due(
+                self.cfg,
+                getattr(self, "_wudao_champion_done_cn_date", ""),
+                getattr(self, "_wudao_knockout_done_cn_date", ""),
+            )
+            if w_due:
+                return WudaoKnockoutPreemptError(w_due[1], phase=w_due[0])
+        return None
+
+    def _execute_preempted_wudao_knockout(self, reason: str, phase: str = "knockout") -> TaskResult:
+        """Clan-War-style highest-priority Wudao knockout preemption: stop current daily,
+        enter 武道大会 and camp all knockout rounds (crowd-follow voting + glowing gift-box claims)
+        until finals finish (or exit in ~6s on non-knockout days), then resume remaining dailies!"""
+        logger.warning("========== [武道大会最高优先抢占] %s ==========", reason)
+        prev_inh = bool(getattr(self.nav, "_preempt_inhibited", False))
+        prev_in_cw = bool(getattr(self.nav, "_in_clan_war", False))
+        setattr(self.nav, "_preempt_inhibited", True)
+        setattr(self.nav, "_in_clan_war", True)
+        try:
+            self.nav.clear_expected_pages()
+            if hasattr(self.nav, "clear_task_deadline"):
+                self.nav.clear_task_deadline()
+            already_wudao = False
+            if getattr(self.nav, "adb", None) is not None:
+                try:
+                    cur_w = self.nav.adb.screencap()
+                    inv_fn = getattr(self.nav, "handle_invite_overlay", None)
+                    if callable(inv_fn):
+                        for _ in range(3):
+                            handled_i, cur_w = inv_fn(cur_w, force_reject=True, check_ocr_fallback=True)
+                            if not handled_i:
+                                break
+                    already_wudao = self.nav.detect_page(cur_w) in ("wudao", "wudao_bracket", "wudao_knockout")
+                except Exception:
+                    already_wudao = False
+            if not already_wudao:
+                self.nav.return_home(max_steps=14)
+            msg = "武道大会冠军竞猜最高优先执行中..." if phase == "champion" else "武道大会淘汰赛最高优先蹲守竞猜与领奖中..."
+            self._notify(WudaoDahuiTask.task_id, "running", msg)
+            res = WudaoDahuiTask(self.nav, self.cfg).run_knockout_camp(phase=phase)
+            self._mark_wudao_preempt_done_today(phase, res.status == "ok", res.summary)
+            self._notify(WudaoDahuiTask.task_id, res.status, res.summary)
+            setattr(self.nav, "_last_task_ended_home", True)
+            setattr(self.nav, "_hub_handoff_key", "")
+            logger.info("========== [武道大会最高优先抢占] 完成 [%s]：%s（恢复原任务队列） ==========", res.status, res.summary)
+            return res
+        finally:
+            setattr(self.nav, "_in_clan_war", prev_in_cw)
+            setattr(self.nav, "_preempt_inhibited", prev_inh)
 
     def _execute_preempted_clan_war(self, reason: str) -> TaskResult:
         """Stop whatever is running, cleanly settle/return Home, run Clan War (team battle + chests),
@@ -425,9 +545,11 @@ class DailyRunner:
         if event is None or (self.cfg.get("safety",{}) or {}).get("_disable_checkpoint_write",False):return
         self._checkpoint_store().mark_completed("_scheduled_"+event,summary=result.summary,day=NinjaCabinTrainingTask(self.nav,self.cfg)._game_day())
 
-    def _run_due_scheduled_game_events(self,now=None):
+    def _run_due_scheduled_game_events(self,now=None,only_prefix: str=""):
         """Service narrow competition events only at a safe Home boundary."""
         due=scheduled_game_event_ids(self.cfg,now)
+        if only_prefix:
+            due=[e for e in due if e.startswith(only_prefix)]
         if not due:return 0
         store=self._checkpoint_store()
         game_day=NinjaCabinTrainingTask(self.nav,self.cfg)._game_day(now)
@@ -460,6 +582,11 @@ class DailyRunner:
                     # reward/task progress before starting any ordinary match.
                     result=task.execute(force=False)
                     verified=(result.status=="ok" and result.write_checkpoint and Mode3v3Task.verified_daily_summary(result.summary,self.cfg))
+                elif event.startswith("wudao_guess_"):
+                    task=WudaoDahuiTask(self.nav,self.cfg)
+                    self._notify(task.task_id,"running",f"武道大会竞猜窗口({event})自动跟风投票/领奖...")
+                    result=task.execute(force=True)
+                    verified=(result.status in ("ok","skipped"))
                 else:
                     task=ClanDailyTask(self.nav,self.cfg)
                     self._notify(task.task_id,"running","周五北京时间20点深渊...")
@@ -634,7 +761,12 @@ class DailyRunner:
         force: Optional[bool] = None,
     ) -> List[TaskResult]:
         started_at = datetime.now()
-        self.prepare()
+        prev_inh_prep = bool(getattr(self.nav, "_preempt_inhibited", False))
+        setattr(self.nav, "_preempt_inhibited", True)
+        try:
+            self.prepare()
+        finally:
+            setattr(self.nav, "_preempt_inhibited", prev_inh_prep)
         setattr(self.nav, "_cd_books_verified_in_run", False)
         setattr(self.nav, "_pending_rank_quests", [])
         setattr(self.nav, "_last_task_ended_home", True)
@@ -650,7 +782,7 @@ class DailyRunner:
         # full daily runs (一键日常) & 24h daemon retry passes (force=False) ALWAYS preempt immediately at Sat/Sun 20:00!
         force_single = (force if force is not None else (target_set is not None and len(target_set) == 1))
         prev_inh_run = bool(getattr(self.nav, "_preempt_inhibited", False))
-        if target_set is not None and force_single and ClanDailyTask.task_id not in target_set:
+        if target_set is not None and force_single and ClanDailyTask.task_id not in target_set and WudaoDahuiTask.task_id not in target_set:
             setattr(self.nav, "_preempt_inhibited", True)
 
         try:
@@ -750,6 +882,9 @@ class DailyRunner:
                 task = task_instances[idx]
                 try:
                     self.nav.check_control()
+                    # 5-minute Wudao knockout voting windows cannot wait behind 10+ minutes of other dailies!
+                    if not force_single and cls.task_id != WudaoDahuiTask.task_id:
+                        self._run_due_scheduled_game_events(only_prefix="wudao_guess_")
                     # Before entering Chat / Region / Infinite SS+ Camp, circle back to 忍阶 to claim any daily quests
                     # completed by Bounty / Village Trial / Workshop / Weekend / Battle Pass!
                     if not rank_return_claimed and cls.task_id in tail_task_ids:
@@ -807,8 +942,8 @@ class DailyRunner:
                                 break
 
                     self._notify(cls.task_id, "running", "执行中...")
-                    # Avoid self-preempting when clan_daily itself is running (its own war_first runs Clan War first!)
-                    is_clan_self = (cls.task_id == ClanDailyTask.task_id)
+                    # Avoid self-preempting when clan_daily / wudao_dahui itself is running
+                    is_clan_self = cls.task_id in (ClanDailyTask.task_id, WudaoDahuiTask.task_id)
                     prev_inh_self = bool(getattr(self.nav, "_preempt_inhibited", False))
                     if is_clan_self:
                         setattr(self.nav, "_preempt_inhibited", True)
@@ -831,6 +966,10 @@ class DailyRunner:
                     if is_clan_self and ClanDailyTask._clan_war_schedule_state()[0] == "active":
                         war_evidence=next((d for d in res.details if clan_war_verified_complete(d)),"")
                         if war_evidence:self._mark_clan_war_done_today(war_evidence)
+                except WudaoKnockoutPreemptError as wd_exc:
+                    wd_res = self._execute_preempted_wudao_knockout(str(wd_exc), phase=getattr(wd_exc, "phase", "knockout"))
+                    results.append(wd_res)
+                    continue
                 except ClanWarPreemptError as cw_exc:
                     cw_res = self._execute_preempted_clan_war(str(cw_exc))
                     results.append(cw_res)
@@ -978,6 +1117,9 @@ class DailyRunner:
                     deferred_rice_ball = still_deferred
                 if getattr(self.nav, "_pending_rank_quests", None):
                     _maybe_run_rank_return_claim("饭团恢复续跑完毕")
+        except WudaoKnockoutPreemptError as wd_exc:
+            wd_res = self._execute_preempted_wudao_knockout(str(wd_exc), phase=getattr(wd_exc, "phase", "knockout"))
+            results.append(wd_res)
         except ClanWarPreemptError as cw_exc:
             cw_res = self._execute_preempted_clan_war(str(cw_exc))
             results.append(cw_res)
@@ -1101,7 +1243,12 @@ class DailyRunner:
                     logger.info("[定时调度] 开始新一轮全量日常任务 (游戏日: %s)", effective_day)
                     day_results = self.run_once(mode_label="24h定时全量")
                     pending_daily_ids = self._daily_retry_ids(day_results)
-                    retry_at = time.time() + poll_min * 60
+                    was_preempt_only = (
+                        len(day_results) == 1
+                        and day_results[0].name in (ClanDailyTask.display_name, WudaoDahuiTask.display_name)
+                        and bool(pending_daily_ids)
+                    )
+                    retry_at = 0.0 if was_preempt_only else (time.time() + poll_min * 60)
                     arena_res = [r for r in day_results if name_to_id.get(r.name) == "arena_daily"]
                     if _is_in_arena_21h_window(started_cn) and arena_rank_reward_verified(arena_res):
                         arena_21h_claimed_day = effective_day
@@ -1178,10 +1325,34 @@ class DailyRunner:
                         logger.info("[智能红点巡检] 无新红点且定时任务仍在运行，本轮零打扰跳过。")
                     pending_rice_ball_ids=list(dict.fromkeys([*pending_rice_ball_ids,*self._pending_rice_ball_ids]))
 
-                logger.info("[定时调度] 本轮完成，等待 %d 分钟后再次巡检...", poll_min)
+                sleep_sec = float(poll_min * 60)
+                w_duel_d = ((self.cfg.get("parrot", {}) or {}).get("duel", {}) or {}) if isinstance(self.cfg, dict) else {}
+                if w_duel_d.get("wudao_dahui", False) and (w_duel_d.get("wudao_guess", True) or w_duel_d.get("wudao_claim_rewards", True)):
+                    _now_cn = datetime.now(cn_tz)
+                    _gday = NinjaCabinTrainingTask(self.nav, self.cfg)._game_day(_now_cn)
+                    _wstore = self._checkpoint_store()
+                    _done_wins = {
+                        wid for wid, _, _ in WudaoDahuiTask.KNOCKOUT_GUESS_WINDOWS_CN
+                        if _wstore.get_record("_scheduled_" + wid, day=_gday)
+                    }
+                    w_wait = WudaoDahuiTask.seconds_until_next_guess_window(_now_cn, done_windows=_done_wins)
+                    if w_wait is not None:
+                        # Wake right before 19:58 knockout camp or ~40s into any remaining voting window!
+                        target_wait = max(25.0, w_wait + 40.0)
+                        if target_wait < sleep_sec:
+                            sleep_sec = target_wait
+                            logger.info("[武道大会竞猜调度] 距下轮竞猜/领奖窗口约 %.0f 秒，缩短休眠至 %.0f 秒精准唤醒！", w_wait, sleep_sec)
+                    # Also wake right at 19:58 Beijing if knockout camp hasn't run today yet!
+                    _now_s = _now_cn.hour * 3600 + _now_cn.minute * 60 + _now_cn.second
+                    if getattr(self, "_wudao_knockout_done_cn_date", "") != _now_cn.strftime("%Y-%m-%d") and 19 * 3600 <= _now_s < 19 * 3600 + 58 * 60:
+                        _to_camp = float(19 * 3600 + 58 * 60 + 5 - _now_s)
+                        if _to_camp < sleep_sec:
+                            sleep_sec = max(20.0, _to_camp)
+                            logger.info("[武道大会蹲守调度] 距 19:58 淘汰赛抢占蹲守约 %.0f 秒，缩短休眠精准唤醒！", sleep_sec)
+                logger.info("[定时调度] 本轮完成，等待 %.1f 分钟后再次巡检...", sleep_sec / 60.0)
                 # Idle wait + invite peek MUST remain inside try/except KickedOfflineError/StopRequested!
                 if bool(self.cfg.get("safety", {}).get("auto_accept_clan_bounty_invite", True)):
-                    sleep_end = time.time() + poll_min * 60
+                    sleep_end = time.time() + sleep_sec
                     while time.time() < sleep_end:
                         self.nav.sleep(min(4.0, max(0.2, sleep_end - time.time())))
                         try:
@@ -1195,7 +1366,56 @@ class DailyRunner:
                         except Exception:
                             pass
                 else:
-                    self.nav.sleep(poll_min * 60)
+                    self.nav.sleep(sleep_sec)
+            except WudaoKnockoutPreemptError as wd_exc:
+                wd_started = datetime.now()
+                try:
+                    prev_inh_wp = bool(getattr(self.nav, "_preempt_inhibited", False))
+                    setattr(self.nav, "_preempt_inhibited", True)
+                    try:
+                        self.prepare()
+                    finally:
+                        setattr(self.nav, "_preempt_inhibited", prev_inh_wp)
+                    wd_res = self._execute_preempted_wudao_knockout(str(wd_exc), phase=getattr(wd_exc, "phase", "knockout"))
+                    rec = self.history.append_run(
+                        mode="24h武道大会淘汰赛优先抢占蹲守",
+                        started_at=wd_started,
+                        finished_at=datetime.now(),
+                        results=[wd_res],
+                        resources_before={},
+                        resources_after=self._safe_read_resources(),
+                    )
+                    if self._on_history_saved:
+                        try:
+                            self._on_history_saved(rec)
+                        except Exception:
+                            pass
+                except StopRequested:
+                    logger.info("定时调度已按用户请求停止。")
+                    return
+                except KickedOfflineError:
+                    logger.warning("[顶号重登] 武道大会抢占期间检测到顶号，将休眠 %d 分钟后自动重登...", kicked_min)
+                    prev_inh_wd = bool(getattr(self.nav, "_preempt_inhibited", False))
+                    setattr(self.nav, "_preempt_inhibited", True)
+                    try:
+                        self.nav.sleep(kicked_min * 60)
+                        self.adb.force_stop_game()
+                        self.nav.sleep(3.0)
+                        if hasattr(self.nav, "boot_game_to_home"):
+                            self.nav.boot_game_to_home(max_wait_sec=150.0, launch_if_needed=True)
+                        else:
+                            self.adb.launch_game()
+                            self.nav.sleep(10.0)
+                    except StopRequested:
+                        logger.info("定时调度已按用户请求停止。")
+                        return
+                    except Exception as relog_e:
+                        logger.warning("[顶号重登] 重启游戏过程异常，下轮继续重试: %s", relog_e)
+                    finally:
+                        setattr(self.nav, "_preempt_inhibited", prev_inh_wd)
+                except Exception as wd_e:
+                    logger.exception("[武道大会抢占] 24h调度执行武道大会淘汰赛蹲守异常: %s", wd_e)
+                continue
             except ClanWarPreemptError as cw_exc:
                 cw_started = datetime.now()
                 try:

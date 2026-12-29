@@ -196,6 +196,33 @@ class BountyDailyTask(BaseTask):
                            "当前页 OCR: %s", attempt + 1, seen[:120] or "(无文字)")
         return None
 
+    def _should_interrupt_for_wudao_guess(self, now=None) -> Optional[str]:
+        """During long-running Bounty/SS+ camping, interrupt promptly once a 5-min Wudao knockout voting
+        window is >=35s open (crowd % populated) and not yet checkpointed today!"""
+        if not callable(getattr(self.nav, "_timed_maintenance_fn", None)):
+            return None
+        w_duel = ((self.cfg.get("parrot", {}) or {}).get("duel", {}) or {}) if isinstance(self.cfg, dict) else {}
+        if not (w_duel.get("wudao_dahui", False) and (w_duel.get("wudao_guess", True) or w_duel.get("wudao_claim_rewards", True))):
+            return None
+        from datetime import datetime, timedelta, timezone
+        from nmd3.tasks.parrot_parity import WudaoDahuiTask
+        cn_tz = timezone(timedelta(hours=8))
+        cn = datetime.now(cn_tz) if now is None else WudaoDahuiTask._to_beijing_dt(now)
+        wid = WudaoDahuiTask.knockout_guess_window_id(cn)
+        if wid is None:
+            return None
+        start_m = next((s for w, s, _ in WudaoDahuiTask.KNOCKOUT_GUESS_WINDOWS_CN if w == wid), 0)
+        elapsed_sec = (cn.hour * 60 + cn.minute - start_m) * 60 + cn.second
+        if elapsed_sec < 35:
+            return None
+        try:
+            gday = self._game_day(cn)
+            if self._checkpoint_store().get_record("_scheduled_" + wid, day=gday):
+                return None
+        except Exception:
+            pass
+        return wid
+
     def _run_periodic_maintenance_and_reenter_bounty(self, reason: str, reopen_scroll: str = "") -> bool:
         """Step out of Bounty Hall, run one periodic timed-task pass (patrol/cabin/friends/mail/pouches/pass/rank/trial),
         then immediately re-enter 集会所 -> 悬赏令 (and optionally re-unroll daily or call scroll) to keep camping!
@@ -1926,14 +1953,21 @@ class BountyDailyTask(BaseTask):
         while (hunt_budget_sec <= 0 or (time.time() - hunt_start < hunt_budget_sec)) and self._current_game_day() == start_day:
             self.nav.check_control()
             # Periodically step out during long-running / unlimited camping to run enabled timed tasks, then resume!
-            if time.time() - last_maint_ts >= maint_interval:
-                logger.info(
-                    "[%s] 已持续蹲守 %d 分钟 (累计刷新 %d 次)，暂离穿插一轮定时任务后再回来继续蹲！",
-                    label,
-                    int((time.time() - last_maint_ts) // 60),
-                    refreshes,
-                )
-                if self._run_periodic_maintenance_and_reenter_bounty(f"{label}定时穿插巡检", reopen_scroll="call"):
+            wudao_win = self._should_interrupt_for_wudao_guess()
+            if wudao_win or time.time() - last_maint_ts >= maint_interval:
+                if wudao_win:
+                    logger.info("[%s] 武道大会竞猜窗口「%s」已开启，立即暂离去跟风投票/领奖后再回来继续蹲！", label, wudao_win)
+                else:
+                    logger.info(
+                        "[%s] 已持续蹲守 %d 分钟 (累计刷新 %d 次)，暂离穿插一轮定时任务后再回来继续蹲！",
+                        label,
+                        int((time.time() - last_maint_ts) // 60),
+                        refreshes,
+                    )
+                if self._run_periodic_maintenance_and_reenter_bounty(
+                    f"武道大会竞猜({wudao_win})" if wudao_win else f"{label}定时穿插巡检",
+                    reopen_scroll="call",
+                ):
                     maint_passes += 1
                     last_maint_ts = time.time()
                     need_sync = True
@@ -2276,8 +2310,12 @@ class BountyDailyTask(BaseTask):
                 self.nav.check_control()
                 if max_help > 0 and helped >= max_help:
                     break
-                if time.time() - last_maint_ts >= maint_interval:
-                    if self._run_periodic_maintenance_and_reenter_bounty("悬赏帮打定时穿插巡检", reopen_scroll="call"):
+                wudao_win = self._should_interrupt_for_wudao_guess()
+                if wudao_win or time.time() - last_maint_ts >= maint_interval:
+                    if self._run_periodic_maintenance_and_reenter_bounty(
+                        f"武道大会竞猜({wudao_win})" if wudao_win else "悬赏帮打定时穿插巡检",
+                        reopen_scroll="call",
+                    ):
                         last_maint_ts = time.time()
                         board_misses = 0
                     elif callable(getattr(self.nav, "_timed_maintenance_fn", None)):
@@ -2321,8 +2359,12 @@ class BountyDailyTask(BaseTask):
             self.nav.check_control()
             if max_help > 0 and helped >= max_help:
                 break
-            if time.time() - last_maint_ts >= maint_interval:
-                if self._run_periodic_maintenance_and_reenter_bounty("悬赏帮打定时穿插巡检", reopen_scroll="daily"):
+            wudao_win = self._should_interrupt_for_wudao_guess()
+            if wudao_win or time.time() - last_maint_ts >= maint_interval:
+                if self._run_periodic_maintenance_and_reenter_bounty(
+                    f"武道大会竞猜({wudao_win})" if wudao_win else "悬赏帮打定时穿插巡检",
+                    reopen_scroll="daily",
+                ):
                     last_maint_ts = time.time()
                     board_misses = 0
                     self._verified_daily_grade = None

@@ -3195,9 +3195,9 @@ class Nmd3AssistantGUI(tk.Tk):
                 ("parrot.duel.wudao_points", "武道会积分赛", du.get("wudao_points", False)),
                 ("parrot.duel.wudao_guess", "武道会竞猜", du.get("wudao_guess", True)),
                 ("parrot.duel.wudao_claim_rewards", "领取参赛奖励和头像", du.get("wudao_claim_rewards", True)),
-                ("parrot.duel.wudao_guess_screenshot", "竞猜奖励截图", du.get("wudao_guess_screenshot", False), "待开放核验"),
+                ("parrot.duel.wudao_guess_screenshot", "竞猜奖励截图", du.get("wudao_guess_screenshot", False)),
             ], cols=2)
-            note(c, "积分赛会影响真人积分；须勾选领奖以核验完成。")
+            note(c, "支持天枢/天璇/天玑/天权四组（积分赛、淘汰赛跟风投票、获胜礼盒领奖与奖励截图，24h托管自动按北京时间窗口执行）；积分赛会影响真人积分。")
 
         if "clan_abyss" in sections:
             cl = sub("clan")

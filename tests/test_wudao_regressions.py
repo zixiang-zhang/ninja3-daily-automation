@@ -428,4 +428,270 @@ class WudaoTests(unittest.TestCase):
         self.assertNotIn((866, 433), taps4)
         self.assertNotIn((655, 446), taps4)
 
+    def test_live_knockout_page_rows_confirm_modal_and_gift_box_fixtures(self):
+        v = VisionEngine(ROOT / "assets/templates")
+        nav = object.__new__(GameNavigator)
+        nav.vision = v
+        nav.cfg = {}
+        nav.safety = {}
+        task = WudaoDahuiTask(nav, {})
+
+        r4_unvoted = cv2.imread(str(ROOT / "tests/fixtures/wudao_ko_r4_unvoted.png"))
+        r4_voted = cv2.imread(str(ROOT / "tests/fixtures/wudao_ko_r4_voted.png"))
+        confirm_img = cv2.imread(str(ROOT / "tests/fixtures/wudao_ko_vote_confirm.png"))
+        r8_inprog = cv2.imread(str(ROOT / "tests/fixtures/wudao_ko_r8_inprogress.png"))
+        r8_claim = cv2.imread(str(ROOT / "tests/fixtures/wudao_ko_r8_claimable.png"))
+        r8_done = cv2.imread(str(ROOT / "tests/fixtures/wudao_ko_r8_all_claimed.png"))
+
+        for im in (r4_unvoted, r4_voted, r8_inprog, r8_claim, r8_done):
+            self.assertEqual(nav.detect_page(im), "wudao_knockout")
+            self.assertTrue(task._knockout(im))
+
+        # 4强赛 unvoted: Match 0 left=93.9% vs right=6.1%, Match 1 left=19.2% vs right=80.8%, both active red!
+        row0 = task._inspect_knockout_row(r4_unvoted, 170)
+        row1 = task._inspect_knockout_row(r4_unvoted, 288)
+        self.assertTrue(row0["l_red"] and row0["r_red"])
+        self.assertAlmostEqual(row0["l_pct"], 93.9, places=1)
+        self.assertAlmostEqual(row0["r_pct"], 6.1, places=1)
+        self.assertTrue(row1["l_red"] and row1["r_red"])
+        self.assertAlmostEqual(row1["l_pct"], 19.2, places=1)
+        self.assertAlmostEqual(row1["r_pct"], 80.8, places=1)
+
+        # 4强赛 voted: Match 0 left=已投票(red) / right=gray; Match 1 left=gray / right=已投票(red)!
+        vrow0 = task._inspect_knockout_row(r4_voted, 170)
+        vrow1 = task._inspect_knockout_row(r4_voted, 288)
+        self.assertTrue(vrow0["l_red"] and not vrow0["r_red"] and "已投票" in vrow0["l_txt"])
+        self.assertTrue(not vrow1["l_red"] and vrow1["r_red"] and "已投票" in vrow1["r_txt"])
+
+        # Vote confirmation dialog detected accurately (even though top header stays visible behind translucent modal!)
+        self.assertTrue(task._is_knockout_vote_confirm(confirm_img))
+        self.assertFalse(task._is_knockout_vote_confirm(r4_unvoted))
+
+        # Glowing winning-vote gift box template matches claimable screen and NEVER matches claimed/unvoted/in-progress!
+        gift = task._find_knockout_gift_slot(r8_claim, "8强赛")
+        self.assertIsNotNone(gift)
+        self.assertLess(abs(gift[0] - 119), 20)
+        self.assertLess(abs(gift[1] - 178), 20)
+        self.assertIsNone(task._find_knockout_gift_slot(r8_done, "8强赛"))
+        self.assertIsNone(task._find_knockout_gift_slot(r4_unvoted, "4强赛"))
+        self.assertIsNone(task._find_knockout_gift_slot(r8_inprog, "8强赛"))
+
+        # Live 冠军赛 (full-screen blue-vs-red splash layout!) detection, bottom buttons, percentages & colors!
+        final_voted = cv2.imread(str(ROOT / "tests/fixtures/wudao_ko_final_voted.png"))
+        self.assertEqual(nav.detect_page(final_voted), "wudao_knockout")
+        self.assertEqual(task._read_knockout_round_header(final_voted)[0], "冠军赛")
+        self.assertTrue(WudaoDahuiTask._is_knockout_splash_round("冠军赛"))
+        self.assertTrue(WudaoDahuiTask._is_knockout_splash_round("季军赛"))
+        fp = task._inspect_knockout_pair(final_voted, WudaoDahuiTask.KNOCKOUT_SPLASH_LEFT_XY, WudaoDahuiTask.KNOCKOUT_SPLASH_RIGHT_XY)
+        self.assertIn("已投票", fp["l_txt"])
+        self.assertIn("投票", fp["r_txt"])
+        self.assertTrue(fp["l_red"])      # active blue button!
+        self.assertFalse(fp["r_red"])     # disabled gray button!
+        self.assertAlmostEqual(fp["l_pct"], 45.5, places=1)
+        self.assertAlmostEqual(fp["r_pct"], 54.5, places=1)
+        self.assertEqual(task._knockout_has_open_vote(final_voted, "冠军赛"), (False, True))
+        self.assertIsNone(task._find_knockout_gift_slot(final_voted, "冠军赛"))
+        # Bo3 冠军赛 intermission (0 VS 1, 1分钟24秒后比赛开始) is NOT finished; only 「已结束」 marks finals finished!
+        self.assertFalse(task._knockout_round_is_finished(final_voted, "1分钟24秒后比赛开始", "冠军赛"))
+        self.assertTrue(task._knockout_round_is_finished(final_voted, "已结束", "冠军赛"))
+
+    def test_vote_knockout_follows_higher_crowd_pct_and_skips_inprogress(self):
+        v = VisionEngine(ROOT / "assets/templates")
+        r4_unvoted = cv2.imread(str(ROOT / "tests/fixtures/wudao_ko_r4_unvoted.png"))
+        r4_voted = cv2.imread(str(ROOT / "tests/fixtures/wudao_ko_r4_voted.png"))
+        confirm_img = cv2.imread(str(ROOT / "tests/fixtures/wudao_ko_vote_confirm.png"))
+        r8_inprog = cv2.imread(str(ROOT / "tests/fixtures/wudao_ko_r8_inprogress.png"))
+
+        # Simulate: Row 0 unvoted -> tap left (218,170) -> confirm popup -> tap 确定 -> Row 0 voted (and Row 1 still unvoted)
+        r4_mid = r4_unvoted.copy()
+        r4_mid[125:235, :] = r4_voted[125:235, :]
+        # Step sequence of captures inside _vote_knockout_current_round:
+        # 1) init cur=r4_unvoted, 2) page_idx=0 cur=r4_unvoted,
+        # 3) after tap (218,170) -> confirm_img, 4) after tap 确定 -> r4_mid,
+        # 5) after tap (1066,288) -> confirm_img, 6) after tap 确定 -> r4_voted
+        seq = [r4_unvoted, r4_unvoted, confirm_img, r4_mid, confirm_img, r4_voted]
+        idx = [0]
+        def _cap(*a, **kw):
+            im = seq[min(idx[0], len(seq) - 1)]
+            idx[0] += 1
+            return im
+        nav = SimpleNamespace(
+            vision=v,
+            detect_page=Mock(return_value="wudao_knockout"),
+            capture=Mock(side_effect=_cap),
+            tap=Mock(),
+            swipe=Mock(),
+            sleep=Mock(),
+            check_control=Mock(),
+        )
+        task = WudaoDahuiTask(nav, {"parrot": {"duel": {"wudao_guess": True}}})
+        task.note_progress = Mock()
+        details = []
+        voted_now, already, rtitle = task._vote_knockout_current_round("天枢", details)
+        self.assertEqual((voted_now, already, rtitle), (2, 0, "4强赛"))
+        taps = [(c.args[0], c.args[1]) for c in nav.tap.call_args_list]
+        # Match 0: 93.9% > 6.1% -> left (218, 170); Match 1: 80.8% > 19.2% -> right (1066, 288); plus 2 yellow 确定 clicks!
+        self.assertEqual(taps[0], (218, 170))
+        self.assertGreater(taps[1][0], 680)
+        self.assertEqual(taps[2], (1066, 288))
+        self.assertGreater(taps[3][0], 680)
+        self.assertTrue(any("4强赛跟风投票:本次2场" in d for d in details))
+
+        # In-progress screen (观战): NEVER taps anything!
+        nav2 = SimpleNamespace(
+            vision=v,
+            detect_page=Mock(return_value="wudao_knockout"),
+            capture=Mock(return_value=r8_inprog),
+            tap=Mock(),
+            swipe=Mock(),
+            sleep=Mock(),
+            check_control=Mock(),
+        )
+        t2 = WudaoDahuiTask(nav2, {"parrot": {"duel": {"wudao_guess": True}}})
+        d2 = []
+        self.assertEqual(t2._vote_knockout_current_round("天枢", d2)[:2], (0, 0))
+        nav2.tap.assert_not_called()
+
+    def test_claim_knockout_gift_box_verifies_disappearance_and_screenshots(self):
+        v = VisionEngine(ROOT / "assets/templates")
+        r8_claim = cv2.imread(str(ROOT / "tests/fixtures/wudao_ko_r8_claimable.png"))
+        r8_done = cv2.imread(str(ROOT / "tests/fixtures/wudao_ko_r8_all_claimed.png"))
+        # Fake 恭喜获得 popup frame with clear text
+        popup = np.zeros((720, 1280, 3), np.uint8)
+        seq = [r8_claim, popup, r8_done, r8_done]
+        idx = [0]
+        def _cap(*a, **kw):
+            im = seq[min(idx[0], len(seq) - 1)]
+            idx[0] += 1
+            return im
+        nav = SimpleNamespace(
+            vision=v,
+            detect_page=Mock(return_value="wudao_knockout"),
+            capture=Mock(side_effect=_cap),
+            tap=Mock(),
+            tap_text=Mock(return_value=True),
+            dismiss_reward_popups=Mock(),
+            save_shot=Mock(),
+            check_control=Mock(),
+        )
+        # Stub read_text_concat only on the blank popup frame so 恭喜获得 branch runs
+        orig_read = v.read_text_concat
+        def _read(im, roi=None):
+            if im is popup and roi == (460, 70, 820, 180):
+                return "恭喜获得"
+            return orig_read(im, roi=roi)
+        nav.vision = SimpleNamespace(
+            match_template=v.match_template,
+            read_text_concat=_read,
+            find_all_text=v.find_all_text,
+            find_text=v.find_text,
+            has_paid_currency=v.has_paid_currency,
+            is_safe_non_jade_roi=v.is_safe_non_jade_roi,
+        )
+        task = WudaoDahuiTask(nav, {"parrot": {"duel": {"wudao_guess_screenshot": True}}})
+        task.note_progress = Mock()
+        self.assertEqual(task._claim_knockout_rewards_in_current_view("天枢", "8强赛"), 1)
+        nav.tap.assert_called_once()
+        tx, ty = nav.tap.call_args.args[:2]
+        self.assertLess(abs(tx - 119), 20)
+        self.assertLess(abs(ty - 178), 20)
+        nav.save_shot.assert_called_once()
+
+    def test_knockout_schedule_windows_and_runner_due_events(self):
+        from datetime import datetime, timedelta, timezone
+        from nmd3.core.runner import scheduled_game_event_ids
+
+        cn = timezone(timedelta(hours=8))
+        jp = timezone(timedelta(hours=9))
+        win = WudaoDahuiTask.knockout_guess_window_id
+        self.assertEqual(win(datetime(2026, 12, 29, 19, 35, tzinfo=cn)), "wudao_guess_champion")
+        self.assertEqual(win(datetime(2026, 12, 29, 20, 2, tzinfo=cn)), "wudao_guess_r16")
+        self.assertIsNone(win(datetime(2026, 12, 29, 20, 7, tzinfo=cn)))
+        self.assertEqual(win(datetime(2026, 12, 29, 20, 17, tzinfo=cn)), "wudao_guess_r8")
+        # JST 21:32 == Beijing 20:32 -> 4强赛 voting window!
+        self.assertEqual(win(datetime(2026, 12, 29, 21, 32, tzinfo=jp)), "wudao_guess_r4")
+        self.assertEqual(win(datetime(2026, 12, 29, 20, 47, tzinfo=cn)), "wudao_guess_third")
+        self.assertEqual(win(datetime(2026, 12, 29, 21, 3, tzinfo=cn)), "wudao_guess_final")
+        self.assertEqual(win(datetime(2026, 12, 29, 21, 46, tzinfo=cn)), "wudao_guess_settle")
+        self.assertIsNone(win(datetime(2026, 12, 29, 22, 30, tzinfo=cn)))
+
+        # Wait calculation: 20:26:00 Beijing -> 240s until 20:30:00 (4强赛);
+        # once wudao_guess_r4 is done at 20:31:00, skips immediately to 20:45:00 (840s)!
+        self.assertEqual(WudaoDahuiTask.seconds_until_next_guess_window(datetime(2026, 12, 29, 20, 26, tzinfo=cn)), 240.0)
+        self.assertEqual(
+            WudaoDahuiTask.seconds_until_next_guess_window(
+                datetime(2026, 12, 29, 20, 31, tzinfo=cn),
+                done_windows={"wudao_guess_r4"},
+            ),
+            840.0,
+        )
+        self.assertEqual(WudaoDahuiTask.seconds_until_next_guess_window(datetime(2026, 12, 29, 22, 0, tzinfo=cn)), 0.0)
+        self.assertIsNone(
+            WudaoDahuiTask.seconds_until_next_guess_window(
+                datetime(2026, 12, 29, 22, 0, tzinfo=cn),
+                done_windows={"wudao_guess_settle"},
+            )
+        )
+        self.assertIsNone(WudaoDahuiTask.seconds_until_next_guess_window(datetime(2026, 12, 29, 22, 20, tzinfo=cn)))
+
+        # Runner integration: only fires when wudao_dahui is enabled!
+        cfg_on = {"duel": {"arena": {"enabled": False}}, "parrot": {"duel": {"wudao_dahui": True, "wudao_guess": True}}}
+        cfg_off = {"duel": {"arena": {"enabled": False}}, "parrot": {"duel": {"wudao_dahui": False, "wudao_guess": True}}}
+        self.assertEqual(scheduled_game_event_ids(cfg_on, datetime(2026, 12, 29, 21, 32, tzinfo=jp)), ["wudao_guess_r4"])
+        self.assertEqual(scheduled_game_event_ids(cfg_off, datetime(2026, 12, 29, 21, 32, tzinfo=jp)), [])
+
+        # Bounty/SS+ camping preemption: waits >=35s after window start, skips once checkpointed!
+        from nmd3.tasks.assembly import BountyDailyTask
+        bt = object.__new__(BountyDailyTask)
+        bt.cfg = cfg_on
+        bt.nav = SimpleNamespace(_timed_maintenance_fn=Mock())
+        bt._game_day = lambda dt=None: "2026-12-29"
+        done_map = {}
+        bt._checkpoint_store = lambda: SimpleNamespace(get_record=lambda k, day=None: done_map.get((k, day)))
+        self.assertIsNone(bt._should_interrupt_for_wudao_guess(datetime(2026, 12, 29, 20, 45, 20, tzinfo=cn)))
+        self.assertEqual(bt._should_interrupt_for_wudao_guess(datetime(2026, 12, 29, 20, 45, 45, tzinfo=cn)), "wudao_guess_third")
+        done_map[("_scheduled_wudao_guess_third", "2026-12-29")] = {"summary": "ok"}
+        self.assertIsNone(bt._should_interrupt_for_wudao_guess(datetime(2026, 12, 29, 20, 46, 0, tzinfo=cn)))
+
+    def test_wudao_knockout_preempt_due_and_camp_non_knockout_fast_exit(self):
+        from datetime import datetime, timedelta, timezone
+        from nmd3.core.navigator import ClanWarPreemptError, WudaoKnockoutPreemptError
+        from nmd3.core.runner import DailyRunner
+
+        cn = timezone(timedelta(hours=8))
+        jp = timezone(timedelta(hours=9))
+        cfg_on = {"parrot": {"duel": {"wudao_dahui": True, "wudao_guess": True, "wudao_claim_rewards": True}}}
+        cfg_off = {"parrot": {"duel": {"wudao_dahui": False, "wudao_guess": True}}}
+
+        # 1) Preemption time windows (Beijing time, JST auto-converted!)
+        self.assertIsNone(DailyRunner.is_wudao_knockout_preempt_due(cfg_off, now_utc=datetime(2026, 12, 29, 20, 50, tzinfo=cn)))
+        self.assertIsNone(DailyRunner.is_wudao_knockout_preempt_due(cfg_on, now_utc=datetime(2026, 12, 29, 19, 29, tzinfo=cn)))
+        self.assertEqual(DailyRunner.is_wudao_knockout_preempt_due(cfg_on, now_utc=datetime(2026, 12, 29, 19, 35, tzinfo=cn))[0], "champion")
+        self.assertIsNone(DailyRunner.is_wudao_knockout_preempt_due(cfg_on, champion_done_date="2026-12-29", now_utc=datetime(2026, 12, 29, 19, 35, tzinfo=cn)))
+        self.assertIsNone(DailyRunner.is_wudao_knockout_preempt_due(cfg_on, now_utc=datetime(2026, 12, 29, 19, 56, tzinfo=cn)))
+        # JST 21:50 == Beijing 20:50 -> knockout camp preemption!
+        self.assertEqual(DailyRunner.is_wudao_knockout_preempt_due(cfg_on, now_utc=datetime(2026, 12, 29, 21, 50, tzinfo=jp))[0], "knockout")
+        self.assertIsNone(DailyRunner.is_wudao_knockout_preempt_due(cfg_on, knockout_done_date="2026-12-29", now_utc=datetime(2026, 12, 29, 21, 50, tzinfo=jp)))
+        self.assertIsNone(DailyRunner.is_wudao_knockout_preempt_due(cfg_on, now_utc=datetime(2026, 12, 29, 21, 56, tzinfo=cn)))
+
+        # 2) Subclass check: WudaoKnockoutPreemptError is a ClanWarPreemptError so every task guard propagates it!
+        self.assertTrue(issubclass(WudaoKnockoutPreemptError, ClanWarPreemptError))
+
+        # 3) Non-knockout day fast exit: run_knockout_camp sees no group in knockout -> returns ok immediately!
+        nav = SimpleNamespace(
+            detect_page=Mock(return_value="wudao"),
+            capture=Mock(return_value="overview"),
+            return_home=Mock(return_value=True),
+            check_control=Mock(),
+        )
+        t = WudaoDahuiTask(nav, cfg_on)
+        t._capture_raw = Mock(return_value="overview")
+        t._knockout = Mock(return_value=False)
+        t._bracket = Mock(return_value=False)
+        t._group_states = Mock(return_value=[("天枢", "settled", "已结束"), ("天璇", "active", "正在进行积分赛"), ("天玑", "future", "开放时间"), ("天权", "future", "开放时间")])
+        res = t.run_knockout_camp(phase="knockout")
+        self.assertEqual(res.status, "ok")
+        self.assertIn("无进行中的武道大会淘汰赛", res.summary)
+        nav.return_home.assert_called_once()
+
 if __name__=="__main__":unittest.main()
