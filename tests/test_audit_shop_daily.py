@@ -175,6 +175,65 @@ class AuditShopDailyTests(unittest.TestCase):
         self.assertIn("MAX后购买按钮未核验",r.summary)
         nav.tap.assert_called_once()  # card only, never old buy coordinate
 
+    def test_mystery_merged_price_requires_matching_item_total_and_currency(self):
+        nav = self._mock_mystery_shop()
+        task = MysteryShopTask(nav, {})
+        def check(text, quantity=3, title="风纹石"):
+            box = TextBox(text, .99, 601, 518, 776, 556)
+            return task._purchase_button_status("dialog", box, "风纹石 限购数量(3/3) MAX", title,
+                                                "5000", quantity, False)
+        self.assertEqual(check("5000购买", 1), "")
+        self.assertEqual(check("15000 购买"), "")
+        for text in ("1500购买", "15000购买一次", "¥15000购买", "15勾玉购买", "已购买"):
+            self.assertTrue(check(text), text)
+        self.assertTrue(check("15000购买", title="雷纹石"))
+        nav.vision.has_paid_currency.return_value = True
+        self.assertTrue(check("15000购买"))
+        # A text-only box further right must still check the currency around x=570.
+        self.assertTrue(task._purchase_button_status(
+            "dialog", TextBox("购买", .99, 714, 521, 775, 556), "", "风纹石", "5000", 1, False))
+        guard = nav.vision.has_paid_currency.call_args.args[1]
+        self.assertLessEqual(guard[0], 550)
+        self.assertGreaterEqual(guard[2], 795)
+
+    def test_mystery_merged_price_max_rechecks_final_total_and_counts(self):
+        nav = self._mock_mystery_shop("5000")
+        v = nav.vision
+        original_read = v.read_text_concat.side_effect
+        count_roi = MysteryShopTask.SLOTS[0][2]
+        def read(img, roi=None):
+            if roi == count_roi:
+                return "剩余次数：0/3" if img == "after" else "剩余次数：3/3"
+            if roi == (220, 160, 1060, 580):
+                return "金钥匙 限购数量(3/3) MAX" if img in ("one", "max") else ""
+            return original_read(img, roi)
+        v.read_text_concat.side_effect = read
+        v.find_text.side_effect = [TextBox("5000购买", .99, 608, 518, 777, 557),
+                                   TextBox("15000购买", .99, 601, 518, 776, 556)]
+        nav.capture.side_effect = ["one", "max", "after"]
+        nav.tap_text.side_effect = lambda label, **kwargs: label == "MAX"
+        cfg = {"daily": {"mystery_shop": {"buy_items": {"金钥匙": True}}}}
+        with patch("nmd3.tasks.shop_summon._tap_shop_bottom_tab", return_value=(True, "shop")):
+            result = MysteryShopTask(nav, cfg)._run_core(False)
+        self.assertEqual(result.status, "ok")
+        self.assertIn("金钥匙×3", result.summary)
+        self.assertEqual(nav.tap.call_count, 2)
+        nav.tap.assert_called_with(688, 537, wait=1.0)
+
+    def test_mystery_stuck_modal_stops_before_next_slot_and_refresh(self):
+        nav = self._mock_mystery_shop()
+        nav.capture.return_value = "modal"
+        nav.vision.mean_brightness.side_effect = lambda img, roi: 124 if img == "modal" else 220
+        nav.vision.has_text.return_value = True
+        nav.vision.find_text.side_effect = [TextBox("购买", .99, 620, 550, 680, 580), None]
+        nav.tap_text.side_effect = lambda label, **kwargs: label == "MAX"
+        cfg = {"daily": {"mystery_shop": {"buy_items": {"金钥匙": True}, "jade_refresh_count": 1}}}
+        with patch("nmd3.tasks.shop_summon._tap_shop_bottom_tab", return_value=(True, "shop")):
+            result = MysteryShopTask(nav, cfg)._run_core(False)
+        self.assertEqual(result.status, "partial")
+        self.assertIn("停止后续购买和刷新", result.summary)
+        self.assertEqual([c.args[:2] for c in nav.tap.call_args_list], [(131, 240), (450, 50)])
+
     def test_refresh_unchanged_counter_stops_immediately(self):
         nav=self._mock_mystery_shop()
         nav.vision.mean_brightness.return_value=100

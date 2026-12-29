@@ -771,7 +771,7 @@ class BountyDailyTask(BaseTask):
         ):
             free_btn = self.nav.vision.find_text(pop, ["免费", "领取", "购买", "确定"], roi=btn_roi)
             btn_text = re.sub(r"\s+", "", free_btn.text or "") if free_btn is not None else ""
-            if btn_text in ("免费", "免费领取", "领取", "购买", "确定"):
+            if btn_text in ("首次购买免费", "首次免费", "免费", "免费领取", "领取", "购买", "确定"):
                 self.nav.tap(free_btn.cx, free_btn.cy, wait=1.3)
                 reward = self.nav.capture(check_drift=False)
                 reward_txt = self.nav.vision.read_text_concat(reward, roi=(430, 155, 860, 545))
@@ -1158,32 +1158,49 @@ class BountyDailyTask(BaseTask):
                 return img
         return None
 
+    def _daily_card_grade(self, img: np.ndarray, px: int, py: int) -> Optional[str]:
+        """Read only the badge above and left of this card's join button (1280×720)."""
+        # The live board uses a stylized letter without 级. Check both its
+        # saturated outline and its lighter strokes, away from the boss avatar.
+        roi = (px - 302, py - 120, px - 228, py - 40)
+        x1, y1, x2, y2 = roi
+        if x1 < 0 or y1 < 0 or x2 > img.shape[1] or y2 > img.shape[0]:
+            return None
+        h, s, v = cv2.split(cv2.cvtColor(img[y1:y2, x1:x2], cv2.COLOR_BGR2HSV))
+        for grade, low, high in (("A", 130, 169), ("B", 80, 116), ("C", 26, 52)):
+            hue = (h >= low) & (h <= high)
+            outline = hue & (s >= 60) & (v < 155)
+            if not 600 <= np.count_nonzero(outline) <= 1300:
+                continue
+            x, y, width, height = cv2.boundingRect(outline.astype(np.uint8))
+            if not (36 <= width <= 56 and 44 <= height <= 69 and 10 <= x <= 26 and 4 <= y <= 20):
+                continue
+            strokes = hue & (s >= 25) & (v > 170)
+            if 300 <= np.count_nonzero(strokes[y:y+height, x:x+width]) <= 950:
+                return grade
+
+        # Uncalibrated badges (including D) require an isolated OCR label.
+        # Never search a name or the word BOSS for a single matching letter.
+        boxes = self.nav.vision.ocr(img, roi=roi, min_score=0.90)
+        if len(boxes) == 1 and boxes[0].x2 - boxes[0].x1 >= 24 and boxes[0].y2 - boxes[0].y1 >= 30:
+            match = re.fullmatch(r"([DCBA])\s*级?", boxes[0].text.strip().upper())
+            if match:
+                return match.group(1)
+        return None
+
     def _try_join_visible_card(
-        self, img: np.ndarray, target_grades: List[str], trust_in_game_filter: bool = False
+        self, img: np.ndarray, target_grades: List[str], *, observed: Optional[set[str]] = None
     ) -> bool:
-        """Locate golden diamond '+' join buttons (<2ms) on visible bounty cards and tap immediately!
-        When `trust_in_game_filter=True` (e.g. 召令悬赏 where ● S / ● SS+ checkboxes already filter cards),
-        skip slow OCR on stylized calligraphy S/SS+ icons and tap the '+' button immediately.
-        """
-        plus_pts = self._find_bounty_join_plus_buttons(img)
-        if not plus_pts:
+        """Attempt at most one join, only for an explicitly selected daily grade."""
+        wanted = {g.upper() for g in target_grades} & {"D", "C", "B", "A"}
+        if not wanted:
             return False
-        want_upper = {g.upper() for g in target_grades}
-        for px, py in plus_pts:
-            if trust_in_game_filter or not want_upper:
-                logger.info("[悬赏令] 极速锁定金色「+」加入按钮 (%d, %d)，立即抢队加入！", px, py)
-                self.nav.adb.tap(px, py, jitter=2, delay_after=0.0)
-                return True
-            # For 每日悬赏 where multiple grades may coexist, inspect the grade corner left of '+'
-            gx1 = max(0, px - 335)
-            gy1 = max(0, py - 105)
-            gx2 = max(gx1 + 20, px - 195)
-            gy2 = min(img.shape[0], py + 15)
-            grade_txt = self.nav.vision.read_text_concat(img, roi=(gx1, gy1, gx2, gy2)).upper()
-            # Anchor on "X级": a bare letter anywhere (player name, BOSS) is not a grade.
-            found_grades = set(re.findall(r"(?<![A-Z])([DCBAS])\s*级", grade_txt))
-            if found_grades & {g for g in want_upper if g in ("D", "C", "B", "A", "S")}:
-                logger.info("[悬赏令] 发现匹配悬赏队伍 (%s)，极速点击「+」(%d, %d) 抢队...", grade_txt[:15], px, py)
+        for px, py in self._find_bounty_join_plus_buttons(img):
+            grade = self._daily_card_grade(img, px, py)
+            if observed is not None:
+                observed.add(grade or "?")
+            if grade in wanted:
+                logger.info("[悬赏令] 识别到 %s 级队伍，点击「+」(%d, %d) 抢队...", grade, px, py)
                 self.nav.adb.tap(px, py, jitter=2, delay_after=0.0)
                 return True
         return False
@@ -1211,6 +1228,7 @@ class BountyDailyTask(BaseTask):
 
         completed = 0
         consecutive_no_room = 0
+        unreadable_rounds = 0
 
         while self._current_game_day() == start_day:
             self.nav.check_control()
@@ -1221,6 +1239,7 @@ class BountyDailyTask(BaseTask):
                 if self._run_periodic_maintenance_and_reenter_bounty("每日悬赏蹲守定时穿插", reopen_scroll="daily"):
                     last_maint_ts = time.time()
                     consecutive_no_room = 0
+                    unreadable_rounds = 0
                 elif callable(getattr(self.nav, "_timed_maintenance_fn", None)):
                     logger.warning("[悬赏令] 定时穿插后未核验回到悬赏令大厅，中止每日悬赏盲点。")
                     break
@@ -1246,6 +1265,7 @@ class BountyDailyTask(BaseTask):
 
             logger.info("[悬赏令] 每日悬赏剩余 %s 次，尝试「%s」组队(目标=%s)...", rem_before, team_mode, "/".join(daily_grades))
             joined = False
+            observed: set[str] = set()
             first_room_img: Optional[np.ndarray] = None
             for _ref in range(6):
                 self.nav.check_control()
@@ -1284,7 +1304,7 @@ class BountyDailyTask(BaseTask):
                             break
                         after = self._fast_cap()
                 # Still on board -> only tap a visible grade-matching card '+'.
-                if self._is_daily_board(after) and self._try_join_visible_card(after, daily_grades):
+                if self._is_daily_board(after) and self._try_join_visible_card(after, daily_grades, observed=observed):
                     first_room_img = self._wait_leave_daily_board(4.0)
                     if first_room_img is not None:
                         joined = True
@@ -1295,11 +1315,21 @@ class BountyDailyTask(BaseTask):
 
             if not joined:
                 consecutive_no_room += 1
-                logger.info("[悬赏令] 暂未抢到匹配队伍 (第 %d 轮)，稍候继续蹲守直至打满...", consecutive_no_room)
+                # Empty boards and known non-target grades are normal. Only
+                # stop when every visible card repeatedly fails recognition.
+                unreadable_rounds = unreadable_rounds + 1 if observed == {"?"} else 0
+                if unreadable_rounds >= 5:
+                    logger.warning("[悬赏令] 连续 %d 轮发现队伍但无法识别等级，本次暂停每日悬赏，剩余 %s 次。",
+                                   unreadable_rounds, rem_before)
+                    return completed, rem_before
+                status = "/".join(sorted(observed)) or ("未进入房间" if team_mode == "create_room" else "无卡片")
+                logger.info("[悬赏令] 暂未抢到匹配队伍 (第 %d 轮，%s)，稍候继续蹲守直至打满...",
+                            consecutive_no_room, status)
                 self.nav.sleep(4.0 if consecutive_no_room >= 5 else 2.0)
                 continue
 
             consecutive_no_room = 0
+            unreadable_rounds = 0
             fought = self._wait_and_fight_in_team_room(
                 combat_mode, f"每日悬赏({'/'.join(daily_grades)})", wait_team_sec=60, first_img=first_room_img
             )
@@ -2059,14 +2089,8 @@ class BountyDailyTask(BaseTask):
                     if joined_img is not None:
                         break
                 cur = self._fast_cap()
-                if self._try_join_visible_card(cur, daily_help):
+                if self._is_daily_board(cur) and self._try_join_visible_card(cur, daily_help):
                     joined_img = self._wait_leave_daily_board(4.0)
-                    if joined_img is not None:
-                        break
-                if not all_daily_selected and "A" in daily_help and _ref == 5:
-                    # Last fallback on final refresh when A is included (in-game default quick-join matches A)
-                    self.nav.adb.tap(1115, 668, jitter=2, delay_after=0.0)
-                    joined_img = self._wait_leave_daily_board(3.0)
                     if joined_img is not None:
                         break
                 if self._is_daily_board(self._fast_cap()):

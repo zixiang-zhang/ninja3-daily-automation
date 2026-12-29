@@ -4,6 +4,10 @@ from datetime import date, datetime, timezone, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import cv2
+import numpy as np
+
+from nmd3.core.vision import TextBox
 from nmd3.tasks.assembly import BountyDailyTask, WorkshopDailyTask, SnowRealmEventTask
 from nmd3.tasks.clan import ClanDailyTask
 from nmd3.tasks.village_trial import VillageTrialTask
@@ -176,6 +180,72 @@ class ClanAssemblyAuditTests(unittest.TestCase):
         self.assertFalse(BountyDailyTask._quick_join_matches_all_grades(["A","S","SS+"]))
         self.assertFalse(BountyDailyTask._quick_join_matches_all_grades(["D","C","A"]))
         self.assertTrue(BountyDailyTask._quick_join_matches_all_grades(["D","C","B","A"]))
+
+    def test_daily_badges_match_only_selected_grade_in_mixed_board(self):
+        task = BountyDailyTask(_nav(), {})
+        hsv = np.zeros((720, 1280, 3), dtype=np.uint8)
+        points = [(404, 304), (780, 304), (1155, 501)]
+        task._find_bounty_join_plus_buttons = Mock(return_value=points)
+        # Synthetic dark outlines and lighter strokes at the badge offsets.
+        for (x, y), hue in zip(points, [95, 34, 150]):
+            badge = hsv[y-120:y-40, x-302:x-228]
+            badge[10:68, 17:63] = (hue, 180, 90)
+            badge[15:63, 22:58] = 0
+            badge[25:50, 25:50] = (hue, 90, 215)
+        img = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        self.assertEqual([task._daily_card_grade(img, *p) for p in points], ["B", "C", "A"])
+        self.assertTrue(task._try_join_visible_card(img, ["A"]))
+        task.nav.adb.tap.assert_called_once_with(1155, 501, jitter=2, delay_after=0.0)
+        task.nav.vision.ocr.assert_not_called()
+        task.nav.adb.tap.reset_mock()
+        self.assertFalse(task._try_join_visible_card(img, ["D"]))
+        self.assertFalse(task._try_join_visible_card(img, []))
+        task.nav.adb.tap.assert_not_called()
+
+    def test_daily_badge_ocr_requires_single_isolated_label(self):
+        task = BountyDailyTask(_nav(), {})
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        for label, grade in [("D", "D"), ("A级", "A"), ("BOSS", None), ("2", None), ("AAA", None)]:
+            task.nav.vision.ocr.return_value = [TextBox(label, .99, 119, 195, 166, 248)]
+            self.assertEqual(task._daily_card_grade(img, 404, 304), grade)
+        task.nav.vision.ocr.assert_called_with(img, roi=(102, 184, 176, 264), min_score=.90)
+
+    def test_daily_unreadable_guard_resets_on_empty_and_known_cards(self):
+        nav = _nav()
+        task = BountyDailyTask(nav, {})
+        nav.vision.read_text_zones.return_value = "创建队伍 快捷加入"
+        task._is_daily_board = Mock(return_value=True)
+        task._read_daily_remaining = Mock(return_value=3)
+        # Six scans per round. A known non-target card and an empty board
+        # must each reset the consecutive recognition failure counter.
+        scans = "????B????-?????"
+        task._find_bounty_join_plus_buttons = Mock(side_effect=[
+            [] if c == "-" else [(404, 304)] for c in scans for _ in range(6)
+        ])
+        task._daily_card_grade = Mock(side_effect=[
+            "B" if c == "B" else None for c in scans if c != "-" for _ in range(6)
+        ])
+        self.assertEqual(task._run_daily_bounties({"target_grades": ["A"]}), (0, 3))
+        self.assertEqual(task._find_bounty_join_plus_buttons.call_count, 6 * len(scans))
+        nav.adb.tap.assert_not_called()
+
+    def test_free_bounty_full_label_requires_safe_button_and_an_actual_claim(self):
+        for safe, after, success in [(True, 4, True), (True, 3, False), (False, 3, False)]:
+            nav = _nav()
+            task = BountyDailyTask(nav, {})
+            task._is_daily_board = Mock(return_value=True)
+            task._read_daily_remaining = Mock(side_effect=[3, after])
+            nav.vision.read_text_concat.return_value = "购买奖励次数 今日已购买次数 0/4 首次购买免费"
+            nav.vision.find_text.side_effect = [
+                TextBox("获取", .99, 372, 159, 412, 183), TextBox("首次购买免费", .99, 564, 464, 712, 492)
+            ]
+            nav.vision.has_text.return_value = False
+            nav.vision.has_paid_currency.return_value = False
+            nav.vision.is_safe_non_jade_roi.return_value = safe
+            self.assertEqual(task._claim_free_daily_count()[0], success)
+            self.assertEqual(nav.tap.call_count, 2 if safe else 1)
+            if safe:
+                nav.tap.assert_called_with(638, 478, wait=1.3)
 
     def test_free_bounty_no_board_not_success_or_click(self):
         task=BountyDailyTask(_nav(),{})

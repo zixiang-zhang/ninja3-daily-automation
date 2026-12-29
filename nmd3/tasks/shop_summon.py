@@ -442,6 +442,47 @@ class MysteryShopTask(BaseTask):
             return int(single.group(1))
         return None
 
+    def _purchase_button_status(self, img, button, body, title, price, quantity, allow_jade):
+        """Check the full confirmation strip, even if OCR split off the currency icon."""
+        if not button:
+            return "购买按钮未核验"
+        label = re.sub(r"\s+", "", button.text)
+        if label not in ("购买", "确定", "兑换"):
+            # RapidOCR can return one box for the total and action, e.g. 15000购买.
+            # Only accept this form for the selected item at the expected total.
+            merged = re.fullmatch(r"([1-9]\d{0,8})购买", label)
+            unit_price = re.sub(r"\s+", "", price)
+            if (not merged or not re.fullmatch(r"[1-9]\d{0,8}", unit_price)
+                    or int(merged.group(1)) != int(unit_price) * quantity
+                    or not title or title not in body):
+                return "购买按钮未核验"
+
+        # On the 1280x720 dialog, the coin is around x=570 and the word
+        # 购买 around x=745. Cropping from the word alone misses the icon.
+        roi = (max(0, min(520, button.x1 - 80)), max(0, button.y1 - 20),
+               min(1280, max(816, button.x2 + 40)), min(720, button.y2 + 20))
+        vision = self.nav.vision
+        if (vision.has_longyu_icon(img, roi, check_gold_pixels=False)
+                or vision.has_rmb_symbol(img, roi)
+                or any(word in body for word in ("是否消耗", "充值", "龙玉", "不足"))
+                or (not allow_jade and ("勾玉" in body or vision.has_paid_currency(img, roi, is_price_strip=False)))):
+            return "确认框安全性未核验"
+        return ""
+
+    # This strip below both rows stays bright even with every item sold out.
+    _GRID_STRIP = (270, 638, 860, 654)
+
+    def _close_mystery_dialog(self, img):
+        """Recover the shop grid before using the next slot's coordinates."""
+        if not self.nav.tap_text(["取消", "关闭"], roi=(220, 420, 740, 640), img=img, wait=0.6):
+            if (self.nav.vision.mean_brightness(img, self._GRID_STRIP) < 170
+                    and self.nav.vision.has_text(img, ["限购数量", "MAX", "购买"], roi=(480, 250, 1040, 590))):
+                self.nav.tap(450, 50, wait=0.7)  # empty header outside the modal
+        grid = self.nav.capture()
+        if self.nav.vision.mean_brightness(grid, self._GRID_STRIP) < 170 or self.nav.detect_page(grid) != "shop":
+            return None
+        return grid
+
     def _run_core(self, return_home_at_end: bool = True) -> TaskResult:
         ms_cfg = self.cfg.get("daily", {}).get("mystery_shop", {})
         frag_cfg = self._effective_jade_frag_cfg(ms_cfg)
@@ -579,51 +620,39 @@ class MysteryShopTask(BaseTask):
                     self.nav.tap(cx, cy, wait=0.9)
                     pop = self.nav.capture()
                     pop_body = self.nav.vision.read_text_concat(pop, roi=(220, 160, 1060, 580))
-                    if any(k in pop_body for k in ("不足", "充值", "前往充值")):
-                        logger.warning("[安全拦截] 神秘商店弹窗提示不足/充值(%s)，取消并停止购买！", pop_body[:36])
-                        if not self.nav.tap_text(["取消", "关闭"], roi=(220, 420, 740, 640), wait=0.7, img=pop):
-                            self.nav.tap(150, 150, wait=0.7)
-                        unverified.append(f"{title_txt}购买受资源不足/安全保护限制")
-                        break
-                    btn_box = self.nav.vision.find_text(pop, ["购买", "确定", "兑换"], roi=(420, 420, 860, 710))
                     used_max = False
-                    shortage_hit = False
-                    if btn_box and btn_box.text.strip() in ("购买","确定","兑换"):
-                        btn_roi = (btn_box.x1 - 70, btn_box.y1 - 20, btn_box.x2 + 40, btn_box.y2 + 20)
-                        blocked_pop = (
-                            self.nav.vision.has_longyu_icon(pop, btn_roi, check_gold_pixels=False)
-                            or self.nav.vision.has_rmb_symbol(pop, btn_roi)
-                            or any(k in pop_body for k in ("是否消耗", "消耗龙玉", "龙玉充值"))
+                    button_roi = (420, 420, 860, 710)
+                    actions = ["购买", "确定", "兑换"]
+                    btn_box = self.nav.vision.find_text(pop, actions, roi=button_roi)
+                    reason = ""
+                    if any(k in pop_body for k in ("不足", "充值")):
+                        reason = "购买受资源不足/安全保护限制"
+                    elif btn_box:
+                        reason = self._purchase_button_status(
+                            pop, btn_box, pop_body, title_txt, price_txt, 1, slot_allow_jade
                         )
-                        if not slot_allow_jade:
-                            blocked_pop = (
-                                blocked_pop
-                                or self.nav.vision.has_paid_currency(pop, btn_roi, is_price_strip=False)
-                                or ("勾玉" in pop_body and any(k in pop_body for k in ("是否", "消耗", "兑换", "不足")))
-                            )
-                        if blocked_pop:
-                            logger.warning("[安全拦截] 购买确认框出现勾玉/龙玉/充值标识，立即取消！")
-                            if not self.nav.tap_text(["取消", "关闭"], roi=(220, 420, 740, 640), wait=0.6, img=pop):
-                                self.nav.tap(150, 150, wait=0.6)
-                            unverified.append(f"{title_txt}确认框安全性未核验")
-                            break
-                        if max_limit == 0 and self.nav.tap_text("MAX", roi=(720, 400, 960, 510), wait=0.3, img=pop):
+                        if not reason and max_limit == 0 and self.nav.tap_text(
+                            "MAX", roi=(720, 400, 960, 510), wait=0.3, img=pop
+                        ):
                             used_max = True
-                            pop=self.nav.capture()
-                            btn_box=self.nav.vision.find_text(pop,["购买","确定","兑换"],roi=(420,420,860,710))
-                            max_text=self.nav.vision.read_text_concat(pop,roi=(220,160,1060,580))
-                            if not btn_box or btn_box.text.strip() not in ("购买","确定","兑换"):
-                                unverified.append(f"{title_txt}MAX后购买按钮未核验")
-                                self.nav.tap_text(["取消","关闭"],roi=(220,420,740,640),img=pop,wait=.6)
-                                break
-                            max_roi=(max(0,btn_box.x1-70),max(0,btn_box.y1-20),min(1280,btn_box.x2+40),min(720,btn_box.y2+20))
-                            if (self.nav.vision.has_longyu_icon(pop,max_roi,check_gold_pixels=False) or
-                                self.nav.vision.has_rmb_symbol(pop,max_roi) or
-                                any(k in max_text for k in ("是否消耗","充值","龙玉","不足")) or
-                                (not slot_allow_jade and (self.nav.vision.has_paid_currency(pop,max_roi,is_price_strip=False) or "消耗勾玉" in max_text))):
-                                unverified.append(f"{title_txt}MAX后确认框安全性未核验")
-                                self.nav.tap_text(["取消","关闭"],roi=(220,420,740,640),img=pop,wait=.6)
-                                break
+                            pop = self.nav.capture()
+                            btn_box = self.nav.vision.find_text(pop, actions, roi=button_roi)
+                            max_text = self.nav.vision.read_text_concat(pop, roi=(220, 160, 1060, 580))
+                            reason = self._purchase_button_status(
+                                pop, btn_box, max_text, title_txt, price_txt, rem_before, slot_allow_jade
+                            )
+                            if reason:
+                                reason = "MAX后" + reason
+                    elif "限购数量" in pop_body or "购买" in pop_body:
+                        reason = "购买按钮未核验"
+
+                    if reason:
+                        logger.warning("[神秘商店] %s%s，不点击确认。", title_txt, reason)
+                        unverified.append(title_txt + reason)
+                        img = self._close_mystery_dialog(pop)
+                        break
+
+                    if btn_box:
                         self.nav.tap(btn_box.cx, btn_box.cy, wait=1.0)
                         # Inspect raw post-tap modal BEFORE dismiss_reward_popups so '忍币不足/勾玉不足' never leaves dimmed scrim!
                         raw_after = self.nav.adb.screencap() if getattr(self.nav, "adb", None) is not None else self.nav.capture(check_drift=False)
@@ -632,10 +661,9 @@ class MysteryShopTask(BaseTask):
                             k in raw_body for k in ("恭喜获得", "获得奖励")
                         ):
                             logger.warning("[神秘商店] 点击购买后提示资源不足/充值(%s)，取消并停止该商品！", raw_body[:40])
-                            if not self.nav.tap_text(["取消", "关闭"], roi=(220, 420, 740, 640), wait=0.7, img=raw_after):
-                                self.nav.tap(470, 528, wait=0.7)
-                            self.nav.tap(150, 150, wait=0.6)
-                            shortage_hit = True
+                            unverified.append(f"{title_txt}购买受资源不足/安全保护限制")
+                            img = self._close_mystery_dialog(raw_after)
+                            break
                         else:
                             self.nav.dismiss_reward_popups(2)
                     else:
@@ -644,12 +672,11 @@ class MysteryShopTask(BaseTask):
 
                     # Dismiss any lingering buy modal BEFORE measuring count_roi brightness (prevents dimmed false-sold!)
                     img = self.nav.capture()
-                    if self.nav.vision.has_text(img, ["购买"], roi=(420, 420, 860, 710)):
-                        self.nav.tap(150, 150, wait=0.7)
-                        img = self.nav.capture()
-                    if shortage_hit:
-                        unverified.append(f"{title_txt}购买受资源不足/安全保护限制")
-                        break
+                    if (self.nav.vision.mean_brightness(img, self._GRID_STRIP) < 170
+                            or self.nav.vision.has_text(img, ["购买"], roi=button_roi)):
+                        img = self._close_mystery_dialog(img)
+                        if img is None:
+                            break
                     after_cnt = self.nav.vision.read_text_concat(img, roi=count_roi)
                     rem_after = self.parse_slot_remaining(after_cnt)
                     # A dim screenshot or unreadable OCR is not proof of sold out.
@@ -672,6 +699,13 @@ class MysteryShopTask(BaseTask):
 
                 if slot_bought > 1:
                     logger.info("[神秘商店] 商品「%s」已连续购入 %d 次。", title_txt, slot_bought)
+
+                if img is None:
+                    unverified.append("未能确认返回商品列表，停止后续购买和刷新")
+                    break
+
+            if img is None:
+                break
 
             # Optional opt-in 勾玉 refresh ONLY (Mystery Shop has no free refresh; respects daily cap 10 -> target remaining = 10 - N!)
             # Widen y2 to 645 so '剩余 10 次' below the refresh lantern is NEVER clipped!
