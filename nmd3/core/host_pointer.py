@@ -162,12 +162,33 @@ class HostGameCapture:
     hung or unavailable windows use the existing ADB framebuffer fallback.
     """
     def __init__(self,adb_path,serial):
-        self.windows=resolve_ld_windows(adb_path,serial)
+        # AdbClient keys this object by serial. Without this field it rebuilt
+        # the capture (including a new ldconsole subprocess) on every frame.
+        self.adb_path=str(adb_path);self.serial=str(serial)
+        self.windows=resolve_ld_windows(self.adb_path,self.serial)
         self.u=user32() if self.windows else None
+        self._last_resolve=time.perf_counter()
         self._last_signature=None
         self._repeats=0
+        self._surface=None;self._surface_lock=threading.RLock()
+    def close(self):
+        with self._surface_lock:
+            surface=self._surface;self._surface=None
+            if surface is None:return
+            _,_,_,mem,bm,old,_,_=surface
+            g=ctypes.windll.gdi32
+            g.SelectObject(mem,old);g.DeleteObject(bm);g.DeleteDC(mem)
+    def __del__(self):
+        try:self.close()
+        except Exception:pass
     def capture(self):
-        if not self.windows:return None
+        with self._surface_lock:return self._capture_unlocked()
+    def _capture_unlocked(self):
+        if not self.windows or (self.u and not all(self.u.IsWindow(w) for w in self.windows)):
+            if time.perf_counter()-self._last_resolve>=2.0:
+                self._last_resolve=time.perf_counter();self.windows=resolve_ld_windows(self.adb_path,self.serial)
+                self.u=user32() if self.windows else None
+            if not self.windows:return None
         u=self.u;root,render=self.windows
         if u.IsIconic(root) or not u.IsWindowVisible(root) or u.IsHungAppWindow(root):return None
         if canvas_rect(u,root,render) is None:return None
@@ -188,27 +209,39 @@ class HostGameCapture:
             if not u.GetClientRect(render,ctypes.byref(rect)):return None
             width,height=rect.right,rect.bottom
             if width<100 or height<100 or abs(width/height-16/9)>.08 or width*height>16_000_000:return None
-            dc=u.GetDC(render);mem=bm=old=None
-            if not dc:return None
+            if self._surface is None or self._surface[:3]!=(render,width,height):
+                self.close()
+                dc=u.GetDC(render);mem=bm=old=None
+                if not dc:return None
+                try:
+                    mem=g.CreateCompatibleDC(dc);bm=g.CreateCompatibleBitmap(dc,width,height)
+                    if not mem or not bm:return None
+                    old=g.SelectObject(mem,bm)
+                    if not old:return None
+                    data=(ctypes.c_ubyte*(width*height*4))()
+                    header=Header(40,width,-height,1,32,0,0,0,0,0,0)
+                    self._surface=(render,width,height,mem,bm,old,data,header)
+                finally:
+                    # Release the window DC here on the same thread. Only the
+                    # compatible memory surface (and its buffer) is retained.
+                    u.ReleaseDC(render,dc)
+                    if self._surface is None:
+                        if mem and old:g.SelectObject(mem,old)
+                        if bm:g.DeleteObject(bm)
+                        if mem:g.DeleteDC(mem)
+            _,_,_,mem,bm,old,data,header=self._surface
+            if not u.PrintWindow(render,mem,2):return None
+            g.SelectObject(mem,old)
             try:
-                mem=g.CreateCompatibleDC(dc);bm=g.CreateCompatibleBitmap(dc,width,height)
-                if not mem or not bm:return None
-                old=g.SelectObject(mem,bm)
-                if not u.PrintWindow(render,mem,2):return None
-                if old:g.SelectObject(mem,old);old=None
-                data=(ctypes.c_ubyte*(width*height*4))()
-                header=Header(40,width,-height,1,32,0,0,0,0,0,0)
                 if g.GetDIBits(mem,bm,0,height,ctypes.byref(data),ctypes.byref(header),0)!=height:return None
-                bgr=cv2.resize(np.ctypeslib.as_array(data).reshape(height,width,4)[:,:,:3].copy(),(WIDTH,HEIGHT),interpolation=cv2.INTER_AREA)
-                if float(bgr[::16,::16].std())<2:return None
-                sig=bgr[::24,::24].tobytes()
-                self._repeats=self._repeats+1 if sig==self._last_signature else 0
-                self._last_signature=sig
-                if self._repeats>=4:return None
-                return bgr
-            finally:
-                if mem and old:g.SelectObject(mem,old)
-                if bm:g.DeleteObject(bm)
-                if mem:g.DeleteDC(mem)
-                u.ReleaseDC(render,dc)
+                bgr=cv2.cvtColor(np.ctypeslib.as_array(data).reshape(height,width,4),cv2.COLOR_BGRA2BGR)
+                if (width,height)!=(WIDTH,HEIGHT):bgr=cv2.resize(bgr,(WIDTH,HEIGHT),interpolation=cv2.INTER_AREA)
+            finally:g.SelectObject(mem,bm)
+            if float(bgr[::16,::16].std())<2:return None
+            sig=bgr[::24,::24].tobytes()
+            self._repeats=self._repeats+1 if sig==self._last_signature else 0
+            self._last_signature=sig
+            # A static loading/menu screen is normal. Probe ADB periodically.
+            if self._repeats>=12 and self._repeats%12==0:return None
+            return bgr
         except (OSError,ValueError,ImportError,ctypes.ArgumentError):return None

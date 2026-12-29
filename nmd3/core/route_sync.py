@@ -214,7 +214,7 @@ class VisualClock:
         self._timer_baseline=None;self._timer_history=[]
         self._bad_since=None;self._ever_match=False;self._warned_drift=False
         self.last_match=None;self.max_offset=.75
-        self.last_good=None;self.last_score=0.;self.last_observation=None
+        self.last_good=None;self.last_score=0.;self.last_observation=None;self.spatial_priority=False
     def observe(self,elapsed,img):
         if elapsed<.35:return None
         timer_delta=self.observe_timer(elapsed,img)
@@ -241,7 +241,7 @@ class VisualClock:
                     log.warning("[跑法] %.2fs画面持续不一致；保留原动作时间轴，继续核验真实终点",elapsed)
                     self._warned_drift=True
             else:self._bad_since=None
-            if timer_delta is not None:self._adjust(timer_delta,elapsed,"game timer")
+            if timer_delta is not None and not self.spatial_priority:self._adjust(timer_delta,elapsed,"game timer")
             return None
         delta=float(self.times[idx]-elapsed)
         self.last_match=(elapsed,delta,score)
@@ -251,12 +251,16 @@ class VisualClock:
         self._candidate=delta
         if self._streak<2:return None
         self.last_good=elapsed;self._ever_match=True;self._bad_since=None
-        if timer_delta is not None and abs(delta-timer_delta)>.28:
+        if not self.spatial_priority and timer_delta is not None and abs(delta-timer_delta)>.28:
             return None
         if abs(delta)>self.max_offset:
             if not self._warned_drift:log.warning("[跑法] 地标时间差超过可信范围，保留现有时间轴继续跑图");self._warned_drift=True
             return None
-        self._adjust(delta,elapsed,"landmark")
+        # Once exact terrain is available, broad scene matches are for
+        # identity only. Camera pans during aerial combos can resemble a
+        # later wall and would shift every input leading up to it.
+        if not self.spatial_priority:
+            self._adjust(delta,elapsed,"landmark")
         return None
     def _adjust(self,delta,elapsed,source):
         if abs(delta)<=self.max_offset and abs(delta-self.offset)>.085:

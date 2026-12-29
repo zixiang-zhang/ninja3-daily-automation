@@ -25,6 +25,8 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable, List, Optional
 
+from nmd3.core.route_validation import _training_identity, eligible_match_route, training_streak
+from nmd3.core.route_timing import summarize_input_timing
 from nmd3.core.touch_input import (
     TouchDevice,
     is_keyboard_event,
@@ -113,10 +115,14 @@ class Route:
     season_effect: str = ""
     battle_effect: str = ""
     clock_source: str = "adb"
-    clock_mode: str = "absolute"  # preserve recorded input timestamps; visual correction is opt-in
+    clock_mode: str = "absolute"  # validated replay policy
+    spatial_anchors: List[dict] = field(default_factory=list)
+    slide_transitions: List[dict] = field(default_factory=list)
+    rope_entry_t: Optional[float] = None
     last_input_timing: dict = field(default_factory=dict)
     last_verification_input_timing: str = ""
     host_key_curves: dict = field(default_factory=dict)
+    preserve_key_holds: bool = False  # legacy macros used fixed KMP durations
     last_verification_video: str = ""
     last_verification_trace: str = ""
     verification_artifacts: List[str] = field(default_factory=list)  # pending cleanup of older locked files
@@ -415,6 +421,10 @@ def promote_default_route(path,root=None,replace_existing=False):
         description="",ninja="",weapon="",recording_video="",start_frame="",setup_frame="",
         last_verification_video="",last_verification_trace="",last_verification_input_timing="",verification_artifacts=[],last_verification_offset=0.,
         visual_trace=trace_path,host_key_curves={},video_alignment_offset=0.)
+    if "repeatability" in author.comparison:
+        # The portable route stores the already compiled contacts.
+        author.comparison = {**author.comparison, "repeatability": {
+            **author.comparison["repeatability"], "identity":_training_identity(author)}}
     temp=dest.with_name(dest.stem+"."+uuid.uuid4().hex[:8]+".tmp")
     # Atomic replace after explicit confirmation; never change the source recording.
     author.save(temp)
@@ -475,6 +485,7 @@ class RouteRecorder:
         self._proc: Optional[subprocess.Popen] = None
         self._thread: Optional[threading.Thread] = None
         self._frame_events: List[tuple[int, int, int]] = []
+        self._device_times: list[tuple[RouteTouchFrame, float, float]] = []
         self._current_slot = 0
         self._active_slots = set()
         self._legacy_touch_down = False
@@ -562,6 +573,7 @@ class RouteRecorder:
             self._thread = None
         if proc is not None and proc.stdout is not None:
             proc.stdout.close()
+        self._align_device_frames()
         self._finish_active_touches()
         key_events = self._host_keyboard.stop()
         pointer_events = self._host_pointer.stop()
@@ -617,9 +629,32 @@ class RouteRecorder:
         for line in proc.stdout:
             self._consume_getevent_line(line)
 
+    def _align_device_frames(self):
+        """Use Android SYN timestamps, retaining the host clock for the HUD origin.
+
+        ADB may batch an entire gesture in one read. The smallest receive delay
+        aligns the two monotonic clocks without stretching the individual holds.
+        Fall back to receive times for missing or discontinuous device clocks.
+        """
+        stamps = self._device_times
+        if self._t0 is None or len(stamps) < 2 or len(stamps) != len(self.touch_frames):
+            return
+        if any(b[1] < a[1] for a, b in zip(stamps, stamps[1:])) or stamps[-1][1] <= stamps[0][1]:
+            return
+        offsets = [received - device for _, device, received in stamps]
+        if max(offsets) - min(offsets) > .5:
+            return
+        origin = min(offsets) - self._t0
+        for frame, device, _ in stamps:
+            frame.t = max(0., round(device + origin, 6))
+
     def _consume_getevent_line(self, line: str) -> None:
         if self.touch_device is None:
             return
+        # With a single device argument Android can omit the path in getevent.
+        # Only restore genuinely absent paths, never overwrite a different one.
+        line = re.sub(r"^(\s*\[\s*\d+(?:\.\d+)?\]\s+)(?=(?:[0-9a-fA-F]{4}|EV_\w+)\s)",
+                      lambda m: m[1] + self.touch_device.path + ": ", line)
         parsed = parse_getevent_line(line)
         if parsed is None:
             return
@@ -642,12 +677,15 @@ class RouteRecorder:
                     and self._t0 is not None
                     and (has_contact_event or has_active_contact)
                 ):
-                    self.touch_frames.append(
-                        RouteTouchFrame(
-                            t=max(0.0, round(time.perf_counter() - self._t0, 3)),
-                            events=list(self._frame_events) + [event],
-                        )
+                    received = time.perf_counter()
+                    frame = RouteTouchFrame(
+                        t=max(0., round(received - self._t0, 6)),
+                        events=list(self._frame_events) + [event],
                     )
+                    self.touch_frames.append(frame)
+                    stamp = re.match(r"\s*\[\s*(\d+\.\d+)\s*\]", line)
+                    if stamp:
+                        self._device_times.append((frame, float(stamp[1]), received))
                 self._frame_events.clear()
                 return
             self._frame_events.append(event)
@@ -778,43 +816,6 @@ class RouteVideoRecorder:
 
 # ------------------------------------------------------------------ player
 
-def summarize_input_timing(rows,expected_count,tolerance_ms=20.):
-    """Compare ORIGINAL expected timestamps to actual host dispatch timestamps.
-
-    The transport sends Android contacts on the local ADB stream. This measures
-    host dispatch/queue completion, not rendered animation or server latency.
-    """
-    errors=[abs((r["sent"]-r["expected"])*1000) for r in rows]
-    scheduled_errors=[abs((r["sent"]-r.get("scheduled",r["expected"]))*1000) for r in rows]
-    corrections=[abs((r.get("scheduled",r["expected"])-r["expected"])*1000) for r in rows]
-    holds=[];active={};slot=0
-    for row in rows:
-        for typ,code,value in row.get("events",[]):
-            if typ==3 and code==47:slot=value
-            elif typ==3 and code==57:
-                if value>=0:active[slot]=(row["expected"],row["sent"])
-                elif slot in active:
-                    exp,actual=active.pop(slot)
-                    expected_ms=(row["expected"]-exp)*1000
-                    actual_ms=(row["sent"]-actual)*1000
-                    holds.append({"expected_ms":round(expected_ms,2),"sent_ms":round(actual_ms,2),"error_ms":round(actual_ms-expected_ms,2)})
-    matched=sum(e<=tolerance_ms for e in errors)
-    ordered=sorted(errors)
-    return {
-        "aligned_percent":round(100*matched/expected_count,1) if expected_count else None,
-        "aligned":matched,"sent":len(rows),"expected":expected_count,"tolerance_ms":tolerance_ms,
-        "scheduled_aligned_percent":round(100*sum(e<=tolerance_ms for e in scheduled_errors)/expected_count,1) if expected_count else None,
-        "scheduled_max_error_ms":round(max(scheduled_errors),2) if scheduled_errors else None,
-        "max_correction_ms":round(max(corrections),2) if corrections else None,
-        "mean_abs_error_ms":round(sum(errors)/len(errors),2) if errors else None,
-        "p95_abs_error_ms":round(ordered[min(len(ordered)-1,max(0,int(.95*len(ordered)+.999)-1))],2) if errors else None,
-        "max_abs_error_ms":round(max(errors),2) if errors else None,
-        "hold_count":len(holds),"hold_mean_abs_error_ms":round(sum(abs(h["error_ms"]) for h in holds)/len(holds),2) if holds else None,
-        "hold_max_abs_error_ms":round(max(abs(h["error_ms"]) for h in holds),2) if holds else None,
-        "hold_details":holds,
-    }
-
-
 class RoutePlayer:
     """Replay a route timeline with drift correction and clean handoff.
 
@@ -839,7 +840,7 @@ class RoutePlayer:
         release_touches: Optional[Callable[[], None]] = None,
         async_stop_watcher: bool = True,
         stop_check_interval: float = 0.35,
-        visual_sync=None, input_guard=None,
+        visual_sync=None, input_guard=None, spatial_gate=None,
     ):
         self.route, self.tap, self.swipe = route, tap, swipe
         self.should_stop = should_stop or (lambda: "")
@@ -851,6 +852,7 @@ class RoutePlayer:
         self.stop_check_interval = max(0.1, float(stop_check_interval))
         self.visual_sync = visual_sync
         self.input_guard = input_guard
+        self.spatial_gate = spatial_gate
         self.input_timing={}
         self.input_timing_rows=[]
 
@@ -868,14 +870,11 @@ class RoutePlayer:
         if self.route.touch_frames and self.touch_frame is None:
             raise RuntimeError("此跑法包含触控或键盘轨迹，但当前回放设备未提供输入注入器。")
         start = t0 if t0 is not None else time.perf_counter()
-        offset = 0.0  # accumulated drift correction
-        timeline = (
-            [(frame.t, frame) for frame in sorted(self.route.touch_frames, key=lambda f: f.t)]
-            if self.route.touch_frames
-            else [(action.t, action) for action in sorted(self.route.actions, key=lambda a: a.t)]
-        )
+        from nmd3.core.route_timing import ReplayTimeline
+        timeline = ReplayTimeline(self.route, self.visual_sync, self.spatial_gate)
+        native = timeline.native
         checkpoints = sorted(self.route.checkpoints, key=lambda c: c.t)
-        ai = ci = 0
+        ci = 0
         logger.info(
             "[跑法] 开始回放「%s」(%s) %d 个操作，预计 %.1fs。",
             self.route.name,
@@ -901,22 +900,18 @@ class RoutePlayer:
                     if r:
                         stop_reason_box[0] = r
                         return
-                    watcher_done.wait(self.stop_check_interval)
+                    interval=.008 if self.spatial_gate and self.spatial_gate.near(time.perf_counter()-start) else self.stop_check_interval
+                    watcher_done.wait(interval)
 
             watcher_thread = threading.Thread(target=_watch, daemon=True)
             watcher_thread.start()
 
         next_stop_check = start
-        from nmd3.core.host_pointer import HOST_POINTER_EVENT
-        native=bool(getattr(self.route,"_background_precise",False)) or any(e[0]==HOST_POINTER_EVENT for f in self.route.touch_frames for e in f.events)
-        dispatch_errors=[]
-        self.input_timing_rows=[]
-        last_dispatch=None
-        # Visual correction moves only between physical gestures. Never
-        # change the duration of an in-flight jump/slide or held pointer.
-        held_slots=set();active_slot=0;legacy_held=False;latched_visual=0.0;gesture_delay=0.0
+        dispatch_errors = []
+        self.input_timing_rows = []
+        last_dispatch = last_event_time = None
         try:
-            while ai < len(timeline):
+            while timeline.cursor < len(timeline.items):
                 if watcher_thread is not None:
                     if stop_exc_box[0] is not None:
                         raise stop_exc_box[0]
@@ -929,10 +924,8 @@ class RoutePlayer:
                     if reason:
                         logger.info("[跑法] 回放交接：%s。", reason)
                         return reason
-                if not held_slots and not legacy_held:
-                    latched_visual=self.visual_sync.offset if self.visual_sync else 0.0
-                    gesture_delay=0.0
-                now = time.perf_counter() - start + offset + latched_visual - gesture_delay
+                elapsed = time.perf_counter() - start
+                now = timeline.advance(elapsed)
                 while ci < len(checkpoints) and checkpoints[ci].t <= now:
                     cp = checkpoints[ci]
                     ci += 1
@@ -942,22 +935,23 @@ class RoutePlayer:
                             if abs(drift) > self.max_drift:
                                 logger.warning("[跑法] 校准点「%s」漂移 %.2fs 超限，放弃回放交接后续战斗。", cp.label, drift)
                                 return "drift"
-                            offset -= drift
+                            timeline.offset -= drift
                             logger.info("[跑法] 校准点「%s」漂移 %.2fs，已纠偏。", cp.label, drift)
-                event_time, event = timeline[ai]
-                remaining = event_time - now
+                pending = timeline.next_input(elapsed)
+                event_time, scheduled_at = pending.time, pending.due
+                remaining=scheduled_at-(time.perf_counter()-start)
                 if remaining < -self.max_drift:
                     logger.warning(
                         "[跑法] 动作 #%d 滞后 %.2fs 超限(可能ADB短暂卡顿)，中止回放避免错拍乱点！",
-                        ai + 1,
+                        timeline.cursor + 1,
                         -remaining,
                     )
                     return "drift"
-                if remaining <= 0.002:
+                if remaining <= (0. if native else .002):
                     # Reliable absolute deadlines; never collapse adjacent distinct inputs
                     # after a stall. Preserve a tiny gap between independent events.
                     stamp=time.perf_counter()
-                    if last_dispatch is not None and stamp-last_dispatch < .002 and event_time > timeline[ai-1][0]+.002:
+                    if last_dispatch is not None and stamp-last_dispatch < .002 and last_event_time is not None and abs(event_time-last_event_time)>.002:
                         time.sleep(.001);continue
                     if native and remaining < -.15:
                         logger.warning("[跑法] 原生输入错拍 %.3fs，停止避免连点。", -remaining)
@@ -966,34 +960,23 @@ class RoutePlayer:
                         guard=self.input_guard(event_time,stamp-start)
                         if guard:return guard
                     dispatch_errors.append(max(0.,-remaining))
-                    last_dispatch=stamp
-                    ai += 1
-                    dispatch_at=time.perf_counter()-start
-                    scheduled_at=event_time-offset-latched_visual+gesture_delay
+                    last_dispatch=stamp;last_event_time=event_time
+                    dispatch_at = time.perf_counter() - start
+                    event = timeline.commit(pending, dispatch_at)
                     if self.route.touch_frames:
-                        if not held_slots and not legacy_held and any((typ==3 and code==57 and value>=0) or (typ==1 and code==330 and value) for typ,code,value in event.events):
-                            # A first contact can already be late when the HUD is detectable.
-                            # Preserve its actual duration rather than compressing release.
-                            gesture_delay=max(0.0,dispatch_at-scheduled_at)
                         self.touch_frame(event)
-                        for typ,code,value in event.events:
-                            if typ==3 and code==47:active_slot=value
-                            elif typ==3 and code==57:
-                                if value<0:held_slots.discard(active_slot)
-                                else:held_slots.add(active_slot)
-                            elif typ==1 and code==330:legacy_held=bool(value)
                     elif event.kind == "swipe":
                         self.swipe(event.x, event.y, event.x2, event.y2, event.dur_ms)
                     else:
                         self.tap(event.x, event.y)
                     self.input_timing_rows.append({"expected":event_time,"scheduled":scheduled_at,"sent":dispatch_at,"queued":time.perf_counter()-start,"events":list(event.events) if self.route.touch_frames else []})
                     continue
-                time.sleep(min(self.poll_sec, max(0.001, remaining * 0.6)))
+                time.sleep(min(self.poll_sec, max(.0002 if native else .001, remaining * .6)))
             logger.info("[跑法] 「%s」回放完成，交接后续阶段。", self.route.name)
             return "finished"
         finally:
             watcher_done.set()
-            self.input_timing=summarize_input_timing(self.input_timing_rows,len(timeline))
+            self.input_timing=summarize_input_timing(self.input_timing_rows,len(timeline.items))
             if self.input_timing_rows:logger.info("[跑法] 原始时间轴≤20ms：%s%%；校准后调度≤20ms：%s%%；最大校准=%sms；按住时差max=%sms",self.input_timing["aligned_percent"],self.input_timing["scheduled_aligned_percent"],self.input_timing["max_correction_ms"],self.input_timing["hold_max_abs_error_ms"])
             if self.route.touch_frames and self.release_touches is not None:
                 try:
@@ -1003,7 +986,7 @@ class RoutePlayer:
             if watcher_thread is not None:
                 watcher_thread.join(timeout=2.5)
             if dispatch_errors:
-                logger.info("[跑法] 已送出 %d/%d 帧，最大调度延迟 %.1fms", len(dispatch_errors), len(timeline), max(dispatch_errors)*1000)
+                logger.info("[跑法] 已送出 %d/%d 帧，最大调度延迟 %.1fms", len(dispatch_errors), len(timeline.items), max(dispatch_errors)*1000)
 
 
 # ------------------------------------------------- map-aware route picking
@@ -1100,13 +1083,6 @@ def resolve_route(mode: str, map_name: str, style: str = "",
         return None
     return max(candidates, key=lambda c: (c[0], c[1]))[2]
 
-
-def eligible_match_route(route, difficulty, map_name, segment):
-    return bool(difficulty and map_name and not route.is_template and not route.capture_error
-        and route.validation_state=="verified" and not route.legacy_menu_preamble()
-        and bool(route.comparison.get("endpoint_ok"))
-        and route.difficulty==difficulty and route.map_name==map_name and route.segment==segment
-        and segment in ("first","second") and route.end_marker=="shop")
 
 def select_match_route(difficulty, map_name, segment, choice=AUTHOR_DEFAULT_CHOICE, root=None, context_text=None):
     """Automatic means author default only; personal recordings require explicit choice."""

@@ -347,7 +347,7 @@ def _verify_route(route, cfg, base_dir, log, on_frame, stop_event, subprocess, s
             except Exception as exc:log(f"验证录像启动失败（仍继续回放）：{exc}")
         video_thread=threading.Thread(target=start_video,daemon=True);video_thread.start()
     try:
-        return _run_verify_steps(
+        reason = _run_verify_steps(
             route, adb_client, adb, serial, hide, vision, nav, CombatAdapter,
             stop_event, pause_wait, log, on_frame, subprocess, time, cv2, np, record_replay, trace, video_result,
             base_path=base_path,
@@ -379,6 +379,19 @@ def _verify_route(route, cfg, base_dir, log, on_frame, stop_event, subprocess, s
                 video_result["input_timing_path"]=timing_path.relative_to(base_path).as_posix()
             except (OSError,ValueError) as exc:log(f"操作时序保存失败：{exc}")
         adb_client.close_shell()
+    if reason == "review_positions":
+        from nmd3.core.route_spatial import review_missing_positions
+        if stop_event is not None and stop_event.is_set():
+            return "stopped"
+        try:
+            if review_missing_positions(route, video_result, base_path):
+                log("已到店，验证录像补齐了现场漏采的起跳位置。")
+                return "shop"
+        except (OSError, ValueError, KeyError, cv2.error) as exc:
+            log(f"无法补核验证录像中的起跳位置：{exc}")
+        log("录像中没有足够的落板证据，保留草稿。")
+        return "spatial_mismatch"
+    return reason
 
 
 def _run_verify_steps(
@@ -411,8 +424,23 @@ def _run_verify_steps(
     if battle_effect:route.battle_effect=battle_effect
     if season_effect:route.season_effect=season_effect
     if battle_effect or season_effect:log(f"录制战场条件：{battle_effect or '未识别'} / {season_effect or '未识别'}")
+    if getattr(route, "validation_state", "") == "draft" and getattr(route, "host_key_curves", None):
+        route.preserve_key_holds = True
     try:playback_route=adb_client.prepare_background_route(route)
     except Exception as exc:log(f"后台触控初始化失败（未抢鼠标）：{exc}");return "background_unavailable"
+    from nmd3.core.route_spatial import extract_spatial_record,SpatialJumpGate
+    anchors,rope_entry=extract_spatial_record(route,playback_route,root_dir)
+    if ((route.spatial_anchors and not anchors)
+            or (route.rope_entry_t is not None and rope_entry is None)):
+        log("原有位置标记无法从录像重新核验，保留草稿。")
+        return "spatial_mismatch"
+    spatial=SpatialJumpGate(anchors,rope_entry,sync,route.slide_transitions) if anchors or rope_entry is not None or route.slide_transitions else None
+    if spatial and anchors and sync is not None:sync.spatial_priority=True
+    if route.slide_transitions:
+        log(f"从当前录像识别到 {len(route.slide_transitions)} 组下落接滑行。")
+    if anchors or rope_entry is not None:
+        route.spatial_anchors=anchors;route.rope_entry_t=rope_entry
+        log(f"地板边缘锚点 {len(anchors)} 个，原录像绳索阶段 {rope_entry:.2f}s" if rope_entry is not None else f"地板边缘锚点 {len(anchors)} 个")
     nav.capture(handle_interrupts=True, check_drift=False)
 
     # -1: recover Home and locate Duel; -3: open the Duel Training card;
@@ -428,7 +456,11 @@ def _run_verify_steps(
     map_scrolls=0
     difficulty_tries=0
     combat_started_at: Optional[float] = None
-    for _ in range(600):
+    navigation_deadline=time.perf_counter()+180.0
+    loading_deadline=None
+    # Screenshot throughput must never define a loading timeout. Faster
+    # capture otherwise consumes a fixed frame budget before actual loading.
+    while time.perf_counter() < (loading_deadline if loading_deadline is not None else navigation_deadline):
         if stop_event is not None and stop_event.is_set():
             log("验证已按请求停止。")
             return
@@ -639,6 +671,7 @@ def _run_verify_steps(
             if tap_text("完成", exact=True):
                 pause_wait(0.2)
                 step = 7
+                loading_deadline=time.perf_counter()+120.0
 
         pause_wait(0.1 if step == 7 else 0.5)
     else:
@@ -667,6 +700,7 @@ def _run_verify_steps(
                     if abs(shift)>180:
                         log("开局地标显著错位，拒绝错拍回放。");return "start_mismatch"
         a=time.perf_counter();frame=adb_client.screencap_route();cap_time=(a+time.perf_counter())/2
+        if spatial:spatial.observe(cap_time-t0,frame)
         if replay_trace is not None:replay_trace.add(cap_time-t0,frame)
         on_frame(frame)
         marker=observed_marker(frame,CombatAdapter,vision,full=full)
@@ -689,7 +723,7 @@ def _run_verify_steps(
         tap=lambda x,y:adb_client.tap(x,y,jitter=0,delay_after=0),
         swipe=lambda x,y,x2,y2,ms:adb_client.swipe(x,y,x2,y2,duration_ms=max(80,ms),delay_after=0,humanize=False),
         should_stop=stop_check,touch_frame=adb_client.inject_touch_frame,
-        release_touches=adb_client.release_route_touches, stop_check_interval=.12, visual_sync=sync, input_guard=guard.allow if guard else None)
+        release_touches=adb_client.release_route_touches, stop_check_interval=.12, visual_sync=sync, input_guard=guard.allow if guard else None, spatial_gate=spatial)
     try:reason=player.play(t0=t0)
     finally:
         if verification_metrics is not None:
@@ -708,6 +742,13 @@ def _run_verify_steps(
     if verification_metrics is not None:
         verification_metrics["input_timing"]["endpoint_elapsed_s"]=round(elapsed,3)
         if reason=="shop" and route.end_marker_t>0:verification_metrics["input_timing"]["endpoint_error_ms"]=round(abs(elapsed-route.end_marker_t)*1000,1)
+    if spatial and (anchors or rope_entry is not None):
+        if verification_metrics is not None:
+            verification_metrics["spatial"]={"anchors":anchors,"applied":spatial.applied,"expected_rope":rope_entry,"actual_rope":spatial.actual_rope,"branch_ok":spatial.branch_ok(),"anchors_ok":spatial.anchors_ok(),"measurements":spatial.measurements,"rescue_flashes":spatial.rescue_flashes}
+        log(f"关键跳跃校准：{spatial.applied}；位置采样 {spatial.measurements}；额外保命爆发={spatial.rescue_flashes}；绳索阶段原始={rope_entry}，回放={spatial.actual_rope}")
+        if reason=="shop" and not spatial.branch_ok():
+            log("虽然到店，但分支不同或触发额外救场，验证未通过。")
+            return "spatial_mismatch"
     if reason=="shop" and route.segment in ("first","second"):
         expected=getattr(route,"end_marker","");expected_t=getattr(route,"end_marker_t",0)
         if expected not in ("","shop"):
@@ -716,6 +757,9 @@ def _run_verify_steps(
         if expected_t>0 and abs(elapsed-expected_t)>max(4,expected_t*.12):
             log(f"实际终点一致，耗时差异仅供参考：实测{elapsed:.1f}s，原录制{expected_t:.1f}s。")
         if not getattr(route,"capture_error",""):route.clock_mode="adaptive" if sync is not None else "absolute"
+        if spatial and not spatial.anchors_ok():
+            log("已到店，现场未核验全部起跳位置。")
+            return "review_positions" if verification_metrics is not None else "spatial_mismatch"
         log(f"实际抵达{reason}，用时{elapsed:.1f}s，训练验证通过。")
         return reason
     log(f"训练回放结束：{reason}。未核验终点，不能判定为成功。")

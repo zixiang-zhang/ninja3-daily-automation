@@ -2576,10 +2576,17 @@ class Mode3v3Task(BaseTask):
         progress_guard=load_progress_guard(route,Path(__file__).resolve().parents[2])
         full=route.segment=="full"
         guard=FullRouteGuard(route) if full else None
+        from nmd3.core.route_spatial import SpatialJumpGate
+        slides = getattr(route, "slide_transitions", ())
+        spatial=SpatialJumpGate(route.spatial_anchors,route.rope_entry_t,sync,slides) if getattr(route,"spatial_anchors",None) or getattr(route,"rope_entry_t",None) is not None or slides else None
 
+        if spatial and spatial.anchors and sync is not None:sync.spatial_priority=True
         def should_stop() -> str:
             self.nav.check_control()
             a=time.perf_counter();frame = self.nav.adb.screencap_route();elapsed=(a+time.perf_counter())/2-t0
+            if spatial:
+                spatial.observe(elapsed,frame)
+                if spatial.actual_rope is not None and not spatial.branch_ok():return "spatial_mismatch"
             if self.combat.looks_like_relay_overlay(frame):return "relay"
             if progress_guard and self.combat._has_bottom_run_controls(frame) and not self.combat.is_3v3_boss_battle(frame):
                 bad=progress_guard.observe(elapsed,frame)
@@ -2628,7 +2635,7 @@ class Mode3v3Task(BaseTask):
             touch_frame=self.nav.adb.inject_touch_frame,
             release_touches=self.nav.adb.release_route_touches,
             async_stop_watcher=True,
-            stop_check_interval=0.12, visual_sync=sync, input_guard=guard.allow if guard else None,
+            stop_check_interval=0.12, visual_sync=sync, input_guard=guard.allow if guard else None, spatial_gate=spatial,
         ).play(t0=t0)
         logger.info("[3V3跑法] %s 结束原因=%s",route.name,result)
         return True

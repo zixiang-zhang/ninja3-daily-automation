@@ -319,6 +319,11 @@ class AdbClient:
             except Exception as exc:logger.warning("后台触控清理失败：%s",exc)
             finally:
                 stream.close();self._route_touch_stream=None
+        capture=getattr(self,"_route_host_capture",None)
+        if capture is not None:
+            try:capture.close()
+            except Exception as exc:logger.warning("后台截图资源清理失败：%s",exc)
+            finally:self._route_host_capture=None
         with self._shell_lock:
             self._close_shell_unlocked()
 
@@ -943,6 +948,7 @@ class AdbClient:
             from nmd3.core.host_pointer import HostGameCapture
             cap = getattr(self, "_route_host_capture", None)
             if cap is None or getattr(cap, "serial", None) != self.serial:
+                if cap is not None:cap.close()
                 cap = HostGameCapture(self.adb_path, self.serial)
                 self._route_host_capture = cap
             im = cap.capture()

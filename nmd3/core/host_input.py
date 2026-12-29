@@ -65,6 +65,7 @@ class HostKeyboardRecorder:
         self._was_focused = False
         self._pressed = set()
         self._events: List[Tuple[float, int, int]] = []
+        self._pre_events: List[Tuple[float, int, int]] = []
         self._error = ""
 
     @staticmethod
@@ -94,15 +95,23 @@ class HostKeyboardRecorder:
         with self._lock:
             self._t0 = started_at
             self._events.clear()
-            self._last_states = self._key_states()
-            self._was_focused = self._is_focused()
-            self._pressed = {
-                key for key, down in self._last_states.items() if down and self._was_focused
-            }
-            if self._pressed:
-                self._events.extend(
-                    (0.0, key, 1) for key in sorted(self._pressed)
-                )
+            focused=self._is_focused();states=self._key_states();now=self._clock()
+            # Keep only the short game-focused pre-roll. The screenshot's
+            # actual capture timestamp precedes mark_start(); retain even a
+            # complete key tap that occurred in that gap instead of losing it.
+            recent=[] if not focused else [e for e in self._pre_events if e[0]>=started_at]
+            if focused and self._was_focused:
+                recent.extend((now,k,int(states.get(k,False))) for k in KEY_VIRTUAL_CODES if states.get(k,False)!=self._last_states.get(k,False))
+            recent.sort()
+            final_keys={k for k,down in states.items() if down and focused}
+            initial=set(final_keys)
+            for t,key,down in reversed(recent):
+                if down:initial.discard(key)
+                else:initial.add(key)
+            self._events.extend((0.0,key,1) for key in sorted(initial))
+            self._events.extend((max(0.,round(t-started_at,3)),key,down) for t,key,down in recent)
+            self._pressed=final_keys;self._last_states=states;self._was_focused=focused
+            self._pre_events.clear()
 
     def check_running(self) -> None:
         if not self._supported:
@@ -143,7 +152,12 @@ class HostKeyboardRecorder:
         focused = self._is_focused()
         now = self._clock()
         with self._lock:
-            if self._t0 is not None:
+            if self._t0 is None:
+                if self._was_focused and focused:
+                    self._pre_events.extend((now,k,int(states.get(k,False))) for k in KEY_VIRTUAL_CODES if states.get(k,False)!=self._last_states.get(k,False))
+                    self._pre_events=[e for e in self._pre_events if e[0]>=now-1.0]
+                elif not focused:self._pre_events.clear()
+            else:
                 if self._was_focused and focused:
                     for key in KEY_VIRTUAL_CODES:
                         down = states.get(key, False)

@@ -117,6 +117,54 @@ class GuiAuditTests(unittest.TestCase):
             app._route_connecting=False
             app._route_show_comparison()
 
+    def test_route_finished_opens_selected_pair_and_handles_seek(self):
+        from collections import deque
+        from PIL import Image
+        from nmd3.core.route import Route
+
+        app = self.app
+        path = self.base / "routes/3v3_paired.json"
+        route = Route("双屏回归", difficulty="困难", map_name="炎之窟",
+                      recording_video="routes/recordings/a.mp4",
+                      last_verification_video="routes/recordings/b.mp4",
+                      comparison={"first_mismatch":.8})
+        route.save(path)
+        (self.base / "routes/recordings").mkdir(exist_ok=True)
+        for video in (route.recording_video, route.last_verification_video):
+            (self.base/video).write_bytes(b"fake")
+        with patch("nmd3.route_compare._PairDecoder") as decoder:
+            decoder.return_value.results = deque()
+            window = None
+            try:
+                app._route_open_after_verify = path
+                app._route_verify_finished()
+                window = app._route_comparison_window
+                window.withdraw()
+                self.assertEqual(app._route_verify_files[app._route_verify_var.get()], path)
+                frames = [Image.new("RGB", (32,18)) for _ in range(2)]
+                window._render(0, 0., 2., False, frames, False)
+                self.assertIn("估算", window._sync["text"])
+                self.assertTrue(all(window._photos))
+                window._locate.invoke()
+                self.assertAlmostEqual(window._position, .3)
+                self.assertFalse(window._playing)
+                window._speed.invoke()
+                self.assertEqual(window._rate, .5)
+                window._scrub(SimpleNamespace(x=8))
+                self.assertEqual(window._position, 0.)
+                window._seek(.65)
+                window._render(0, 1., 2., False, frames, False)
+                self.assertAlmostEqual(window._position, .65)
+                window._restart.invoke()
+                self.assertTrue(window._playing)
+                self.assertEqual(window._position, 0.)
+            finally:
+                if window is not None:
+                    window.close()
+                path.unlink()
+                app._route_verify_refresh()
+            decoder.return_value.close.assert_called_once()
+
     def test_route_basic_panel_and_optional_actions(self):
         app=self.app
         self.assertTrue(app._route_rec_btn.winfo_manager())

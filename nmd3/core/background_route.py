@@ -147,6 +147,18 @@ def compile_background_route(route,key_curves=None):
             return replace(route,touch_frames=[RouteTouchFrame(f.t,[e for e in f.events if e[0] not in (HOST_POINTER_EVENT,HOST_KEY_EVENT)]) for f in raw])
         raise RuntimeError("录制混合了未能确认的触控和主机输入，需重新录制，后台模式不会抢鼠标兜底")
     curves=getattr(route,"host_key_curves",{}) or key_curves or {}
+    # Pair each down with its own release before expanding the point samples.
+    # A stationary key is a hold. Deliberate swipes/macros keep their own timing.
+    releases = {}
+    if getattr(route, "preserve_key_holds", False):
+        pressed = {}
+        for t, key, value in keys:
+            if value == 1:
+                pressed.setdefault(key, t)
+            elif value == 0 and key in pressed:
+                start = pressed.pop(key)
+                if t > start:
+                    releases[key, start] = t
     events=[];counter=0;mouse=None;keys_down=set()
     def add(t,gesture,kind,x,y):
         nonlocal counter
@@ -170,9 +182,21 @@ def compile_background_route(route,key_curves=None):
                 pts=curves.get(str(code)) or curves.get(code)
                 if not pts:raise RuntimeError(f"录制按键 {code} 没有可确认的游戏触控映射，后台模式拒绝发送系统按键")
                 gesture=("key",counter)
+                release = releases.get((code, frame.t))
+                if release is not None:
+                    _, x0, y0 = pts[0]
+                    if any(abs(x-x0) > 3 or abs(y-y0) > 3 for _, x, y in pts):
+                        release = None
                 for i,(delay,x,y) in enumerate(pts):
                     if delay<0 or not 0<=x<1280 or not 0<=y<720:raise ValueError("无效按键映射")
-                    add(frame.t+delay,gesture,DOWN if i==0 else UP if i==len(pts)-1 else MOVE,x,y)
+                    kind = DOWN if i == 0 else UP if i == len(pts)-1 else MOVE
+                    when = frame.t + delay
+                    if release is not None:
+                        if kind == MOVE and when >= release:
+                            continue
+                        if kind == UP:
+                            when = release
+                    add(when,gesture,kind,x,y)
     if mouse is not None:
         _,_,_,_,x,y=events[-1];add(route.duration,mouse,UP,x,y)
     active={};out=[];tracking=1000
