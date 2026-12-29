@@ -595,6 +595,10 @@ class AdbClient:
                                 f"检测到 {len(running)} 个正在运行的雷电实例，但均未确认装有忍者必须死3，"
                                 "已拒绝盲连第一个。请在配置中指定 instance_index。"
                             )
+                if chosen is None and self.instance_index >= 0:
+                    raise RuntimeError(
+                        f"配置指定的雷电模拟器实例 #{self.instance_index} 不存在（已拒绝回退到实例 #0 避免误操作其他账号）。"
+                    )
                 if chosen is None and self.auto_launch_emulator:
                     chosen = instances[0]
 
@@ -937,11 +941,13 @@ class AdbClient:
         """Use exact emulator render capture for route timing when it is foreground."""
         if prefer_host:
             from nmd3.core.host_pointer import HostGameCapture
-            if not hasattr(self,"_route_host_capture"):
-                self._route_host_capture=HostGameCapture(self.adb_path,self.serial)
-            im=self._route_host_capture.capture()
+            cap = getattr(self, "_route_host_capture", None)
+            if cap is None or getattr(cap, "serial", None) != self.serial:
+                cap = HostGameCapture(self.adb_path, self.serial)
+                self._route_host_capture = cap
+            im = cap.capture()
             if im is not None:
-                self.last_route_capture_source="host"
+                self.last_route_capture_source = "host"
                 return im
         self.last_route_capture_source="adb"
         return self.screencap_fast()
@@ -1012,7 +1018,8 @@ class AdbClient:
         if gap_sec > 0.0 and cmds:
             cmds.pop()
         joined = "; ".join(cmds)
-        if self._exec_shell_fast(joined, timeout=5.0) is None:
+        burst_timeout = max(5.0, len(points) * max(0.35, gap_sec + 0.15) + 3.0)
+        if self._exec_shell_fast(joined, timeout=burst_timeout) is None and self._action_fallback_ok("tap_burst"):
             for x, y in points:
                 self.tap(x, y, jitter=jitter, delay_after=max(0.02, gap_sec))
 
@@ -1061,9 +1068,9 @@ class AdbClient:
             if port >= 5554 and (port - 5554) % 2 == 0:
                 return (port - 5554) // 2
         for inst in self.list_instances():
-            if inst.running:
+            if inst.running and f"127.0.0.1:{inst.port}" == serial:
                 return inst.index
-        return 0
+        return None
 
     def clear_focused_text(self, max_chars: int = 30) -> None:
         """Clear any existing text in the currently focused Android/Unity input box."""
@@ -1246,6 +1253,8 @@ class AdbClient:
         out = self._exec_shell_fast(f"pidof {self.game_package}", timeout=4.0)
         if out is None:
             res = self._run_adb(["-s", serial, "shell", "pidof", self.game_package], check=False, timeout=5.0)
+            if res.returncode != 0:
+                return False
             out = res.stdout.decode("utf-8", errors="replace")
         return bool(re.search(r"\b\d+\b", out or ""))
 

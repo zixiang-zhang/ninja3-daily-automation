@@ -106,7 +106,7 @@ while ($true) {
         }
     } catch {
         [Console]::Error.WriteLine($_.Exception.ToString())
-        Write-Output "[]"
+        Write-Output '{"error":"ocr_failed"}'
     } finally {
         if ($null -ne $bmp) { $bmp.Dispose() }
         if ($null -ne $stream) { $stream.Dispose() }

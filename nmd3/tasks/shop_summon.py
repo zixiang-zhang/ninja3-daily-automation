@@ -886,7 +886,7 @@ class BountyShopBooksTask(BaseTask):
 
                         if btn:
                             pop_body = self.nav.vision.read_text_concat(pop, roi=(220, 160, 1060, 580))
-                            btn_roi = (max(400, btn.x1 - 80), max(460, btn.y1 - 20), min(880, btn.x2 + 40), min(718, btn.y2 + 20))
+                            btn_roi = (max(0, min(520, btn.x1 - 80)), max(460, btn.y1 - 20), min(1280, max(816, btn.x2 + 40)), min(718, btn.y2 + 20))
                             if self.nav.vision.has_paid_currency(pop, btn_roi, is_price_strip=False) or any(
                                 k in pop_body for k in ("不足", "勾玉", "龙玉", "充值", "是否消耗")
                             ):
@@ -1526,7 +1526,11 @@ class SummonFreeTask(BaseTask):
             if not self._dismiss_summon_result():
                 self._silver_aborted = True
                 break
-            done.append(label)
+            if label not in done:
+                done.append(label)
+        else:
+            logger.warning("[召唤] 白银武库 达到单轮最大抽取迭代上限(40)，安全停止（未核验是否抽完）。")
+            self._silver_aborted = True
 
         if silver_keys_spent > 0:
             # Place silver-key summary right after free draw (or first) for clean readable logs
@@ -1972,7 +1976,7 @@ class ShopAllInOneTask(BaseTask):
                 pop = self.nav.capture()
                 btn = self.nav.vision.find_text(pop, ["免费", "购买", "领取", "确定"], roi=(420, 440, 860, 715))
                 if btn:
-                    b_roi = (max(400, btn.x1 - 75), max(420, btn.y1 - 20), min(880, btn.x2 + 45), min(718, btn.y2 + 20))
+                    b_roi = (max(0, min(520, btn.x1 - 80)), max(420, btn.y1 - 20), min(1280, max(816, btn.x2 + 45)), min(718, btn.y2 + 20))
                     if not self.nav.vision.has_paid_currency(pop, b_roi, is_price_strip=False):
                         self.nav.tap(btn.cx, btn.cy, wait=1.2)
                         self.nav.dismiss_reward_popups(3)
@@ -2145,7 +2149,7 @@ class ShopAllInOneTask(BaseTask):
             if not btn:
                 self.nav.tap(150, 150, wait=0.6)
                 break
-            b_roi = (max(400, btn.x1 - 80), max(420, btn.y1 - 20), min(880, btn.x2 + 45), min(718, btn.y2 + 20))
+            b_roi = (max(0, min(520, btn.x1 - 80)), max(420, btn.y1 - 20), min(1280, max(816, btn.x2 + 45)), min(718, btn.y2 + 20))
             # CRITICAL: check_gold_pixels=False so yellow confirm button & 神龙之血 icon are NEVER misclassified as 龙玉!
             if (
                 self.nav.vision.has_jade_icon(pop, b_roi, min_pixels=55)

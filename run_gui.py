@@ -306,8 +306,11 @@ class Nmd3AssistantGUI(tk.Tk):
                 video_recorder = RouteVideoRecorder(adb, serial)
                 video_id = _dt.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8]
                 with self._route_record_lock:
+                    if self._route_cancel_requested:
+                        recorder.stop()
+                        raise RuntimeError("已取消待命")
                     self._route_recorder = recorder
-                    self._route_connecting=False
+                    self._route_connecting = False
                     self._route_video_recorder = video_recorder
                     self._route_video_output_path = BASE_DIR / "routes" / "recordings" / f"{video_id}.mp4"
             except Exception as exc:
@@ -2005,11 +2008,11 @@ class Nmd3AssistantGUI(tk.Tk):
         c2.register_toggle(
             CircleToggle(bp_row, "战令一站式 (每日/月度/奖励)", self._get_bool_var("daily.battlepass_claim", d["battlepass_claim"]), self.icons, t)
         ).pack(side="left", padx=(6, 8))
-        bp_lbl_map = {"all": "领取所有奖励", "daily_only": "每日+月度奖励"}
+        bp_lbl_map = {"all": "领取所有奖励", "daily_only": "仅领取每日试炼"}
         self._make_combo(
             bp_row,
             self._get_str_var("daily.battlepass_mode_label", bp_lbl_map.get(d.get("battlepass_mode", "all"), "领取所有奖励")),
-            ["领取所有奖励", "每日+月度奖励"],
+            ["领取所有奖励", "仅领取每日试炼"],
             width=12,
         ).pack(side="left")
 
@@ -2325,19 +2328,25 @@ class Nmd3AssistantGUI(tk.Tk):
         ).pack(fill="x", padx=6, pady=(6, 0))
 
         # ----- Card 3: 召唤一站式 (不含缘结神宫) -----
-        # 主开关只开免费项；十日签到是返场活动项，保持手动勾选
+        # 主开关开时默认开免费项；关闭主开关时一并关闭十日签到，且任一子项开启都正确反映在主开关状态上
         sum_keys = [
             "daily.summon_free_seal_refine",
             "daily.summon_free_silver",
         ]
         v_sum = tk.BooleanVar(
-            value=any([d.get("summon_free_seal_refine", True), d["summon_free_silver"]])
+            value=any([
+                d.get("summon_free_seal_refine", True),
+                d["summon_free_silver"],
+                d.get("summon_10day_signin", False),
+            ])
         )
 
         def _toggle_sum(val: bool) -> None:
             for k in sum_keys:
                 if k in self.vars:
                     self.vars[k].set(val)
+            if not val and "daily.summon_10day_signin" in self.vars:
+                self.vars["daily.summon_10day_signin"].set(False)
 
         c3 = SectionCard(
             page,
@@ -3169,7 +3178,8 @@ class Nmd3AssistantGUI(tk.Tk):
             # 第1行：多人模式每日任务 + 限时下拉
             r_multi = tk.Frame(snow_body, bg=t["surface"])
             r_multi.pack(fill="x", padx=6, pady=(2, 4))
-            v_multi = self._get_bool_var("parity.snow_realm_daily.mode_multi", "multi" in (snow_p.get("modes") or ["multi", "single"]))
+            saved_modes = snow_p.get("modes") if "modes" in snow_p and isinstance(snow_p.get("modes"), list) else ["multi", "single"]
+            v_multi = self._get_bool_var("parity.snow_realm_daily.mode_multi", "multi" in saved_modes)
             snow_reg(CircleToggle(r_multi, "多人模式每日任务", v_multi, self.icons, t)).pack(side="left", padx=(0, 8))
             v_mlim = self._get_str_var("parrot.snow_detail.multi_limit", str(snow.get("multi_limit", "限时90分钟")))
             self._make_combo(
@@ -3181,7 +3191,7 @@ class Nmd3AssistantGUI(tk.Tk):
             # 第2行：单人模式 + 方式下拉
             r_single = tk.Frame(snow_body, bg=t["surface"])
             r_single.pack(fill="x", padx=6, pady=(0, 6))
-            v_single = self._get_bool_var("parity.snow_realm_daily.mode_single", "single" in (snow_p.get("modes") or ["multi", "single"]))
+            v_single = self._get_bool_var("parity.snow_realm_daily.mode_single", "single" in saved_modes)
             snow_reg(CircleToggle(r_single, "单人模式", v_single, self.icons, t)).pack(side="left", padx=(0, 8))
             v_smode = self._get_str_var("parrot.snow_detail.single_mode", str(snow.get("single_mode", "完成每日任务")))
             self._make_combo(
@@ -3774,15 +3784,19 @@ class Nmd3AssistantGUI(tk.Tk):
                 modes.append("multi")
             snow_dst = target_cfg.setdefault("parity", {}).setdefault("snow_realm_daily", {})
             snow_dst["modes"] = modes
-            # 单一总开关驱动：开启「雪落忍界（能拿狂雪头像）」且勾选多人/单人时自动启用并开启自动战斗
+            # 单一总开关驱动：开启「雪落忍界（能拿狂雪头像）」且勾选多人/单人时自动启用并开启自动战斗；关闭时保留原有配置不覆盖
             master_snow_on = bool(_vget(self.vars.get("assembly.snow_realm_event.enabled"), False)) if "assembly.snow_realm_event.enabled" in self.vars else bool(snow_dst.get("enabled", False))
             snow_dst["enabled"] = bool(master_snow_on and modes)
-            snow_dst["auto_combat"] = True
-            snow_dst["max_matches_per_mode"] = 10
+            if snow_dst["enabled"]:
+                snow_dst["auto_combat"] = True
+                snow_dst["max_matches_per_mode"] = max(10, int(snow_dst.get("max_matches_per_mode", 0) or 0))
             import re as _re
             mlim_s = str(_vget(self.vars.get("parrot.snow_detail.multi_limit"), "限时90分钟") or "限时90分钟")
             m_mlim = _re.search(r"(\d+)", mlim_s)
-            snow_dst["max_total_minutes"] = max(10, min(180, int(m_mlim.group(1)))) if m_mlim else 90
+            if m_mlim:
+                snow_dst["max_total_minutes"] = max(10, min(180, int(m_mlim.group(1))))
+            elif "max_total_minutes" not in snow_dst:
+                snow_dst["max_total_minutes"] = 90
 
         for k, var in self.vars.items():
             if (
@@ -3817,8 +3831,13 @@ class Nmd3AssistantGUI(tk.Tk):
                 target_cfg["daily"]["limit_shop_ss_scroll_count"] = 1 if ("仅换1次" in s or s.strip() == "1") else 2
                 continue
             if k == "daily.mystery_shop.max_buy_per_slot_label":
-                mapping = {"默认全买": 0, "最多1个": 1, "最多2个": 2, "最多3个": 3}
-                target_cfg["daily"]["mystery_shop"]["max_buy_per_slot"] = mapping.get(str(val), 1)
+                s_lim = str(val or "").strip()
+                if "默认" in s_lim or "全买" in s_lim:
+                    target_cfg["daily"]["mystery_shop"]["max_buy_per_slot"] = 0
+                else:
+                    import re as _re_lim
+                    m_lim = _re_lim.search(r"(\d+)", s_lim)
+                    target_cfg["daily"]["mystery_shop"]["max_buy_per_slot"] = int(m_lim.group(1)) if m_lim else 0
                 continue
             if k == "safety.speed_profile_label":
                 spd_map = {"极速(高配电脑)": "fast", "标准(推荐·流畅)": "normal", "稳健(低配/云机)": "safe"}
@@ -3855,7 +3874,7 @@ class Nmd3AssistantGUI(tk.Tk):
         ):
             target_cfg.setdefault("duel", {})["route_3v3"] = "自动识别地图"
 
-        if any(v not in ("","自动选择","默认跑法","作者默认跑法") for m in (target_cfg.get("duel",{}).get("route_map_segments",{}) or {}).values() if isinstance(m,dict) for v in m.values()):
+        if any(v not in ("","自动选择","默认跑法","作者默认跑法","不使用") for m in (target_cfg.get("duel",{}).get("route_map_segments",{}) or {}).values() if isinstance(m,dict) for v in m.values()):
             target_cfg.setdefault("duel",{})["route_3v3"]="自动识别地图"
 
         s_cfgs_now = target_cfg.get("region", {}).get("seasonal_configs", {})
@@ -4683,6 +4702,7 @@ class Nmd3AssistantGUI(tk.Tk):
                         stop_check=self.stop_event.is_set,
                         pause_check=self.pause_event.is_set,
                         on_log=self._append_module_test_log,
+                        on_screenshot=self._update_preview if mode == "live" else None,
                         overrides=overrides_by_task.get(task_ids[0]))
                 else:
                     payload = run_many_module_tests(
@@ -4692,6 +4712,7 @@ class Nmd3AssistantGUI(tk.Tk):
                         pause_check=self.pause_event.is_set,
                         on_log=self._append_module_test_log,
                         on_progress=_progress,
+                        on_screenshot=self._update_preview if mode == "live" else None,
                         overrides_by_task=overrides_by_task)
             except Exception as exc:  # harness 本身不抛，这里只兜底
                 logging.getLogger("nmd3.gui").exception("模块测试异常: %s", exc)
@@ -5100,15 +5121,24 @@ class Nmd3AssistantGUI(tk.Tk):
         os.startfile(str(p))
 
     def _update_preview(self, bgr: np.ndarray) -> None:
+        now = time.monotonic()
+        if now - getattr(self, "_last_preview_ts", 0.0) < 0.12:
+            return
+        self._last_preview_ts = now
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         im = Image.fromarray(rgb).resize((392, 220), Image.Resampling.BILINEAR)
 
         def _apply():
+            if not self.winfo_exists():
+                return
             self._preview_photo = ImageTk.PhotoImage(im)
             self.preview_label.configure(image=self._preview_photo, text="", width=392, height=220)
             self.lbl_conn_badge.configure(text="● 运行中", fg=self.theme["success"])
 
-        self.after(0, _apply)
+        try:
+            self.after(0, _apply)
+        except Exception:
+            pass
 
     def _apply_quick_banner(self, status: str, title: str, detail: str) -> None:
         """Update the inline one-stop result banner cleanly across all 3 ink themes."""
@@ -5257,6 +5287,9 @@ class Nmd3AssistantGUI(tk.Tk):
                 elif status == "partial":
                     qb.set_text(f"△ {short_name}")
                     self._apply_quick_banner("partial", f"△ 「{orig_lbl}」部分完成", summary)
+                elif status == "skipped":
+                    qb.set_text(f"○ {short_name}")
+                    self._apply_quick_banner("idle", f"○ 「{orig_lbl}」已跳过", summary)
                 elif status == "error":
                     qb.set_text(f"✕ {short_name}")
                     self._apply_quick_banner("error", f"✕ 「{orig_lbl}」执行异常", summary)
@@ -5375,6 +5408,11 @@ class Nmd3AssistantGUI(tk.Tk):
         self.btn_pause.set_text("⏸ 暂停")
         self.btn_stop.set_state("disabled")
 
+        # Reset any quick buttons still displaying "⏳ 运行中..." (e.g. cancelled/errored/skipped before callback)
+        for _tid, (qb, orig_lbl) in (self.__dict__.get("_quick_button_map") or {}).items():
+            if getattr(qb, "_text", "") == "⏳ 运行中...":
+                qb.set_text(orig_lbl)
+
         if run_error:
             self.lbl_conn_badge.configure(text="✕ 执行异常", fg=self.theme["danger"])
             self._apply_quick_banner("error", "✕ 执行出现异常", run_error[:180])
@@ -5393,14 +5431,19 @@ class Nmd3AssistantGUI(tk.Tk):
                 r = run_results[0]
                 tid = only_task_ids[0] if (only_task_ids and len(only_task_ids) == 1) else ""
                 btn_lbl = self._quick_button_map[tid][1] if tid in self._quick_button_map else r.name
-                icon = "✓" if r.status == "ok" else ("△" if r.status == "partial" else "✕")
-                state_word = "已完成" if r.status == "ok" else ("部分完成" if r.status == "partial" else "执行异常")
+                icon = {"ok": "✓", "partial": "△", "skipped": "○"}.get(r.status, "✕")
+                state_word = {"ok": "已完成", "partial": "部分完成", "skipped": "已跳过"}.get(r.status, "执行异常")
                 title = f"{icon} 「{btn_lbl}」{state_word} ({r.duration_sec:.1f}s)"
                 detail = r.summary or "已完成扫描与检查。"
-                badge_fg = self.theme["success"] if r.status == "ok" else (self.theme["warn"] if r.status == "partial" else self.theme["danger"])
+                badge_fg = {
+                    "ok": self.theme["success"],
+                    "partial": self.theme["warn"],
+                    "skipped": self.theme["text_sub"],
+                }.get(r.status, self.theme["danger"])
+                banner_status = "idle" if r.status == "skipped" else r.status
                 self.lbl_conn_badge.configure(text=f"{icon} {self._strip_leading_emoji(btn_lbl)} {state_word}", fg=badge_fg)
-                self._apply_quick_banner(r.status, title, detail)
-                self._show_completion_toast(r.status, title, detail)
+                self._apply_quick_banner(banner_status, title, detail)
+                self._show_completion_toast(banner_status, title, detail)
                 return
 
             ok_n = sum(1 for r in run_results if r.status == "ok")

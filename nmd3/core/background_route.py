@@ -46,19 +46,22 @@ class BackgroundTouchStream:
         self.device=device
         self.process=None;self.fmt=None;self._lock=threading.Lock();self._errors=[];self._stderr_thread=None
     def open(self):
-        if self.process is not None and self.process.poll() is None:return self
+        with self._lock:
+            if self.process is not None and self.process.poll() is None:return self
         probe=subprocess.run(self.argv+["shell",f"test -w {self.device.path} && od -An -tx1 -N5 /system/bin/dd"],capture_output=True,timeout=5,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
         if probe.returncode:raise RuntimeError("指定模拟器的触控设备不可写，拒绝抢占系统鼠标")
-        self.fmt=input_event_format(probe.stdout.decode("ascii",errors="ignore").lower())
+        fmt=input_event_format(probe.stdout.decode("ascii",errors="ignore").lower())
         ready=b"__NMD3_ROUTE_READY__"
-        size=struct.calcsize(self.fmt)
-        self._errors=[]
+        size=struct.calcsize(fmt)
         # Some Windows LDPlayer ADB builds read stdin in CRT text mode.
         # Octal ASCII survives Ctrl-Z and CRLF; Android printf decodes per frame.
         command=(f"test -w {self.device.path} && printf '__NMD3_ROUTE_READY__\n' && "
                  f"{{ while IFS= read -r line; do printf '%b' \"$line\"; done; }} | dd ibs=1 obs={size} of={self.device.path}")
-        self.process=subprocess.Popen(self.argv+["shell","-T",command],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=0,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
-        process=self.process
+        process=subprocess.Popen(self.argv+["shell","-T",command],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=0,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        with self._lock:
+            self.fmt=fmt
+            self._errors=[]
+            self.process=process
         def drain_stderr():
             for line in process.stderr:
                 self._errors.append(line.decode("utf-8",errors="replace").strip())
@@ -67,10 +70,10 @@ class BackgroundTouchStream:
         # The pipe must acknowledge the right device before the timed sequence.
         line=[];event=threading.Event()
         def read():
-            try:line.append(self.process.stdout.readline().strip())
+            try:line.append(process.stdout.readline().strip())
             finally:event.set()
         threading.Thread(target=read,daemon=True).start()
-        if not event.wait(3) or not line or line[0]!=ready or self.process.poll() is not None:
+        if not event.wait(3) or not line or line[0]!=ready or process.poll() is not None:
             self.close();raise RuntimeError("后台触控通道未确认启动")
         return self
     def send(self,events):
@@ -110,6 +113,7 @@ def load_key_curves(ld_dir,package,width=1280,height=720):
     try:data=json.loads(paths[0].read_text(encoding="utf-8-sig"))
     except (OSError,ValueError):return {}
     curves={}
+    duplicate_keys=set()
     for ent in data.get("keyboardMappings",[]):
         if ent.get("class")!="ClassKeyboardCurve":continue
         d=ent.get("data",{})
@@ -120,7 +124,8 @@ def load_key_curves(ld_dir,package,width=1280,height=720):
             if len(pts)<2 or pts[-1][0]<=0 or pts[-1][0]>5 or pts[0][0]!=0:continue
             if any(not (math.isfinite(t) and 0<=x<1280 and 0<=y<720) for t,x,y in pts):continue
             if any(b[0]<a[0] for a,b in zip(pts,pts[1:])):continue
-            if key in curves:curves.pop(key);continue
+            if key in duplicate_keys or key in curves:
+                duplicate_keys.add(key);curves.pop(key,None);continue
             curves[key]=pts
         except (KeyError,ValueError,TypeError):continue
     return curves

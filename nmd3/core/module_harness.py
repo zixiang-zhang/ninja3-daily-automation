@@ -503,7 +503,7 @@ MODULE_OPTION_WIDGETS: Dict[str, Dict[str, Any]] = {
     # 战令 / 兑换码 / 巡逻 / 忍村试炼
     "daily.battlepass_mode": {
         "kind": "choice",
-        "choices": [("all", "领取所有奖励"), ("daily_only", "每日+月度奖励")],
+        "choices": [("all", "领取所有奖励"), ("daily_only", "仅领取每日试炼")],
         "width": 14,
     },
     "daily.redeem_codes": {"kind": "list_str", "wide": True, "placeholder": "逗号隔开，如: 码1,码2"},
@@ -859,6 +859,7 @@ def run_module_test(
     runner_factory: Optional[Callable[..., Any]] = None,
     save_report: bool = True,
     overrides: Optional[dict] = None,
+    on_screenshot: Optional[Callable[[Any], None]] = None,
 ) -> Dict[str, Any]:
     """在黑盒里测单个模块，返回结构化报告（未知模块/异常也不抛）。
 
@@ -986,7 +987,8 @@ def run_module_test(
     try:
         factory = runner_factory or (
             lambda c, b, stop_check=None, pause_check=None: DailyRunner(
-                c, b, stop_check=stop_check, pause_check=pause_check))
+                c, b, stop_check=stop_check, pause_check=pause_check,
+                on_screenshot=on_screenshot))
         live_cfg = copy.deepcopy(cfg)
         # 黑盒单模块测试（尤其是带临时改选项时）不得污染生产 logs/checkpoint.json！
         live_cfg.setdefault("safety", {})["_disable_checkpoint_write"] = True
@@ -1053,6 +1055,7 @@ def run_many_module_tests(
     runner_factory: Optional[Callable[..., Any]] = None,
     save_report: bool = True,
     overrides_by_task: Optional[Dict[str, dict]] = None,
+    on_screenshot: Optional[Callable[[Any], None]] = None,
 ) -> Dict[str, Any]:
     """批量黑盒测试：按传入顺序（GUI 勾选顺序 / CLI 书写顺序）逐个执行。
 
@@ -1091,7 +1094,8 @@ def run_many_module_tests(
             task_id, cfg, base_dir, mode=mode, expectation=expectation,
             stop_check=stop_check, pause_check=pause_check, on_log=on_log,
             runner_factory=runner_factory, save_report=save_report,
-            overrides=(overrides_by_task or {}).get(task_id))
+            overrides=(overrides_by_task or {}).get(task_id),
+            on_screenshot=on_screenshot)
         reports.append(report)
         if on_progress is not None:
             on_progress(idx + 1, len(ordered), task_id, report)

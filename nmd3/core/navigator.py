@@ -363,10 +363,14 @@ class GameNavigator:
             raise TaskTimeoutError(self._task_deadline_label, self._task_timeout_sec)
 
     def sleep(self, seconds: float) -> None:
-        end = time.time() + seconds
+        t0 = time.time()
+        end = t0 + seconds
         while time.time() < end:
             self.check_control()
             time.sleep(min(0.25, max(0.0, end - time.time())))
+        slept = max(0.0, time.time() - t0)
+        if slept > 0.0:
+            self._last_change_ts += slept
 
     def _scale_wait(self, wait: float, with_extra: bool = True) -> float:
         """Apply speed_profile scaling + natural light jitter to UI navigation waits."""
@@ -710,9 +714,12 @@ class GameNavigator:
 
         if "每日签到" in txt or "本月累计签到" in txt or "忍生纪念册" in txt:
             return "activity"
-        # Check limited_event BEFORE maotai because the 雪寂寒芒现 hub has a '猫太酬宾礼' sidebar tab!
-        if any(k in txt for k in ("雪临特惠", "修罗之剑", "武器魂匣商店", "祈愿武器", "金钥匙特惠")) or (
-            "雪寂寒芒现" in txt and ("活动时间" in txt or "抽一次" in txt)
+        # Check limited_event BEFORE maotai & duel because the top limited-event hub contains
+        # 猫太酬宾礼, 武道大会, 雪原剑客行, 雪原狼影, 修罗之剑, 雪临特惠 tabs — even when scrolled down!
+        if (
+            any(k in txt for k in ("雪临特惠", "修罗之剑", "武器魂匣商店", "祈愿武器", "金钥匙特惠", "雪原剑客行", "雪原狼影", "参加天枢组", "参加天璇组", "参加天玑组", "参加天权组"))
+            or ("雪寂寒芒现" in txt and ("活动时间" in txt or "抽一次" in txt))
+            or ("活动时间" in txt and any(k in txt for k in ("猫太酬宾礼", "每周惊喜", "参加武道大会", "忍界秘闻", "惊喜的礼物", "每日限购1个礼包")))
         ):
             return "limited_event"
         # Settings & Notice are centered modals overlaid on dimmed Home (where background 商店/召唤/家族
@@ -951,13 +958,16 @@ class GameNavigator:
             elif self.safety.get("freeze_auto_restart", False):
                 freeze_sec = max(60, int(self.safety.get("freeze_restart_seconds", 180)))
                 if time.time() - self._last_change_ts >= freeze_sec:
-                    logger.warning("[卡屏重启] 画面连续 %ds 无变化，强制重启游戏恢复...", freeze_sec)
                     self._last_change_ts = time.time()
-                    self.adb.force_stop_game()
-                    self.sleep(3.0)
-                    self.adb.launch_game()
-                    self.sleep(10.0)
-                    img = self.adb.screencap()
+                    if not self.auto_launch_game:
+                        logger.warning("[卡屏重启] 画面连续 %ds 无变化，但 auto_launch_game=False，不自动重启游戏。", freeze_sec)
+                    else:
+                        logger.warning("[卡屏重启] 画面连续 %ds 无变化，强制重启游戏恢复...", freeze_sec)
+                        self.adb.force_stop_game()
+                        self.sleep(3.0)
+                        self.adb.launch_game()
+                        self.sleep(10.0)
+                        img = self.adb.screencap()
 
         if handle_interrupts:
             img = self.handle_global_popups(img)
@@ -1419,10 +1429,12 @@ class GameNavigator:
             self.tap(tx, ty, wait=2.0, check_drift=False)
 
             wait_deadline = time.time() + 90.0
+            hard_deadline = accept_ts + 180.0
+            loading_waits = 0
             ready_confirmed = False
             saw_room = False
             fought = False
-            while time.time() < wait_deadline:
+            while time.time() < wait_deadline and time.time() < hard_deadline:
                 self.check_control()
                 cur = self.adb.screencap()
                 if cur is None or cur.size == 0:
@@ -1438,13 +1450,14 @@ class GameNavigator:
                 mid_txt = re.sub(r"\s+", "", self.vision.read_text_concat(cur, roi=(140, 100, 1140, 580)))
                 combo_txt = f"{mid_txt}{bot_txt}"
 
-                # 0. Zero-quota / no-reward confirmation dialog ('今日奖励次数已用完，继续参加不会获得奖励') -> cancel immediately!
+                # 0. Zero-quota / no-reward confirmation dialog ('今日奖励次数已用完，继续参加不会获得奖励') -> cancel & exit room!
                 if any(k in mid_txt for k in ("次数已用完", "不会获得奖励", "无奖励", "已达上限")):
                     logger.info("[接受邀请] 提示今日奖励次数已用完(%s)，点击取消避免白打！", mid_txt[:30])
                     if not self.tap_text(["取消", "关闭"], roi=(220, 420, 740, 640), wait=0.9, img=cur, check_drift=False):
                         self.tap(470, 528, wait=0.9, check_drift=False)
                     if saw_room:
                         self._invite_interrupted_task = True
+                        self.return_home(max_steps=8)
                     return self.adb.screencap()
 
                 # 1. Join failed / room dissolved / expired -> return cleanly (do NOT set interrupted if never left original page)
@@ -1455,10 +1468,12 @@ class GameNavigator:
                         self._invite_interrupted_task = True
                     return self.adb.screencap()
 
-                # 2. Loading transition into combat (including black '0% 0%' player cards!) -> wait patiently!
+                # 2. Loading transition into combat (including black '0% 0%' player cards!) -> wait patiently (capped!)
                 if self._looks_like_team_loading_screen(cur, combo_txt):
                     saw_room = True
-                    wait_deadline = max(wait_deadline, time.time() + 45.0)
+                    loading_waits += 1
+                    if loading_waits <= 30:
+                        wait_deadline = min(hard_deadline, max(wait_deadline, time.time() + 45.0))
                     self.sleep(1.5)
                     continue
 
@@ -1701,6 +1716,18 @@ class GameNavigator:
                         continue
 
             # 3. Tight popup zone OCR (reuses cached TOP/BOT/MODAL_TITLE strips with detect_page, zero dense body scan!)
+            # Live-calibrated guard: on an UN-DIMMED Chat drawer (left beige pane brightness ~209 vs <115 when dimmed
+            # by a real modal), player messages mentioning "顶号"/"网络异常"/"饭团不足"/"再玩" must NEVER trigger fake
+            # KickedOfflineError or blind taps! Only real dimmed overlays over Chat run body-keyword heuristics.
+            top_bar_txt = self.vision.read_text_concat(img, roi=self.TOP_ZONE_ROI)
+            is_undimmed_chat = (
+                "私聊" in top_bar_txt
+                and any(k in top_bar_txt for k in ("家族", "竞技场", "世界", "综合", "省", "市", "区"))
+                and self.vision.mean_brightness(img, (20, 95, 680, 620)) >= 145.0
+            )
+            if is_undimmed_chat:
+                return img
+
             full_txt = self._read_zones(img, (self.TOP_ZONE_ROI, self.BOT_ZONE_ROI, self.MODAL_TITLE_ROI, self.DIALOG_BTN_ROI))
             # Coarse-to-fine: only inspect centered dialog message box when a dialog button/modal title cue is present!
             if any(
@@ -2331,16 +2358,28 @@ class GameNavigator:
             page = self.detect_page(img)
             if page == "home":
                 return True
-            if page in ("wudao", "wudao_detail"):
+
+            if prev_img is not None and self.vision.screen_diff(prev_img, img) < 1.5:
+                stuck_count += 1
+            else:
+                stuck_count = 0
+            if prev_page is not None and page == prev_page:
+                same_page_streak += 1
+            else:
+                same_page_streak = 0
+            prev_img = img
+            prev_page = page
+
+            if page in ("wudao", "wudao_detail") and stuck_count < 3:
                 self.tap(55,53,wait=1.6,check_drift=False)
                 continue
-            if page == "abyss_cards":
+            if page == "abyss_cards" and stuck_count < 3:
                 self.tap(1215,45,wait=1.0,check_drift=False)
                 continue
-            if page == "abyss_home":
+            if page == "abyss_home" and stuck_count < 3:
                 self.tap(55,53,wait=1.4,check_drift=False)
                 continue
-            if page in ("training_hub","training_detail","training_maps","training_setup"):
+            if page in ("training_hub","training_detail","training_maps","training_setup") and stuck_count < 3:
                 self.tap(62,53,wait=1.25,check_drift=False)
                 continue
             if page in ("unknown", "snow_realm", "combat_settle") and dismiss_snow_solo_statistics(self,img):
@@ -2360,16 +2399,6 @@ class GameNavigator:
             if page != "unknown":
                 top_left_wait_left = 0
 
-            if prev_img is not None and self.vision.screen_diff(prev_img, img) < 1.5:
-                stuck_count += 1
-            else:
-                stuck_count = 0
-            if prev_page is not None and page == prev_page:
-                same_page_streak += 1
-            else:
-                same_page_streak = 0
-            prev_img = img
-            prev_page = page
             # Multi-layer hubs like snow_realm / clan_war legitimately step through 2-7 nested sub-screens
             # all tagged the same page; don't trip stagnation while the screen keeps changing!
             effective_stuck = (
@@ -2867,6 +2896,13 @@ class GameNavigator:
                                              wait=0.7, img=img, check_drift=False):
                             break  # leave it for the caller / global popup handler
                         continue
+                    has_reward_ctx = (
+                        any(k in top_txt for k in self.REWARD_TITLE_KEYWORDS)
+                        or any(k in btn_strip_txt for k in ("再抽一", "再抽十", "再抽", "再炼化"))
+                    )
+                    if not has_reward_ctx:
+                        logger.debug("[安全拦截] 黄色确定框顶部未含奖励标题(%s)，非奖励弹窗，留给调用方处理。", top_txt[:40])
+                        break
                     self.tap(m[0], m[1], wait=0.7, check_drift=False)
                     dismissed += 1
                     continue
@@ -2882,7 +2918,16 @@ class GameNavigator:
                     dismissed += 1
                     continue
                 top = self.vision.read_text_concat(img, roi=(380, 30, 900, 200))
-                if any(k in top for k in self.REWARD_TITLE_KEYWORDS):
+                top_ocr_failed = bool(getattr(self.vision, "last_ocr_failed", False))
+                if not top_ocr_failed and any(k in top for k in self.REWARD_TITLE_KEYWORDS):
+                    modal_body = self.vision.read_text_concat(img, roi=(250, 120, 1030, 620))
+                    body_ocr_failed = bool(getattr(self.vision, "last_ocr_failed", False))
+                    if body_ocr_failed or self.looks_like_purchase_dialog(modal_body) or (
+                        not self.is_pure_reward_modal(top, f"{modal_body} {bot_all}")
+                        and self.vision.has_paid_currency(img, (250, 120, 1030, 620), is_price_strip=False)
+                    ):
+                        logger.warning("[安全拦截] 疑似含消耗/购买文案或OCR失败(%s)，拒绝自动点击确定。", modal_body[:40])
+                        break
                     if not self.tap_text(["确定", "确认"], roi=(100, 560, 1180, 718), wait=0.75, img=img, check_drift=False):
                         self.tap(640, 645, wait=0.75, check_drift=False)
                     dismissed += 1
@@ -2923,7 +2968,7 @@ class GameNavigator:
         maotai 入口位置动态，不走图。
         """
         self.clear_expected_pages()
-        if entry_key in self.HOME_COORDS and entry_key not in ("maotai", "weapon", "treasure", "cabin", "patrol"):
+        if entry_key in self.HOME_COORDS and entry_key not in ("maotai", "weapon", "treasure", "cabin", "patrol", "top_limited", "right_limited"):
             from nmd3.core.page_graph import ENTRY_PAGE
             target_page = ENTRY_PAGE.get(entry_key, entry_key)
             try:

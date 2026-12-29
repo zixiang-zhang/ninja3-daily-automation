@@ -241,8 +241,12 @@ def parse_custom_codes_payload(text: str, source: str = "custom_url") -> List[Gi
 
 def fetch_custom_url_codes(url: str, timeout: float = 12.0) -> List[GiftCodeEntry]:
     url = (url or "").strip()
-    # Plain http lets anyone on the path inject codes; allow it only for localhost.
-    if not url or not (url.startswith("https://") or url.startswith(("http://127.0.0.1", "http://localhost"))):
+    # Plain http lets anyone on the path inject codes; allow it only for strict loopback hosts.
+    parsed = urllib.parse.urlparse(url) if url else None
+    scheme = (parsed.scheme or "").lower() if parsed else ""
+    host = (parsed.hostname or "").lower() if parsed else ""
+    allowed = bool(parsed and (scheme == "https" or (scheme == "http" and host in ("127.0.0.1", "localhost", "::1"))))
+    if not url or not allowed:
         if url:
             logger.warning("[兑换码] 自定义源必须是 https（或本机地址），已忽略: %s", url)
         return []
@@ -370,12 +374,19 @@ class GiftCodeLedger:
             self._data = {"version": 1, "codes": {}}
             return
         try:
-            obj = json.loads(self.path.read_text(encoding="utf-8"))
+            raw_text = self.path.read_text(encoding="utf-8")
+        except OSError as e:
+            # Transient Windows file lock must NOT rename a healthy ledger to .bak!
+            logger.warning("暂时无法读取已兑换码记录 (%s)，不破坏原文件: %s", self.path, e)
+            self._data = {"version": 1, "codes": {}}
+            return
+        try:
+            obj = json.loads(raw_text)
             if isinstance(obj, dict) and isinstance(obj.get("codes"), dict):
                 self._data = obj
             else:
                 self._data = {"version": 1, "codes": {}}
-        except Exception as e:
+        except (json.JSONDecodeError, ValueError) as e:
             logger.warning("读取已兑换码记录失败 (%s)，将重新初始化: %s", self.path, e)
             try:  # keep the corrupt file for manual recovery instead of overwriting it
                 self.path.replace(self.path.with_suffix(".json.bak"))

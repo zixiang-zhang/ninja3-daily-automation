@@ -232,7 +232,7 @@ class ClanDailyTask(BaseTask):
             top = self.nav.vision.read_text_concat(img, roi=(1128,1,1279,100)) or ""
             if not self._boss_firstclear_red_dot(img):
                 return claimed, True, img
-            if "首领奖励" not in top or not any(k in top for k in ("灾祸","灭")):
+            if "首领奖励" not in top and "首通" not in top:
                 return claimed, False, img
             logger.info("[家族首领] 右上首通宝箱可领取：%s", top)
             self.nav.tap(1200,43,wait=1.1,check_drift=False)
@@ -240,12 +240,19 @@ class ClanDailyTask(BaseTask):
             pt = self.nav.vision.read_text_concat(pop,roi=(500,140,790,205)) or ""
             body = self.nav.vision.read_text_concat(pop,roi=(230,290,1050,351)) or ""
             btn = self.nav.vision.find_text(pop,"领取奖励",roi=(500,527,788,610))
-            if ("首领奖励" not in pt or not any(k in pt for k in ("灾祸","灭"))
+            if (("首领奖励" not in pt and "首通" not in pt)
                 or "首次通关" not in body or "所有成员" not in body or btn is None):
-                logger.warning("[家族首领] 首通奖励弹窗未核验，停止操作：%s %s",pt,body)
-                return claimed, False, pop
+                logger.warning("[家族首领] 首通奖励弹窗未核验，关闭弹窗后继续个人首领：%s %s",pt,body)
+                fx = self.nav._find_close_x(pop) if hasattr(self.nav, "_find_close_x") else None
+                if fx is not None:
+                    self.nav.tap(fx[0], fx[1], wait=0.7, check_drift=False)
+                else:
+                    self.nav.tap(150, 150, wait=0.7, check_drift=False)
+                return claimed, False, self.nav.capture(check_drift=False)
             if not self.nav.vision.is_safe_non_jade_roi(pop,(500,527,788,610),strict_no_jade=True):
-                return claimed,False,pop
+                fx = self.nav._find_close_x(pop) if hasattr(self.nav, "_find_close_x") else None
+                self.nav.tap(*(fx or (150, 150)), wait=0.7, check_drift=False)
+                return claimed,False,self.nav.capture(check_drift=False)
             self.nav.tap(btn.cx,btn.cy,wait=1.0,check_drift=False)
             self.nav.dismiss_reward_popups(3)
             after = self.nav.capture(check_drift=False)
@@ -265,14 +272,23 @@ class ClanDailyTask(BaseTask):
         """家族首领连打循环：进首领页 -> 有「领取奖励」先领奖并自动刷新下一难度(如普通→精英) ->
         继续「创建队伍」拉人开打 -> 打完领奖再打下一阶，直到全部击杀或没人来达到重试上限后安全退出。"""
         def _enter_boss_page():
-            for _ in range(2):
+            for _ in range(3):
                 cur = self.nav.capture()
                 if self._dismiss_stray_profile(cur):
                     continue
                 b_txt = read_zones_safe(self.nav.vision, cur, ((60, 10, 520, 125), (150, 470, 860, 680)))
                 if any(k in b_txt for k in ("家族首领", "本周已完成首领击杀", "首领击杀", "切换")):
                     return cur
-                self.nav.tap(225, 168, wait=1.8)
+                # If combat exited back into Clan Left Room, move to Clan Right Room first!
+                left_txt = self.nav.vision.read_text_concat(cur, roi=(60, 240, 1240, 460))
+                if any(k in left_txt for k in ("商品", "已刷新", "祈福")) and "首领" not in left_txt:
+                    self._ensure_clan_right_room()
+                    continue
+                lantern = self.nav.vision.find_text(cur, ["首领"], roi=(120, 90, 460, 260))
+                if lantern is not None:
+                    self.nav.tap(lantern.cx, lantern.cy, wait=1.8)
+                else:
+                    self.nav.tap(225, 168, wait=1.8)
             cur = self.nav.capture()
             b_txt = read_zones_safe(self.nav.vision, cur, ((60, 10, 520, 125), (150, 470, 860, 680)))
             if any(k in b_txt for k in ("家族首领", "本周已完成首领击杀", "首领击杀", "切换")):
@@ -294,9 +310,10 @@ class ClanDailyTask(BaseTask):
 
             n, firstclear_ok, img = self._claim_boss_firstclear_rewards(img)
             firstclear_cnt += n
+            firstclear_unverified = False
             if not firstclear_ok:
-                stop_note = "家族首通奖励状态未核验"
-                break
+                firstclear_unverified = True
+                logger.warning("[家族首领] 右上首通奖励未核验，继续检查个人首领奖励与挑战。")
 
             mid_txt = self.nav.vision.read_text_concat(img, roi=(150, 480, 860, 680))
 
@@ -312,13 +329,13 @@ class ClanDailyTask(BaseTask):
                         stop_note = "首领奖励档位重复（未核验），避免重复挑战"
                         break
                     self.nav.tap(claim_box.cx, claim_box.cy, wait=1.2,check_drift=False)
-                    self.nav.dismiss_reward_popups(3)
+                    dis_cnt = int(self.nav.dismiss_reward_popups(3) or 0)
                     after = self.nav.capture(check_drift=False)
                     still = self.nav.vision.find_text(after, ["领取奖励", "领取"], roi=(150, 450, 860, 700))
                     after_txt = self.nav.vision.read_text_concat(after, roi=(150, 450, 860, 700))
                     after_title = self.nav.vision.read_text_concat(after,roi=(100,5,400,82)) or ""
                     after_tier = self.nav.vision.read_text_concat(after,roi=(550,205,815,275)) or ""
-                    tier_changed = bool(before_tier and after_tier and before_tier != after_tier)
+                    tier_changed = bool(before_tier and after_tier and before_tier != after_tier) or dis_cnt > 0
                     if "家族首领" not in after_title or (still is not None and "已领取" not in still.text
                             and "已领取" not in after_txt and not tier_changed):
                         stop_note = "家族首领奖励点击后未核验领取"
@@ -374,8 +391,10 @@ class ClanDailyTask(BaseTask):
                     btn = cand
                     break
             if btn and not self.nav.vision.has_jade_icon(img, (btn.x1 - 50, btn.y1 - 20, btn.x2 + 50, btn.y2 + 20)):
-                self.nav.tap(btn.cx, btn.cy, wait=3.0)
+                self.nav.clear_expected_pages()
+                self.nav.tap(btn.cx, btn.cy, wait=3.0, check_drift=False)
                 settled = self.combat.run_until_settled(mode="auto", max_seconds=150, label="家族首领")
+                self.nav.set_expected_pages(CLAN_DAILY_PAGES)
                 if settled:
                     fought_cnt += 1
                     fights_without_claim += 1
@@ -517,7 +536,7 @@ class ClanDailyTask(BaseTask):
             t = re.sub(r"\s+", "", txt)
             if fought and (
                 self._is_clan_hall(img)
-                or any(k in t for k in ("本周已完成首领击杀", "首领击杀", "领取奖励"))
+                or any(k in t for k in ("本周已完成首领击杀", "首领击杀", "领取奖励", "今日已挑战", "剩余挑战次数:0", "剩余挑战次数：0"))
                 or ("家族首领" in t and "创建队伍" in t)
             ):
                 return "fought"
@@ -542,11 +561,15 @@ class ClanDailyTask(BaseTask):
             in_room = BossRoomHelper.is_team_room(t, t)
 
             # 2. Check clickable Start button in bottom-right (enabled once 2/3/5 required teammates are ready!)
+            #    Ignore gray/disabled Start buttons (mean HSV saturation < 55) so recruitment proceeds cleanly!
             start_btn = None
             if not any(wait_k in t for wait_k in ("未就绪", "至少需要", "队员未准备", "人数不足")):
                 for b in self.nav.vision.ocr(img, roi=(880, 560, 1275, 715)):
                     bt = re.sub(r"\s+", "", b.text or "")
                     if bt in ("开始挑战", "开始战斗", "开始", "出战", "确认出战", "出发"):
+                        sp = img[max(0, b.y1 - 12):min(720, b.y2 + 12), max(0, b.x1 - 24):min(1280, b.x2 + 24)]
+                        if sp.size > 0 and float(cv2.cvtColor(sp, cv2.COLOR_BGR2HSV)[:, :, 1].mean()) < 55.0:
+                            continue
                         start_btn = b
                         break
             if start_btn is not None:
@@ -784,18 +807,18 @@ class ClanDailyTask(BaseTask):
                     for b in self.nav.vision.find_all_text(pop, ["领取"], roi=(600, 240, 1020, 540)):
                         if any(bad in b.text for bad in ("已领取", "己领取", "已领", "不可领取", "未领取", "无法领取", "未达成")):
                             continue
-                        # 1) 按钮颜色核验：未达成时「领取」是灰底(低饱和度 S<55)，可领取时为高亮黄/橙底
+                        # 1) 按钮颜色核验：未达成时「领取」是灰底(低饱和度 S<65)，可领取时为高亮黄/橙底
                         bp = pop[max(0, b.y1 - 10):min(720, b.y2 + 10), max(0, b.x1 - 28):min(1280, b.x2 + 28)]
                         if bp.size > 0:
                             bhsv = cv2.cvtColor(bp, cv2.COLOR_BGR2HSV)
-                            if float(bhsv[:, :, 1].mean()) < 55.0:
+                            if float(bhsv[:, :, 1].mean()) < 65.0:
                                 continue
-                        # 2) 同行进度分数核验：0/70、0/130 (cur < req) 绝不点击！
+                        # 2) 同行进度分数核验：0/70、0/130 (cur < req) 或进度读不到绝不点击！
                         row_txt = self.nav.vision.read_text_concat(
-                            pop, roi=(420, max(200, b.y1 - 18), max(430, b.x1 - 5), min(560, b.y2 + 18))
+                            pop, roi=(360, max(200, b.y1 - 18), max(380, b.x1 - 5), min(560, b.y2 + 18))
                         )
                         m_prog = re.search(r"(\d+)\s*/\s*(\d+)", row_txt)
-                        if m_prog and int(m_prog.group(1)) < int(m_prog.group(2)):
+                        if not m_prog or int(m_prog.group(1)) < int(m_prog.group(2)):
                             continue
                         claim_btn = b
                         break
@@ -858,7 +881,7 @@ class ClanDailyTask(BaseTask):
                 challenges += 1
                 logger.info("[备战副本] %s 奖励未领满，点击挑战（第%d次）...", name, challenges)
                 timed_route = None
-                if slot_idx == 2 and self.cfg.get("clan", {}).get("prep_bats_timed_route", True):
+                if "蝙蝠" in name and self.cfg.get("clan", {}).get("prep_bats_timed_route", True):
                     try:
                         from nmd3.tasks.prep_bats_route import BatsTimedRoute
                         candidate = BatsTimedRoute()
@@ -871,7 +894,8 @@ class ClanDailyTask(BaseTask):
                             logger.info("[备战副本] 蝙蝠定时路线阵容/分辨率不匹配，保留原跑法")
                     except (OSError, ValueError, AttributeError) as exc:
                         logger.warning("[备战副本] 定时路线不可用：%s", exc)
-                self.nav.tap(btn.cx, btn.cy, wait=0.15 if timed_route else 3.0)
+                self.nav.clear_expected_pages()
+                self.nav.tap(btn.cx, btn.cy, wait=0.15 if timed_route else 3.0, check_drift=False)
                 if timed_route is not None:
                     try:
                         timed_route.play(self.nav)
@@ -883,6 +907,7 @@ class ClanDailyTask(BaseTask):
                     allow_free_relay=False, allow_paid_relay=False, relay_slot=0,
                     label=f"家族备战副本-{name}",
                 )
+                self.nav.set_expected_pages(CLAN_DAILY_PAGES)
                 if not settled:
                     self.nav.save_shot(self.nav.capture(check_drift=False), "prep_settlement_unverified", subfolder="errors")
                     summaries.append(f"{name}挑战结算未核验，停止全部备战挑战")
@@ -1939,10 +1964,14 @@ class ClanDailyTask(BaseTask):
                                      "等待", "全员参战")):
                 entered_inside = True
                 unknown_streak = 0
-                if entered_combat or saw_settlement or "提交成绩" in t:
-                    logger.info("[家族战] 团队战已结算/提交成绩阶段，点击左上角返回 (60, 52) 退回列表...")
+                if entered_combat or saw_settlement:
+                    logger.info("[家族战] 团队战已结算，点击左上角返回 (60, 52) 退回列表...")
                     self.nav.tap(60, 52, wait=1.5, check_drift=False)
                     continue
+                if "提交成绩" in t:
+                    logger.info("[家族战] 当前团队战处于「提交成绩」阶段(未进入战斗)，点左上角返回 (60, 52) 退出...")
+                    self.nav.tap(60, 52, wait=1.5, check_drift=False)
+                    return "failed"
                 if lobby_wait_since is None:
                     lobby_wait_since = _time.time()
                 if (_time.time() - lobby_wait_since) >= 25.0:
@@ -2056,9 +2085,7 @@ class ClanDailyTask(BaseTask):
         log_dir = getattr(self.nav, "log_dir", None)
         if log_dir is not None:
             try:
-                from nmd3.core.resilience import CheckpointStore
-
-                rec = CheckpointStore(log_dir / "checkpoint.json").get_record("_clan_war_done", day=cn_today)
+                rec = self._checkpoint_store().get_record("_clan_war_done", day=cn_today)
                 if rec is not None and clan_war_verified_complete(rec.get("summary","")):
                     setattr(self.nav, "_clan_war_done_date", today_str)
                     return True
@@ -2078,9 +2105,7 @@ class ClanDailyTask(BaseTask):
         log_dir = getattr(self.nav, "log_dir", None)
         if log_dir is not None:
             try:
-                from nmd3.core.resilience import CheckpointStore
-
-                CheckpointStore(log_dir / "checkpoint.json").mark_completed(
+                self._checkpoint_store().mark_completed(
                     "_clan_war_done", summary=summary, day=cn_today
                 )
             except Exception:
@@ -2159,11 +2184,15 @@ class ClanDailyTask(BaseTask):
                 # 绝不再进后半场 5 分团队战，专注上下滑蹲领宝箱即可！
                 participated = True
                 logger.info("[家族战] 列表页未见「参与家族战即可领取」提示，核验家族战参与宝箱已解锁/已领取，后续仅上下滑蹲领宝箱，不再进入团队战！")
-            if team_out in ("joined", "joined_unverified"):
+            if team_out == "joined":
                 participated = True
                 self_joined_team = True
-                join_unverified = team_out == "joined_unverified"
+                join_unverified = False
                 idle_rounds = 0
+            elif team_out == "joined_unverified":
+                join_attempts += 1
+                join_unverified = True
+                logger.warning("[家族战] 团队战未核验完成战斗（第%d/2次尝试），不标记已参战。", join_attempts)
             elif team_out in ("failed", "unknown"):
                 join_attempts += 1
                 logger.warning("[家族战] 自动参战团队战%s（第%d/2次尝试）", team_out, join_attempts)
@@ -2246,6 +2275,8 @@ class ClanDailyTask(BaseTask):
                     continue
                 if fsaw and fu == 0 and "summary" in ff and "chest_banner" not in ff and "participation_reward_ready" not in ff:
                     msg = f"家族战领箱完成：领箱{total_claimed}个，已从顶到底完整复查无剩余可领宝箱并退出"
+                    if total_unverified:
+                        msg += f"（{total_unverified}个宝箱未核验）"
                     final_msg = msg + join_note("summary_claimed" in ff)
                     self._mark_clan_war_done_local(final_msg)
                     self.nav.return_home()

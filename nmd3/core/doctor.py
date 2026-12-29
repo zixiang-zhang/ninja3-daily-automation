@@ -109,7 +109,8 @@ def run_doctor(cfg: Optional[dict] = None, base_dir: str | Path = ".") -> Dict[s
     except Exception as exc:  # 页面图坏了不拖垮自检
         checks.append(_check("页面图完整", False, str(exc), "检查 page_graph.py"))
 
-    lock_file = base / "logs" / "instance.lock"
+    from nmd3.core.instance_lock import InstanceLock
+    lock_file = InstanceLock(base).path
     checks.append(_check(
         "无残留实例锁提示", True,
         "存在锁文件（可能有实例在跑）" if lock_file.exists() else "无锁文件",

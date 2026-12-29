@@ -319,19 +319,22 @@ class FullRouteGuard:
     """A full route may cross shops and bosses only at the recorded phase."""
     def __init__(self,route):
         self.phases=sorted((c.t,c.label[6:]) for c in route.checkpoints if c.label.startswith("phase:"))
-        self.phase="run";self.observed_at=0.
+        self.phase="run";self.observed_at=0.;self._lock=threading.Lock()
     def expected(self,t):
         return next((phase for when,phase in reversed(self.phases) if when<=t),"run")
     def observe(self,t,phase):
         if phase in ("run","shop","boss"):
-            self.phase=phase;self.observed_at=t
+            with self._lock:
+                self.phase=phase;self.observed_at=t
     def allow(self,event_t,actual_elapsed):
         want=self.expected(event_t)
-        if want!=self.phase:
+        with self._lock:
+            phase=self.phase;observed_at=self.observed_at
+        if want!=phase:
             # Shop clicks are never replayed on a different screen.
-            if "shop" in (want,self.phase):return "phase_mismatch"
+            if "shop" in (want,phase):return "phase_mismatch"
             if abs(actual_elapsed-event_t)<.5:return "phase_mismatch"
-        if self.phase=="shop" and actual_elapsed-self.observed_at>1.0:return "phase_unverified"
+        if phase=="shop" and actual_elapsed-observed_at>1.0:return "phase_unverified"
         return ""
 
 

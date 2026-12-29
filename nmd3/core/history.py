@@ -28,11 +28,17 @@ class HistoryStore:
         if not self.json_path.exists():
             return []
         try:
-            data = json.loads(self.json_path.read_text(encoding="utf-8"))
+            raw = self.json_path.read_text(encoding="utf-8")
+        except OSError as e:
+            # Transient file lock / permission error on Windows must NOT rename a healthy history file to .corrupt!
+            logger.warning("暂时无法读取历史记录文件（不破坏原文件）: %s", e)
+            return []
+        try:
+            data = json.loads(raw)
             if isinstance(data, list):
                 return data
             raise ValueError("历史记录不是列表")
-        except Exception as e:
+        except (json.JSONDecodeError, ValueError) as e:
             # Corrupt history must not be silently overwritten by the next
             # append: keep a timestamped backup, then rebuild an empty file.
             logger.warning("读取历史记录失败，备份损坏文件后重建: %s", e)

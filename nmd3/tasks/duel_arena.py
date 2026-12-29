@@ -47,6 +47,10 @@ class ArenaDailyTask(BaseTask):
         if a.get("cat_lottery_claim_chests",False) and not any(k in summary for k in ("已领累计箱(已核验","累计箱已无待领(按钮已灰置)")):
             return False
         if a.get("cat_lottery_enabled",False) and "竞技币已抽完" not in summary:return False
+        if a.get("boss_lady_quiz",True) and not any(k in summary for k in ("问答已全部答完", "今日问答已答完", "老板娘问答已全部")):
+            return False
+        if a.get("weekly_auto_run",True) and not any(k in summary for k in ("3/3", "周常挑战已全完成", "本周周常已满")):
+            return False
         return True
 
     def required_squad_slot(self) -> int:
@@ -894,10 +898,12 @@ class ArenaDailyTask(BaseTask):
 
         coins = read_coins(img)
         done = 0
+        wan_same_streak = 0
         if draw_enabled:
             # Spend ALL arena coins (user choice 2026-12-17): draw until the
             # balance is verified < 200. Prefer 1000-coin 抽5次, fall back to
-            # 200-coin 抽1次. Accept any verified coin drop (handles coin rebates!).
+            # 200-coin 抽1次. Accept any verified coin drop (handles coin rebates!),
+            # and tolerate rounded '万' displays (>=100000) when reward popup is confirmed!
             logger.info("[猫猫抽奖] 按用户要求抽光竞技币（余额核验<200才算抽完）。")
             for _ in range(60):
                 if coins < 200:
@@ -921,19 +927,26 @@ class ArenaDailyTask(BaseTask):
                 self.nav.tap(tap_xy[0], tap_xy[1], wait=2.2)
                 img = self.nav.capture()
                 coins = read_coins(img)
+                dismissed_any = False
                 for _settle in range(6):
                     if coins >= 0 and self.nav.vision.has_text(img, ["抽5次", "抽1次"], roi=(860, 260, 1200, 480)):
                         break
-                    self.nav.dismiss_reward_popups(2)
+                    if self.nav.dismiss_reward_popups(2):
+                        dismissed_any = True
                     if self.nav.tap_text(["确定", "确认"], roi=(100, 540, 700, 718), wait=0.9, img=img, check_drift=False):
-                        pass
+                        dismissed_any = True
                     else:
                         self.nav.sleep(0.8)
                     img = self.nav.capture()
                     coins = read_coins(img)
                 if 0 <= coins < before:
+                    wan_same_streak = 0
                     done += 5 if cost == 1000 else 1
                     logger.info("[猫猫抽奖] %s完成，竞技币 %d -> %d（累计抽%d次）。", label, before, coins, done)
+                elif coins == before and coins >= 100000 and dismissed_any and wan_same_streak < 10:
+                    wan_same_streak += 1
+                    done += 5 if cost == 1000 else 1
+                    logger.info("[猫猫抽奖] %s完成（大额万位四舍五入显示仍为 %d，已核验领奖弹窗，累计抽%d次）。", label, coins, done)
                 elif coins == before:
                     logger.warning("[猫猫抽奖] 点击%s后竞技币未减少（%d），停止以免误点。", label, coins)
                     break
@@ -1486,18 +1499,18 @@ class ArenaDailyTask(BaseTask):
                 res_fg0 = self._run_one_arena_match(a_cfg, difficulty, "竞技场首次进组")
                 if res_fg0 == "ok":
                     img = self.nav.capture(check_drift=False)
+                    # Clear any post-join group welcome prompt ('加入小组' / '确定') BEFORE verifying lobby!
+                    if self.nav.vision.has_text(img, ["确定", "继续"], roi=(320, 440, 960, 680)) and not self.nav.vision.has_text(
+                        img, ["组别榜", "周常挑战"], roi=(0, 80, 1265, 520)
+                    ):
+                        self.nav.tap_text(["确定", "继续"], roi=(320, 440, 960, 680), wait=1.2, img=img, check_drift=False)
+                        img = self.nav.capture(check_drift=False)
                     if not self.is_verified_arena_lobby(img, self.nav.vision):
                         self.nav.save_shot(img, "arena_first_group_unverified", subfolder="errors")
                         return TaskResult(self.display_name, "partial", "首次进组结算后大厅未核验，停止后续操作")
                     if self.check_weekly_group_state(img, self.nav.vision) != "in_group":
                         return TaskResult(self.display_name, "partial", "首次进组已结算但分组未核验，停止后续操作")
                     details.append("已完成首次进组跑图x1")
-                    # Clear any post-join group welcome prompt ('加入小组' / '确定') before scanning leaderboard
-                    if self.nav.vision.has_text(img, ["确定", "继续"], roi=(320, 440, 960, 680)) and not self.nav.vision.has_text(
-                        img, ["组别榜", "周常挑战"], roi=(0, 80, 1265, 520)
-                    ):
-                        self.nav.tap_text(["确定", "继续"], roi=(320, 440, 960, 680), wait=1.2, img=img, check_drift=False)
-                        img = self.nav.capture(check_drift=False)
                 elif res_fg0 == "no_ticket":
                     # Rice balls temporarily 0: still complete zero-cost Quiz & Cat Lottery on Figure 1, then retry later!
                     still_pre_group = True
@@ -2399,9 +2412,17 @@ class Mode3v3Task(BaseTask):
             self.nav.tap_text(["确定"], roi=(500, 600, 780, 710), wait=1.0, img=popup, check_drift=False)
             return cur_diff
         self.nav.tap(640, row_cy, wait=0.7, check_drift=False)
-        self.nav.tap_text(["确定"], roi=(500, 600, 780, 710), wait=1.1, img=popup, check_drift=False)
-        logger.info("[3V3] 已切换难度为「%s」(y=%d)。", want, row_cy)
-        return want
+        confirm_ok = self.nav.tap_text(["确定"], roi=(500, 600, 780, 710), wait=1.1, img=popup, check_drift=False)
+        if not confirm_ok:
+            # Re-capture in case 确定 rendered after selection tap
+            pop2 = self.nav.capture(check_drift=False)
+            confirm_ok = self.nav.tap_text(["确定"], roi=(500, 600, 780, 710), wait=1.1, img=pop2, check_drift=False)
+        after_diff = self._read_current_difficulty(self.nav.capture(check_drift=False))
+        if confirm_ok and (after_diff == want or not after_diff):
+            logger.info("[3V3] 已切换难度为「%s」(y=%d, 核验=%s)。", want, row_cy, after_diff or "已点确定")
+            return after_diff or want
+        logger.warning("[3V3] 难度切换未核验(期望=%s, 当前=%s)，保持实际难度。", want, after_diff or cur_diff)
+        return after_diff or cur_diff
 
     # Ranked-confirmation wording: seeing any of these means we are NOT in
     # casual 匹配模式 — abort immediately, never tap 确认/准备. (Bare
@@ -2715,10 +2736,11 @@ class Mode3v3Task(BaseTask):
                     match_difficulty = detect_difficulty(info_txt) or detect_difficulty(flat) or match_difficulty
                     if match_map_name:
                         logger.info("[3V3战前] 识别到本局战场：%s (%s)！", match_map_name, match_difficulty or active_difficulty)
-                # Keep only named effects, not countdown text, in the preloaded route key.
-                effect_names=("优惠","弱火","弱雷","禁锢","混乱","死穴","幸运","弱水","弱风","绝境","独行","镜像","统一","手雷","过载","咒盾","魑魅","盾墙","饲敌","掣浪逐邪","墨龙缭舞","唤潮","灵愿之狩","舞霜裂冰")
+                # Keep only named effects from the battlefield-effect panel (not full-screen card names like 群体诅咒盾!).
+                effect_names=("优惠","弱火","弱雷","禁锢","混乱","死穴","幸运","弱水","弱风","绝境","独行","镜像","统一","手雷","过载","咒盾","魑魅","盾墙","饲敌","强化","灼热利器","掣浪逐邪","墨龙缭舞","唤潮","灵愿之狩","舞霜裂冰")
                 from nmd3.core.route_sync import normalize_effects
-                current_effects=" ".join(e for e in effect_names if e in normalize_effects(flat))
+                eff_panel = self.nav.vision.read_text_concat(frame, roi=(570, 135, 1250, 315)) or ""
+                current_effects=" ".join(e for e in effect_names if e in normalize_effects(eff_panel))
                 if current_effects:match_context=current_effects
                 prepare_routes()
                 # Read remaining prep countdown (top-center x=580..700, y=5..60)
@@ -2763,8 +2785,9 @@ class Mode3v3Task(BaseTask):
                 ban_checked=False;countdown_seen=None
                 match_map_name = "";match_context="";prepared_key=None;prepared_routes={}
                 queue_start = time.time()
-                if not self.nav.tap_text(["返回队伍", "匹配模式"], roi=(460, 420, 920, 560), wait=1.6, img=frame, check_drift=False):
-                    self.nav.tap(680, 490, wait=1.6, check_drift=False)
+                if not self.nav.tap_text(["返回队伍", "匹配模式"], roi=(460, 360, 1250, 580), wait=1.6, img=frame, check_drift=False):
+                    logger.warning("[3V3] 3V3主界面未识别到「返回队伍/匹配模式」按钮，停止盲点。")
+                    return False
                 continue
 
             # Still in idle Match Lobby (not queued yet)? Click 单人匹配!
@@ -3008,6 +3031,10 @@ class Mode3v3Task(BaseTask):
             cur = self.nav.capture(check_drift=False)
             if self._is_3v3_main(cur):
                 return True
+            pg = self.nav.detect_page(cur)
+            if pg in ("home", "duel"):
+                # Already left 3V3 completely — NEVER tap (56, 46) onto Home's 绝忍/忍阶 avatar!
+                return False
             if self._in_match_mode_lobby(cur):
                 if "匹配中" in self.nav.vision.read_text_concat(cur):
                     self.nav.tap(1234, 691, wait=1.0, check_drift=False)
@@ -3019,6 +3046,15 @@ class Mode3v3Task(BaseTask):
             else:
                 self.nav.tap(56, 46, wait=1.2, check_drift=False)
         return self._is_3v3_main(self.nav.capture(check_drift=False))
+
+    def _checkpoint_can_skip(self, record) -> bool:
+        if not super()._checkpoint_can_skip(record):
+            return False
+        m3 = self.cfg.get("duel", {}).get("mode_3v3", {})
+        summary = str(record.get("summary", ""))
+        if bool(m3.get("auto_play", False)) and not any(k in summary for k in ("每日任务已清", "匹配完成", "已完成 3V3")):
+            return False
+        return True
 
     def run(self) -> TaskResult:
         m3 = self.cfg.get("duel", {}).get("mode_3v3", {})
@@ -3043,10 +3079,10 @@ class Mode3v3Task(BaseTask):
                     break
             if not entered and any(
                 k in self.nav.vision.read_text_concat(img, roi=(340, 320, 1080, 708))
-                for k in ("下次开启时间", "休赛期", "赛季结算中", "暂未开放", "未开放")
+                for k in ("下次开启时间", "休赛期", "赛季结算中", "暂未开放", "未开放", "开启倒计时")
             ):
                 self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
-                return TaskResult(self.display_name, "ok", "3V3当前未开放/休赛期，跳过")
+                return TaskResult(self.display_name, "partial", "3V3当前未开放/开启倒计时中，暂跳过待开放后重试")
             if not entered:
                 logger.warning("[3V3] 点击3V3卡片后未核验进入3V3主界面，中止（不报领取0项）。")
                 self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)

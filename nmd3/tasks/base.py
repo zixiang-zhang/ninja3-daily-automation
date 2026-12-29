@@ -30,6 +30,7 @@ class TaskResult:
     details: List[str] = field(default_factory=list)
     duration_sec: float = 0.0
     needs_rice_ball_retry: bool = False  # True when stopped partway due to 饭团不足 so runner retries after other tasks!
+    write_checkpoint: bool = True  # Set False for multi-phase/periodic tasks that shouldn't lock out later phases today!
 
 
 def read_zones_safe(vision, img: np.ndarray, rois: Sequence[Tuple[int, int, int, int]]) -> str:
@@ -374,8 +375,8 @@ class CombatAdapter:
                 x1,y1,x2,y2=((450,230,1010,475) if k%2==0 else (1010,230,450,475))
                 self.nav.adb.swipe(x1,y1,x2,y2,duration_ms=160,delay_after=.02,humanize=False)
                 last_slot_tap['__bloodshadow_swipe__']=time.time()
-            if mono or since<2.0 or now<float(ms.get('bloodshadow_manual_until',0.)):
-                return True,max(ult_burst_until,now+1.5)
+            if mono or since < 5.5 or now < float(ms.get('bloodshadow_manual_until', 0.)):
+                return True, max(ult_burst_until, now + 1.5)
         ms.pop('bloodshadow_stage',None)
         ms.pop('bloodshadow_manual_until',None)
         ms.pop('bloodshadow_manual_logged',None)
@@ -1591,7 +1592,8 @@ class CombatAdapter:
                     continue
 
                 if cur_page in self.LOBBY_PAGES:
-                    if not any(k in s_txt for k in self.SETTLE_OVERLAY_BLOCKERS):
+                    mid_chk = self.nav.vision.read_text_concat(s_img, roi=self.SETTLE_MID_ROI)
+                    if not any(k in f"{s_txt} {mid_chk}" for k in self.SETTLE_OVERLAY_BLOCKERS):
                         lobby_streak += 1
                         if lobby_streak >= 2:
                             return True
@@ -1893,17 +1895,19 @@ class CombatAdapter:
 
                 if snow_timed and hud_active:
                     # Actual top-center game countdown (e.g. 286:4) must
-                    # decrease; a moving animation or repeated tap is not
-                    # evidence. Renew both local and global progress timers.
+                    # decrease; compare full (sec, frac/sub) tuple so sub-second ticks count too!
                     clock_text=self.nav.vision.read_text_concat(img,roi=(565,8,780,142)) or ""
                     m=re.search(r"(?<!\d)(\d{1,3})\s*[:：]\s*(\d{1,2})(?!\d)",clock_text)
                     if m:
-                        sec=int(m.group(1))
-                        if last_multi_timer is None or sec<last_multi_timer:
-                            last_multi_timer=sec
+                        cur_clock=(int(m.group(1)), int(m.group(2)))
+                        if last_multi_timer is None or cur_clock<last_multi_timer:
+                            last_multi_timer=cur_clock
                             last_multi_progress=now
                             note=getattr(self.nav,"note_task_progress",None)
-                            if note:note("snow_multi_timer" if snow_multi else "snow_solo_timer",(label,sec))
+                            if note:note("snow_multi_timer" if snow_multi else "snow_solo_timer",(label,cur_clock[0]))
+                    elif snow_solo and last_multi_timer is None and (boss_exposed or mono_ult_active or (now - last_any_weapon_ts) < 12.0):
+                        # Solo rooms without a top-center countdown still advance via active combat/boss/weapons
+                        last_multi_progress=now
 
                 # 1.5 Mid-battle Roguelike buff picker ('选择一项增益', e.g. 雪落忍界多人/同类活动)
                 #     Smart scoring strictly avoids self-harm debuffs like '走火入魔 (受到的伤害+100%)'!
@@ -2657,14 +2661,14 @@ class CombatAdapter:
                     self.nav.vision, img, ((320, 15, 960, 245), (380, 275, 900, 445), (420, 560, 1250, 718))
                 )
 
-                # Back on 3V3 main / lobby?
-                if any(k in top_mid_txt for k in ("3V3决斗场", "返回队伍", "匹配模式", "单人匹配", "难度选择")):
+                # Back on 3V3 / Wudao main / lobby?
+                if any(k in top_mid_txt for k in ("3V3决斗场", "返回队伍", "匹配模式", "单人匹配", "难度选择", "武道大会", "积分赛", "开始匹配")):
                     if saw_combat:
-                        logger.info("[%s] 已自动回到3V3界面，本局结束。", label)
+                        logger.info("[%s] 已自动回到3V3/武道大会界面，本局结束。", label)
                         return True
                     lobby_no_hud_ticks += 1
                     if (lobby_no_hud_ticks >= 5 and (now - start) >= 6.0) or lobby_no_hud_ticks >= 8:
-                        logger.warning("[%s] 始终停留在3V3大厅/匹配页且未见战斗HUD，判定对局流局/未开局，提前退出。", label)
+                        logger.warning("[%s] 始终停留在3V3/武道大会大厅/匹配页且未见战斗HUD，判定对局流局/未开局，提前退出。", label)
                         return False
                     self.nav.sleep(0.5)
                     continue
@@ -2727,8 +2731,14 @@ class CombatAdapter:
                     continue
 
                 # 3V3 Relay (选择忍者接力): STRICTLY obey user's relay_enabled switch!
-                # If allow_relay=False (default), NEVER relay — OCR-tap「跳过」immediately to skip countdown!
-                if "选择忍者接力" in top_mid_txt or (not hud_active and any(k in top_mid_txt for k in ("忍者接力", "跳过"))):
+                # Require explicit relay wording (never match bare '跳过' alone which can appear on non-relay banners!)
+                if "选择忍者接力" in top_mid_txt or (
+                    not hud_active
+                    and (
+                        "忍者接力" in top_mid_txt
+                        or ("接力" in top_mid_txt and "跳过" in top_mid_txt)
+                    )
+                ):
                     saw_combat = True
                     if not allow_relay:
                         logger.info("[%s] 检测到接力界面，未勾选「阵亡自动接力」，立即点击「跳过」跳过读秒（绝不接力）！", label)
@@ -3049,7 +3059,7 @@ class BaseTask(ABC):
             if hasattr(self.nav, "clear_task_deadline"):
                 self.nav.clear_task_deadline()
 
-        if res.status == "ok" and not bool(safety.get("_disable_checkpoint_write", False)):
+        if res.status == "ok" and res.write_checkpoint and not bool(safety.get("_disable_checkpoint_write", False)):
             # 只有最终 ok（且非黑盒测试台隔离运行）才写 checkpoint（收尾门禁降级 partial 的不写）；
             # 写失败只告警，不改变任务结果。
             try:
@@ -3115,7 +3125,14 @@ class BaseTask(ABC):
                         )
                         self.stay_in_hub = False
 
-                need_home_gate = res.status != "skipped" and (not self.stay_in_hub or res.status == "error")
+                # If a task actually ran run() and returned "skipped" after navigating away from Home/Hub
+                # (e.g. multi-phase Wudao/Weekend events), still run the Home exit gate so stray pages never leak!
+                skipped_after_nav = (
+                    res.status == "skipped"
+                    and res.summary != "配置已关闭"
+                    and "checkpoint" not in (res.summary or "")
+                )
+                need_home_gate = (res.status != "skipped" or skipped_after_nav) and (not self.stay_in_hub or res.status == "error")
                 if need_home_gate and hasattr(self.nav, "is_home") and getattr(self.nav, "adb", None) is not None:
                     self.nav.clear_expected_pages()
                     chk_img = None

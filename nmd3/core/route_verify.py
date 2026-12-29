@@ -323,6 +323,7 @@ def _verify_route(route, cfg, base_dir, log, on_frame, stop_event, subprocess, s
         return _run_verify_steps(
             route, adb_client, adb, serial, hide, vision, nav, CombatAdapter,
             stop_event, pause_wait, log, on_frame, subprocess, time, cv2, np, record_replay, trace, video_result,
+            base_path=base_path,
         )
     finally:
         if video_thread:video_thread.join(timeout=5)
@@ -356,24 +357,26 @@ def _verify_route(route, cfg, base_dir, log, on_frame, stop_event, subprocess, s
 def _run_verify_steps(
     route, adb_client, adb, serial, hide, vision, nav, CombatAdapter,
     stop_event, pause_wait, log, on_frame, subprocess, time, cv2, np, record_replay=None, replay_trace=None, verification_metrics=None,
+    base_path=None,
 ) -> None:
     if not _ensure_game_foreground(adb_client, stop_event, pause_wait, log):
         return
+    root_dir = Path(base_path) if base_path is not None else Path(__file__).resolve().parents[2]
     from nmd3.core.host_pointer import HOST_POINTER_EVENT
     from nmd3.core.route_sync import load_route_trace, observed_marker, FullRouteGuard, load_progress_guard
-    sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if getattr(route,"clock_mode","absolute")=="adaptive" else None
+    sync=load_route_trace(route,root_dir) if getattr(route,"clock_mode","absolute")=="adaptive" else None
     if sync:log("采用明确指定的地标辅助校准。")
     else:log("使用录制的原始绝对时间轴，画面不改动操作时序。")
-    progress_guard=load_progress_guard(route,Path(__file__).resolve().parents[2])
+    progress_guard=load_progress_guard(route,root_dir)
     full=route.segment=="full"
     guard=FullRouteGuard(route) if full and route.checkpoints else None
     reference=None
     anchor=getattr(route,"start_frame","")
     if anchor:
         from nmd3.core.route_sync import _recording_path
-        path=_recording_path(Path(__file__).resolve().parents[2],anchor)
+        path=_recording_path(root_dir,anchor)
         if path:reference=cv2.imread(str(path))
-    battle_effect,season_effect=recorded_effects(route,reference,vision,Path(__file__).resolve().parents[2])
+    battle_effect,season_effect=recorded_effects(route,reference,vision,root_dir)
     if battle_effect:route.battle_effect=battle_effect
     if season_effect:route.season_effect=season_effect
     if battle_effect or season_effect:log(f"录制战场条件：{battle_effect or '未识别'} / {season_effect or '未识别'}")

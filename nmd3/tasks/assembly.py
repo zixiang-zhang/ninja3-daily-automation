@@ -773,11 +773,11 @@ class BountyDailyTask(BaseTask):
             btn_text = re.sub(r"\s+", "", free_btn.text or "") if free_btn is not None else ""
             if btn_text in ("首次购买免费", "首次免费", "免费", "免费领取", "领取", "购买", "确定"):
                 self.nav.tap(free_btn.cx, free_btn.cy, wait=1.3)
-                reward = self.nav.capture(check_drift=False)
+                reward = self.nav.capture(handle_interrupts=False, check_drift=False)
                 reward_txt = self.nav.vision.read_text_concat(reward, roi=(430, 155, 860, 545))
                 self.nav.dismiss_reward_popups(2)
                 # Explicit领取成功 or actual remaining increase proves this claim.
-                claimed = "领取成功" in reward_txt
+                claimed = "领取成功" in reward_txt or "恭喜获得" in reward_txt
             else:
                 logger.warning("[悬赏令] 免费次数确认按钮未核验，停止点击。")
         else:
@@ -1129,7 +1129,7 @@ class BountyDailyTask(BaseTask):
                     btn_start = self.nav.vision.find_text(img, ["开始挑战", "开始战斗", "出发"], roi=(500, 480, 1265, 715))
                     if btn_start:
                         logger.info("[%s] 检测到开始按钮「%s」，启动悬赏战斗...", label, btn_start.text)
-                        self.nav.tap(btn_start.cx, btn_start.cy, wait=2.0)
+                        self.nav.tap(btn_start.cx, btn_start.cy, wait=2.0, check_drift=False)
 
             # Poll fast until ready confirmed; calmer once ready
             self.nav.sleep(0.25 if not ready_confirmed else 0.8)
@@ -1138,12 +1138,12 @@ class BountyDailyTask(BaseTask):
         # Leader AFK timeout -> leave room cleanly so we don't hang forever!
         logger.warning("[%s] 队伍等待开战超时 (%ds)，退出队伍换一队...", label, wait_team_sec)
         img = self.nav.capture(check_drift=False)
-        if not self.nav.tap_text(["离开队伍", "退出队伍"], roi=(20, 0, 420, 710), wait=1.0, img=img):
-            self.nav.tap(60, 52, wait=1.0)
+        if not self.nav.tap_text(["离开队伍", "退出队伍"], roi=(20, 0, 420, 710), wait=1.0, img=img, check_drift=False):
+            self.nav.tap(60, 52, wait=1.0, check_drift=False)
         confirm = self.nav.capture(check_drift=False)
         if self.nav.vision.has_text(confirm, ["离开队伍", "确定退出", "确认离开", "解散队伍", "退出队伍", "确定", "确认"], roi=(280, 200, 1000, 620)):
             if not self.nav.vision.has_text(confirm, ["购买", "勾玉", "龙玉", "充值"], roi=(280, 200, 1000, 620)):
-                self.nav.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1000, 620), wait=1.0, img=confirm)
+                self.nav.tap_text(["确定", "确认", "离开"], roi=(560, 420, 1000, 620), wait=1.0, img=confirm, check_drift=False)
         return False
 
     def _is_daily_board(self, img: np.ndarray) -> bool:
@@ -1682,7 +1682,8 @@ class BountyDailyTask(BaseTask):
                     dead_slots.clear()
                     misses = 0
                     continue
-                last_maint_ts = time.time()
+                logger.warning("[%s] 定时穿插后未能回到悬赏令召令卷轴，停止本轮蹲守。", label)
+                break
 
             img = self._fast_cap()
 
@@ -1699,7 +1700,7 @@ class BountyDailyTask(BaseTask):
                                 continue
                             if cur_only_ss and need_star_filter:
                                 self.nav.save_shot(img, "call_ss_plus_card")
-                                stars = self._detect_card_star_count(img, px, py)
+                                stars = self._detect_card_star_count(img, px, py, vision=self.nav.vision)
                                 if stars is None:
                                     # Unknown star count must not pass the filter.
                                     skipped_star_cards += 1
@@ -1922,7 +1923,7 @@ class BountyDailyTask(BaseTask):
                 if sk in dead_slots:
                     continue
                 if need_star_filter:
-                    stars = self._detect_card_star_count(s_img, px, py)
+                    stars = self._detect_card_star_count(s_img, px, py, vision=self.nav.vision)
                     if stars is None:
                         # Unknown star count must not pass the filter.
                         dead_slots.add(sk)
@@ -2370,25 +2371,14 @@ class BountyDailyTask(BaseTask):
                 has_hud
                 or page in ("combat_relay", "combat_settle", "combat_result", "combat_pause")
                 or BossRoomHelper.is_loading_screen(img, txt)
-                or page == "unknown"
             ):
-                if page == "unknown" and not has_hud and not BossRoomHelper.is_loading_screen(img, txt):
-                    self.nav.sleep(0.45)
-                    img2 = self._fast_cap()
-                    txt2 = read_zones_safe(self.nav.vision, img2, ((40, 10, 760, 145), (20, 300, 1270, 718)))
-                    p2 = self.nav.detect_page(img2)
-                    if (
-                        any(k in txt2 for k in ("点击邀请好友", "至少需要", "开始挑战", "开始战斗", "队长", "出发", "队员未准备", "已准备", "离开队伍"))
-                        or p2 in ("bounty", "assembly", "home", "chat", "clan", "shop", "mail")
-                        or self._is_call_scroll_fast(img2)
-                        or "寻找队伍" in txt2
-                    ):
-                        continue
                 logger.info("[自持S] 检测到悬赏战斗开始！")
+                save_settle = bool(self.cfg.get("safety", {}).get("save_settlement_screenshots", True))
                 return bool(self.combat.run_until_settled(
                     mode=combat_mode, max_seconds=180,
                     allow_free_relay=(relay_slot > 0), relay_slot=max(1, relay_slot),
                     label="清理自持S悬赏",
+                    save_settlement=save_settle,
                 ))
             # Room disbanded / kicked back to board
             if self._is_call_scroll_fast(img) or "寻找队伍" in txt:
@@ -2586,6 +2576,17 @@ class CallBountyCampTask(BaseTask):
     def is_enabled(self) -> bool:
         b = self.cfg.get("assembly", {}).get("bounty", {})
         return self._wants_ss_camp(b) or self._wants_helper(b)
+
+    def _checkpoint_can_skip(self, record) -> bool:
+        if not super()._checkpoint_can_skip(record):
+            return False
+        b = self.cfg.get("assembly", {}).get("bounty", {})
+        if self._wants_helper(b):
+            return False  # Helper mode is repeatable/continuous; never lock out via daily checkpoint
+        summary = str(record.get("summary", ""))
+        if self._wants_ss_camp(b) and not any(k in summary for k in ("SS+ 悬赏次数已满", "SS+专蹲完成")):
+            return False
+        return True
 
     def run(self) -> TaskResult:
         b_cfg = self.cfg.get("assembly", {}).get("bounty", {})
@@ -2879,7 +2880,7 @@ class SnowRealmEventTask(BaseTask):
                         cur, (max(0, box.x1 - 40), max(0, box.y1 - 20), min(1280, box.x2 + 40), min(720, box.y2 + 20)), strict_no_jade=True
                     ):
                         self.nav.tap(box.cx, box.cy, wait=1.0, check_drift=False)
-                        reward = self.nav.capture(check_drift=False)
+                        reward = self.nav.capture(handle_interrupts=False, check_drift=False)
                         reward_title = self.nav.vision.read_text_concat(reward,roi=(340,25,940,200)) or ""
                         explicit_reward = any(k in reward_title for k in ("恭喜获得","领取成功","获得奖励"))
                         self.nav.dismiss_reward_popups(2)

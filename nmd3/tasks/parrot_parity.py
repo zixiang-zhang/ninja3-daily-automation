@@ -1317,8 +1317,14 @@ class SnowRealmDailyTask(SafeEventTask):
                         break
                     self.nav.sleep(1.5)
                     continue
-                if self.nav.vision.find_text(rimg, ["准备"], roi=btn_roi) and not self.nav.vision.find_text(rimg, ["取消准备"], roi=btn_roi):
-                    self.nav.tap_text(["准备"], roi=btn_roi, wait=1.2, img=rimg, check_drift=False)
+                rdy_box = self.nav.vision.find_text(rimg, ["准备"], roi=btn_roi)
+                if (
+                    rdy_box is not None
+                    and "取消" not in (rdy_box.text or "")
+                    and "已准备" not in (rdy_box.text or "")
+                    and "取消准备" not in gate_txt
+                ):
+                    self.nav.tap(rdy_box.cx, rdy_box.cy, wait=1.2, check_drift=False)
                 self.nav.sleep(1.5)
 
             if not started_combat:
@@ -1561,6 +1567,47 @@ class SnowRealmDailyTask(SafeEventTask):
                 self.nav.tap(755,380,wait=1.3,check_drift=False)
                 hall_ground_decision=None
                 continue
+
+            # 0. Reject stray invite / close tutorial letter / close accidental Build or Character modal
+            #    MUST run BEFORE "尚未开始" ground/walk loop so popups never get shadowed!
+            if "拒绝" in txt and "同意" in txt:
+                self.nav.tap(471, 525, wait=0.8, check_drift=False)
+                continue
+            if "点击任意位置关闭" in txt:
+                logger.info("[雪落单人-佛堂] 关闭初始信件提示...")
+                self.nav.tap(640, 360, wait=0.9, check_drift=False)
+                continue
+            if "重置" in txt and "返回主界面" in txt:
+                logger.info("[雪落单人-佛堂] 检测到单人天赋树结算页，点击「返回主界面」(786,667)返回佛堂...")
+                if not self.nav.tap_text(["返回主界面"], roi=(600, 610, 980, 715), wait=1.8, img=img, check_drift=False):
+                    self.nav.tap(786, 667, wait=1.8, check_drift=False)
+                continue
+            if "已获得秘籍" in txt and "核心" in txt:
+                self.nav.tap(1160, 108, wait=0.9, check_drift=False)
+                continue
+            if "无外居合" in txt and "出战" in txt:
+                x_c = self.nav._find_close_x(img) if hasattr(self.nav, "_find_close_x") else None
+                tx, ty = x_c or (1184, 106)
+                self.nav.tap(tx, ty, wait=0.9, check_drift=False)
+                continue
+            if "选择秘籍" in txt and "确认领悟" in txt:
+                self._select_solo_tome(img)
+                continue
+            if any(k in txt for k in ("选择一项增益", "选择祝福")):
+                xy, desc = self.combat.pick_roguelike_buff(img, self.nav.vision)
+                if not desc.startswith("未渲染"):
+                    self.nav.tap(*xy, wait=1.2, check_drift=False)
+                else:
+                    self.nav.sleep(.5)
+                continue
+
+            # 0b. Sect confirmation popup ('确认选择流派' -> tap '确认选择' (640, 466)!)
+            if "确认选择流派" in txt or ("确定选择" in txt and "不可更换流派" in txt):
+                logger.info("[雪落单人-佛堂] 检测到「确认选择流派」二次确认框，点击「确认选择」(640,466)...")
+                if not self.nav.tap_text(["确认选择", "确定"], roi=(420, 400, 860, 530), wait=1.5, img=img, check_drift=False):
+                    self.nav.tap(640, 466, wait=1.5, check_drift=False)
+                continue
+
             if "尚未开始" in txt:
                 pair=_snow_ground_action_pair(img)
                 if pair:
@@ -1599,50 +1646,6 @@ class SnowRealmDailyTask(SafeEventTask):
                         continue
                     logger.warning("[雪落单人-佛堂] 天赋入口尚未核验，本次保留进度")
                     return False
-
-            if "尚未开始" in txt and "已获得秘籍" not in txt and "选择精炼圣物" not in txt:
-                scroll = _snow_ground_scroll(img)
-                if scroll and scroll != last_start_scroll:
-                    last_start_scroll = scroll
-                    self.nav.tap(*scroll, wait=1.5, check_drift=False)
-                    continue
-            if "选择秘籍" in txt and "确认领悟" in txt:
-                self._select_solo_tome(img)
-                continue
-            if any(k in txt for k in ("选择一项增益", "选择祝福")):
-                xy, desc = self.combat.pick_roguelike_buff(img, self.nav.vision)
-                if not desc.startswith("未渲染"):
-                    self.nav.tap(*xy, wait=1.2, check_drift=False)
-                else:
-                    self.nav.sleep(.5)
-                continue
-
-            # 0. Reject stray invite / close tutorial letter / close accidental Build or Character modal
-            if "拒绝" in txt and "同意" in txt:
-                self.nav.tap(471, 525, wait=0.8, check_drift=False)
-                continue
-            if "点击任意位置关闭" in txt:
-                logger.info("[雪落单人-佛堂] 关闭初始信件提示...")
-                self.nav.tap(640, 360, wait=0.9, check_drift=False)
-                continue
-            if "重置" in txt and "返回主界面" in txt:
-                logger.info("[雪落单人-佛堂] 检测到单人天赋树结算页，点击「返回主界面」(786,667)返回佛堂...")
-                if not self.nav.tap_text(["返回主界面"], roi=(600, 610, 980, 715), wait=1.8, img=img, check_drift=False):
-                    self.nav.tap(786, 667, wait=1.8, check_drift=False)
-                continue
-            if "已获得秘籍" in txt and "核心" in txt:
-                self.nav.tap(1160, 108, wait=0.9, check_drift=False)
-                continue
-            if "无外居合" in txt and "出战" in txt:
-                x_c = self.nav._find_close_x(img) if hasattr(self.nav, "_find_close_x") else None
-                tx, ty = x_c or (1184, 106)
-                self.nav.tap(tx, ty, wait=0.9, check_drift=False)
-                continue
-
-            # 0b. Sect confirmation popup ('确认选择流派' -> tap '确认选择' (640, 466)!)
-            if "确认选择流派" in txt or ("确定选择" in txt and "不可更换流派" in txt):
-                logger.info("[雪落单人-佛堂] 检测到「确认选择流派」二次确认框，点击「确认选择」(640,466)...")
-                if not self.nav.tap_text(["确认选择", "确定"], roi=(420, 400, 860, 530), wait=1.5, img=img, check_drift=False):
                     self.nav.tap(640, 466, wait=1.5, check_drift=False)
                 sect_done = True
                 walk_dir = "left"
@@ -2449,7 +2452,7 @@ class SnowRealmDailyTask(SafeEventTask):
         m_lim = re.search(r"(\d+)", str(snow_detail.get("multi_limit", "") or ""))
         cfg_total_min = self._cfg_int("max_total_minutes", 90, 1, 180)
         multi_limit_min = max(5, min(180, int(m_lim.group(1)))) if m_lim else cfg_total_min
-        effective_total_min = max(cfg_total_min, multi_limit_min)
+        effective_total_min = min(cfg_total_min, multi_limit_min) if m_lim else cfg_total_min
         deadline = time.time() + effective_total_min * 60
         multi_deadline = min(deadline, time.time() + multi_limit_min * 60)
         per_mode = self._cfg_int("max_matches_per_mode", 1, 1, 10)
@@ -2494,7 +2497,7 @@ class SnowRealmDailyTask(SafeEventTask):
                             continue
                     details.append("雪落主页尚未核验，停止切换单人，保留待续做")
                     all_settled=False
-                    return TaskResult(self.display_name, "partial", "；".join(details), details=details)
+                    return self._finish("partial", details)
                 continue
 
             if daily_progress and {t for t, _, _ in daily_progress} >= {"圣物", "怪物"} and all(c >= g for _, c, g in daily_progress) and "狂雪" not in str(snow_detail.get("single_mode", "")) and "闯关" not in str(snow_detail.get("single_mode", "")):
@@ -2509,7 +2512,7 @@ class SnowRealmDailyTask(SafeEventTask):
                 details.append(msg_s)
                 if not self._back_to_snow_home():
                     details.append("单人未安全返回主页，保留现场")
-                    return TaskResult(self.display_name, "partial", "；".join(details), details=details)
+                    return self._finish("partial", details)
                 claimed, fresh_progress = self._claim_event_task_modal()
                 if claimed:
                     details.append(f"单人任务领奖 {claimed} 项")
@@ -2535,16 +2538,22 @@ class SnowRealmDailyTask(SafeEventTask):
             all_settled=all_settled and ok_multi
             if not self._back_to_snow_home():
                 details.append("多人收尾未核验到主页，保留现场")
-                return TaskResult(self.display_name,"partial","；".join(details),details=details)
+                return self._finish("partial", details)
 
         # 战后再次打开右上角「任务」弹窗领取刚完成的每日任务与成就奖励！
+        is_avatar_push = "狂雪" in str(snow_detail.get("single_mode", "")) or "闯关" in str(snow_detail.get("single_mode", ""))
         if self._is_snow_entry_home(self._capture_raw()):
             post_claimed, post_prog = self._claim_event_task_modal()
             if post_claimed:
                 details.append(f"战后领任务奖 {post_claimed} 项")
             if post_prog:
                 details.append("每日任务:" + "、".join(f"{t}{c}/{g}" for t, c, g in post_prog))
-            if solo_enabled and (not post_prog or any(c < g for _, c, g in post_prog) or getattr(self, "_daily_claimed_verified", set()) != {"圣物", "怪物"}):
+            daily_all_claimed_sentinel = any(t == "每日已领" for t, _, _ in (post_prog or []))
+            if solo_enabled and not is_avatar_push and not daily_all_claimed_sentinel and (
+                not post_prog
+                or any(c < g for _, c, g in post_prog)
+                or getattr(self, "_daily_claimed_verified", set()) != {"圣物", "怪物"}
+            ):
                 all_settled = False
         else:
             all_settled = False
@@ -3057,7 +3066,7 @@ class WudaoDahuiTask(SafeEventTask):
                                 "、".join(seg for seg,val in prepared_routes.items() if val[0]) or "无，不盲放")
                 if not prep_clicked and not prep_card_checked:
                     timer=re.search(r"\d+",self.nav.vision.read_text_concat(frame,roi=(550,0,730,78)) or "")
-                    remaining=int(timer.group()) if timer else 0
+                    remaining=int(timer.group()) if timer else 60
                     blue=self.nav.vision.read_text_concat(frame,roi=(585,450,1268,620)) or ""
                     if remaining>10 and "我的卡牌" not in blue:
                         # The decision countdown appears before the actual

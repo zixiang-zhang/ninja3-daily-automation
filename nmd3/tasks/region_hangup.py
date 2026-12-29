@@ -557,8 +557,8 @@ def _card_passes_rank_limit(txt: str, rank_limit: str) -> bool:
 
 
 def parse_solo_mode_target(policy) -> int:
-    """明镜单人模式下拉 -> 目标局数：完成1局每日任务=1，打5/10/30/50局=N。"""
-    m = re.search(r"(\d+)\s*局", str(policy or ""))
+    """明镜单人模式下拉 -> 目标局数/层数：完成1局每日任务=1，打5/10/30/50局或层=N。"""
+    m = re.search(r"(\d+)\s*[局层]", str(policy or ""))
     return max(1, min(50, int(m.group(1)))) if m else 1
 
 
@@ -1190,6 +1190,11 @@ class RegionHangupTask(BaseTask):
             txt = hdr + "\n" + mid
             reason = BossRoomHelper.check_abort_reason(mid)
             if reason == "cap_reached":
+                # Dismiss zero-quota confirmation modal & exit room cleanly before returning so we aren't stranded!
+                if not self.nav.tap_text(["取消", "关闭", "确定"], roi=(220, 400, 760, 640), wait=0.7, img=cur, check_drift=False):
+                    self.nav.tap(470, 528, wait=0.7, check_drift=False)
+                if saw_room:
+                    BossRoomHelper.leave_room(self.nav)
                 if self._authoritative_cap(mid):
                     return "cap_reached", f"{label} 已核验今日/本期次数已满"
                 return "blocked", f"{label} 当前无奖励/资源不足，不视作整类已完成"
@@ -1198,6 +1203,10 @@ class RegionHangupTask(BaseTask):
             if page in ("home", "chat"):
                 return "full_or_closed", "卡片未进房或队伍已解散"
             if any(k in mid for k in ("购买饭团", "购买次数", "购买挑战", "消耗勾玉", "消耗龙玉", "确认购买")):
+                if not self.nav.tap_text(["取消", "关闭"], roi=(220, 400, 760, 640), wait=0.7, img=cur, check_drift=False):
+                    self.nav.tap(470, 528, wait=0.7, check_drift=False)
+                if saw_room:
+                    BossRoomHelper.leave_room(self.nav)
                 return "blocked", f"{label} 出现消费确认，禁止继续"
 
             # Never promote an unrelated reward-modal to a completed match.
@@ -1298,9 +1307,15 @@ class RegionHangupTask(BaseTask):
         for ev_name in set(list(s_flags.keys()) + list(s_cfgs.keys())):
             ecfg = s_cfgs.get(ev_name) if isinstance(s_cfgs.get(ev_name), dict) else {}
             if seasonal_event_enabled(rcfg, ev_name):
-                cats.add(f"event:{ev_name}")
-                if ev_name == "镜界百器" and bool(ecfg.get("solo_mode_enabled", False)):
-                    cats.add("event:镜界百器单人")
+                if ev_name == "镜界百器":
+                    solo_on = bool(ecfg.get("solo_mode_enabled", False))
+                    multi_on = bool(ecfg.get("multi_mode_enabled", not solo_on))
+                    if multi_on:
+                        cats.add(f"event:{ev_name}")
+                    if solo_on:
+                        cats.add("event:镜界百器单人")
+                else:
+                    cats.add(f"event:{ev_name}")
         return cats
 
     def run(self) -> TaskResult:
@@ -1494,8 +1509,8 @@ class RegionHangupTask(BaseTask):
                     continue
 
                 # Brief opportunistic peek into 家族 tab every ~25s (ZERO camping!):
-                # grab any unclaimed 忍币/勾玉红包, and if an active not-full 家族悬赏/家族BOSS is visible, join it!
-                if watch_clan and ("clan_boss" not in exhausted_cats) and (now - last_clan_peek_ts >= 25.0) and _should_continue():
+                # keep grabbing unclaimed 忍币/勾玉红包 & non-exhausted 家族悬赏 even after clan_boss hits its daily cap!
+                if watch_clan and (now - last_clan_peek_ts >= 25.0) and _should_continue():
                     last_clan_peek_ts = now
                     peek_pre = self.nav.capture(check_drift=False)
                     if self.nav.detect_page(peek_pre) != "chat":
@@ -1513,14 +1528,14 @@ class RegionHangupTask(BaseTask):
                             clan_envelopes_claimed += 1
                             logger.info("[地区挂机] 顺手在家族频道%s！", env_note)
                         clan_img = self.nav.capture(check_drift=False)
-                    # 2) Opportunistic not-full Clan S/SS+ bounty or Clan BOSS on current screen
+                    # 2) Opportunistic not-full Clan S/SS+ bounty or Clan BOSS on current screen (respect exhausted_cats!)
                     for card in self._extract_chat_cards(clan_img):
                         if tried_cards.get(card.signature, 0.0) > time.time():
                             continue
                         if is_card_visually_expired_gray(clan_img, card.y1, card.y2):
                             continue
                         match = match_clan_opportunistic_card(card.text, self.cfg)
-                        if match:
+                        if match and match[0] not in exhausted_cats:
                             tried_cards[card.signature] = time.time() + 75.0
                             logger.info("[地区挂机] 顺手在家族频道发现未满[%s]: %s", match[1], card.text[:50])
                             self.nav.tap(card.tap_x, card.tap_y, wait=0.4, jitter=6)

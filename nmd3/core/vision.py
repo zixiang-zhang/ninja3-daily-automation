@@ -358,6 +358,10 @@ class WinOcrBackend:
                 self.last_failed = True
                 self.close(force=True)
                 return []
+            if not isinstance(raw_items, list):
+                logger.warning("[OCR] worker 返回错误响应(%s)，本次按失败处理(fail-closed)。", str(raw_items)[:80])
+                self.last_failed = True
+                return []
 
             boxes: List[TextBox] = []
             for item in raw_items:
@@ -463,13 +467,30 @@ class VisionEngine:
 
     def _slice_boxes_for_roi(self, boxes: List[TextBox], roi: ROI) -> List[TextBox]:
         x1, y1, x2, y2 = roi
-        return [b for b in boxes if x1 <= b.cx <= x2 and y1 <= b.cy <= y2]
+        out: List[TextBox] = []
+        for b in boxes:
+            # Match by center inside ROI OR substantial overlap (>=40% of box area)
+            # so wide merged boxes (e.g. "¥30 购买" or "60勾玉 兑换") crossing ROI boundaries are never dropped!
+            if x1 <= b.cx <= x2 and y1 <= b.cy <= y2:
+                out.append(b)
+                continue
+            ix1 = max(x1, b.x1)
+            iy1 = max(y1, b.y1)
+            ix2 = min(x2, b.x2)
+            iy2 = min(y2, b.y2)
+            if ix2 > ix1 and iy2 > iy1:
+                inter = (ix2 - ix1) * (iy2 - iy1)
+                area = max(1, (b.x2 - b.x1) * (b.y2 - b.y1))
+                if inter * 5 >= area * 2:
+                    out.append(b)
+        return out
 
     def ocr(self, img: np.ndarray, roi: Optional[ROI] = None, min_score: float = 0.45) -> List[TextBox]:
         """Run OCR on a tight ROI (or full image when roi=None); coordinates returned in canonical 1280x720 space."""
-        sub, ox, oy = crop(img, roi)
+        roi_key: Optional[ROI] = tuple(int(v) for v in roi) if roi is not None else None
+        sub, ox, oy = crop(img, roi_key)
         sig = self._frame_sig(sub)
-        cache_key = (img.shape, sig, roi)
+        cache_key = (img.shape, sig, roi_key)
         cached = self._ocr_cache.get(cache_key)
         if cached is not None:
             self._ocr_cache.move_to_end(cache_key)
@@ -478,15 +499,18 @@ class VisionEngine:
 
         backend = self._get_ocr_backend()
         # Fast-path for RapidOCR (which runs full native 1280x720 resolution without downscaling):
-        # if full-frame OCR is already cached for this exact frame and the ROI isn't a tiny strip (<52px),
-        # slice directly from the full-frame cache in ~0.01ms instead of running another ~0.5s ONNX inference!
-        if roi is not None and getattr(backend, "backend_name", "") == "rapidocr":
+        # if full-frame OCR is already cached for this exact frame and sliced boxes are found (or ROI is large),
+        # slice directly from the full-frame cache in ~0.01ms instead of running another ~0.5s ONNX inference.
+        # On empty slices of tight/medium ROIs (<200x100), fall through to cropped OCR so edge/merged
+        # price or guard text (e.g. "¥30", "60勾玉") is NEVER silently missed!
+        if roi_key is not None and getattr(backend, "backend_name", "") == "rapidocr":
             full_sig = self._frame_sig(img)
             full_cached = self._ocr_cache.get((img.shape, full_sig, None))
             if full_cached is not None:
                 self._ocr_cache.move_to_end((img.shape, full_sig, None))
-                sliced = self._slice_boxes_for_roi(full_cached, roi)
-                if sliced or min(sub.shape[:2]) >= 52:
+                sliced = self._slice_boxes_for_roi(full_cached, roi_key)
+                roi_h, roi_w = sub.shape[:2]
+                if sliced or (roi_w >= 200 and roi_h >= 100):
                     self.last_ocr_failed = False
                     self._ocr_cache[cache_key] = list(sliced)
                     if len(self._ocr_cache) > self._ocr_cache_max:
@@ -513,8 +537,13 @@ class VisionEngine:
             if self.last_ocr_failed:
                 return []
             out: List[TextBox] = []
+            seen: set[tuple] = set()
             for r in rois:
-                out.extend(self._slice_boxes_for_roi(full_boxes, r))
+                for b in self._slice_boxes_for_roi(full_boxes, tuple(int(v) for v in r)):
+                    bk = (b.text, b.x1, b.y1, b.x2, b.y2)
+                    if bk not in seen:
+                        seen.add(bk)
+                        out.append(b)
             self.last_ocr_failed = False
             return out
         out = []

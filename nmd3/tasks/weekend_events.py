@@ -195,11 +195,18 @@ class WeekendEventTask(BaseTask):
                     continue
                 if self.nav.vision.has_red_dot(cur, sub_roi, min_pixels=18):
                     self.nav.tap(sub_box.cx, sub_box.cy, wait=1.2, check_drift=False)
-                    if not self._verify_event_page(label):
-                        logger.warning("[周末活动] 点「%s」子页后页面复核不符，尝试关闭子弹窗后跳过", sub_kw)
+                    sub_img = self.nav.capture(check_drift=False)
+                    sub_pg = self.nav.detect_page(sub_img)
+                    sub_txt = self.nav.vision.read_text_concat(sub_img, roi=(140, 40, 1140, 660))
+                    sub_ok = self._verify_event_frame(label, sub_img) or (
+                        sub_pg in ("unknown", "reward_modal")
+                        and any(k in sub_txt for k in (sub_kw, "任务", "奖励", "宝箱", "排行", "领取"))
+                        and not any(bad in sub_txt for bad in ("充值", "龙玉", "购买礼包"))
+                    )
+                    if not sub_ok:
+                        logger.warning("[周末活动] 点「%s」子页后页面复核不符(page=%s)，尝试关闭子弹窗后跳过", sub_kw, sub_pg)
                         claim_unverified += 1
-                        sub_fail = self.nav.capture(check_drift=False)
-                        fx = self.nav._find_close_x(sub_fail) if hasattr(self.nav, "_find_close_x") else None
+                        fx = self.nav._find_close_x(sub_img) if hasattr(self.nav, "_find_close_x") else None
                         if fx is not None:
                             self.nav.tap(fx[0], fx[1], wait=0.8, check_drift=False)
                         cur = self.nav.capture(check_drift=False)
@@ -207,7 +214,7 @@ class WeekendEventTask(BaseTask):
                     more, unv = self._claim_visible_free_rewards(label)
                     claimed += more
                     claim_unverified += unv
-                    # Close modal/sub-page cleanly (check modal X BEFORE event back-arrow (60,52)!)
+                    # Close modal/sub-page cleanly (check modal X BEFORE event back-arrow (60,52); NEVER blind double-tap!)
                     sub_after = self.nav.capture(check_drift=False)
                     if self.nav.detect_page(sub_after) not in ("assembly", "home"):
                         close_btn = self.nav.vision.find_text(sub_after, ["关闭", "返回"], roi=(1020, 40, 1265, 190))
@@ -217,7 +224,6 @@ class WeekendEventTask(BaseTask):
                         elif fx is not None:
                             self.nav.tap(fx[0], fx[1], wait=0.9, check_drift=False)
                         else:
-                            self.nav.tap(60, 52, wait=0.9, check_drift=False)
                             self.nav.tap(60, 52, wait=0.9, check_drift=False)
                     cur = self.nav.capture(check_drift=False)
                     if self.nav.detect_page(cur) in ("assembly", "home"):

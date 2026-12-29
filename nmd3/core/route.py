@@ -572,6 +572,29 @@ class RouteRecorder:
         if self._end_at is not None and self._t0 is not None:
             end=max(0,self._end_at-self._t0)
             self.touch_frames=[f for f in self.touch_frames if f.t<=end+.002]
+            # Close any Android touch slots or legacy touch contacts left active after trimming to `end`!
+            active_slots: set[int] = set()
+            cur_slot = 0
+            legacy_down = False
+            for f in self.touch_frames:
+                for et, ec, ev in f.events:
+                    if et == 3 and ec == 47:
+                        cur_slot = ev
+                    elif et == 3 and ec == 57:
+                        if ev < 0:
+                            active_slots.discard(cur_slot)
+                        else:
+                            active_slots.add(cur_slot)
+                    elif et == 1 and ec == 330:
+                        legacy_down = ev != 0
+            close_ev: List[tuple[int, int, int]] = []
+            for slot in sorted(active_slots):
+                close_ev.extend(((3, 47, slot), (3, 57, -1)))
+            if legacy_down:
+                close_ev.append((1, 330, 0))
+            if close_ev:
+                close_ev.append((0, 0, 0))
+                self.touch_frames.append(RouteTouchFrame(t=round(end, 3), events=close_ev))
             key_events=[e for e in key_events if e[0]<=end]
             pressed=set()
             for t,key,down in key_events:
@@ -1162,10 +1185,15 @@ def parse_delay_route_text(text: str) -> List[RouteAction]:
                 unit = "ms" if val >= 20 else "s"
             cur_t += (val / 1000.0) if unit in ("ms", "毫秒") else val
             rest = m_rel.group(3).strip()
-            # Check alias first
+            # Check alias first (require word boundaries for short ASCII aliases like 's'/'w' so 'press'/'tap' never false-match!)
             matched_alias = None
+            rest_l = rest.lower()
             for alias, xy in sorted(ACTION_ALIASES_3V3.items(), key=lambda kv: -len(kv[0])):
-                if alias in rest.lower():
+                if alias.isascii() and len(alias) <= 2:
+                    if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", rest_l):
+                        matched_alias = xy
+                        break
+                elif alias in rest_l:
                     matched_alias = xy
                     break
             nums = re.findall(r"-?\d+(?:\.\d+)?", rest)
@@ -1190,8 +1218,13 @@ def parse_delay_route_text(text: str) -> List[RouteAction]:
             if len(nums) >= 2:
                 actions.append(RouteAction(t=round(cur_t, 4), kind="tap", x=int(float(nums[0])), y=int(float(nums[1]))))
                 continue
+            rest_l = rest.lower()
             for alias, xy in sorted(ACTION_ALIASES_3V3.items(), key=lambda kv: -len(kv[0])):
-                if alias in rest.lower():
+                if alias.isascii() and len(alias) <= 2:
+                    if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", rest_l):
+                        actions.append(RouteAction(t=round(cur_t, 4), kind="tap", x=xy[0], y=xy[1]))
+                        break
+                elif alias in rest_l:
                     actions.append(RouteAction(t=round(cur_t, 4), kind="tap", x=xy[0], y=xy[1]))
                     break
             continue
@@ -1204,7 +1237,12 @@ def parse_delay_route_text(text: str) -> List[RouteAction]:
             t_sec = (val / 1000.0) if unit in ("ms", "毫秒") else val
             rest = m_abs_alias.group(3).strip().lower()
             for alias, xy in sorted(ACTION_ALIASES_3V3.items(), key=lambda kv: -len(kv[0])):
-                if alias in rest:
+                if alias.isascii() and len(alias) <= 2:
+                    if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", rest):
+                        cur_t = t_sec
+                        actions.append(RouteAction(t=round(t_sec, 4), kind="tap", x=xy[0], y=xy[1]))
+                        break
+                elif alias in rest:
                     cur_t = t_sec
                     actions.append(RouteAction(t=round(t_sec, 4), kind="tap", x=xy[0], y=xy[1]))
                     break

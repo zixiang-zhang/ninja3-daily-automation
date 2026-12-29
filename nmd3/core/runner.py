@@ -298,12 +298,20 @@ class DailyRunner:
         day_name = "周六" if cn.weekday() == 5 else "周日"
         return f"{day_name} 20:00(北京时间)家族战已开启，停下当前任务优先前往家族战"
 
+    def _checkpoint_store(self):
+        from nmd3.core.resilience import CheckpointStore
+        raw = ((self.cfg.get("safety", {}) or {}).get("checkpoint_path") or "").strip() if isinstance(self.cfg, dict) else ""
+        if raw:
+            p = Path(raw)
+            if not p.is_absolute():
+                p = self.base_dir / p
+            return CheckpointStore(p)
+        return CheckpointStore(self.log_dir / "checkpoint.json")
+
     def _load_clan_war_done_date(self) -> str:
         try:
-            from nmd3.core.resilience import CheckpointStore
-
             cn_today = datetime.now(timezone(timedelta(hours=8))).date()
-            rec = CheckpointStore(self.log_dir / "checkpoint.json").get_record("_clan_war_done", day=cn_today)
+            rec = self._checkpoint_store().get_record("_clan_war_done", day=cn_today)
             if rec is not None and clan_war_verified_complete(rec.get("summary","")):
                 done_s = cn_today.isoformat()
                 if getattr(self, "nav", None) is not None:
@@ -324,9 +332,7 @@ class DailyRunner:
         if bool((self.cfg.get("safety", {}) or {}).get("_disable_checkpoint_write", False)):
             return
         try:
-            from nmd3.core.resilience import CheckpointStore
-
-            CheckpointStore(self.log_dir / "checkpoint.json").mark_completed(
+            self._checkpoint_store().mark_completed(
                 "_clan_war_done", summary=summary, day=cn_today
             )
         except Exception:
@@ -411,15 +417,13 @@ class DailyRunner:
             import re
             if re.search(r"深渊挑战完成\s+[1-9]\d*\s*场（已结算）",result.summary or ""):event="abyss_friday"
         if event is None or (self.cfg.get("safety",{}) or {}).get("_disable_checkpoint_write",False):return
-        from nmd3.core.resilience import CheckpointStore
-        CheckpointStore(self.log_dir/"checkpoint.json").mark_completed("_scheduled_"+event,summary=result.summary,day=NinjaCabinTrainingTask(self.nav,self.cfg)._game_day())
+        self._checkpoint_store().mark_completed("_scheduled_"+event,summary=result.summary,day=NinjaCabinTrainingTask(self.nav,self.cfg)._game_day())
 
     def _run_due_scheduled_game_events(self,now=None):
         """Service narrow competition events only at a safe Home boundary."""
         due=scheduled_game_event_ids(self.cfg,now)
         if not due:return 0
-        from nmd3.core.resilience import CheckpointStore
-        store=CheckpointStore(self.log_dir/"checkpoint.json")
+        store=self._checkpoint_store()
         game_day=NinjaCabinTrainingTask(self.nav,self.cfg)._game_day(now)
         ran=0
         for event in due:
@@ -620,10 +624,11 @@ class DailyRunner:
             self._pending_rice_ball_ids.clear()
             self._pending_daily_retry_ids.clear()
         mode = mode_label or ("单模块调试" if target_set else "一键执行日常")
-        # Explicit single-module debugging of a non-Clan module shouldn't be hijacked by Sat/Sun 20:00 preemption;
-        # full daily runs (一键日常) & 24h daemon ALWAYS preempt immediately at Sat/Sun 20:00!
+        # Explicit forced single-module debugging of a non-Clan module shouldn't be hijacked by Sat/Sun 20:00 preemption;
+        # full daily runs (一键日常) & 24h daemon retry passes (force=False) ALWAYS preempt immediately at Sat/Sun 20:00!
+        force_single = (force if force is not None else (target_set is not None and len(target_set) == 1))
         prev_inh_run = bool(getattr(self.nav, "_preempt_inhibited", False))
-        if target_set is not None and ClanDailyTask.task_id not in target_set:
+        if target_set is not None and force_single and ClanDailyTask.task_id not in target_set:
             setattr(self.nav, "_preempt_inhibited", True)
 
         try:
@@ -1002,7 +1007,7 @@ class DailyRunner:
                 rice_pending = self._pending_rice_ball_ids = []
             if cls.task_id not in rice_pending:
                 rice_pending.append(cls.task_id)
-        elif res.status in ("ok","skipped") and cls.task_id in getattr(self,"_pending_rice_ball_ids",[]):
+        elif res.status in ("ok","skipped","partial") and cls.task_id in getattr(self,"_pending_rice_ball_ids",[]):
             self._pending_rice_ball_ids.remove(cls.task_id)
         if safe and res.status in ("partial","error") and not res.needs_rice_ball_retry:
             if cls.task_id not in pending:
@@ -1187,13 +1192,36 @@ class DailyRunner:
                             self._on_history_saved(rec)
                         except Exception:
                             pass
-                except (StopRequested, KickedOfflineError):
-                    raise
+                except StopRequested:
+                    logger.info("定时调度已按用户请求停止。")
+                    return
+                except KickedOfflineError:
+                    logger.warning("[顶号重登] 家族战抢占期间检测到顶号，将休眠 %d 分钟后自动重登...", kicked_min)
+                    prev_inh_cw = bool(getattr(self.nav, "_preempt_inhibited", False))
+                    setattr(self.nav, "_preempt_inhibited", True)
+                    try:
+                        self.nav.sleep(kicked_min * 60)
+                        self.adb.force_stop_game()
+                        self.nav.sleep(3.0)
+                        if hasattr(self.nav, "boot_game_to_home"):
+                            self.nav.boot_game_to_home(max_wait_sec=150.0, launch_if_needed=True)
+                        else:
+                            self.adb.launch_game()
+                            self.nav.sleep(10.0)
+                    except StopRequested:
+                        logger.info("定时调度已按用户请求停止。")
+                        return
+                    except Exception as relog_e:
+                        logger.warning("[顶号重登] 重启游戏过程异常，下轮继续重试: %s", relog_e)
+                    finally:
+                        setattr(self.nav, "_preempt_inhibited", prev_inh_cw)
                 except Exception as cw_e:
                     logger.exception("[家族战抢占] 24h调度执行家族战异常: %s", cw_e)
                 continue
             except KickedOfflineError:
                 logger.warning("[顶号重登] 检测到顶号，将休眠 %d 分钟后自动重登...", kicked_min)
+                prev_inh_kick = bool(getattr(self.nav, "_preempt_inhibited", False))
+                setattr(self.nav, "_preempt_inhibited", True)
                 try:
                     self.nav.sleep(kicked_min * 60)
                     self.adb.force_stop_game()
@@ -1208,6 +1236,8 @@ class DailyRunner:
                     return
                 except Exception as relog_e:
                     logger.warning("[顶号重登] 重启游戏过程异常，下轮继续重试: %s", relog_e)
+                finally:
+                    setattr(self.nav, "_preempt_inhibited", prev_inh_kick)
                 continue
             except StopRequested:
                 logger.info("定时调度已按用户请求停止。")
@@ -1219,6 +1249,8 @@ class DailyRunner:
                 except StopRequested:
                     logger.info("定时调度已按用户请求停止。")
                     return
+                except ClanWarPreemptError:
+                    continue
 
     @staticmethod
     def _log_summary(

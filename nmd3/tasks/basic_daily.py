@@ -205,10 +205,30 @@ class DailySignInTask(BaseTask):
             self.nav.tap(1235, 45, wait=0.8)
             self.nav.return_home()
             return TaskResult(self.display_name, "ok", f"本月签到已全满 ({days_before}/{_days_in_month} 次)")
-        if days_before>=25 and self._has_claimed_day25_card(img,self.nav.vision):
+        if days_before >= 25:
+            # Monthly sign-in has at most 25 reward cards (no Day 26 card exists!).
+            # Scroll down cleanly to inspect Day 25's gold checkmark; NEVER blind-tap Day 26!
+            for _s25 in range(4):
+                cur25 = img if _s25 == 0 else self.nav.capture()
+                if self._has_claimed_day25_card(cur25, self.nav.vision):
+                    self.nav.clear_expected_pages()
+                    self.nav.tap(1235, 45, wait=0.8)
+                    self.nav.return_home()
+                    return TaskResult(
+                        self.display_name,
+                        "ok",
+                        f"本月25天签到奖励已全部领满(累计 {days_before} 次，第25天勾选已核验)",
+                    )
+                if _s25 < 3:
+                    self.nav.swipe(750, 565, 750, 320, ms=650, wait=0.75)
             self.nav.clear_expected_pages()
+            self.nav.tap(1235, 45, wait=0.8)
             self.nav.return_home()
-            return TaskResult(self.display_name,"ok",f"本月25天签到奖励已全部领满(累计 {days_before} 次，第25天勾选已核验)")
+            return TaskResult(
+                self.display_name,
+                "partial",
+                f"本月累计签到已达 {days_before} 次，但未核验到第25天勾选标记（绝不盲点第26天）",
+            )
         target_day = days_before + 1
         target_row = (target_day - 1) // 5  # 0-based row (0=1..5, 1=6..10, 2=11..15...)
         target_col = (target_day - 1) % 5
@@ -385,6 +405,7 @@ class FriendRiceBallTask(BaseTask):
         # Step 2: Optional extra send to friends in friend list who have bright orange send arrow
         sent_count = 0
         send_unverified = False
+        send_cap_reached = False
         if want_send:
             row_rois = [
                 (1140, 195, 1255, 280),
@@ -400,8 +421,22 @@ class FriendRiceBallTask(BaseTask):
                     if self.nav.vision.has_orange_send_arrow(cur, r):
                         cx = (r[0] + r[2]) // 2
                         cy = (r[1] + r[3]) // 2
-                        # Use new frame after every click; a stale list can re-sort.
-                        self.nav.tap(cx, cy, wait=0.45)
+                        # Live-verified: when daily send cap (15/15) is already reached via 一键回赠,
+                        # remaining friends still show orange arrows and tapping pops a short (~1s) toast
+                        # 「每日最多赠送15个饭团」 at y=225..285! Sample fast at ~0.22s to catch it!
+                        self.nav.tap(cx, cy, wait=0.22)
+                        toast_img = (
+                            self.nav.adb.screencap_fast()
+                            if getattr(self.nav, "adb", None) is not None and hasattr(self.nav.adb, "screencap_fast")
+                            else self.nav.capture(handle_interrupts=False, check_drift=False)
+                        )
+                        raw_toast = self.nav.vision.read_text_concat(toast_img, roi=(240, 180, 1040, 340))
+                        toast_txt = raw_toast if isinstance(raw_toast, str) else ""
+                        if any(k in toast_txt for k in ("每日最多赠送", "最多赠送", "赠送上限", "已达上限")):
+                            logger.info("[好友饭团] 检测到每日赠送上限提示(%s)，今日赠送已满，停止列表补送。", toast_txt[:30])
+                            send_cap_reached = True
+                            break
+                        self.nav.sleep(0.25)
                         after = self.nav.capture()
                         if self.nav.detect_page(after) != "friends":
                             send_unverified = True
@@ -409,15 +444,16 @@ class FriendRiceBallTask(BaseTask):
                         if self.nav.vision.has_orange_send_arrow(after, r):
                             send_unverified = True
                             logger.warning("[好友饭团] 点击补送后同一位置仍有橙色箭头，未核验发送；不再重复点击该行。")
+                            break
                         else:
                             sent_count += 1
                         cur = after
                         hit_in_page = True
-                if send_unverified or self.nav.detect_page(cur) != "friends" or sent_count >= 15:
+                if send_cap_reached or send_unverified or self.nav.detect_page(cur) != "friends" or sent_count >= 15:
                     break
                 if scroll_round == 0:
                     self.nav.swipe(700, 600, 700, 240, ms=400, wait=0.8)
-            details.append(f"列表补送: {sent_count}人")
+            details.append(f"列表补送: {sent_count}人" + ("(已达每日赠送上限)" if send_cap_reached else ""))
             if send_unverified:
                 details.append("列表补送部分未核验")
 
@@ -944,7 +980,13 @@ class RankPrestigeTask(BaseTask):
         if not remaining_quests:
             if "每日任务已完成" not in panel or ready_claims:
                 details.append("忍阶每日任务或可领取状态未核验，保留待续做")
-                return TaskResult(self.display_name,"partial","；".join(details),details=details)
+                return TaskResult(
+                    self.display_name,
+                    "partial",
+                    "；".join(details),
+                    details=details,
+                    needs_rice_ball_retry=rice_ball_shortage,
+                )
             setattr(self.nav, "_rank_daily_all_done", True)
             details.append("忍阶每日任务已全部完成(已核验)")
             return TaskResult(self.display_name, "ok" if weekly_ok else "partial", "；".join(details), details=details)
@@ -1287,6 +1329,7 @@ class LimitedEventTask(BaseTask):
         if not super()._checkpoint_can_skip(record):return False
         summary=record.get("summary","")
         daily=self.cfg.get("daily",{})
+        if daily.get("cum_recharge_daily",True) and "累充" not in summary:return False
         if daily.get("limited_event_claim",True) and "顶部武道大会" not in summary:return False
         if daily.get("maotai_daily_gift",False) and "猫太" not in summary:return False
         return True
@@ -1692,7 +1735,8 @@ class LimitedEventTask(BaseTask):
                 )
                 clicked = False
                 for b in boxes:
-                    if any(bad in b.text for bad in ("已领取", "己领取", "已签到", "不可领取", "未领取", "购买", "充值", "累充", "首充", "龙玉", "勾玉", "解锁", "前往", "¥", "￥")):
+                    bt_clean = re.sub(r"\s+", "", b.text or "")
+                    if bt_clean not in ("免费领取", "点击领取", "一键领取", "领取", "签到"):
                         continue
                     roi = (max(0, b.x1 - 90), max(0, b.y1 - 35), min(1280, b.x2 + 90), min(720, b.y2 + 35))
                     if not self.nav.vision.is_safe_non_jade_roi(cur, roi, strict_no_jade=self.nav.strict_no_jade):
@@ -1719,9 +1763,9 @@ class LimitedEventTask(BaseTask):
                 if not clicked or limited_unverified:
                     break
             # Also scroll the left sidebar DOWN once to inspect bottom limited tabs:
-            # 1) 「猫太酬宾礼」带红点时只点顶部免费「每周惊喜」（每周刷新一次，绝不点 ¥6 购买！）
-            # 2) 「雪原剑客行」等武器秘闻页签主动点开核验4章是否全部领完！
-            if not limited_unverified:
+            # 1) 「雪原剑客行」等武器秘闻页签主动点开核验4章是否全部领完（即使上面有未核验项也不漏检！）
+            # 2) 其他带红点免费活动页签核验领取
+            if True:
                 cur_sb = self.nav.capture()
                 self.nav.swipe(115, 580, 115, 180, ms=450, wait=0.9)
                 bot_sb = self.nav.capture()
@@ -1729,7 +1773,7 @@ class LimitedEventTask(BaseTask):
                     s_lbl = (b.text or "").strip()
                     if (
                         not s_lbl
-                        or re.fullmatch(r"[\d天小时分秒:：\-\s]+", s_lbl)
+                        or re.fullmatch(r"(?:剩余)?[\d天小时分秒:：\-\s]+", s_lbl)
                         or any(skip in s_lbl for skip in ("修罗", "累充", "充值", "累积", "特惠", "猫太", "武道大会"))
                     ):
                         continue
@@ -2263,14 +2307,19 @@ class RedDotSweepTask(BaseTask):
                 pop, "btn_confirm_yellow", roi=(480, 580, 800, 710), threshold=0.75
             )
             if m_confirm:
-                # Fast path: golden pouch opened standard '恭喜获得' with yellow 确定 — check top only & dismiss!
+                # Fast path: golden pouch opened standard '恭喜获得' with yellow 确定 — verify BOTH top & mid!
                 pop_top = self.nav.vision.read_text_concat(pop, roi=(340, 30, 940, 240))
-                if any(k in pop_top for k in ("上限", "已满", "今日已达", "已达上限", "达到上限", "次数已用完", "明日再来")):
-                    logger.info("[私聊钱袋] 检测到今日祝福钱袋领取上限提示 (%s)，后续仅清未读红点。", pop_top[:35])
+                pop_mid = self.nav.vision.read_text_concat(pop, roi=(220, 180, 1060, 560))
+                pop_all = f"{pop_top} {pop_mid}"
+                if any(k in pop_all for k in ("上限", "已满", "今日已达", "已达上限", "达到上限", "次数已用完", "明日再来")):
+                    logger.info("[私聊钱袋] 检测到今日祝福钱袋领取上限提示 (%s)，后续仅清未读红点。", pop_all[:35])
                     self.nav.dismiss_reward_popups(2)
                     cap_reached = True
                     break
-                if not self.nav.looks_like_purchase_dialog(pop_top):
+                if (
+                    any(k in pop_top for k in ("恭喜获得", "获得奖励", "领取成功"))
+                    and not self.nav.looks_like_purchase_dialog(pop_all)
+                ):
                     # CRITICAL: check_drift=False prevents drift guard closing modal first and clicking through onto '发送'!
                     self.nav.tap(m_confirm[0], m_confirm[1], wait=0.45, jitter=6, check_drift=False)
                     claimed += 1
@@ -2626,7 +2675,12 @@ class RedDotSweepTask(BaseTask):
                     if at_top or not self._has_private_tab_unread(cur_img):
                         break
 
-            private_verified=(self.nav.detect_page(cur_img)=="chat" and (cap_reached or not self._has_private_tab_unread(cur_img)) and not consecutive_pouch_fails)
+            # Note: hitting daily cap via 3x unchanged pouch sets cap_reached=True with consecutive_pouch_fails==3;
+            # once cap_reached is confirmed (and unread badges swept), private chat sweep IS verified complete!
+            private_verified = (
+                self.nav.detect_page(cur_img) == "chat"
+                and (cap_reached or (not self._has_private_tab_unread(cur_img) and not consecutive_pouch_fails))
+            )
             # 3. Switch to 家族 tab once: grab unclaimed 忍币/勾玉红包 + opportunistically join live not-full 悬赏/BOSS!
             clan_envelope_notes, clan_opp_runs = self._sweep_clan_chat_opportunistic()
         finally:
