@@ -54,6 +54,34 @@ class RouteSyncTests(unittest.TestCase):
         amb=VisualClock(times,np.repeat(sigs[:1],len(times),axis=0))
         for t in (1.,1.2,1.4):amb.observe(t,ims[0])
         self.assertEqual(amb.offset,0.)
+    def test_visual_correction_never_shortens_active_touch(self):
+        from nmd3.core.route import RoutePlayer,RouteTouchFrame
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        clock=[0.0];sync=SimpleNamespace(offset=0.0);sent=[]
+        frames=[RouteTouchFrame(.1,[(3,47,0),(3,57,1),(1,330,1)]),RouteTouchFrame(.2,[(3,47,0),(3,57,-1),(1,330,0)]),RouteTouchFrame(.4,[(3,47,0),(3,57,2),(1,330,1)]),RouteTouchFrame(.5,[(3,47,0),(3,57,-1),(1,330,0)])]
+        r=Route(name='hold-preserved',touch_frames=frames)
+        def send(frame):
+            sent.append((clock[0],frame.t))
+            if frame.t==.1:sync.offset=.045
+        def sleep(sec):clock[0]+=sec
+        with patch('nmd3.core.route.time.perf_counter',side_effect=lambda:clock[0]),patch('nmd3.core.route.time.sleep',side_effect=sleep):
+            outcome=RoutePlayer(r,lambda *a:None,lambda *a:None,touch_frame=send,visual_sync=sync,async_stop_watcher=False)._play(t0=0.)
+        self.assertEqual(outcome,'finished')
+        self.assertAlmostEqual(sent[1][0]-sent[0][0],.1,delta=.004)
+        self.assertAlmostEqual(sent[2][0],.4-.045,delta=.004)
+        self.assertAlmostEqual(sent[3][0]-sent[2][0],.1,delta=.004)
+    def test_late_first_touch_keeps_full_duration(self):
+        from nmd3.core.route import RoutePlayer,RouteTouchFrame
+        from unittest.mock import patch
+        clock=[.055];sent=[]
+        route=Route(name='late-first',touch_frames=[RouteTouchFrame(0.,[(3,47,0),(3,57,1),(1,330,1)]),RouteTouchFrame(.079,[(3,47,0),(3,57,-1),(1,330,0)])])
+        with patch('nmd3.core.route.time.perf_counter',side_effect=lambda:clock[0]),patch('nmd3.core.route.time.sleep',side_effect=lambda sec:clock.__setitem__(0,clock[0]+sec)):
+            player=RoutePlayer(route,lambda *a:None,lambda *a:None,touch_frame=lambda f:sent.append(clock[0]),async_stop_watcher=False)
+            self.assertEqual(player._play(t0=0.),'finished')
+        self.assertAlmostEqual(sent[1]-sent[0],.079,delta=.004)
+        self.assertEqual(player.input_timing['scheduled_aligned_percent'],50.)
+        self.assertGreater(player.input_timing['max_correction_ms'],50.)
     def test_visual_drift_is_advisory(self):
         rng=np.random.default_rng(42)
         im=cv2.cvtColor(rng.integers(0,256,(720,1280),dtype=np.uint8),cv2.COLOR_GRAY2BGR)

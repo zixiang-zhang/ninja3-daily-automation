@@ -773,7 +773,10 @@ class Nmd3AssistantGUI(tk.Tk):
             score=timing["aligned_percent"]
             if timing.get("verification_result") and timing["verification_result"]!="shop":end="上次终点通过" if passed else "本次终点未通过"
             timing_note="（本次终点未核验）" if timing.get("verification_result") not in (None,"shop") else ""
-            note=f"{'✓' if passed else '✗'} {end} | 操作对齐率 {score:.1f}%{timing_note} | 画面参考 {percent:.1f}%"
+            adjusted=timing.get("scheduled_aligned_percent")
+            if adjusted is not None and timing.get("max_correction_ms",0)>20:
+                note=f"{'✓' if passed else '✗'} {end} | 校准后调度 {adjusted:.1f}% | 原时间轴 {score:.1f}%{timing_note}"
+            else:note=f"{'✓' if passed else '✗'} {end} | 操作对齐率 {score:.1f}%{timing_note} | 画面参考 {percent:.1f}%"
             self._route_comparison_label.config(text=note,fg="#16804a" if passed else "#d33c3c");return
         self._route_comparison_label.config(text=f"{'✓' if passed else '✗'} {end} | 画面参考 {percent:.1f}%",fg="#16804a" if passed else "#d33c3c")
 

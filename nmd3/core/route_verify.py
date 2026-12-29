@@ -391,8 +391,12 @@ def _run_verify_steps(
     root_dir = Path(base_path) if base_path is not None else Path(__file__).resolve().parents[2]
     from nmd3.core.host_pointer import HOST_POINTER_EVENT
     from nmd3.core.route_sync import load_route_trace, observed_marker, FullRouteGuard, load_progress_guard
-    sync=load_route_trace(route,root_dir) if getattr(route,"clock_mode","absolute")=="adaptive" else None
-    if sync:log("采用明确指定的地标辅助校准。")
+    # A fresh/draft recording with an actual trace can use conservative
+    # landmark calibration. Preserve the replay mode of already verified routes.
+    use_adaptive=(getattr(route,"clock_mode","absolute")=="adaptive" or
+                  (getattr(route,"validation_state","")=="draft" and bool(getattr(route,"visual_trace",""))))
+    sync=load_route_trace(route,root_dir) if use_adaptive else None
+    if sync:log("采用地标辅助校准（保持按住时长，真实终点为准）。")
     else:log("使用录制的原始绝对时间轴，画面不改动操作时序。")
     progress_guard=load_progress_guard(route,root_dir)
     full=route.segment=="full"
@@ -453,14 +457,14 @@ def _run_verify_steps(
             last_swipe_frame = None
 
         captured_at=(capture_started_at+time.perf_counter())/2
-        on_frame(img)
-        # Check the final screen before OCR so the replay clock starts at the
-        # first observed combat HUD, not after text recognition and logging.
+        # The Tk preview can block on its event loop. Start the playback clock
+        # before queueing preview, trace and video work on the watcher thread.
         if step == 7 and CombatAdapter.is_3v3_route_start_hud(img):
             combat_started_at = captured_at
             break
+        on_frame(img)
         if step==7:
-            pause_wait(.02);continue
+            pause_wait(.005);continue
         try:
             hits = vision.ocr(img)
         except Exception as exc:
@@ -641,36 +645,28 @@ def _run_verify_steps(
         log("验证超时: 未确认进入单人训练战斗，未执行回放。")
         return
 
-    timeline = (
-        sorted(route.touch_frames, key=lambda frame: frame.t)
-        if route.touch_frames
-        else sorted(route.actions, key=lambda action: action.t)
-    )
-    if route.touch_frames:
-        log(
-            f"检测到单人训练战斗，开始回放「{route.name}」"
-            f"({route.action_count} 个操作，{len(timeline)} 个输入帧，约 {route.duration:.1f} 秒)"
-        )
-    else:
-        log(f"检测到单人训练战斗，开始回放旧版跑法「{route.name}」{len(timeline)} 个点按/滑动")
     t0 = combat_started_at if combat_started_at is not None else time.perf_counter()
-    if replay_trace is not None:replay_trace.add(0.,img)
-    if record_replay:record_replay(t0)
+    # No synchronous Tk calls, image analysis or screenrecord launch before
+    # sending the first input. Those operations belong to the stop watcher.
+    start_img=img
     from nmd3.core.route import RoutePlayer
     missing=[0]
     running_inputs=[True]
     first=[True]
     def stop_check():
         if stop_event is not None and stop_event.is_set():return "stopped"
-        a=time.perf_counter();frame=adb_client.screencap_route();cap_time=(a+time.perf_counter())/2
         if first[0]:
             first[0]=False
+            if record_replay:record_replay(t0)
+            if replay_trace is not None:replay_trace.add(0.,start_img)
+            log(f"检测到单人训练战斗，开始回放「{route.name}」({route.action_count} 个操作，约 {route.duration:.1f} 秒)")
             if reference is not None:
-                shift=estimate_start_landmark(reference,img)
+                shift=estimate_start_landmark(reference,start_img)
                 if shift is not None:
                     log(f"开局地标核验：横向偏移 {shift:.0f}px")
                     if abs(shift)>180:
                         log("开局地标显著错位，拒绝错拍回放。");return "start_mismatch"
+        a=time.perf_counter();frame=adb_client.screencap_route();cap_time=(a+time.perf_counter())/2
         if replay_trace is not None:replay_trace.add(cap_time-t0,frame)
         on_frame(frame)
         marker=observed_marker(frame,CombatAdapter,vision,full=full)
@@ -719,6 +715,7 @@ def _run_verify_steps(
             return "mismatch"
         if expected_t>0 and abs(elapsed-expected_t)>max(4,expected_t*.12):
             log(f"实际终点一致，耗时差异仅供参考：实测{elapsed:.1f}s，原录制{expected_t:.1f}s。")
+        if not getattr(route,"capture_error",""):route.clock_mode="adaptive" if sync is not None else "absolute"
         log(f"实际抵达{reason}，用时{elapsed:.1f}s，训练验证通过。")
         return reason
     log(f"训练回放结束：{reason}。未核验终点，不能判定为成功。")

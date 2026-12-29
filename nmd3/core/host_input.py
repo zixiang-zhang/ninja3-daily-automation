@@ -128,8 +128,12 @@ class HostKeyboardRecorder:
 
     def _read_loop(self) -> None:
         try:
-            while not self._stop_event.wait(self._interval):
-                self._poll_once()
+            from nmd3.core.host_pointer import precise_windows_timer
+            # Windows' default timer resolution may exceed a 2 ms polling
+            # interval by an entire game frame. Use the same timer as replay.
+            with precise_windows_timer():
+                while not self._stop_event.wait(self._interval):
+                    self._poll_once()
         except OSError as exc:
             self._error = str(exc)
             self._stop_event.set()

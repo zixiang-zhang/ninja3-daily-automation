@@ -785,6 +785,8 @@ def summarize_input_timing(rows,expected_count,tolerance_ms=20.):
     host dispatch/queue completion, not rendered animation or server latency.
     """
     errors=[abs((r["sent"]-r["expected"])*1000) for r in rows]
+    scheduled_errors=[abs((r["sent"]-r.get("scheduled",r["expected"]))*1000) for r in rows]
+    corrections=[abs((r.get("scheduled",r["expected"])-r["expected"])*1000) for r in rows]
     holds=[];active={};slot=0
     for row in rows:
         for typ,code,value in row.get("events",[]):
@@ -801,6 +803,9 @@ def summarize_input_timing(rows,expected_count,tolerance_ms=20.):
     return {
         "aligned_percent":round(100*matched/expected_count,1) if expected_count else None,
         "aligned":matched,"sent":len(rows),"expected":expected_count,"tolerance_ms":tolerance_ms,
+        "scheduled_aligned_percent":round(100*sum(e<=tolerance_ms for e in scheduled_errors)/expected_count,1) if expected_count else None,
+        "scheduled_max_error_ms":round(max(scheduled_errors),2) if scheduled_errors else None,
+        "max_correction_ms":round(max(corrections),2) if corrections else None,
         "mean_abs_error_ms":round(sum(errors)/len(errors),2) if errors else None,
         "p95_abs_error_ms":round(ordered[min(len(ordered)-1,max(0,int(.95*len(ordered)+.999)-1))],2) if errors else None,
         "max_abs_error_ms":round(max(errors),2) if errors else None,
@@ -907,6 +912,9 @@ class RoutePlayer:
         dispatch_errors=[]
         self.input_timing_rows=[]
         last_dispatch=None
+        # Visual correction moves only between physical gestures. Never
+        # change the duration of an in-flight jump/slide or held pointer.
+        held_slots=set();active_slot=0;legacy_held=False;latched_visual=0.0;gesture_delay=0.0
         try:
             while ai < len(timeline):
                 if watcher_thread is not None:
@@ -921,7 +929,10 @@ class RoutePlayer:
                     if reason:
                         logger.info("[跑法] 回放交接：%s。", reason)
                         return reason
-                now = time.perf_counter() - start + offset + (self.visual_sync.offset if self.visual_sync else 0.0)
+                if not held_slots and not legacy_held:
+                    latched_visual=self.visual_sync.offset if self.visual_sync else 0.0
+                    gesture_delay=0.0
+                now = time.perf_counter() - start + offset + latched_visual - gesture_delay
                 while ci < len(checkpoints) and checkpoints[ci].t <= now:
                     cp = checkpoints[ci]
                     ci += 1
@@ -958,13 +969,24 @@ class RoutePlayer:
                     last_dispatch=stamp
                     ai += 1
                     dispatch_at=time.perf_counter()-start
+                    scheduled_at=event_time-offset-latched_visual+gesture_delay
                     if self.route.touch_frames:
+                        if not held_slots and not legacy_held and any((typ==3 and code==57 and value>=0) or (typ==1 and code==330 and value) for typ,code,value in event.events):
+                            # A first contact can already be late when the HUD is detectable.
+                            # Preserve its actual duration rather than compressing release.
+                            gesture_delay=max(0.0,dispatch_at-scheduled_at)
                         self.touch_frame(event)
+                        for typ,code,value in event.events:
+                            if typ==3 and code==47:active_slot=value
+                            elif typ==3 and code==57:
+                                if value<0:held_slots.discard(active_slot)
+                                else:held_slots.add(active_slot)
+                            elif typ==1 and code==330:legacy_held=bool(value)
                     elif event.kind == "swipe":
                         self.swipe(event.x, event.y, event.x2, event.y2, event.dur_ms)
                     else:
                         self.tap(event.x, event.y)
-                    self.input_timing_rows.append({"expected":event_time,"sent":dispatch_at,"queued":time.perf_counter()-start,"events":list(event.events) if self.route.touch_frames else []})
+                    self.input_timing_rows.append({"expected":event_time,"scheduled":scheduled_at,"sent":dispatch_at,"queued":time.perf_counter()-start,"events":list(event.events) if self.route.touch_frames else []})
                     continue
                 time.sleep(min(self.poll_sec, max(0.001, remaining * 0.6)))
             logger.info("[跑法] 「%s」回放完成，交接后续阶段。", self.route.name)
@@ -972,7 +994,7 @@ class RoutePlayer:
         finally:
             watcher_done.set()
             self.input_timing=summarize_input_timing(self.input_timing_rows,len(timeline))
-            if self.input_timing_rows:logger.info("[跑法] 原始时间轴误差≤20ms：%s%%；按住时差max=%sms",self.input_timing["aligned_percent"],self.input_timing["hold_max_abs_error_ms"])
+            if self.input_timing_rows:logger.info("[跑法] 原始时间轴≤20ms：%s%%；校准后调度≤20ms：%s%%；最大校准=%sms；按住时差max=%sms",self.input_timing["aligned_percent"],self.input_timing["scheduled_aligned_percent"],self.input_timing["max_correction_ms"],self.input_timing["hold_max_abs_error_ms"])
             if self.route.touch_frames and self.release_touches is not None:
                 try:
                     self.release_touches()
