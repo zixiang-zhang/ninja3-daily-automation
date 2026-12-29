@@ -1859,9 +1859,15 @@ class GameNavigator:
                 handled = True
                 continue
 
-            # Login screen recovery — NEVER false-trigger on Arena Prep / Workshop '开始游戏' button!
+            # Login screen recovery — NEVER false-trigger on Arena Prep / Workshop '开始游戏' OR in-game Settings
+            # ('切换账号' / '注销账号' / '用户协议' + close X at (1169,86) previously triggered [登录广告] on Settings!)
             is_in_game_prep = any(
-                k in full_txt for k in ("备战道具", "随机祝福", "饭团选择", "经典模式", "疾风模式", "竞技场", "创意工坊", "忍村试炼", "悬赏")
+                k in full_txt
+                for k in (
+                    "备战道具", "随机祝福", "饭团选择", "经典模式", "疾风模式", "竞技场", "创意工坊", "忍村试炼", "悬赏",
+                    "兑换码", "礼包码", "基础设置", "画面设置", "游戏设置", "系统设置", "屏蔽组队", "屏蔽好友",
+                    "背景音乐", "游戏音效", "高帧率", "推送设置",
+                )
             )
             # 登录恢复必须有登录页特征佐证，活动页「开始游戏」不得误点进战斗。
             is_login_screen = any(

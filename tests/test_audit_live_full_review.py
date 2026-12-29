@@ -270,6 +270,26 @@ class LiveAuditTaskFixesTests(unittest.TestCase):
         self.assertFalse(task._checkpoint_can_skip({"summary": "顶部武道大会:天枢已领取；限时活动巡检领取 0 项"}))
         self.assertTrue(task._checkpoint_can_skip({"summary": "累充页今日无可领免费奖励；顶部武道大会:天枢已领取"}))
 
+    def test_settings_screen_not_closed_as_login_ad(self):
+        nav = object.__new__(GameNavigator)
+        nav.adb = Mock()
+        nav.strict_no_rmb = True
+        nav._is_home_fast = Mock(return_value=False)
+        nav.handle_invite_overlay = Mock(side_effect=lambda im, **kw: (False, im))
+        nav._find_close_x = Mock(return_value=(1169, 86))
+        nav.tap = Mock()
+        nav.tap_text = Mock(return_value=False)
+        nav.vision = Mock()
+        nav.vision.match_template.return_value = None
+        nav.vision.read_text_concat.return_value = "兑换码 切换账号"
+        nav.vision.read_text_zones.return_value = "兑换码 切换账号"
+        nav.vision.mean_brightness.return_value = 180.0
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        with patch("nmd3.core.navigator.handle_arena_rank_rise", return_value=None):
+            out = nav._handle_global_popups_inner(img)
+        self.assertIs(out, img)
+        nav.tap.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
