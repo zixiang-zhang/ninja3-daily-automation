@@ -145,12 +145,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "jump_interval_3": 2300,
             "jump_interval_4": 0,
             "relay_second": "无",  # 免费接力第二槽: 无/位置1/位置2
-            "wudao_dahui": False,  # 武道大会(开放组别积分赛与免费奖励，淘汰赛待实机核验)
-            # 武道大会细项：积分赛和领奖已实现，竞猜待淘汰赛实机核验
+            "wudao_dahui": False,  # 武道大会(开放组别积分赛、冠军竞猜投票与免费奖励)
+            # 武道大会细项：积分赛、冠军竞猜与领奖均已实机核验；竞猜奖励弹窗截图待决赛结算实机复核
             "wudao_points": False,  # 武道会真人积分赛独立启用（积分随胜负变动）
-            "wudao_guess": True,  # 武道会竞猜
+            "wudao_guess": True,  # 武道会冠军竞猜（优先投配置名单如秀一，未入围自动投头号种子）
+            "wudao_guess_preferred": ["秀一", "无敌小婷婷", "左撇子", "Joe"],  # 冠军竞猜优先投票名单（按顺序匹配）
             "wudao_claim_rewards": True,  # 领取参赛奖励和头像
-            "wudao_guess_screenshot": False,  # 武道会竞猜奖励截图
+            "wudao_guess_screenshot": False,  # 竞猜奖励截图
         },
         "clan": {
             "card_pct_enabled": True,

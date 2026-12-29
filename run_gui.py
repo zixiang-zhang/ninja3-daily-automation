@@ -3318,7 +3318,7 @@ class Nmd3AssistantGUI(tk.Tk):
             checks(c, [
                 ("parrot.duel.wudao_dahui", "武道大会", du.get("wudao_dahui", False)),
                 ("parrot.duel.wudao_points", "武道会积分赛", du.get("wudao_points", False)),
-                ("parrot.duel.wudao_guess", "武道会竞猜", du.get("wudao_guess", True), "待开放核验"),
+                ("parrot.duel.wudao_guess", "武道会竞猜", du.get("wudao_guess", True)),
                 ("parrot.duel.wudao_claim_rewards", "领取参赛奖励和头像", du.get("wudao_claim_rewards", True)),
                 ("parrot.duel.wudao_guess_screenshot", "竞猜奖励截图", du.get("wudao_guess_screenshot", False), "待开放核验"),
             ], cols=2)

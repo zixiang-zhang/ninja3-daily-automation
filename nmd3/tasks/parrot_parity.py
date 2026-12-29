@@ -2838,6 +2838,10 @@ class WudaoDahuiTask(SafeEventTask):
     GIFTS = (("获胜",1,600,(570,468,885,519)),
              ("参加",1,712,(685,468,996,519)),
              ("参加",3,824,(797,468,1110,519)))
+    DEFAULT_GUESS_PREFERRED = ("秀一", "无敌小婷婷", "左撇子", "Joe")
+    GUESS_MODAL_ROI = (225, 150, 1055, 645)
+    GUESS_BTN_ROI = (440, 155, 845, 380)
+    GUESS_REDDOT_ROI = (770, 215, 818, 260)
 
     def _duel_cfg(self):
         return (self.cfg.get("parrot", {}) or {}).get("duel", {}) or {}
@@ -2852,6 +2856,24 @@ class WudaoDahuiTask(SafeEventTask):
     def _claim_allowed(self):
         return bool(self._duel_cfg().get("wudao_claim_rewards", True)), ""
 
+    def _guess_enabled(self) -> bool:
+        return bool(self._duel_cfg().get("wudao_guess", True))
+
+    def _guess_screenshot_enabled(self) -> bool:
+        return bool(self._duel_cfg().get("wudao_guess_screenshot", False))
+
+    def _guess_preferred_names(self) -> Tuple[str, ...]:
+        raw = self._duel_cfg().get("wudao_guess_preferred")
+        if isinstance(raw, (list, tuple)):
+            cleaned = tuple(str(x).strip() for x in raw if str(x).strip())
+            if cleaned:
+                return cleaned
+        elif isinstance(raw, str) and raw.strip():
+            cleaned = tuple(s.strip() for s in re.split(r"[,，、;/\s]+", raw.strip()) if s.strip())
+            if cleaned:
+                return cleaned
+        return self.DEFAULT_GUESS_PREFERRED
+
     def _verify_page(self):
         return self.nav.detect_page(self._capture_raw())=="wudao"
 
@@ -2862,7 +2884,7 @@ class WudaoDahuiTask(SafeEventTask):
         if "开放时间" in text: return "future"
         if any(k in text for k in ("已结束","已结算","冠军")):return "settled"
         if any(k in text for k in ("淘汰赛","竞猜")):return "knockout"
-        if any(k in text for k in ("积分赛","入场","报名","参赛","领取")):return "active"
+        if any(k in text for k in ("正在进行","进行中","积分赛","入场","报名","参赛","领取")):return "active"
         return "unknown"
 
     def _group_states(self,img):
@@ -2906,6 +2928,14 @@ class WudaoDahuiTask(SafeEventTask):
         flow=self.nav.vision.read_text_concat(img,roi=(1150,65,1278,114)) or ""
         return ("甲组" in group or "乙组" in group) and "赛事流程" in flow
 
+    def _bracket(self, img) -> bool:
+        """Verify we are on the knockout bracket page ('对阵图', live-verified 2026-12-29 天枢组)."""
+        if self.nav.detect_page(img) == "wudao_bracket":
+            return True
+        top = self.nav.vision.read_text_concat(img, roi=(95, 10, 420, 105)) or ""
+        bar = self.nav.vision.read_text_concat(img, roi=(20, 105, 1265, 165)) or ""
+        return "对阵图" in top and any(k in bar for k in ("16强", "8强", "4强", "季军赛", "决赛"))
+
     def _enter_group(self,index):
         frame=self._capture_raw()
         if self.nav.detect_page(frame)!="wudao":return None
@@ -2920,7 +2950,7 @@ class WudaoDahuiTask(SafeEventTask):
             if not confirmed and self._confirm_group(frame):
                 confirmed=True
                 continue
-            if self._detail(frame):return frame
+            if self._detail(frame) or self._bracket(frame):return frame
             self.nav.sleep(.35)
         return None
 
@@ -3324,6 +3354,345 @@ class WudaoDahuiTask(SafeEventTask):
                        "已确认匹配" if match_confirmed else "未确认匹配",240 if match_confirmed else 100)
         return False
 
+    # ---------- 淘汰赛对阵图 & 冠军竞猜（2026-12-29 天枢组实机核验，四组通用） ----------
+    def _champion_guess_button(self, img) -> Optional[Tuple[int, int]]:
+        """Locate the top-center golden calligraphy 「冠军竞猜」 button on 对阵图 via template + OCR fallback."""
+        m = self.nav.vision.match_template(img, "wudao_champion_guess_btn", roi=self.GUESS_BTN_ROI, threshold=0.78)
+        if m is not None:
+            # Live-verified: clicking slightly right of center (cx+35, cy) hits solid 军竞 letters cleanly!
+            return (min(760, int(m[0]) + 35), int(m[1]))
+        box = self.nav.vision.find_text(img, ["冠军竞猜", "军竞猜", "竞猜"], roi=self.GUESS_BTN_ROI)
+        if box is not None and not self._text_forbidden(box.text):
+            return (int(box.cx), int(box.cy))
+        return None
+
+    @classmethod
+    def guess_button_has_red_dot(cls, img) -> bool:
+        """Check top-right red dot next to 「冠军竞猜」 (live-calibrated: 125px unvoted vs 0px voted)."""
+        try:
+            import cv2
+            import numpy as np
+            x1, y1, x2, y2 = cls.GUESS_REDDOT_ROI
+            if img is None or img.shape[0] < y2 or img.shape[1] < x2:
+                return False
+            hsv = cv2.cvtColor(img[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+            red = int(
+                np.count_nonzero(
+                    ((hsv[:, :, 0] <= 8) | (hsv[:, :, 0] >= 172)) & (hsv[:, :, 1] >= 150) & (hsv[:, :, 2] >= 150)
+                )
+            )
+            return red >= 55
+        except Exception:
+            return False
+
+    def _is_guess_confirm_modal(self, img) -> bool:
+        txt = (self.nav.vision.read_text_concat(img, roi=(340, 240, 960, 590)) or "").replace(" ", "")
+        return ("确认预测" in txt or "不可更改预测" in txt) and ("确认投票" in txt or "取消" in txt)
+
+    def _is_guess_modal(self, img) -> bool:
+        if self._is_guess_confirm_modal(img):
+            return True
+        txt = (self.nav.vision.read_text_concat(img, roi=self.GUESS_MODAL_ROI) or "").replace(" ", "")
+        if any(k in txt for k in ("选择你预测的冠军", "预测的冠军", "竞猜奖励", "已选择", "已投票", "已支持", "已预测")):
+            return True
+        picks = [
+            b for b in self.nav.vision.find_all_text(img, ["选择"], roi=(260, 220, 1020, 635))
+            if (b.text or "").replace(" ", "").strip() == "选择"
+        ]
+        return len(picks) >= 1
+
+    def _close_guess_modal(self) -> None:
+        for _ in range(3):
+            cur = self._capture_raw()
+            if not self._is_guess_modal(cur):
+                return
+            if self._is_guess_confirm_modal(cur):
+                cancel = self.nav.vision.find_text(cur, ["取消"], roi=(460, 460, 840, 600))
+                if cancel is not None:
+                    self.nav.tap(cancel.cx, cancel.cy, wait=0.8, check_drift=False)
+                    continue
+            # Live-verified: tapping outside the modal right edge (1150, 360) cleanly dismisses it back to 对阵图!
+            self.nav.tap(1150, 360, wait=0.9, check_drift=False)
+
+    @staticmethod
+    def _match_preferred_rank(candidate_name: str, preferred_names: Sequence[str]) -> Optional[int]:
+        """Match candidate name against preferred list (tolerating RapidOCR reading '秀一' as '秀' in small grid)."""
+        clean = re.sub(r"\s+", "", candidate_name or "")
+        if not clean:
+            return None
+        low = clean.lower()
+        for idx, pref in enumerate(preferred_names):
+            p = re.sub(r"\s+", "", pref or "")
+            if not p:
+                continue
+            pl = p.lower()
+            if pl == low or pl in low or (len(low) >= 2 and low in pl):
+                return idx
+            # Live-verified 2026-12-29: thin stroke '一' in '秀一' is read as '秀' in the compact 4-col grid
+            if p == "秀一" and clean == "秀":
+                return idx
+        return None
+
+    def _read_guess_modal_state(self, img) -> Tuple[List[Tuple[str, Any]], Optional[str], Optional[Any]]:
+        """Parse current visible 冠军竞猜 modal frame:
+        Returns (pickable_candidates[(name, select_btn_box)], voted_name_or_None, free_claim_box_or_None).
+        """
+        boxes = self.nav.vision.ocr(img, roi=self.GUESS_MODAL_ROI)
+        select_btns = []
+        voted_box = None
+        claim_box = None
+        name_boxes = []
+        for b in boxes:
+            t = (b.text or "").replace(" ", "").strip()
+            if not t:
+                continue
+            if t in ("已选择", "已投票", "已支持", "已预测"):
+                voted_box = b
+            elif t == "选择" and 250 <= b.cy <= 635:
+                if self._button_is_safe(img, b):
+                    select_btns.append(b)
+            elif t in CLAIM_WORDS and 220 <= b.cy <= 635:
+                if self._button_is_safe(img, b):
+                    claim_box = b
+            elif b.cy >= 230 and not any(k in t for k in ("冠军竞猜", "选择你预测", "预测的冠军", "确认")):
+                name_boxes.append(b)
+
+        def _name_above(btn) -> str:
+            cands = [
+                nb for nb in name_boxes
+                if abs(nb.cx - btn.cx) <= 75 and 12 <= (btn.cy - nb.cy) <= 58
+            ]
+            if not cands:
+                return ""
+            best = min(cands, key=lambda nb: abs(nb.cx - btn.cx) + abs((btn.cy - nb.cy) - 28))
+            return (best.text or "").strip()
+
+        voted_name = None
+        if voted_box is not None:
+            voted_name = _name_above(voted_box) or "已选选手"
+
+        select_btns.sort(key=lambda b: (b.cy // 120, b.cx))
+        candidates = [(_name_above(btn), btn) for btn in select_btns]
+        return candidates, voted_name, claim_box
+
+    def _confirm_and_verify_guess_vote(self, btn_box, picked_name: str, group_name: str, details: List[str]) -> bool:
+        """Tap candidate's 「选择」 -> verify 「确认预测的冠军是 ... / 确认投票」 -> tap & verify 「已选择」."""
+        self.nav.tap(btn_box.cx, btn_box.cy, wait=1.1, check_drift=False)
+        confirm_img = self._capture_raw()
+        if self._payment_request(confirm_img):
+            logger.warning("[武道大会] %s组竞猜出现异常付费弹窗，取消投票！", group_name)
+            self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160, 420, 900, 718), wait=0.8, img=confirm_img, check_drift=False)
+            return False
+        if not self._is_guess_confirm_modal(confirm_img):
+            logger.warning("[武道大会] %s组点击「选择」(%s)后未出现确认投票弹窗", group_name, picked_name or "选手")
+            return False
+        # Re-read the large clear player name from the confirmation modal (e.g. '秀' -> '秀一'!)
+        conf_name_txt = (self.nav.vision.read_text_concat(confirm_img, roi=(640, 275, 860, 345)) or "").strip()
+        final_name = re.sub(r"[?？\s]+$", "", conf_name_txt) or picked_name or "首位选手"
+        confirm_btn = self.nav.vision.find_text(confirm_img, ["确认投票", "确认"], roi=(460, 385, 840, 505))
+        if confirm_btn is None or not self._button_is_safe(confirm_img, confirm_btn):
+            logger.warning("[武道大会] %s组未核验到安全的「确认投票」按钮，取消！", group_name)
+            self._close_guess_modal()
+            return False
+        logger.info("[武道大会] %s组冠军竞猜确认投票给「%s」(%d,%d)...", group_name, final_name, confirm_btn.cx, confirm_btn.cy)
+        self.nav.tap(confirm_btn.cx, confirm_btn.cy, wait=1.5, check_drift=False)
+        after = self._capture_raw()
+        if self._payment_request(after):
+            self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160, 420, 900, 718), wait=0.8, img=after, check_drift=False)
+            return False
+        cands_after, voted_after, _ = self._read_guess_modal_state(after)
+        verified = (voted_after is not None and not cands_after) or (
+            not self._is_guess_modal(after) and self._bracket(after) and not self.guess_button_has_red_dot(after)
+        )
+        if not verified:
+            # Wait briefly once in case confirmation animation is still settling
+            self.nav.sleep(0.8)
+            after = self._capture_raw()
+            cands_after, voted_after, _ = self._read_guess_modal_state(after)
+            verified = (voted_after is not None and not cands_after) or (
+                not self._is_guess_modal(after) and self._bracket(after) and not self.guess_button_has_red_dot(after)
+            )
+        if not verified:
+            logger.warning("[武道大会] %s组点击「确认投票」后未核验到「已选择」状态", group_name)
+            return False
+        if self._guess_screenshot_enabled() and hasattr(self.nav, "save_shot"):
+            self.nav.save_shot(after, f"wudao_guess_voted_{group_name}", subfolder="rewards")
+        self.note_progress(f"武道大会{group_name}组冠军竞猜", final_name)
+        details.append(f"{group_name}组冠军竞猜已投票({final_name}，已核验)")
+        return True
+
+    def _run_bracket_group(self, name: str, allow_claim: bool, details: List[str]) -> bool:
+        """Handle knockout bracket ('对阵图') for ANY group (天枢/天璇/天玑/天权):
+        1. Open 「冠军竞猜」 button;
+        2. Claim free guess reward if claimable (and save screenshot if wudao_guess_screenshot is enabled);
+        3. If already voted ('已选择'), record verified and close;
+        4. If open for voting ('选择' buttons) and wudao_guess enabled:
+           scroll cleanly across the 16-player grid to prioritize preferred players (e.g. 秀一),
+           falling back to the top-left #1 seed if none of the preferred players qualified in this group,
+           confirm via 「确认投票」, verify 「已选择」, and close modal back to 对阵图!
+        """
+        guess_enabled = self._guess_enabled()
+        if not guess_enabled and not allow_claim:
+            details.append(f"{name}组处于淘汰赛对阵图（未开启竞猜与领奖，跳过）")
+            return True
+
+        frame = self._capture_raw()
+        if not self._bracket(frame):
+            details.append(f"{name}组对阵图未核验")
+            return False
+
+        btn_xy = self._champion_guess_button(frame)
+        if btn_xy is None:
+            details.append(f"{name}组对阵图未见冠军竞猜入口（可能已结算或暂未开放）")
+            return False
+
+        opened = False
+        for attempt in range(2):
+            self.nav.check_control()
+            tx = btn_xy[0] if attempt == 0 else min(760, btn_xy[0] + 25)
+            self.nav.tap(tx, btn_xy[1], wait=1.5, check_drift=False)
+            cur = self._capture_raw()
+            if self._is_guess_modal(cur):
+                opened = True
+                break
+            # Maybe tapping 冠军竞猜 directly popped a free reward popup after finals!
+            head = self.nav.vision.read_text_concat(cur, roi=(460, 70, 820, 175)) or ""
+            if allow_claim and "恭喜获得" in head:
+                if self._guess_screenshot_enabled() and hasattr(self.nav, "save_shot"):
+                    self.nav.save_shot(cur, f"wudao_guess_reward_{name}", subfolder="rewards")
+                self.nav.dismiss_reward_popups(2)
+                details.append(f"{name}组竞猜奖励已领取（已核验）")
+                self.note_progress(f"武道大会{name}组竞猜奖励", True)
+                return True
+        if not opened:
+            details.append(f"{name}组点击冠军竞猜后未核验弹窗")
+            return False
+
+        try:
+            # Step 1: Scroll to the top of the 4-col candidate grid so scanning is deterministic across all groups!
+            cur = self._capture_raw()
+            if self._is_guess_confirm_modal(cur):
+                self._close_guess_modal()
+                return False
+
+            # Check immediate reward / already-voted on current view first
+            cands, voted_name, claim_box = self._read_guess_modal_state(cur)
+            if allow_claim and claim_box is not None:
+                self.nav.tap(claim_box.cx, claim_box.cy, wait=1.3, check_drift=False)
+                rew = self._capture_raw()
+                if self._payment_request(rew):
+                    self.nav.tap_text(["取消", "关闭", "放弃"], roi=(160, 420, 900, 718), wait=0.8, img=rew, check_drift=False)
+                    details.append(f"{name}组竞猜领取遇到付费弹窗，已安全跳过")
+                    return False
+                if self._guess_screenshot_enabled() and hasattr(self.nav, "save_shot"):
+                    self.nav.save_shot(rew, f"wudao_guess_reward_{name}", subfolder="rewards")
+                self.nav.dismiss_reward_popups(2)
+                details.append(f"{name}组竞猜奖励已领取（已核验）")
+                self.note_progress(f"武道大会{name}组竞猜奖励", True)
+                return True
+
+            if voted_name is not None and not cands:
+                logger.info("[武道大会] %s组冠军竞猜已投票（已选择：%s），无需重复投票。", name, voted_name)
+                details.append(f"{name}组冠军竞猜已投票({voted_name}，已核验)")
+                return True
+
+            # Scroll up to top (up to 2 down-drags) so we always inspect from Row 1 (#1 seed) downward!
+            for _ in range(2):
+                prev = cur
+                self.nav.swipe(640, 290, 640, 600, ms=420, wait=0.75, check_drift=False)
+                cur = self._capture_raw()
+                if not self._is_guess_modal(cur):
+                    details.append(f"{name}组竞猜弹窗滚动中意外关闭")
+                    return False
+                if self.nav.vision.screen_diff(prev, cur, roi=(250, 220, 1020, 620)) < 1.5:
+                    break
+
+            preferred = self._guess_preferred_names()
+            best_pref: Optional[Tuple[int, int, str]] = None  # (pref_rank, scroll_page, name)
+            saw_any_select = False
+
+            # Scan up to 4 vertical scroll views (covers all 16 players cleanly!)
+            for page_idx in range(4):
+                self.nav.check_control()
+                cands, voted_name, claim_box = self._read_guess_modal_state(cur)
+                if allow_claim and claim_box is not None:
+                    self.nav.tap(claim_box.cx, claim_box.cy, wait=1.3, check_drift=False)
+                    rew = self._capture_raw()
+                    if self._guess_screenshot_enabled() and hasattr(self.nav, "save_shot"):
+                        self.nav.save_shot(rew, f"wudao_guess_reward_{name}", subfolder="rewards")
+                    self.nav.dismiss_reward_popups(2)
+                    details.append(f"{name}组竞猜奖励已领取（已核验）")
+                    return True
+                if voted_name is not None and not cands:
+                    logger.info("[武道大会] %s组冠军竞猜已投票（已选择：%s），无需重复投票。", name, voted_name)
+                    details.append(f"{name}组冠军竞猜已投票({voted_name}，已核验)")
+                    return True
+                if cands:
+                    saw_any_select = True
+                    if not guess_enabled:
+                        details.append(f"{name}组冠军竞猜开放中，未勾选武道会竞猜，跳过")
+                        return True
+                    # Check if any visible candidate matches our preferred list!
+                    page_best = None
+                    for cand_name, btn in cands:
+                        rank = self._match_preferred_rank(cand_name, preferred)
+                        if rank is not None and (page_best is None or rank < page_best[0]):
+                            page_best = (rank, cand_name, btn)
+                    # Top #1 preferred player (e.g. 秀一) found right here -> vote immediately!
+                    if page_best is not None and page_best[0] == 0:
+                        return self._confirm_and_verify_guess_vote(page_best[2], page_best[1], name, details)
+                    if page_best is not None and (best_pref is None or page_best[0] < best_pref[0]):
+                        best_pref = (page_best[0], page_idx, page_best[1])
+
+                if page_idx == 3:
+                    break
+                prev = cur
+                self.nav.swipe(640, 560, 640, 270, ms=420, wait=0.75, check_drift=False)
+                cur = self._capture_raw()
+                if not self._is_guess_modal(cur):
+                    details.append(f"{name}组竞猜弹窗滚动中意外关闭")
+                    return False
+                if self.nav.vision.screen_diff(prev, cur, roi=(250, 220, 1020, 620)) < 1.5:
+                    break
+
+            if not saw_any_select:
+                # Scanned all 16 players: neither '选择' nor '已选择' found -> voting window likely closed/in-progress
+                details.append(f"{name}组冠军竞猜当前不可投票或已截止（已核验）")
+                return True
+
+            # Scroll back to top and vote for best preferred player seen (or #1 seed top-left fallback!)
+            for _ in range(3):
+                prev = cur
+                self.nav.swipe(640, 290, 640, 600, ms=420, wait=0.7, check_drift=False)
+                cur = self._capture_raw()
+                if not self._is_guess_modal(cur):
+                    return False
+                if self.nav.vision.screen_diff(prev, cur, roi=(250, 220, 1020, 620)) < 1.5:
+                    break
+
+            if best_pref is not None:
+                target_rank = best_pref[0]
+                for _ in range(4):
+                    cands, _, _ = self._read_guess_modal_state(cur)
+                    for cand_name, btn in cands:
+                        if self._match_preferred_rank(cand_name, preferred) == target_rank:
+                            return self._confirm_and_verify_guess_vote(btn, cand_name, name, details)
+                    prev = cur
+                    self.nav.swipe(640, 560, 640, 270, ms=420, wait=0.7, check_drift=False)
+                    cur = self._capture_raw()
+                    if not self._is_guess_modal(cur) or self.nav.vision.screen_diff(prev, cur, roi=(250, 220, 1020, 620)) < 1.5:
+                        break
+
+            # Fallback: no preferred player qualified in this group -> pick the #1 seed (first verified 「选择」)!
+            cands, _, _ = self._read_guess_modal_state(cur)
+            if cands:
+                pick_name, pick_btn = cands[0]
+                return self._confirm_and_verify_guess_vote(pick_btn, pick_name, name, details)
+            details.append(f"{name}组冠军竞猜未定位到可点选择按钮")
+            return False
+        finally:
+            self._close_guess_modal()
+
     def run(self):
         self._wudao_top_recheck=False
         state,details=self._enter_event()
@@ -3335,8 +3704,8 @@ class WudaoDahuiTask(SafeEventTask):
         incomplete=any(s=="unknown" for _,s,_ in states)
         allow_claim,_=self._claim_allowed()
         # A past group's unavailable knockout/settled screen must never
-        # block the currently open points group.
-        order=sorted(range(len(states)),key=lambda i: states[i][1]!="active")
+        # block the currently open points/knockout group.
+        order=sorted(range(len(states)),key=lambda i: states[i][1] not in ("active","knockout"))
         for index in order:
             name,state,_=states[index]
             if state in ("future","countdown"):continue
@@ -3346,16 +3715,16 @@ class WudaoDahuiTask(SafeEventTask):
                 incomplete=True;details.append(f"{name}组详情未核验")
                 if self.nav.detect_page(self._capture_raw())=="wudao":continue
                 break
-            if state=="active":
+            if self._bracket(frame):
+                if not self._run_bracket_group(name,allow_claim,details):incomplete=True
+            elif self._detail(frame) and state=="active":
                 if not self._run_points_group(index,name,allow_claim,details):incomplete=True
             else:
-                # These detail pages are not open in the 2026-12-28 live
-                # sample. Never guess or silently mark them claimed.
                 incomplete=True
                 details.append(f"{name}组{state}阶段奖励/竞猜尚未核验")
             frame=self._capture_raw()
-            if self.nav.detect_page(frame)=="wudao_detail":
-                self.nav.tap(55,53,wait=1.0,check_drift=False)
+            if self.nav.detect_page(frame) in ("wudao_detail","wudao_bracket") or self._bracket(frame):
+                self.nav.tap(55,53,wait=1.2,check_drift=False)
             if self.nav.detect_page(self._capture_raw())!="wudao":break
         if allow_claim and self._wudao_top_recheck:
             from nmd3.tasks.basic_daily import LimitedEventTask

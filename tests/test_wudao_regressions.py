@@ -282,4 +282,150 @@ class WudaoTests(unittest.TestCase):
         self.assertTrue(CombatAdapter(fake)._clear_3v3_settlement("武道大会积分赛",frame,save_settlement=False))
         fake.tap.assert_not_called()
 
+    def test_group_state_recognizes_live_in_progress_label(self):
+        s = WudaoDahuiTask.group_state
+        self.assertEqual(s("正在进行中出战忍者"), "active")
+        self.assertEqual(s("正在进行中心出战忍者"), "active")
+
+    def test_live_bracket_title_button_and_red_dot_fixtures(self):
+        v = VisionEngine(ROOT / "assets/templates")
+        nav = object.__new__(GameNavigator)
+        nav.vision = v
+        nav.cfg = {}
+        nav.safety = {}
+        task = WudaoDahuiTask(nav, {})
+
+        open_frame = np.zeros((720, 1280, 3), np.uint8)
+        open_frame[0:370, 0:900] = cv2.imread(str(ROOT / "tests/fixtures/wudao_bracket_open_crop.png"))
+        self.assertEqual(nav.detect_page(open_frame), "wudao_bracket")
+        self.assertTrue(task._bracket(open_frame))
+        self.assertIsNotNone(task._champion_guess_button(open_frame))
+        self.assertTrue(WudaoDahuiTask.guess_button_has_red_dot(open_frame))
+
+        voted_frame = np.zeros((720, 1280, 3), np.uint8)
+        voted_frame[0:370, 0:900] = cv2.imread(str(ROOT / "tests/fixtures/wudao_bracket_voted_crop.png"))
+        self.assertEqual(nav.detect_page(voted_frame), "wudao_bracket")
+        self.assertIsNotNone(task._champion_guess_button(voted_frame))
+        self.assertFalse(WudaoDahuiTask.guess_button_has_red_dot(voted_frame))
+
+    def test_live_guess_modal_row1_confirm_and_voted_fixtures(self):
+        v = VisionEngine(ROOT / "assets/templates")
+        nav = SimpleNamespace(vision=v, detect_page=Mock(return_value="wudao_bracket"))
+        task = WudaoDahuiTask(nav, {})
+
+        row1 = np.zeros((720, 1280, 3), np.uint8)
+        row1[150:500, 225:1055] = cv2.imread(str(ROOT / "tests/fixtures/wudao_guess_row1_crop.png"))
+        self.assertTrue(task._is_guess_modal(row1))
+        cands, voted, claim = task._read_guess_modal_state(row1)
+        self.assertIsNone(voted)
+        self.assertIsNone(claim)
+        self.assertEqual(len(cands), 4)
+        # RapidOCR reads 秀一 as '秀' in the small 4-col grid -> preferred rank 0 must match!
+        ranks = [WudaoDahuiTask._match_preferred_rank(n, task._guess_preferred_names()) for n, _ in cands]
+        self.assertIn(0, ranks)
+
+        conf = np.zeros((720, 1280, 3), np.uint8)
+        conf[250:580, 360:940] = cv2.imread(str(ROOT / "tests/fixtures/wudao_guess_confirm_crop.png"))
+        self.assertTrue(task._is_guess_confirm_modal(conf))
+
+        voted_modal = np.zeros((720, 1280, 3), np.uint8)
+        voted_modal[150:500, 225:1055] = cv2.imread(str(ROOT / "tests/fixtures/wudao_guess_voted_crop.png"))
+        self.assertTrue(task._is_guess_modal(voted_modal))
+        cands2, voted2, _ = task._read_guess_modal_state(voted_modal)
+        self.assertEqual(cands2, [])
+        self.assertIsNotNone(voted2)
+
+    def test_run_bracket_group_votes_preferred_or_top_seed_and_respects_disable(self):
+        from nmd3.core.vision import TextBox
+
+        def _make_task(frames, cfg):
+            idx = [0]
+            def _cap(*a, **kw):
+                return frames[min(idx[0], len(frames) - 1)]
+            def _tap(*a, **kw):
+                idx[0] += 1
+            def _swipe(*a, **kw):
+                pass
+            nav = SimpleNamespace(
+                vision=SimpleNamespace(
+                    match_template=Mock(return_value=(640, 263, 0.99)),
+                    screen_diff=Mock(return_value=0.0),
+                    has_paid_currency=Mock(return_value=False),
+                    is_safe_non_jade_roi=Mock(return_value=True),
+                    find_text=Mock(side_effect=lambda im, kws, roi=None: (
+                        TextBox("确认投票", 0.99, 596, 430, 714, 463) if im == "confirm" else None
+                    )),
+                    find_all_text=Mock(return_value=[]),
+                    read_text_concat=Mock(side_effect=lambda im, roi=None: {
+                        "bracket": "对阵图 16强赛",
+                        "modal_pref": "选择你预测的冠军吧！",
+                        "modal_other": "选择你预测的冠军吧！",
+                        "confirm": "确认预测的冠军是 秀一 确认后不可更改预测 确认投票 取消" if roi == (340, 240, 960, 590) else "秀一",
+                        "voted": "已选择 秀一",
+                    }.get(im, "")),
+                    ocr=Mock(side_effect=lambda im, roi=None: {
+                        "modal_pref": [
+                            TextBox("无敌小婷婷", 0.99, 323, 394, 420, 421),
+                            TextBox("选择", 0.99, 346, 421, 398, 449),
+                            TextBox("秀", 0.99, 846, 396, 868, 417),
+                            TextBox("选择", 0.99, 843, 421, 889, 446),
+                        ],
+                        "modal_other": [
+                            TextBox("头号种子甲", 0.99, 323, 394, 420, 421),
+                            TextBox("选择", 0.99, 346, 421, 398, 449),
+                            TextBox("二号选手乙", 0.99, 493, 395, 578, 420),
+                            TextBox("选择", 0.99, 511, 419, 561, 449),
+                        ],
+                        "voted": [
+                            TextBox("秀", 0.99, 847, 396, 869, 417),
+                            TextBox("已选择", 0.99, 833, 419, 901, 448),
+                        ],
+                    }.get(im, [])),
+                ),
+                detect_page=Mock(return_value="wudao_bracket"),
+                capture=Mock(side_effect=_cap),
+                tap=Mock(side_effect=_tap),
+                swipe=Mock(side_effect=_swipe),
+                sleep=Mock(),
+                check_control=Mock(),
+                save_shot=Mock(),
+            )
+            t = WudaoDahuiTask(nav, cfg)
+            t.note_progress = Mock()
+            return t, nav
+
+        # 1) Preferred player (秀一) present -> picks 秀一 (866, 433), confirms (655, 446), verifies 已选择, closes modal!
+        details = []
+        t1, nav1 = _make_task(["bracket", "modal_pref", "confirm", "voted", "bracket"], {"parrot": {"duel": {"wudao_guess": True}}})
+        self.assertTrue(t1._run_bracket_group("天枢", True, details))
+        taps1 = [(c.args[0], c.args[1]) for c in nav1.tap.call_args_list]
+        self.assertIn((866, 433), taps1)
+        self.assertIn((655, 446), taps1)
+        self.assertTrue(any("已投票(秀一" in d for d in details))
+
+        # 2) Future group (天璇) without preferred names -> falls back cleanly to #1 seed (372, 435)!
+        details2 = []
+        t2, nav2 = _make_task(["bracket", "modal_other", "confirm", "voted", "bracket"], {"parrot": {"duel": {"wudao_guess": True}}})
+        self.assertTrue(t2._run_bracket_group("天璇", True, details2))
+        taps2 = [(c.args[0], c.args[1]) for c in nav2.tap.call_args_list]
+        self.assertIn((372, 435), taps2)
+        self.assertIn((655, 446), taps2)
+
+        # 3) Already voted -> opens modal, sees 已选择, closes modal, NEVER taps 选择 or 确认投票!
+        details3 = []
+        t3, nav3 = _make_task(["bracket", "voted", "bracket"], {"parrot": {"duel": {"wudao_guess": True}}})
+        self.assertTrue(t3._run_bracket_group("天枢", True, details3))
+        taps3 = [(c.args[0], c.args[1]) for c in nav3.tap.call_args_list]
+        self.assertNotIn((866, 433), taps3)
+        self.assertNotIn((655, 446), taps3)
+        self.assertTrue(any("已投票" in d for d in details3))
+
+        # 4) wudao_guess=False -> never votes!
+        details4 = []
+        t4, nav4 = _make_task(["bracket", "modal_pref", "bracket"], {"parrot": {"duel": {"wudao_guess": False}}})
+        self.assertTrue(t4._run_bracket_group("天枢", True, details4))
+        taps4 = [(c.args[0], c.args[1]) for c in nav4.tap.call_args_list]
+        self.assertNotIn((866, 433), taps4)
+        self.assertNotIn((655, 446), taps4)
+
 if __name__=="__main__":unittest.main()

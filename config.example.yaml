@@ -470,6 +470,11 @@ parrot:
     wudao_dahui: false
     wudao_points: false
     wudao_guess: true
+    wudao_guess_preferred:
+    - 秀一
+    - 无敌小婷婷
+    - 左撇子
+    - Joe
     wudao_claim_rewards: true
     wudao_guess_screenshot: false
   clan:

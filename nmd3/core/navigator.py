@@ -500,6 +500,9 @@ class GameNavigator:
         # Wudao's separate group lobby/detail title differs from its overview.
         if self.vision.match_template(img,"wudao_detail_title",roi=(95,0,440,115),threshold=.85) is not None:
             return "wudao_detail"
+        # Wudao knockout bracket ('对阵图', live-verified 2026-12-29 天枢组).
+        if self.vision.match_template(img,"wudao_bracket_title",roi=(95,0,380,115),threshold=.85) is not None:
+            return "wudao_bracket"
         # Verified card overlay has six slots and a uniquely worded equip button.
         if self.vision.match_template(img,"abyss_card_equip_btn",roi=(1030,320,1265,413),threshold=.88) is not None:
             text=self.vision.read_text_concat(img,roi=(160,400,1150,450)) or ""
@@ -2370,7 +2373,7 @@ class GameNavigator:
             prev_img = img
             prev_page = page
 
-            if page in ("wudao", "wudao_detail") and stuck_count < 3:
+            if page in ("wudao", "wudao_detail", "wudao_bracket") and stuck_count < 3:
                 self.tap(55,53,wait=1.6,check_drift=False)
                 continue
             if page == "abyss_cards" and stuck_count < 3:

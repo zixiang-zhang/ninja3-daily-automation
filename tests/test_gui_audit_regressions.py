@@ -62,7 +62,7 @@ class GuiAuditTests(unittest.TestCase):
         todos=[w for w in widgets if isinstance(w,CircleToggle) and w.badge=="未实现"]
         self.assertTrue(todos);self.assertTrue(all(t.winfo_manager() for t in todos))
         pending=[w for w in widgets if isinstance(w,CircleToggle) and w.badge=="待开放核验"]
-        self.assertEqual(len(pending),2)
+        self.assertEqual(len(pending),1)
         for w in pending:
             self.assertTrue(w.winfo_manager()); before=w.var.get();w._on_click();self.assertNotEqual(w.var.get(),before);w._on_click()
         # Every formerly hidden regional control is mounted to its variable,
