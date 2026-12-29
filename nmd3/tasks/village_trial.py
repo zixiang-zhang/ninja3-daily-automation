@@ -148,14 +148,13 @@ class VillageTrialTask(BaseTask):
         return None
 
     def _read_selected_remaining(self, img: np.ndarray) -> Optional[int]:
-        """Read the brown pill '剩余挑战次数: N' right above '出发' at (975, 560, 1265, 608)."""
-        txt = self.nav.vision.read_text_concat(img, roi=(975, 560, 1265, 608))
-        m = re.search(r"(\d+)", txt)
-        if m:
-            return int(m.group(1))
-        if re.search(r"次数[:：]?\s*[lI|]", txt):
-            return 1
-        return None
+        """Read only the selected floor's 剩余挑战次数 pill, above the rice cost."""
+        # The bottom of the glyphs is below y=608 on the current 720p layout.
+        txt = self.nav.vision.read_text_concat(img, roi=(1010, 565, 1275, 625))
+        m = re.search(r"次数[:：]?([0-9]+|[lI|])", re.sub(r"\s+", "", txt or ""))
+        if not m:
+            return None
+        return int(m[1]) if m[1].isdigit() else 1
 
     def _read_card_floor_name(self, img: np.ndarray, x1: int, x2: int) -> str:
         raw = self.nav.vision.read_text_concat(img, roi=(x1 + 10, 200, x2 - 10, 265))

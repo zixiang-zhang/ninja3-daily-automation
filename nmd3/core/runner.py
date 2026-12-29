@@ -468,15 +468,21 @@ class DailyRunner:
                     already_wudao = self.nav.detect_page(cur_w) in ("wudao", "wudao_bracket", "wudao_knockout")
                 except Exception:
                     already_wudao = False
-            if not already_wudao:
-                self.nav.return_home(max_steps=14)
+            self.nav._last_task_ended_home = False
+            self.nav._hub_handoff_key = ""
+            if not already_wudao and not self.nav.return_home(max_steps=14):
+                summary = "武道大会抢占前未能回到主页，稍后重试"
+                self._mark_wudao_preempt_done_today(phase, False, summary)
+                self._notify(WudaoDahuiTask.task_id, "partial", summary)
+                return TaskResult(WudaoDahuiTask.display_name, "partial", summary)
             msg = "武道大会冠军竞猜最高优先执行中..." if phase == "champion" else "武道大会淘汰赛最高优先蹲守竞猜与领奖中..."
             self._notify(WudaoDahuiTask.task_id, "running", msg)
             res = WudaoDahuiTask(self.nav, self.cfg).run_knockout_camp(phase=phase)
             self._mark_wudao_preempt_done_today(phase, res.status == "ok", res.summary)
             self._notify(WudaoDahuiTask.task_id, res.status, res.summary)
-            setattr(self.nav, "_last_task_ended_home", True)
-            setattr(self.nav, "_hub_handoff_key", "")
+            # Successful camp paths verify Home themselves. Partial results can
+            # leave us on a disconnected match, bracket or event overlay.
+            self.nav._last_task_ended_home = res.status == "ok" or bool(self.nav.return_home(max_steps=8))
             logger.info("========== [武道大会最高优先抢占] 完成 [%s]：%s（恢复原任务队列） ==========", res.status, res.summary)
             return res
         finally:
@@ -613,9 +619,11 @@ class DailyRunner:
             elif event_record:
                 continue
             self.nav.check_control()
-            if not self.nav.return_home(max_steps=8):
-                logger.warning("[定时赛事] 未核验回主页，保留%s待下轮",event);continue
+            verified = False
             try:
+                if not self.nav.return_home(max_steps=8):
+                    logger.warning("[定时赛事] 未核验回主页，保留%s待下轮", event)
+                    continue
                 if event=="arena_rank_reward":
                     task=ArenaDailyTask(self.nav,self.cfg)
                     self._notify(task.task_id,"running","北京时间21点排行领奖...")
@@ -628,10 +636,9 @@ class DailyRunner:
                     # reward/task progress before starting any ordinary match.
                     result=task.execute(force=False)
                     verified=(result.status=="ok" and result.write_checkpoint and Mode3v3Task.verified_daily_summary(result.summary,self.cfg))
-                    if not verified:
-                        self._mode_3v3_retry_after = time.monotonic() + 300.0
                 elif event.startswith("wudao_guess_"):
                     task=WudaoDahuiTask(self.nav,self.cfg)
+                    task.knockout_only = True
                     self._notify(task.task_id,"running",f"武道大会竞猜窗口({event})自动跟风投票/领奖...")
                     result=task.execute(force=True)
                     verified=(result.status in ("ok","skipped"))
@@ -652,6 +659,11 @@ class DailyRunner:
             except Exception as exc:
                 logger.warning("[定时赛事] %s 未核验: %s，留待下次安全巡检",event,exc)
                 self.nav.return_home(max_steps=8)
+            finally:
+                # A failed Home check or exception must not immediately
+                # interrupt the same long-running bounty/region camp again.
+                if event == "mode_3v3_open":
+                    self._mode_3v3_retry_after = 0.0 if verified else time.monotonic() + 300.0
         return ran
 
     def _read_retry_rice(self):

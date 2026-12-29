@@ -2827,6 +2827,8 @@ class WudaoDahuiTask(SafeEventTask):
 
     task_id = "wudao_dahui"
     display_name = "武道大会"
+    # The short scheduled voting windows must not start a points match.
+    knockout_only = False
     parity_key = "wudao_dahui"
     entry_keywords = ("武道大会",)
     verify_keywords = ("武道大会", "忍界第一")
@@ -2938,8 +2940,10 @@ class WudaoDahuiTask(SafeEventTask):
         text=(text or "").replace(" ","")
         if "后开始入" in text or "后开启" in text: return "countdown"
         if "开放时间" in text: return "future"
-        if any(k in text for k in ("已结束","已结算","冠军")):return "settled"
-        if any(k in text for k in ("淘汰赛","竞猜")):return "knockout"
+        if any(k in text for k in ("已结束", "已结算")):return "settled"
+        # 冠军竞猜 is still open. A 武道会冠军 podium is a different state.
+        if any(k in text for k in ("淘汰赛", "竞猜")):return "knockout"
+        if "冠军" in text:return "settled"
         if any(k in text for k in ("正在进行","进行中","积分赛","入场","报名","参赛","领取")):return "active"
         return "unknown"
 
@@ -3835,6 +3839,8 @@ class WudaoDahuiTask(SafeEventTask):
     def _read_knockout_round_header(self, img) -> Tuple[str, str]:
         title = (self.nav.vision.read_text_concat(img, roi=(500, 15, 820, 90)) or "").replace(" ", "")
         sub = (self.nav.vision.read_text_concat(img, roi=(420, 80, 900, 125)) or "").replace(" ", "")
+        if "半决赛" in title:
+            return "4强赛", sub
         matched_title = next((k for k in self.KNOCKOUT_ROUND_TITLES if k in title), title[:8] or "淘汰赛")
         return matched_title, sub
 
@@ -4212,13 +4218,16 @@ class WudaoDahuiTask(SafeEventTask):
     def _knockout_round_is_finished(self, img, sub_txt: str, round_title: str = "") -> bool:
         """True when visible matches are finished (list: 「胜利」 & no 「观战」/「投票」;
         splash: 「已结束」 in subtitle and no 「观战」 button)."""
-        if "已结束" in (sub_txt or ""):
-            return True
+        subtitle = re.sub(r"\s+", "", sub_txt or "")
+        if any(k in subtitle for k in ("后比赛开始", "进行中", "后开始")):
+            return False
         if self._is_knockout_splash_round(round_title):
-            bot = self.nav.vision.read_text_concat(img, roi=(380, 520, 900, 625)) or ""
-            if "观战" in bot or "投票" in bot:
+            if "已结束" not in subtitle:
                 return False
-            return False  # Splash rounds explicitly show 「已结束」 under header once over!
+            bot = self.nav.vision.read_text_concat(img, roi=(380, 520, 900, 625)) or ""
+            return "观战" not in bot
+        if "已结束" in subtitle:
+            return True
         saw_win = False
         for y in self.KNOCKOUT_ROW_YS:
             row = self._inspect_knockout_row(img, y)
@@ -4286,8 +4295,11 @@ class WudaoDahuiTask(SafeEventTask):
         details.append("四组状态:" + "、".join(f"{n}:{t or '未识别'}" for n, _, t in states))
         ko_indices = [i for i, (_, st, _) in enumerate(states) if st == "knockout"]
         if not ko_indices:
-            # Non-knockout day (e.g., points day or rest day) -> exit fast & mark today checked!
-            self.nav.return_home(max_steps=6)
+            home = self.nav.return_home(max_steps=6)
+            if len(states) != len(self.GROUPS) or any(s == "unknown" for _, s, _ in states):
+                return TaskResult(self.display_name, "partial", "武道大会分组状态未识别完整，稍后重试", details=details)
+            if not home:
+                return TaskResult(self.display_name, "partial", "武道大会退出未核验，稍后重试", details=details)
             return TaskResult(
                 self.display_name,
                 "ok",
@@ -4307,7 +4319,8 @@ class WudaoDahuiTask(SafeEventTask):
             if self._bracket(frame):
                 ok_b = self._run_bracket_group(name, allow_claim, details)
                 self.nav.tap(55, 53, wait=1.2, check_drift=False)
-                self.nav.return_home(max_steps=6)
+                home = self.nav.return_home(max_steps=6)
+                ok_b = bool(ok_b and home)
                 return TaskResult(
                     self.display_name,
                     "ok" if ok_b else "partial",
@@ -4316,6 +4329,10 @@ class WudaoDahuiTask(SafeEventTask):
                 )
             # Already past champion phase into knockout rounds -> fall through to knockout camp!
 
+        if not self._bracket(frame) and not self._knockout(frame):
+            self.nav.return_home(max_steps=6)
+            return TaskResult(self.display_name, "partial", f"{name}组对阵图和淘汰赛均未核验", details=details)
+
         # Phase B (19:58~21:55): CAMP RIGHT INSIDE 武道大会淘汰赛 until 决赛 ends & all rewards claimed!
         logger.info("[武道大会蹲守] 已进入「%s组」淘汰赛，开始全程驻守竞猜与领奖（直至决赛结束并扫完所有礼盒）...", name)
         total_claimed = 0
@@ -4323,12 +4340,15 @@ class WudaoDahuiTask(SafeEventTask):
         swept_rounds: set = set()
         champion_done_here = False
         last_refresh_slot: Optional[int] = None
+        completed = False
+        end_at = datetime.now(cn_tz).replace(hour=21, minute=55, second=0, microsecond=0)
 
         while True:
             self.nav.check_control()
             cn_now = datetime.now(cn_tz)
             cn_mins = cn_now.hour * 60 + cn_now.minute
-            if cn_mins >= 21 * 60 + 55:
+            if cn_now >= end_at:
+                details.append("到达21:55截止时间，未核验决赛结束")
                 logger.info("[武道大会蹲守] 已过北京时间 21:55，执行收尾扫箱后退出蹲守。")
                 if allow_claim and self._knockout(self._capture_raw()):
                     total_claimed += self._claim_knockout_rewards_in_current_view(name, "收尾")
@@ -4349,6 +4369,7 @@ class WudaoDahuiTask(SafeEventTask):
                     self._camp_sleep_with_invite_reject(15.0)
                     re_f = self._reenter_knockout_group(index)
                     if re_f is None:
+                        details.append("对阵图重进失败")
                         break
                 else:
                     wait_to_20 = max(5.0, min(20.0, (20 * 60 - cn_mins) * 60 - cn_now.second + 5.0))
@@ -4360,6 +4381,7 @@ class WudaoDahuiTask(SafeEventTask):
             if self.nav.detect_page(cur) == "wudao":
                 st_now = self._group_states(cur)[index][1]
                 if st_now == "settled":
+                    completed = True
                     logger.info("[武道大会蹲守] 「%s组」已变为已结束状态，蹲守圆满结束！", name)
                     break
                 re_f = self._enter_group(index)
@@ -4374,6 +4396,7 @@ class WudaoDahuiTask(SafeEventTask):
                 if st_ent != "entered":
                     return TaskResult(self.display_name, "partial", "武道大会蹲守中断且未能重进", details=details)
                 if self._enter_group(index) is None:
+                    details.append("重连后未能回到淘汰赛分组")
                     break
                 continue
 
@@ -4426,16 +4449,9 @@ class WudaoDahuiTask(SafeEventTask):
             # 3) Check if 决赛 / 冠军赛 (Bo3: 3局两胜!) has genuinely finished -> final full sweep across all rounds & 对阵图!
             #    During Bo3 Game 2/3 intermission, subtitle shows 「X分钟XX秒后比赛开始」 (NOT 「已结束」),
             #    so we NEVER exit early between games of a Bo3!
-            is_final_round = any(k in round_title for k in ("决赛", "冠军赛"))
-            final_still_running = any(k in sub_txt for k in ("后比赛开始", "进行中", "后开始"))
-            if is_final_round and (
-                self._knockout_round_is_finished(cur, sub_txt, round_title)
-                or (
-                    cn_mins >= 21 * 60 + 45
-                    and not final_still_running
-                    and "观战" not in (self.nav.vision.read_text_concat(cur) or "")
-                )
-            ):
+            is_final_round = round_title in ("决赛", "冠军赛")
+            if is_final_round and self._knockout_round_is_finished(cur, sub_txt, round_title):
+                completed = True
                 logger.info("[武道大会蹲守] %s组%s已结束，等待2.5秒后执行全轮次收尾领箱核验...", name, round_title)
                 self._camp_sleep_with_invite_reject(2.5)
                 if allow_claim:
@@ -4476,7 +4492,11 @@ class WudaoDahuiTask(SafeEventTask):
             c_ex = self._capture_raw()
             if self.nav.detect_page(c_ex) in ("wudao_knockout", "wudao_bracket", "wudao") or self._knockout(c_ex) or self._bracket(c_ex):
                 self.nav.tap(55, 53, wait=1.2, check_drift=False)
-        self.nav.return_home(max_steps=6)
+        home = self.nav.return_home(max_steps=6)
+        if not completed or not home:
+            reason = "未核验决赛结束" if not completed else "退出未核验"
+            summary = f"武道大会{name}组{reason}（投票{total_voted}场，领奖{total_claimed}项），保留待复核"
+            return TaskResult(self.display_name, "partial", summary, details=details + [summary])
         summary = f"武道大会{name}组淘汰赛蹲守完成（跟风投票{total_voted}场，领奖{total_claimed}项，已核验）"
         details.append(summary)
         return TaskResult(self.display_name, "ok", summary, details=details)
@@ -4489,21 +4509,21 @@ class WudaoDahuiTask(SafeEventTask):
                                     details+["武道大会总览未核验"])
         states=self._group_states(self._capture_raw())
         details.append("四组状态:"+"、".join(f"{n}:{t or '未识别'}" for n,_,t in states))
-        incomplete=any(s=="unknown" for _,s,_ in states)
+        incomplete=len(states) != len(self.GROUPS) or any(s=="unknown" for _,s,_ in states)
         allow_claim,_=self._claim_allowed()
         # A past group's unavailable knockout/settled screen must never
         # block the currently open points/knockout group.
         order=sorted(range(len(states)),key=lambda i: states[i][1] not in ("active","knockout"))
         for index in order:
             name,state,_=states[index]
-            if state in ("future","countdown","settled"):continue
-            if state=="unknown":continue
+            if state not in ("active", "knockout"):
+                continue
+            if self.knockout_only and state != "knockout":
+                continue
             frame=self._enter_group(index)
             if frame is None:
-                if state=="settled":
-                    details.append(f"{name}组已结束，跳过")
-                else:
-                    incomplete=True;details.append(f"{name}组详情未核验")
+                incomplete = True
+                details.append(f"{name}组详情未核验")
                 if self.nav.detect_page(self._capture_raw())=="wudao":continue
                 break
             if self._knockout(frame):
@@ -4512,15 +4532,16 @@ class WudaoDahuiTask(SafeEventTask):
                 if not self._run_bracket_group(name,allow_claim,details):incomplete=True
             elif self._detail(frame) and state=="active":
                 if not self._run_points_group(index,name,allow_claim,details):incomplete=True
-            elif state=="settled":
-                details.append(f"{name}组已结束")
             else:
                 incomplete=True
                 details.append(f"{name}组{state}阶段奖励/竞猜尚未核验")
             frame=self._capture_raw()
             if self.nav.detect_page(frame) in ("wudao_detail","wudao_bracket","wudao_knockout") or self._bracket(frame) or self._knockout(frame):
                 self.nav.tap(55,53,wait=1.2,check_drift=False)
-            if self.nav.detect_page(self._capture_raw())!="wudao":break
+            if self.nav.detect_page(self._capture_raw())!="wudao":
+                details.append("未回到武道大会总览，剩余分组待复核")
+                incomplete=True
+                break
         if allow_claim and self._wudao_top_recheck:
             from nmd3.tasks.basic_daily import LimitedEventTask
             top_status,top_summary,_=LimitedEventTask.claim_wudao_top_from_home(self.nav)

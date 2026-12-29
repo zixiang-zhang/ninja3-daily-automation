@@ -29,14 +29,14 @@ PAGES: Dict[str, str] = {
     "friends": "好友",
     "chat": "聊天",
     "backpack": "背包",
-    "maotai": "茅台活动",
+    "maotai": "猫太酬宾礼",
     "mail": "邮件",
     "settings": "设置",
     "ninja": "忍者",
     "squad": "小队",
     "weapon": "武器",
     "treasure": "宝物",
-    "scroll": "忍术卷轴",
+    "scroll": "秘卷",
     "shop": "商店",
     "summon": "召唤",
     "story": "剧情",
@@ -52,6 +52,7 @@ PAGES: Dict[str, str] = {
     "clan_boss": "家族首领",
     "clan_pray": "家族祈愿",
     "clan_prep": "家族备战",
+    "abyss_home": "深渊冒险",
     "clan_hub": "家族子大厅",  # detect 仍返回 clan，图内单独建模
     "clan_war": "家族战",
     "limited_event": "限时活动",
@@ -87,7 +88,8 @@ class Edge(NamedTuple):
 _HOME_ENTRIES: List[Tuple[str, int, int]] = [
     ("rank", 55, 65), ("battlepass", 55, 200), ("cabin", 140, 200),
     ("activity", 55, 285), ("patrol", 140, 285), ("friends", 55, 365),
-    ("chat", 55, 450), ("backpack", 55, 535), ("maotai", 140, 365),
+    # The rotating 猫太 icon can be replaced by 武道大会. Only the dynamic locator may open it.
+    ("chat", 55, 450), ("backpack", 55, 535),
     ("mail", 1148, 42), ("settings", 1250, 42), ("ninja", 55, 650),
     ("squad", 152, 650), ("weapon", 255, 650), ("treasure", 360, 650),
     ("scroll", 465, 650), ("shop", 574, 650), ("summon", 678, 650),
@@ -99,10 +101,9 @@ _HOME_ENTRIES: List[Tuple[str, int, int]] = [
 ENTRY_PAGE = {"ninja": "ninja_gear", "weapon": "ninja_gear",
               "treasure": "ninja_gear"}
 # 弹窗式页面返回靠右上角 X，不是左上角箭头；聊天抽屉点击右侧安全蓝天关闭，绝不点右上角避免误触设置/公告
-_CLOSE_X_PAGES = {"activity"}
+_CLOSE_X_PAGES = {"activity": (1235, 45), "mail": (1170, 92), "settings": (1166, 86)}
 _SAFE_SKY_CLOSE_PAGES = {"chat"}
-# 2026-12-22 两轮实机探索验证过的返回边（maotai 动态入口未探索）
-_VERIFIED_RETURNS = {dst for dst, _, _ in _HOME_ENTRIES} - {"maotai"}
+_VERIFIED_RETURNS = {dst for dst, _, _ in _HOME_ENTRIES}
 
 EDGES: List[Edge] = [
     Edge("home", ENTRY_PAGE.get(dst, dst), x, y,
@@ -113,8 +114,7 @@ EDGES: List[Edge] = [
     # chat 是左侧抽屉，点右侧安全空白蓝天 (1100,460) 关闭（775仍在抽屉消息区内会误点卡片！）。
     *[
         Edge(ENTRY_PAGE.get(dst, dst), "home",
-             1235 if dst in _CLOSE_X_PAGES else (1100 if dst in _SAFE_SKY_CLOSE_PAGES else 60),
-             45 if dst in _CLOSE_X_PAGES else (460 if dst in _SAFE_SKY_CLOSE_PAGES else 52),
+             *_CLOSE_X_PAGES.get(dst, (1100, 460) if dst in _SAFE_SKY_CLOSE_PAGES else (60, 52)),
              f"「{PAGES[dst]}」{'右上角X关闭' if dst in _CLOSE_X_PAGES else ('右侧空白处关闭' if dst in _SAFE_SKY_CLOSE_PAGES else '左上角返回')}",
              verified=dst in _VERIFIED_RETURNS)
         for dst, _, _ in _HOME_ENTRIES
@@ -135,9 +135,12 @@ EDGES: List[Edge] = [
     Edge("arena", "arena_shop", 1216, 85, "竞技场右上角竞技商店", verified=True),
     Edge("arena_shop", "arena", 60, 52, "竞技商店左上角返回竞技场", verified=True),
     Edge("arena", "arena_quiz", 1088, 85, "竞技场点老板娘问答", verified=True),
+    Edge("maotai", "home", 76, 63, "猫太酬宾礼点击左上角空白处关闭", verified=True),
     Edge("arena_quiz", "arena", 60, 52, "问答左上角返回竞技场", verified=True),
     Edge("clan", "clan_hub", 1078, 363, "家族大厅点备战副本气泡", verified=True),
     Edge("clan_hub", "home", 60, 52, "家族子大厅左上角直接回主界面", verified=True),
+    Edge("clan_prep", "abyss_home", 44, 44, "备战副本返回深渊冒险", verified=True),
+    Edge("abyss_home", "clan_hub", 56, 55, "深渊冒险返回家族右厅", verified=True),
     Edge("clan_hub", "clan_boss", 224, 165, "子大厅点首领", verified=True),
     Edge("clan_boss", "clan_hub", 60, 52, "家族首领左上角返回子大厅", verified=True),
     Edge("clan_hub", "clan_war", 641, 291, "子大厅点家族战", verified=True),

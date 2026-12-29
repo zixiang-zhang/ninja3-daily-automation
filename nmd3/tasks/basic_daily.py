@@ -1155,6 +1155,13 @@ class BattlePassTask(BaseTask):
         for attempt in range(2):
             pre_bp = self.nav.capture()
             pre_txt = read_zones_safe(self.nav.vision, pre_bp, ((260, 60, 1020, 260), (400, 535, 880, 695)))
+            if "战令冲刺" in pre_txt or "每日试炼点数" in pre_txt:
+                # The seasonal full-screen announcement consumes the first
+                # tap. This corner was verified to dismiss it without a purchase.
+                notice = self.nav.vision.read_text_concat(pre_bp, roi=(135, 50, 1110, 470))
+                if "战令冲刺" in notice and "每日试炼点数" in notice:
+                    self.nav.tap(60, 51, wait=.8, check_drift=False)
+                    continue
             if any(k in pre_txt for k in ("进阶黄金战令", "迸阶黄金战令", "达成30级", "45购买", "¥45", "超值返利", "解锁更多")):
                 logger.info("[战令] 检测到「进阶黄金战令」推广弹窗，安全点击外部区域关闭（绝不触碰¥45按钮）...")
                 self.nav.tap(180, 42 if attempt == 0 else 670, wait=0.8)

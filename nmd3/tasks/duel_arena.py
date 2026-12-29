@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timezone, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -1390,11 +1390,22 @@ class ArenaDailyTask(BaseTask):
         def already_claimed(frame):
             rank_board = self.nav.vision.read_text_concat(frame, roi=(130,185,880,640)) or ""
             return self.rank_reward_claimed_text(rank_board)
-        if already_claimed(img):
-            return img, "already", "排行榜奖励今日已领(已核验)"
-        rank_xy = self.find_daily_rank_reward_bar(img, self.nav.vision)
-        if rank_xy is None:
-            return img, "partial", "北京时间领奖窗口内，排行榜奖励尚未核验已领（待重试）"
+        # The arena frame and weekly quests can render before the leaderboard.
+        # Re-read once without tapping or relying on the previous frame's controls.
+        for scan in range(2):
+            if already_claimed(img):
+                return img, "already", "排行榜奖励今日已领(已核验)"
+            rank_xy = self.find_daily_rank_reward_bar(img, self.nav.vision)
+            if rank_xy is not None:
+                break
+            if scan:
+                return img, "partial", "北京时间领奖窗口内，排行榜奖励尚未核验已领（待重试）"
+            self.nav.sleep(1.0)
+            img = self.nav.capture(handle_interrupts=False, check_drift=False)
+            if not self.rank_reward_window():
+                return img, "wait", "游戏日已刷新，等待下一次北京时间21:00排行榜奖励"
+            if not self.is_verified_arena_lobby(img, self.nav.vision) or self.is_pre_group_splash(img, self.nav.vision):
+                return img, "partial", "排行榜加载后未能核验竞技场大厅，拒绝点击"
         for _attempt in range(2):
             if not self.rank_reward_window():
                 return img, "wait", "游戏日已刷新，等待下一次北京时间21:00排行榜奖励"
@@ -2355,6 +2366,24 @@ class Mode3v3Task(BaseTask):
             self._claim_scan_unverified = True
         return progress, claimed
 
+    @classmethod
+    def _selected_difficulty(cls, text: str) -> str:
+        # Match only the selected value. Map tooltips and the list of locked
+        # difficulties can be visible in the same screenshot.
+        t = re.sub(r"\s+", "", text or "")
+        choice = re.search(r"(?:当前选择|已选难度)[:：]?", t)
+        if not choice:
+            return ""
+        value = t[choice.end():]
+        for difficulty, aliases in cls.DIFFICULTY_OCR_ALIASES.items():
+            if any(value.startswith(alias) for alias in aliases if len(alias) > 1):
+                return difficulty
+        return "困难" if value in ("品", "品难度选择") else ""
+
+    def _read_current_difficulty(self, img) -> str:
+        text = self.nav.vision.read_text_concat(img, roi=(220, 595, 620, 720))
+        return self._selected_difficulty(text)
+
     def _select_difficulty_if_needed(self) -> str:
         """In 匹配 lobby, check 当前选择：X and switch to configured difficulty if unlocked.
         Handles calligraphy OCR aliases (新争->新手, 音通->普通, 品->困难) and skips 无法选择 rows.
@@ -2362,16 +2391,9 @@ class Mode3v3Task(BaseTask):
         want = str(self.cfg.get("duel", {}).get("mode_3v3", {}).get("difficulty", "") or "").strip()
         img = self.nav.capture(check_drift=False)
         txt = self.nav.vision.read_text_concat(img, roi=(220, 595, 620, 720))
-        cur_diff = ""
-        m_cur = re.search(r"当前选择[:：]?\s*(\S+)", txt)
-        if m_cur:
-            raw_cur = m_cur.group(1)
-            for d_name, aliases in self.DIFFICULTY_OCR_ALIASES.items():
-                if any(a in raw_cur for a in aliases):
-                    cur_diff = d_name
-                    break
-        if not want or "难度选择" not in txt:
-            return cur_diff or want
+        cur_diff = self._selected_difficulty(txt)
+        if want not in self.DIFFICULTY_OCR_ALIASES or "难度选择" not in txt:
+            return cur_diff
         if cur_diff == want:
             logger.info("[3V3] 当前难度已是「%s」。", want)
             return cur_diff
@@ -2383,6 +2405,10 @@ class Mode3v3Task(BaseTask):
         # Calligraphy 困难 / 噩梦 / 无双 can fail OCR completely — anchor geometrically off 危险 / 精锐 / 天元!
         aliases = self.DIFFICULTY_OCR_ALIASES.get(want, (want,))
         popup = self.nav.capture(check_drift=False)
+        title = self.nav.vision.read_text_concat(popup, roi=(330, 28, 910, 114))
+        if "选择战场难度" not in re.sub(r"\s+", "", title or ""):
+            logger.warning("[3V3] 未核验选择战场难度弹窗，不点击难度行。")
+            return ""
         row_cy: Optional[int] = None
         if want in ("噩梦", "无双", "天元"):
             self.nav.adb.swipe(640, 500, 640, 140, duration_ms=420, delay_after=1.0)
@@ -2424,17 +2450,14 @@ class Mode3v3Task(BaseTask):
             self.nav.tap_text(["确定"], roi=(500, 600, 780, 710), wait=1.0, img=popup, check_drift=False)
             return cur_diff
         self.nav.tap(640, row_cy, wait=0.7, check_drift=False)
-        confirm_ok = self.nav.tap_text(["确定"], roi=(500, 600, 780, 710), wait=1.1, img=popup, check_drift=False)
-        if not confirm_ok:
-            # Re-capture in case 确定 rendered after selection tap
-            pop2 = self.nav.capture(check_drift=False)
-            confirm_ok = self.nav.tap_text(["确定"], roi=(500, 600, 780, 710), wait=1.1, img=pop2, check_drift=False)
+        selected = self.nav.capture(check_drift=False)
+        self.nav.tap_text(["确定"], roi=(500, 600, 780, 710), wait=1.1, img=selected, check_drift=False)
         after_diff = self._read_current_difficulty(self.nav.capture(check_drift=False))
-        if confirm_ok and (after_diff == want or not after_diff):
-            logger.info("[3V3] 已切换难度为「%s」(y=%d, 核验=%s)。", want, row_cy, after_diff or "已点确定")
-            return after_diff or want
-        logger.warning("[3V3] 难度切换未核验(期望=%s, 当前=%s)，保持实际难度。", want, after_diff or cur_diff)
-        return after_diff or cur_diff
+        if after_diff == want:
+            logger.info("[3V3] 已核验当前难度「%s」(y=%d)。", want, row_cy)
+        else:
+            logger.warning("[3V3] 难度切换未核验(期望=%s, 当前=%s)，以战场信息为准。", want, after_diff or "未知")
+        return after_diff
 
     # Ranked-confirmation wording: seeing any of these means we are NOT in
     # casual 匹配模式 — abort immediately, never tap 确认/准备. (Bare
@@ -2484,10 +2507,12 @@ class Mode3v3Task(BaseTask):
         )
         for kw in ("单人匹配", "开始匹配", "接受", "进入战场", "确认", "准备"):
             for b in boxes:
-                if kw not in b.text:
+                # Substring matches also include 确认购买, 未准备 and 取消匹配.
+                label = re.sub(r"\s+", "", b.text or "")
+                if not re.fullmatch(re.escape(kw) + r"(?:[（(]?\d{1,2}[秒s]?[）)]?)?", label):
                     continue
-                if any(bad in b.text for bad in ("取消", "已准备", "排位", "拒绝", "放弃")):
-                    continue
+                if kw in ("单人匹配", "开始匹配") and not self.can_start_new_match():
+                    return False
                 self.nav.tap(b.cx, b.cy, wait=1.4, check_drift=False)
                 return True
         return False
@@ -2866,12 +2891,27 @@ class Mode3v3Task(BaseTask):
                 prep_card_checked = False
                 prep_card_tries = 0
                 ban_checked=False;countdown_seen=None
-                match_map_name = "";match_context="";prepared_key=None;prepared_routes={}
+                match_map_name = ""
+                match_difficulty = active_difficulty
+                match_context = ""
+                prepared_key = None
+                prepared_routes = {}
                 queue_start = time.time()
                 if not self.nav.tap_text(["返回队伍", "匹配模式"], roi=(460, 360, 1250, 580), wait=1.6, img=frame, check_drift=False):
                     logger.warning("[3V3] 3V3主界面未识别到「返回队伍/匹配模式」按钮，停止盲点。")
                     return False
                 continue
+
+            # The outer time check predates lobby setup. A dodge or a slow
+            # transition can also return us here after the last safe start.
+            if "选择战场难度" in flat:
+                logger.warning("[3V3] 难度弹窗未关闭，停止排队。")
+                return False
+            if (any(k in flat for k in ("单人匹配", "开始匹配"))
+                    and not any(k in flat for k in ("匹配中", "预计时间"))
+                    and not self.can_start_new_match()):
+                logger.info("[3V3] 已进入关场保护时段，不再发起匹配。")
+                return False
 
             # Still in idle Match Lobby (not queued yet)? Click 单人匹配!
             # Non-ideal guard: if another player dodged during 决策时间 and bounced us back to Lobby/Queue,
@@ -2884,10 +2924,16 @@ class Mode3v3Task(BaseTask):
                     prep_card_checked = False
                     prep_card_tries = 0
                     ban_checked=False;countdown_seen=None
-                    match_map_name = "";match_context="";prepared_key=None;prepared_routes={}
+                    match_map_name = ""
+                    match_difficulty = active_difficulty
+                    match_context = ""
+                    prepared_key = None
+                    prepared_routes = {}
                     queue_start = time.time()
                 b_solo = self.nav.vision.find_text(frame, ["单人匹配", "开始匹配"], roi=(450, 600, 880, 718))
-                if b_solo:
+                if b_solo and re.sub(r"\s+", "", b_solo.text) in ("单人匹配", "开始匹配"):
+                    if not self.can_start_new_match():
+                        return False
                     logger.info("[3V3] 点击「%s」(%d, %d) 开始排队...", b_solo.text, b_solo.cx, b_solo.cy)
                     self.nav.tap(b_solo.cx, b_solo.cy, wait=1.5, check_drift=False)
                     continue
@@ -2901,7 +2947,11 @@ class Mode3v3Task(BaseTask):
                     prep_card_checked = False
                     prep_card_tries = 0
                     ban_checked=False;countdown_seen=None
-                    match_map_name = "";match_context="";prepared_key=None;prepared_routes={}
+                    match_map_name = ""
+                    match_difficulty = active_difficulty
+                    match_context = ""
+                    prepared_key = None
+                    prepared_routes = {}
                     queue_start = time.time()
                 self.nav.sleep(1.0)
                 continue
@@ -3186,13 +3236,16 @@ class Mode3v3Task(BaseTask):
         eff_lead = min(240, max(int(lead_minutes), (limit_m + 60) if limit_m > 0 else int(lead_minutes)))
         return cls.remaining_open_minutes(cn) <= float(eff_lead)
 
-    @staticmethod
-    def verified_daily_summary(summary, cfg) -> bool:
-        """A claim-only result must not seal matching if the user later enables it."""
+    @classmethod
+    def verified_daily_summary(cls, summary, cfg) -> bool:
+        """Recheck the task pane when the user enables matching or raises the goal."""
         m3 = cfg.get("duel", {}).get("mode_3v3", {})
         text = str(summary or "")
         if "每日任务已全部完成" in text and text.startswith("3V3打了"):
-            return True
+            target = re.search(r"目标\s*([1-5])\s*条", text)
+            if not target or "未核验" in text:
+                return False
+            return int(target[1]) >= cls.parse_task_count(m3.get("task_count", "5"))
         if m3.get("auto_match_enabled", False) and not m3.get("claim_rewards_only", False):
             return False
         return text.startswith("3V3奖励/宝箱领取 ") and any(k in text for k in ("仅领奖模式", "未开启自动匹配")) and "未核验" not in text

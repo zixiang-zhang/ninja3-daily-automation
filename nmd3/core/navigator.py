@@ -8,7 +8,7 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Iterable, Optional, Set
+from typing import Callable, Iterable, Optional, Set, Tuple
 
 import cv2
 import numpy as np
@@ -494,6 +494,19 @@ class GameNavigator:
                 return True
         return False
 
+    def _home_before_back(self) -> bool:
+        """A slow transition may have reached Home during OCR of the previous page."""
+        adb = getattr(self, "adb", None)
+        capture = getattr(adb, "screencap_fast", None) or getattr(adb, "screencap", None)
+        if capture is None:
+            return False
+        fresh = capture()
+        if not self._is_home_fast(fresh):
+            return False
+        self._last_img = fresh
+        self._last_capture_ts = time.time()
+        return True
+
     def detect_page(self, img: np.ndarray) -> str:
         """3-Layer Zone-First Hybrid Page Classifier:
         Layer 1 (<6ms): Visual icon/button templates (Home 3-icon anchor, Call Bounty gold button).
@@ -664,6 +677,10 @@ class GameNavigator:
         txt = f"{zone_txt}{center_txt}"
         if not txt:
             return "unknown"
+
+        # The new group banner leaves every Home icon readable underneath.
+        if self._wudao_notice_close(img, txt):
+            return "promo_popup"
 
         # Re-check centered overlays/modals that live strictly inside CENTER_BODY_ROI
         if "重置" in txt and "返回主界面" in txt:
@@ -927,6 +944,11 @@ class GameNavigator:
             or ("天枢" in txt and "天璇" in txt)
         ):
             return "duel"
+
+        # The scroll inventory shares "方案" with the squad editor. Require
+        # inventory actions as well as the page name before accepting it.
+        if "秘卷" in txt and "套装" in txt and any(k in txt for k in ("查看总览", "洗炼", "分解")):
+            return "scroll"
 
         # Story & Squad screens
         if any(k in txt for k in ("小队搭配", "方案列表", "一键上阵", "设为出战", "创建方案")):
@@ -1236,6 +1258,16 @@ class GameNavigator:
         "更新公告",
         "联动开启",
     )
+
+    def _wudao_notice_close(self, img, text):
+        """Only the dismiss button, never the yellow event entry or the Home icons."""
+        flat = re.sub(r"\s+", "", text or "")
+        if "武道大会" not in flat or "前往查看" not in flat:
+            return None
+        pos = self._find_close_x(img, roi=(1150, 130, 1280, 257))
+        if pos and 1150 <= pos[0] < 1280 and 130 <= pos[1] < 257:
+            return pos
+        return None
 
     @classmethod
     def _looks_like_promo_gift_popup(cls, txt: str, bot_bar: str = "") -> bool:
@@ -1749,6 +1781,11 @@ class GameNavigator:
                 return img
 
             full_txt = self._read_zones(img, (self.TOP_ZONE_ROI, self.BOT_ZONE_ROI, self.MODAL_TITLE_ROI, self.DIALOG_BTN_ROI))
+            notice = self._wudao_notice_close(img, full_txt)
+            if notice:
+                self.tap(*notice, wait=1.0, check_drift=False)
+                img = self.adb.screencap()
+                continue
             # Coarse-to-fine: only inspect centered dialog message box when a dialog button/modal title cue is present!
             if any(
                 cue in full_txt
@@ -2352,14 +2389,8 @@ class GameNavigator:
             Returns True if already arrived at Home (caller should immediately return True).
             """
             nonlocal top_left_wait_left
-            if self.adb is not None:
-                cap_fn = getattr(self.adb, "screencap_fast", None) or getattr(self.adb, "screencap", None)
-                if cap_fn is not None:
-                    fresh = cap_fn()
-                    if self._is_home_fast(fresh):
-                        self._last_img = fresh
-                        self._last_capture_ts = time.time()
-                        return True
+            if self._home_before_back():
+                return True
             self.tap(x, y, wait=wait, humanize=False, check_drift=False)
             top_left_wait_left = grace_steps
             return False
@@ -3016,14 +3047,17 @@ class GameNavigator:
             self._expected_pages = saved_exp
         return dismissed
 
-    def _locate_home_entry_xy(self, entry_key: str, img: Optional[np.ndarray]) -> Tuple[int, int]:
+    def _locate_home_entry_xy(self, entry_key: str, img: Optional[np.ndarray]) -> Optional[Tuple[int, int]]:
         """Resolve Home entry coordinates dynamically for left-panel icons that can shift across accounts
         (e.g. returning-player accounts where 忍者小屋 moves to col-1 row-6 and 通灵兽 moves to col-2 row-1!).
         Permanent static Home icons keep their exact HOME_COORDS.
         """
         default_xy = self.HOME_COORDS[entry_key]
         if img is None:
-            return default_xy
+            return None if entry_key == "maotai" else default_xy
+        if entry_key == "maotai":
+            from nmd3.tasks.shop_summon import MaotaiGiftTask
+            return MaotaiGiftTask(self, self.cfg)._find_home_maotai_icon(img)
         if entry_key == "cabin":
             b = self.vision.find_text(img, ["忍者小屋", "小屋"], roi=(5, 130, 230, 640))
             if b is not None:
@@ -3073,7 +3107,10 @@ class GameNavigator:
                 pre_img = self._last_img
             else:
                 pre_img = self.adb.screencap_fast()
-            if pre_img is not None and not self.is_home(pre_img):
+            if pre_img is None:
+                logger.warning("[入口保护] 未截到主界面，不点击 %s", entry_key)
+                return False
+            if not self.is_home(pre_img):
                 pre_page = self.detect_page(pre_img)
                 if expected_pages is not None and pre_page in expected_pages:
                     logger.info("[入口确认] 延迟加载已完成，当前已进入目标页面(%s)！", pre_page)
@@ -3085,7 +3122,11 @@ class GameNavigator:
                     return False
                 continue
 
-            x, y = self._locate_home_entry_xy(entry_key, pre_img)
+            location = self._locate_home_entry_xy(entry_key, pre_img)
+            if location is None:
+                logger.warning("[入口保护] 未核验动态入口 %s，跳过本次点击", entry_key)
+                return False
+            x, y = location
             self.tap(x, y, wait=wait, check_drift=False)
             # Fast-path landing check: ONE capture first; only wait_stable() if screen is still mid-transition ('unknown')!
             img = self.capture(handle_interrupts=True, check_drift=False)
@@ -3143,6 +3184,9 @@ class GameNavigator:
             logger.warning("[页面图] 路径过长(%d 步)，放弃", len(path))
             return False
         for edge in path:
+            if edge.src != "home" and (edge.dst == "home" or (edge.x <= 120 and edge.y <= 100)):
+                if self._home_before_back():
+                    return target == "home"
             logger.info("[页面图] %s -> %s：%s", edge.src, edge.dst, edge.label)
             if edge.swipe:
                 self.swipe(*edge.swipe, wait=0.9, check_drift=False)
