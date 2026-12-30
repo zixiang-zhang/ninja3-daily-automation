@@ -3282,47 +3282,112 @@ class GameNavigator:
             self.tap(60, 52, wait=1.2, check_drift=False)
         return self.detect_page(self.capture(handle_interrupts=True, check_drift=False)) in (hub_page, "home")
 
+    @staticmethod
+    def _squad_name(text):
+        return re.sub(r"[\s（）()\-—–－]", "", text or "")
+
+    @staticmethod
+    def _squad_gold(img,roi):
+        x1,y1,x2,y2=roi
+        crop=img[y1:y2,x1:x2]
+        if crop.size==0:return False
+        hsv=cv2.cvtColor(crop,cv2.COLOR_BGR2HSV)
+        gold=(hsv[:,:,0]>=12)&(hsv[:,:,0]<=43)&(hsv[:,:,1]>=90)&(hsv[:,:,2]>=170)
+        return float(np.mean(gold))>.42
+
+    def _squad_name_matches(self,a,b):
+        aa,bb=self._squad_name(a),self._squad_name(b)
+        return bool(aa and bb and (aa==bb or (any(k in (a or "")+(b or "") for k in "-—–－") and aa.replace("一","")==bb.replace("一",""))))
+
+    def _squad_selection(self,img,name):
+        """Return (selected, active) from the highlighted saved plan and its own 使用中 badge."""
+        boxes=self.vision.ocr(img,roi=(15,90,245,615))
+        selected=next((b for b in boxes if self._squad_name_matches(b.text,name) and self._squad_gold(img,(35,max(0,b.cy-22),215,min(720,b.cy+22)))),None)
+        if selected is None:return False,False
+        active=any("使用中" in b.text and 8<selected.cy-b.cy<75 for b in boxes)
+        return True,bool(active and self.vision.find_text(img,"一键上阵",roi=(995,640,1275,718),exact=True))
+
     def switch_squad_preset(self, slot_index: int) -> bool:
-        """Switch active squad via Home -> 小队 (152, 650) -> preset slot 1..9 -> 一键上阵 (1130, 682).
-        Calibrated on real 1280x720 exp_m_squad.png (slots 1..6 y centers: 175, 278, 346, 414, 482, 550).
-        slot_index == 0 is a no-op returning True; any other out-of-range
-        slot is a config error and returns False instead of silently passing.
+        """Apply saved plan #1..11 in the actual 方案列表 (not 当前装备).
+
+        Verified 2026-12-30: grid -> selected golden tile -> 确定 ->
+        启用方案 -> named confirmation -> 使用中 + actual selected plan.
+        Never enter edit/delete/create, never count preview as active.
         """
-        if slot_index == 0:
-            return True
-        if not isinstance(slot_index, int) or isinstance(slot_index, bool) or not 1 <= slot_index <= 11:
-            logger.warning("[小队切换] 非法预设槽位 %r（应为 0=不切换 或 1~11），跳过切队。", slot_index)
-            return False
-        if not self.cfg.get("squad", {}).get("enabled", False):
-            return True
-        if not self.goto_home_entry("squad", wait=1.8, expected_pages={"squad"}):
-            logger.warning("[小队切换] 无法进入小队搭配界面，跳过切队。")
-            return False
-
-        img = self.capture(check_drift=False)
-        squad_txt = self._read_zones(img, ((0, 0, 480, 130), (880, 610, 1275, 718)))
-        if not any(k in squad_txt for k in ("小队搭配", "一键上阵", "方案列表", "设为出战")):
-            self.return_home()
-            return False
-
-        # Slots 1..6 are directly visible on left column (x=115); slots 7..11 scroll down smoothly
-        slot_ys = [175, 278, 346, 414, 482, 550]
-        if slot_index <= 6:
-            tap_y = slot_ys[slot_index - 1]
-        else:
-            self.swipe(115, 540, 115, 180, ms=450, wait=0.8)
-            idx_after = min(5, slot_index - 6)
-            tap_y = slot_ys[idx_after]
-
-        logger.info("[小队切换] 选中预设小队位置 %d (115, %d) 并点击「一键上阵」...", slot_index, tap_y)
-        self.tap(115, tap_y, wait=0.7)
-        after_sel = self.capture(check_drift=False)
-        if not self.tap_text(["一键上阵", "设为出战"], roi=(880, 610, 1275, 718), wait=1.0, img=after_sel):
-            logger.warning("[小队切换] 选中槽位 %d 后未识别到「一键上阵/设为出战」按钮，放弃盲点。", slot_index)
-            self.tap(60, 52, wait=1.2)
+        if slot_index==0:return True
+        if not isinstance(slot_index,int) or isinstance(slot_index,bool) or not 1<=slot_index<=11:
+            logger.warning("[小队切换] 非法预设槽位 %r，跳过切队。",slot_index);return False
+        if not self.cfg.get("squad",{}).get("enabled",False):return True
+        if not self.goto_home_entry("squad",wait=1.8,expected_pages={"squad"}):
+            logger.warning("[小队切换] 无法进入小队搭配界面");return False
+        def raw():return self.capture(handle_interrupts=False,check_drift=False)
+        def wait_frame(predicate,seconds=8):
+            deadline=time.monotonic()+seconds
+            while time.monotonic()<deadline:
+                self.check_control();f=raw()
+                if predicate(f):return f
+                self.sleep(.25)
+            return None
+        def modal(f):return "方案选择" in (self.vision.read_text_concat(f,roi=(280,96,1000,155)) or "")
+        def safe_btn(f,text,roi):
+            b=self.vision.find_text(f,text,roi=roi,exact=True)
+            if b is None or b.text.strip()!=text:return None
+            if not self.vision.is_safe_non_jade_roi(f,(max(0,b.x1-12),max(0,b.y1-10),min(1280,b.x2+12),min(720,b.y2+10)),strict_no_jade=True):return None
+            return b
+        verified=False;name="";stage="小队入口"
+        try:
+            img=raw()
+            if self.detect_page(img)!="squad":return False
+            b=self.vision.find_text(img,"方案列表",roi=(260,630,515,718),exact=True)
+            if b is None:return False
+            self.tap(b.cx,b.cy,wait=.7,check_drift=False)
+            stage="方案列表";img=wait_frame(modal)
+            if img is None:return False
+            row,col=divmod(slot_index-1,3);cx=(397,634,871)[col];cy=196+row*68
+            roi=(cx-98,cy-24,cx+98,cy+24)
+            # Empty slots / an uncalibrated extra page must fail closed.
+            name=(self.vision.read_text_concat(img,roi=roi) or "").strip()
+            if not name or not self._squad_name(name) or any(x in name for x in ("创建方案","当前装备","空缺","未解锁")):
+                logger.warning("[小队切换] 未核验第%d个已保存方案",slot_index);return False
+            self.tap(cx,cy,wait=.35,check_drift=False)
+            stage="方案黄选中";img=wait_frame(lambda f:modal(f) and self._squad_gold(f,roi) and self._squad_name_matches(self.vision.read_text_concat(f,roi=roi),name))
+            if img is None:return False
+            stage="方案列表确定";b=safe_btn(img,"确定",(700,570,960,645))
+            if b is None:return False
+            self.tap(b.cx,b.cy,wait=.5,check_drift=False)
+            stage="已选方案预览";img=wait_frame(lambda f:not modal(f) and self._squad_selection(f,name)[0])
+            if img is None:return False
+            if self._squad_selection(img,name)[1]:
+                verified=True
+                logger.info("[小队切换] 方案%d「%s」已使用中，不重复启用",slot_index,name)
+            else:
+                stage="启用方案按钮";b=safe_btn(img,"启用方案",(995,640,1275,718))
+                if b is None:return False
+                self.tap(b.cx,b.cy,wait=.5,check_drift=False)
+                def confirm(f):
+                    t=self.vision.read_text_concat(f,roi=(280,250,1030,455)) or ""
+                    m=re.search(r"是否将(.+?)装备为当前方案",t.replace(" ",""))
+                    return bool(m and self._squad_name_matches(m[1],name) and not self.looks_like_payment_request_text(t))
+                stage="具名启用确认及按钮"
+                img=wait_frame(lambda f:confirm(f) and safe_btn(f,"确定",(695,470,960,575)) is not None)
+                if img is None:return False
+                b=safe_btn(img,"确定",(695,470,960,575))
+                if b is None:return False
+                self.tap(b.cx,b.cy,wait=.7,check_drift=False)
+                stage="使用中核验";img=wait_frame(lambda f:self._squad_selection(f,name)[1])
+                verified=img is not None
+                if not verified:return False
+                logger.info("[小队切换] 方案%d「%s」已核验使用中",slot_index,name)
+        finally:
             self.clear_expected_pages()
-            return False
-        self.dismiss_reward_popups(1)
-        self.tap(60, 52, wait=1.2)
-        self.clear_expected_pages()
-        return True
+            if not verified:
+                logger.warning("[小队切换] 方案%d「%s」未核验启用，卡在%s",slot_index,name or "未识别",stage)
+                try:
+                    f=raw();txt=self.vision.read_text_concat(f,roi=(260,100,1040,460)) or ""
+                    if modal(f) or "装备为当前方案" in txt:
+                        cancel=self.vision.find_text(f,"取消",roi=(320,470,610,645),exact=True)
+                        if cancel:self.tap(cancel.cx,cancel.cy,wait=.7,check_drift=False)
+                except (StopRequested,KickedOfflineError,ClanWarPreemptError):raise
+                except Exception:pass
+                self.return_home(max_steps=6)
+        return bool(self.return_home(max_steps=6))

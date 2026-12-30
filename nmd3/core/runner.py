@@ -885,11 +885,14 @@ class DailyRunner:
             # scheduled preemption result that happens to share its display name.
             setattr(self.nav, "_preempt_inhibited", True)
 
+        squad_start_failed=False
         try:
             sq_cfg = self.cfg.get("squad", {})
             default_slot = int(sq_cfg.get("default_slot", 0)) if bool(sq_cfg.get("enabled", False)) else 0
             if target_set is None and default_slot > 0:
-                self.nav.switch_squad_preset(default_slot)
+                if not self.nav.switch_squad_preset(default_slot):
+                    squad_start_failed=True
+                    raise RuntimeError(f"挂机前默认小队方案{default_slot}未核验启用，已暂停，避免用错阵容")
 
             if target_set is not None:
                 reg = get_task_registry()
@@ -1270,8 +1273,9 @@ class DailyRunner:
                 try:
                     sq_cfg = self.cfg.get("squad", {})
                     default_slot = int(sq_cfg.get("default_slot", 0)) if bool(sq_cfg.get("enabled", False)) else 0
-                    if target_set is None and default_slot > 0:
-                        self.nav.switch_squad_preset(default_slot)
+                    if target_set is None and default_slot > 0 and not squad_start_failed:
+                        if not self.nav.switch_squad_preset(default_slot):
+                            logger.warning("[小队切换] 收尾默认方案%d未核验恢复，下轮开始前重新核验",default_slot)
                     self.nav.return_home(max_steps=5)
                 except (StopRequested, KickedOfflineError):
                     pass

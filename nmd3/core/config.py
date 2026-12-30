@@ -224,7 +224,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "action_delay_ms": 120,  # Base delay jitter for human-like pacing
     },
     "squad": {
-        # Per-mode squad preset slot (0 = 不切换/保持当前小队, 1~9 = 对应小队搭配预设位置)
+        # Per-mode squad preset slot (0 = 不切换/保持当前小队, 1~9 = 方案列表从左到右逐行编号（不计当前装备）)
         "enabled": False,
         "default_slot": 0,
         "bounty_slot": 0,

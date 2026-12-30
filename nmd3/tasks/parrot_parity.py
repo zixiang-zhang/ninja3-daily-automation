@@ -3058,6 +3058,7 @@ class WudaoDahuiTask(SafeEventTask):
         # The prompt names the specific character and event group; no selection
         # of another character, currency or other confirmation is permitted.
         self.nav.tap(confirm.cx,confirm.cy,wait=1.2,check_drift=False)
+        self._wudao_character_changed=True
         logger.info("[武道大会] %s组游戏指定出战忍者确认（免费，等待详情核验）",group)
         return True
 
@@ -4623,6 +4624,7 @@ class WudaoDahuiTask(SafeEventTask):
 
     def run(self):
         self._wudao_top_recheck=False
+        self._wudao_character_changed=False
         state,details=self._enter_event()
         if state!="entered":
             return super()._finish("error" if state=="hub_error" else "partial",
@@ -4631,6 +4633,7 @@ class WudaoDahuiTask(SafeEventTask):
         details.append("四组状态:"+"、".join(f"{n}:{t or '未识别'}" for n,_,t in states))
         incomplete=len(states) != len(self.GROUPS) or any(s=="unknown" for _,s,_ in states)
         allow_claim,_=self._claim_allowed()
+        points_entered=False
         # A past group's unavailable knockout/settled screen must never
         # block the currently open points/knockout group.
         order=sorted(range(len(states)),key=lambda i: states[i][1] not in ("active","knockout"))
@@ -4651,6 +4654,7 @@ class WudaoDahuiTask(SafeEventTask):
             elif self._bracket(frame):
                 if not self._run_bracket_group(name,allow_claim,details):incomplete=True
             elif self._detail(frame) and state=="active":
+                points_entered=True
                 if not self._run_points_group(index,name,allow_claim,details):incomplete=True
             else:
                 incomplete=True
@@ -4669,8 +4673,20 @@ class WudaoDahuiTask(SafeEventTask):
             if top_status=="partial":incomplete=True
         # Multiple tournament phases can open on the same day; even a
         # completely scanned phase is not equivalent to all-day completion.
-        return super()._finish("partial" if incomplete else "skipped",
+        result=super()._finish("partial" if incomplete else "skipped",
                                 details+["按实际阶段复核；不标全天完成"])
+        squad=self.cfg.get("squad",{}) or {}
+        default_slot=int(squad.get("default_slot",0)) if squad.get("enabled",False) else 0
+        if (points_entered or self._wudao_character_changed) and default_slot>0:
+            # Wudao chooses a temporary required ninja. Restore the user's
+            # saved daily squad before handing control to the next module.
+            if self.nav.switch_squad_preset(default_slot):
+                note=f"武道结束已核验恢复默认小队方案{default_slot}"
+            else:
+                note=f"武道结束默认小队方案{default_slot}未核验恢复"
+                result.status="partial"
+            result.details.append(note);result.summary+="；"+note
+        return result
 
 class ClanLeagueTask(SafeEventTask):
     """家族联赛巡检（鹦鹉家族项，原禁止勾选）。

@@ -25,6 +25,7 @@ safety:
   action_delay_ms: 120
 squad:
   enabled: false
+  # 0=保持当前装备；1=方案列表中第一项（不含当前装备）。挂机开始和武道结束后核验恢复。
   default_slot: 0
   bounty_slot: 0
   arena_slot: 0
