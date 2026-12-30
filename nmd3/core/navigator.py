@@ -1663,6 +1663,11 @@ class GameNavigator:
         # Guard: never hijack privacy/user-agreement dialogs (they have '隐私政策'/'用户协议', not team invites)
         if any(k in mid_txt for k in ("隐私政策", "用户协议", "实名认证")):
             return False, img
+        # The blue 「取消」 of the real Wudao assigned-ninja modal looks
+        # like the invite reject template. Leave it to the Wudao flow or
+        # return_home's explicitly verified cancellation, never auto-reject it.
+        if "限定出场角色" in mid_txt or "设为出战忍者" in mid_txt:
+            return False, img
 
         in_cw_guard = bool(getattr(self, "_in_clan_war", False))
         if not in_cw_guard:
@@ -2373,6 +2378,15 @@ class GameNavigator:
         logger.warning("[启动游戏] 启动等待超时 (%.0fs) 仍未到达主界面，尝试 return_home 兜底...", max_wait_sec)
         return self.return_home(max_steps=8)
 
+    @classmethod
+    def wudao_character_prompt_group(cls, text: str) -> str:
+        """Recognize the exact event-assigned ninja prompt, not a generic character selection."""
+        t=(text or "").replace(" ", "").replace("\n", "")
+        if ("当前活动限定出场角色为" not in t or "是否将" not in t
+                or "设为出战忍者" not in t or cls.looks_like_payment_request_text(t)):
+            return ""
+        return next((name for name in ("天枢", "天璇", "天玑", "天权") if name+"组" in t), "")
+
     def return_home(self, max_steps: int = 14) -> bool:
         """Universally escape from ANY screen, modal, active combat, combat pause, or animated overlay back to Home."""
         self.clear_expected_pages()
@@ -2423,6 +2437,16 @@ class GameNavigator:
             prev_page = page
 
             if page in ("wudao", "wudao_detail", "wudao_bracket", "wudao_knockout") and stuck_count < 3:
+                # An assigned-character modal overlays the overview and blocks
+                # the back arrow. Generic recovery may cancel, never confirm it.
+                body=self.vision.read_text_concat(img,roi=(350,260,930,420)) or ""
+                if self.wudao_character_prompt_group(body):
+                    cancel=self.vision.find_text(img,"取消",roi=(360,485,590,565))
+                    if cancel is not None and cancel.text.strip()=="取消":
+                        self.tap(cancel.cx,cancel.cy,wait=1.2,check_drift=False)
+                    else:
+                        self.sleep(.5)
+                    continue
                 self.tap(55,53,wait=1.6,check_drift=False)
                 continue
             if page == "abyss_cards" and stuck_count < 3:

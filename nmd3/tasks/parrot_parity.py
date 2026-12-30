@@ -2885,7 +2885,7 @@ class WudaoDahuiTask(SafeEventTask):
 
     2026-12-28 天枢乙组实机：积分赛主页、匹配成功、禁卡、决策、
     跑图/商店/Boss 均与 3V3 战场结构相同；确认分组弹窗为用户提供的
-    口述（首组已确认），下一组开放时仍需核验实际弹窗。
+    口述（首组已确认）；2026-12-30 天璇实机核验分组后出现指定角色确认弹窗。
     """
 
     task_id = "wudao_dahui"
@@ -3047,6 +3047,20 @@ class WudaoDahuiTask(SafeEventTask):
         logger.info("[武道大会] 确认用户所属甲/乙组弹窗（非自主更换分组）")
         return True
 
+    def _confirm_event_character(self,img,expected_group):
+        """The game proposes a free eligible ninja after assigned-group confirmation."""
+        body=self.nav.vision.read_text_concat(img,roi=(350,260,930,420)) or ""
+        group=GameNavigator.wudao_character_prompt_group(body)
+        if group!=expected_group:return False
+        buttons=self.nav.vision.find_all_text(img,["确认","确定"],roi=(695,485,930,565))
+        confirm=next((b for b in buttons if b.text.strip() in ("确认","确定")),None)
+        if confirm is None or not self._button_is_safe(img,confirm):return False
+        # The prompt names the specific character and event group; no selection
+        # of another character, currency or other confirmation is permitted.
+        self.nav.tap(confirm.cx,confirm.cy,wait=1.2,check_drift=False)
+        logger.info("[武道大会] %s组游戏指定出战忍者确认（免费，等待详情核验）",group)
+        return True
+
     def _detail(self,img):
         if self.nav.detect_page(img)!="wudao_detail":return False
         group=self.nav.vision.read_text_concat(img,roi=(424,25,570,88)) or ""
@@ -3074,14 +3088,20 @@ class WudaoDahuiTask(SafeEventTask):
         if self.nav.detect_page(frame)!="wudao":return None
         state=self._group_states(frame)[index][1]
         if state not in ("active","settled","knockout"):return None
-        _,x1,x2=self.GROUPS[index]
+        name,x1,x2=self.GROUPS[index]
         self.nav.tap((x1+x2)//2,350,wait=1.2,check_drift=False)
-        deadline=time.monotonic()+8
+        deadline=time.monotonic()+12
         confirmed=False
+        character_confirmed=False
         while time.monotonic()<deadline:
             frame=self._capture_raw()
             if not confirmed and self._confirm_group(frame):
                 confirmed=True
+                deadline=time.monotonic()+12
+                continue
+            if not character_confirmed and self._confirm_event_character(frame,name):
+                character_confirmed=True
+                deadline=time.monotonic()+12
                 continue
             if self._detail(frame) or self._bracket(frame) or self._knockout(frame):return frame
             self.nav.sleep(.35)
@@ -3291,9 +3311,30 @@ class WudaoDahuiTask(SafeEventTask):
         m=re.fullmatch(r"(\d{1,6})积分",text)
         return int(m[1]) if m else None
 
+    @staticmethod
+    def parse_points_remaining(text):
+        """Read the in-game 1小时10分 后结束 timer; no assumed match quota."""
+        t=(text or "").replace(" ", "")
+        if "后结束" not in t:return None
+        h=re.search(r"(\d+)小时",t);m=re.search(r"(\d+)分",t);sec=re.search(r"(\d+)秒",t)
+        if not any((h,m,sec)):return None
+        total=(int(h[1])*3600 if h else 0)+(int(m[1])*60 if m else 0)+(int(sec[1]) if sec else 0)
+        # Rounded minute-only zero still has an unknown number of seconds.
+        return total if total or sec else None
+
+    def _points_remaining(self,frame):
+        vision=getattr(self.nav,"vision",None)
+        if vision is None:return None
+        text=vision.read_text_concat(frame,roi=(745,24,1035,113)) or ""
+        return self.parse_points_remaining(text)
+
     def _run_points_group(self,index,name,allow_claim,details):
         gifts=self._read_gifts_with_recovery(index,allow_claim) if allow_claim or self.auto_combat else None
-        if gifts is not None:details.append(f"{name}组礼包:"+self._gift_summary(gifts))
+        if gifts is not None:
+            details.append(f"{name}组礼包:"+self._gift_summary(gifts))
+            # A previous interrupted run might already have claimed the first
+            # participation reward without visiting the separate top event.
+            if allow_claim and len(gifts)==3 and gifts[1][3]:self._wudao_top_recheck=True
         if not allow_claim:
             if self.auto_combat:details.append(f"{name}组未启用领奖，无法安全读取礼盒进度，不自动匹配")
             return not self.auto_combat
@@ -3314,6 +3355,12 @@ class WudaoDahuiTask(SafeEventTask):
                     details.append(f"{name}组积分赛未开放/寻找对手仍不可用")
                     break
                 frame=recovered
+            remaining=self._points_remaining(frame)
+            if remaining is not None:
+                if remaining<=0:
+                    details.append(f"{name}组实际活动倒计时结束，停止新开局")
+                    break
+                logger.info("[武道大会] %s组实际倒计时约%d分%02d秒，三项礼包未全部领取，继续匹配",name,remaining//60,remaining%60)
             before_score=self._points_score(frame)
             before=gifts
             settled=self._play_points_match(frame)
@@ -3350,13 +3397,17 @@ class WudaoDahuiTask(SafeEventTask):
         button=self._match_button(frame)
         if button is None:return False
         self.nav.tap(button.cx,button.cy,wait=.4,check_drift=False)
+        return self._watch_points_match()
+
+    def _watch_points_match(self, already_matched=False):
+        """Watch the verified Wudao match after the search button was clicked."""
         self.nav.clear_expected_pages()
         from nmd3.tasks.duel_arena import Mode3v3Task
         pvp=Mode3v3Task(self.nav,self.cfg)
         route_key=None
         prepared_routes={}
         last_state=time.monotonic()
-        match_confirmed=False
+        match_confirmed=bool(already_matched)
         highest_stage=-1
         countdowns={}
         prev_loading=None
@@ -3433,6 +3484,11 @@ class WudaoDahuiTask(SafeEventTask):
                 # mark this verified stage before the early continue below.
                 if highest_stage<2:
                     highest_stage=2;last_state=time.monotonic()
+                # If the card editor is still open it retains the decision
+                # countdown but hides 完成. Close only the verified overlay.
+                if pvp._prep_card_panel_open(self.nav.vision.read_text_concat(frame) or ""):
+                    self.nav.tap(56,46,wait=1.0,check_drift=False)
+                    continue
                 key=pvp._read_pvp_prep_context(frame)
                 if key[0] and key[1] and key!=route_key:
                     route_key=key
@@ -3460,6 +3516,7 @@ class WudaoDahuiTask(SafeEventTask):
                 if not prep_clicked and prep_card_checked and done and self._button_is_safe(frame,done):
                     self.nav.tap(done.cx,done.cy,wait=.45,check_drift=False)
                     prep_clicked=True
+                    logger.info("[武道大会] 战前已点击完成，等待对手及真实战斗加载")
             elif self._detail(frame):
                 state="queue"
                 # Once back to a free searchable lobby, this match did not enter.

@@ -1375,21 +1375,36 @@ class LimitedEventTask(BaseTask):
         frame=initial_img if initial_img is not None else nav.capture(check_drift=False)
         if not cls.is_wudao_top_page(nav,frame):
             # Scroll both ways; the event can appear first or last depending
-            # on the current tab and other seasonal events.
+            # on the current tab and other seasonal events. Preserve the first
+            # verified frame rather than abandoning on a transient OCR miss.
+            def wait_hub(img):
+                deadline=time.monotonic()+5
+                while time.monotonic()<deadline:
+                    if cls.is_wudao_top_page(nav,img) or nav.detect_page(img) in ("limited_event","maotai"):
+                        return img
+                    nav.sleep(.35)
+                    img=nav.capture(handle_interrupts=False,check_drift=False)
+                return None
             for direction in (None,"down","up"):
                 nav.check_control()
+                frame=wait_hub(frame)
+                if frame is None:
+                    return "partial","顶部武道大会活动页未核验，未点击领奖",0
+                if cls.is_wudao_top_page(nav,frame):break
                 if direction=="down":nav.swipe(115,580,115,180,ms=450,wait=.65,check_drift=False)
                 elif direction=="up":nav.swipe(115,180,115,580,ms=450,wait=.65,check_drift=False)
-                frame=nav.capture(check_drift=False)
-                if nav.detect_page(frame) not in ("limited_event","maotai"):
-                    return "partial","顶部武道大会活动页未核验，未点击领奖",0
+                if direction:
+                    frame=wait_hub(nav.capture(handle_interrupts=False,check_drift=False))
+                    if frame is None:
+                        return "partial","顶部武道大会活动页未核验，未点击领奖",0
+                    if cls.is_wudao_top_page(nav,frame):break
                 tab=nav.vision.find_text(frame,"武道大会",roi=(10,95,245,705))
                 if tab is None:continue
                 nav.tap(tab.cx,tab.cy,wait=1.2,check_drift=False)
-                deadline=time.monotonic()+5
+                deadline=time.monotonic()+12
                 while time.monotonic()<deadline:
                     nav.check_control()
-                    frame=nav.capture(check_drift=False)
+                    frame=nav.capture(handle_interrupts=False,check_drift=False)
                     if cls.is_wudao_top_page(nav,frame):break
                     nav.sleep(.35)
                 if cls.is_wudao_top_page(nav,frame):break
@@ -1432,12 +1447,26 @@ class LimitedEventTask(BaseTask):
         home=nav.capture(check_drift=False)
         banner=nav.vision.find_text(home,["月","刃间","飘雪","限时"],roi=(420,10,660,82))
         nav.tap(banner.cx if banner else 526,max(32,min(62,banner.cy)) if banner else 48,wait=2.2,check_drift=False)
-        deadline=time.monotonic()+8
-        while time.monotonic()<deadline:
-            frame=nav.capture(check_drift=False)
-            if nav.detect_page(frame) in ("limited_event","maotai"):break
-            nav.sleep(.35)
-        else:
+        # Actual 12/30 top hub remained Home for over 8s before loading.
+        # Wait only until verified arrival, and retry the known banner position
+        # once if still unequivocally Home. Never click a late-loaded page.
+        frame=None
+        for attempt in range(2):
+            deadline=time.monotonic()+15
+            while time.monotonic()<deadline:
+                frame=nav.capture(check_drift=False)
+                if nav.detect_page(frame) in ("limited_event","maotai"):break
+                nav.sleep(.35)
+            if frame is not None and nav.detect_page(frame) in ("limited_event","maotai"):break
+            if attempt==0:
+                fresh=nav.capture(check_drift=False)
+                if nav.detect_page(fresh) in ("limited_event","maotai"):
+                    frame=fresh;break
+                if nav.detect_page(fresh)=="home":
+                    nav.tap(545,52,wait=2.2,check_drift=False)
+                    continue
+            frame=None;break
+        if frame is None or nav.detect_page(frame) not in ("limited_event","maotai"):
             nav.clear_expected_pages()
             nav.return_home()
             return "partial","顶部武道大会活动入口未核验",0

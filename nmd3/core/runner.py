@@ -877,7 +877,12 @@ class DailyRunner:
         # full daily runs (一键日常) & 24h daemon retry passes (force=False) ALWAYS preempt immediately at Sat/Sun 20:00!
         force_single = (force if force is not None else (target_set is not None and len(target_set) == 1))
         prev_inh_run = bool(getattr(self.nav, "_preempt_inhibited", False))
-        if target_set is not None and force_single and ClanDailyTask.task_id not in target_set and WudaoDahuiTask.task_id not in target_set:
+        if target_set is not None and force_single and (
+            mode_label == "单模块测试" or
+            (ClanDailyTask.task_id not in target_set and WudaoDahuiTask.task_id not in target_set)
+        ):
+            # A black-box test must return the actual selected task, not a
+            # scheduled preemption result that happens to share its display name.
             setattr(self.nav, "_preempt_inhibited", True)
 
         try:

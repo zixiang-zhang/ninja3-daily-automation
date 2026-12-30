@@ -32,6 +32,99 @@ class WudaoTests(unittest.TestCase):
         self.assertFalse(f("请选择分组 甲组 乙组 确认"))
         self.assertFalse(f("确认退出战场"))
 
+    def test_actual_tianxuan_character_confirmation(self):
+        v=VisionEngine(ROOT/'assets/templates')
+        nav=SimpleNamespace(vision=v,tap=Mock())
+        task=WudaoDahuiTask(nav,{})
+        frame=np.zeros((720,1280,3),np.uint8)
+        frame[250:565,350:930]=cv2.imread(str(ROOT/'tests/fixtures/wudao_tianxuan_character_prompt.png'))
+        body=v.read_text_concat(frame,roi=(350,260,930,420))
+        self.assertEqual(GameNavigator.wudao_character_prompt_group(body),"天璇")
+        self.assertFalse(task._confirm_event_character(frame,"天枢"))
+        nav.tap.assert_not_called()
+        self.assertTrue(task._confirm_event_character(frame,"天璇"))
+        x,y=nav.tap.call_args.args[:2]
+        self.assertTrue(700<x<920 and 485<y<565)
+        self.assertFalse(GameNavigator.wudao_character_prompt_group("选择出战忍者 天璇组 确定"))
+        self.assertFalse(GameNavigator.wudao_character_prompt_group("当前活动限定出场角色为：天璇组 是否将紫原设为出战忍者 消耗100勾玉 购买"))
+
+    def test_prep_editor_countdown_is_not_ready_and_only_upper_bans_count(self):
+        from nmd3.tasks.duel_arena import Mode3v3Task
+        from nmd3.core.vision import TextBox
+        def box(text,x,y):return TextBox(text,.99,x-20,y-9,x+20,y+9)
+        top=[box("力量代价",180,303),box("拔刀术",350,303),box("刀客",830,303)]
+        pool=[box("群体缴械",90,594),box("已禁用",270,520),box("群体令咒盾",270,594),box("群体驱散",450,594)]
+        self.assertTrue(Mode3v3Task._prep_card_panel_open("决策时间 已收集117/117 战斗技能 被动技能"))
+        self.assertFalse(Mode3v3Task._prep_card_panel_open("决策时间 战场信息 我的卡牌 完成"))
+        banned,candidates=Mode3v3Task._prep_deck_choices(top+pool)
+        self.assertEqual(banned,[])
+        self.assertEqual([b.text for b in candidates],["群体缴械","群体驱散"])
+        banned,candidates=Mode3v3Task._prep_deck_choices(top+pool+[box("已禁用",830,230)])
+        self.assertEqual(len(banned),1)
+        self.assertEqual(banned[0].cx,830)
+        self.assertNotIn("群体令咒盾",[b.text for b in candidates])
+
+    def test_no_upper_ban_closes_editor_before_ready(self):
+        from nmd3.tasks.duel_arena import Mode3v3Task
+        from nmd3.core.vision import TextBox
+        overlay="决策时间 已收集117/117 战斗技能 筛选"
+        nav=SimpleNamespace(vision=SimpleNamespace(read_text_concat=Mock(side_effect=lambda im,**kw:im),ocr=Mock(return_value=[TextBox("已禁用",.99,250,500,290,540)])),capture=Mock(side_effect=[overlay,overlay,"决策时间 战场信息 我的卡牌 完成"]),tap=Mock(),detect_page=Mock(return_value="unknown"))
+        task=Mode3v3Task(nav,{})
+        task._switch_card_group_on_cards_screen=Mock(return_value=(True,4))
+        self.assertTrue(task._select_card_group_in_prep("决策时间 我的卡牌",4))
+        self.assertEqual([c.args[:2] for c in nav.tap.call_args_list],[(1205,528),(56,46)])
+
+    def test_points_countdown_is_actual_event_time(self):
+        f=WudaoDahuiTask.parse_points_remaining
+        self.assertEqual(f("1小时10分 后结束"),4200)
+        self.assertEqual(f("0分 32秒 后结束"),32)
+        self.assertEqual(f("0秒后结束"),0)
+        self.assertIsNone(f("0分后结束"))
+        self.assertIsNone(f("1小时10分后开始"))
+
+    def test_character_modal_is_not_team_invite(self):
+        nav=object.__new__(GameNavigator)
+        nav.vision=SimpleNamespace(match_template=Mock(return_value=(470,530)),read_text_concat=Mock(return_value="当前活动限定出场角色为：天璇组 是否将紫原设为出战忍者"))
+        nav.tap=Mock()
+        frame=np.zeros((720,1280,3),np.uint8)
+        handled,after=nav.handle_invite_overlay(frame,force_reject=True)
+        self.assertFalse(handled);self.assertIs(after,frame);nav.tap.assert_not_called()
+
+    def test_enter_group_accepts_both_distinct_confirmations(self):
+        nav=SimpleNamespace(detect_page=Mock(return_value="wudao"),tap=Mock(),sleep=Mock())
+        task=WudaoDahuiTask(nav,{})
+        task._group_states=Mock(return_value=[("天枢","settled",""),("天璇","active",""),("天玑","future",""),("天权","future","")])
+        task._capture_raw=Mock(side_effect=["overview","group","character","detail"])
+        task._confirm_group=Mock(side_effect=lambda frame:frame=="group")
+        task._confirm_event_character=Mock(side_effect=lambda frame, group:frame=="character" and group=="天璇")
+        task._detail=Mock(side_effect=lambda frame:frame=="detail")
+        task._bracket=Mock(return_value=False);task._knockout=Mock(return_value=False)
+        self.assertEqual(task._enter_group(1),"detail")
+        task._confirm_group.assert_called_once_with("group")
+        task._confirm_event_character.assert_called_once_with("character","天璇")
+
+    def test_replace_only_explicit_banned_slot_and_verify_new_equipped_card(self):
+        from nmd3.tasks.duel_arena import Mode3v3Task
+        from nmd3.core.vision import TextBox
+        def box(text,x,y):return TextBox(text,.99,x-20,y-9,x+20,y+9)
+        old=[box("刀客",830,303),box("已禁用",830,230),box("已禁用",270,520),box("群体令咒盾",270,594),box("群体驱散",450,594)]
+        new=[box("群体驱散",830,303),box("已禁用",270,520),box("群体令咒盾",270,594)]
+        nav=SimpleNamespace(vision=SimpleNamespace(ocr=Mock(side_effect=lambda frame:old if frame=="old" else new),read_text_concat=Mock(side_effect=lambda frame,roi=None:"99 决策时间" if roi else "决策时间 已收集117/117 战斗技能 群体驱散"),find_text=Mock(return_value=None)),capture=Mock(return_value="new"),check_control=Mock(),tap=Mock(),tap_text=Mock())
+        task=Mode3v3Task(nav,{})
+        task._replace_banned_prep_cards("old")
+        self.assertEqual([c.args[:2] for c in nav.tap.call_args_list],[(450,594)])
+        nav.tap_text.assert_not_called()
+
+    def test_top_wudao_late_banner_arrival_is_not_clicked_again(self):
+        from nmd3.tasks.basic_daily import LimitedEventTask
+        from unittest.mock import patch
+        home="home";hub="limited_event"
+        nav=SimpleNamespace(clear_expected_pages=Mock(),return_home=Mock(return_value=True),capture=Mock(side_effect=[home]+[home]*9+[hub]),detect_page=Mock(side_effect=lambda im:im),vision=SimpleNamespace(find_text=Mock(return_value=SimpleNamespace(cx=526,cy=38))),tap=Mock(),sleep=Mock())
+        with patch('nmd3.tasks.basic_daily.time.monotonic',side_effect=range(30)),patch.object(LimitedEventTask,'claim_wudao_top_in_hub',return_value=("ok","已核验",1)) as claim:
+            self.assertEqual(LimitedEventTask.claim_wudao_top_from_home(nav),("ok","已核验",1))
+        nav.tap.assert_called_once_with(526,38,wait=2.2,check_drift=False)
+        claim.assert_called_once_with(nav,hub)
+
     def test_verified_gift_progress(self):
         f=WudaoDahuiTask.parse_gift_progress
         self.assertEqual(f("1V1挑战赛积分赛获胜1次0/1","获胜",1),(0,1))

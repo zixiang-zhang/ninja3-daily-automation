@@ -2180,6 +2180,102 @@ class Mode3v3Task(BaseTask):
                 break
         return chosen
 
+    @staticmethod
+    def _prep_card_panel_open(text: str) -> bool:
+        """The deck editor can retain the underlying 决策时间 countdown."""
+        t=(text or "").replace(" ", "")
+        return ("战斗卡牌" in t or ("已收集" in t and any(k in t for k in
+                ("战斗技能", "被动技能", "按花费排序", "筛选"))))
+
+    @staticmethod
+    def _prep_deck_choices(boxes):
+        """Return explicitly disabled equipped cards and usable first-row pool cards.
+
+        The lower row may contain many disabled cards that are NOT equipped;
+        only an upper-slot badge is a reason to make any changes.
+        """
+        banned_labels=("已禁用","被禁用")
+        top=[b for b in boxes if 85<b.cx<940 and 115<b.cy<345]
+        banned=[b for b in top if any(k in b.text for k in banned_labels)]
+        equipped={b.text.strip() for b in top if 270<b.cy<345 and re.fullmatch(r"[\u4e00-\u9fff·]{2,12}",b.text.strip())}
+        candidates=[]
+        for name in boxes:
+            label=name.text.strip()
+            if not (20<name.cx<1260 and 565<name.cy<630 and re.fullmatch(r"[\u4e00-\u9fff·]{2,12}",label)):
+                continue
+            if label in equipped or any(k in label for k in ("禁用","置顶","选择","筛选","装备","等级","已收集","未解锁")):
+                continue
+            cell=[b.text for b in boxes if abs(b.cx-name.cx)<77 and 405<b.cy<660]
+            if any(any(k in t for k in (*banned_labels,"未解锁","已装备","已选择")) for t in cell):
+                continue
+            candidates.append(name)
+        return banned,candidates
+
+    def _replace_banned_prep_cards(self,frame):
+        """Best-effort replacement only for an explicitly disabled equipped slot.
+
+        Free card changes are verified on the actual upper deck; an unknown
+        editor/dialog is not grounds for random extra taps. Preserve time for 完成.
+        """
+        boxes=self.nav.vision.ocr(frame)
+        banned,candidates=self._prep_deck_choices(boxes)
+        if not banned:
+            logger.info("[3V3战前] 上排卡组未识别到禁牌，直接退出卡牌页")
+            return
+        if not candidates:
+            logger.warning("[3V3战前] 上排有禁牌但无可核验候选，立即返回决策")
+            return
+        used=set()
+        while banned:
+            self.nav.check_control()
+            timer=self.nav.vision.read_text_concat(frame,roi=(960,0,1180,105)) or ""
+            m=re.search(r"\d{1,3}",timer)
+            if not m or int(m.group())<=12:break
+            candidate=next((b for b in candidates if b.text not in used),None)
+            if candidate is None:break
+            used.add(candidate.text);target=banned[0]
+            old_count=len(banned)
+            # Click the verified readable candidate name, not its star/upgrade.
+            self.nav.tap(candidate.cx,candidate.cy,wait=.35,check_drift=False)
+            after=self.nav.capture(handle_interrupts=False,check_drift=False)
+            text=self.nav.vision.read_text_concat(after) or ""
+            if GameNavigator.looks_like_payment_request_text(text):
+                self.nav.tap_text(["取消","关闭"],roi=(200,390,1080,700),img=after,exact=True,check_drift=False)
+                break
+            if candidate.text in text:
+                button=self.nav.vision.find_text(after,["替换","更换","装备","加入卡组","选择"],roi=(735,450,1120,670),exact=True)
+                # A card detail must explicitly identify the candidate and the
+                # exact free action; do not click a grid label or paid upgrade.
+                title=self.nav.vision.read_text_concat(after,roi=(430,110,865,275)) or ""
+                if button is not None and candidate.text in title and button.text.strip() in ("替换","更换","装备","加入卡组","选择"):
+                    roi=(max(0,button.x1-30),max(0,button.y1-16),min(1280,button.x2+30),min(720,button.y2+16))
+                    if self.nav.vision.is_safe_non_jade_roi(after,roi,strict_no_jade=True):
+                        self.nav.tap(button.cx,button.cy,wait=.35,check_drift=False)
+                        after=self.nav.capture(handle_interrupts=False,check_drift=False)
+                        text=self.nav.vision.read_text_concat(after) or ""
+            # Some editor versions ask which equipped card to replace. Only
+            # select the still-explicit disabled target slot, never a good card.
+            if any(q in text for q in ("选择要替换的卡牌","请选择替换卡牌","选择替换卡牌","请选择要替换的卡牌")):
+                current_banned,_=self._prep_deck_choices(self.nav.vision.ocr(after))
+                match=next((b for b in current_banned if abs(b.cx-target.cx)<75),None)
+                if match is not None and not GameNavigator.looks_like_payment_request_text(text):
+                    self.nav.tap(match.cx,match.cy,wait=.35,check_drift=False)
+                    after=self.nav.capture(handle_interrupts=False,check_drift=False)
+                    text=self.nav.vision.read_text_concat(after) or ""
+            if not self._prep_card_panel_open(text):
+                # Close an unrecognized detail if it has an exact cancel/close;
+                # failure is not a reason to blindly try other cards.
+                self.nav.tap_text(["取消","关闭"],roi=(200,390,1080,700),img=after,exact=True,check_drift=False)
+                break
+            new_boxes=self.nav.vision.ocr(after)
+            new_banned,new_candidates=self._prep_deck_choices(new_boxes)
+            top_names=[b.text.strip() for b in new_boxes if 85<b.cx<940 and 115<b.cy<345]
+            if len(new_banned)>=old_count or candidate.text not in top_names:
+                logger.warning("[3V3战前] 禁牌替换未核验，不继续盲选，立即返回决策")
+                break
+            logger.info("[3V3战前] 已核验禁牌替换：%s，上排剩余禁牌%d",candidate.text,len(new_banned))
+            frame,banned,candidates=after,new_banned,new_candidates
+
     def _select_card_group_in_prep(self, prep_img, want: int) -> bool:
         """Inside pre-match 决策时间 room, wait until 我的卡牌 blue bar is visible, tap the white '>' arrow
         at (1205, 528), wait for sky-ship tabs 1..7, switch to configured 卡组{want}, verify bright gold
@@ -2194,18 +2290,32 @@ class Mode3v3Task(BaseTask):
             logger.info("[3V3战前] ✓ 战前决策页已视觉核验选中「卡组%d」！", want)
         else:
             logger.warning("[3V3战前] 卡组切换未核验: 目标=%d, 当前=%s", want, active)
+        # Check the actual equipped deck only once. Disabled pool cards are
+        # irrelevant unless an equipped slot itself is disabled.
+        if ok:
+            current=self.nav.capture(check_drift=False)
+            if self._prep_card_panel_open(self.nav.vision.read_text_concat(current) or ""):
+                self._replace_banned_prep_cards(current)
         # Return from 战斗卡牌 back to 决策时间 via top-left back arrow (56, 46)
         # Guard against bounced screens (Home / 3V3 Main / Match Lobby) so back-taps never exit 3V3!
         for _ in range(3):
             cur = self.nav.capture(check_drift=False)
-            cur_t = self.nav.vision.read_text_concat(cur)
+            cur_t = self.nav.vision.read_text_concat(cur) or ""
+            # Verify the overlay FIRST: live Wudao shows 「决策时间」 even
+            # while the deck editor covers the actual 完成 button.
+            if self._prep_card_panel_open(cur_t):
+                self.nav.tap(56,46,wait=1.0,check_drift=False)
+                continue
             if (any(k in cur_t for k in ("战场信息", "决策时间", "单人匹配", "匹配中", "3V3决斗场", "返回队伍"))
                     or self.nav.detect_page(cur) == "home" or self.combat._has_bottom_run_controls(cur)):
-                break
-            if self.detect_active_card_group(cur) is None and "战斗卡牌" not in cur_t:
-                break
-            self.nav.tap(56, 46, wait=1.0, check_drift=False)
-        return ok
+                return ok
+            if self.detect_active_card_group(cur) is not None:
+                # Only known deck-tab geometry, on a non-prep/non-combat frame.
+                self.nav.tap(56,46,wait=1.0,check_drift=False)
+                continue
+            break
+        logger.warning("[3V3战前] 卡组已选择=%s，但未核验退出卡牌编辑页。",ok)
+        return False
 
     def _claim_rewards_and_chests(self, max_clicks: int = 8, *, panel: str = "") -> int:
         """Claim free 领取 / 一键领取 buttons inside an open 3V3 panel (strictly skips paid/已领取)."""
