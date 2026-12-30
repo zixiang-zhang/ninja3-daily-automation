@@ -2352,6 +2352,7 @@ class CombatAdapter:
                             waiting_relay_until = time.time() + 11.0
                             free_frames = 0
                             mvp_state.clear()
+                            mvp_state["relay"] = True
                             last_slot_tap.clear()
                             last_any_weapon_ts = hud_first_seen_ts = 0.0
                         chk_r = self.nav.adb.screencap_fast()

@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
+from nmd3.tasks.ssplus_opening import opening_move
+
 if TYPE_CHECKING:
     from nmd3.tasks.base import CombatAdapter
 
@@ -170,6 +172,16 @@ def combat_tick(ca: CombatAdapter, img, label, now, elapsed, ms, taps, last_weap
     # 这里只认独立的血条上下边框和填充，不用背景颜色否决真实血条。
     bar = boss_bar(img)
     ms["bar_frames"] = ms.get("bar_frames", 0) + 1 if bar else 0
+    move = opening_move(ca, img, ms, now, bar)
+    collecting = now < ms.get("coins_until", -1)
+    if collecting:
+        ms["bar_frames"] = 0
+    if move is not None:
+        move.perform(ca.nav.adb)
+        logger.info("[%s] %s t=%.2fs", label, move.reason, elapsed)
+        return last_weapon
+    if collecting:
+        return last_weapon
     boss = ms["bar_frames"] >= 2
     if boss and not ms.get("boss_seen"):
         logger.info("[%s] 确认 Boss 血条 t=%.2fs", label, elapsed)
@@ -227,7 +239,7 @@ def combat_tick(ca: CombatAdapter, img, label, now, elapsed, ms, taps, last_weap
 
     if opened is None and not ms.get("return_to_guard"):
         # SS+ is a sustained team fight. Save even a full meter for the
-        # first confirmed bar and keep moving straight through the coins.
+        # first confirmed bar. Only the opening hazard handler can move before it.
         if not boss:
             return last_weapon
         button = switch_button(img)
