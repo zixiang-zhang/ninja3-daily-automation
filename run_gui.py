@@ -1243,12 +1243,12 @@ class Nmd3AssistantGUI(tk.Tk):
 
         # ----- Center: Active Domain Workspace -----
         self.page_host = tk.Frame(main, bg=t["bg"])
-        self.page_host.pack(side="left", fill="both", expand=True, padx=(0, 10))
 
         # ----- Right: Live Monitor Panel -----
         right_col = tk.Frame(main, bg=t["bg"], width=398)
         right_col.pack(side="right", fill="y")
         right_col.pack_propagate(False)
+        self.page_host.pack(side="left", fill="both", expand=True, padx=(0, 10))
 
         self._pages = {}
         self._seasonal_frames = {}
@@ -4808,22 +4808,41 @@ class Nmd3AssistantGUI(tk.Tk):
         s_sb = ttk.Scrollbar(s_wrap, orient="vertical", command=s_canvas.yview)
         s_inner = tk.Frame(s_canvas, bg=t["surface"])
         s_inner.bind("<Configure>", lambda _e: s_canvas.configure(scrollregion=s_canvas.bbox("all")))
-        s_canvas.create_window((0, 0), window=s_inner, anchor="nw")
+        window = s_canvas.create_window((0, 0), window=s_inner, anchor="nw")
+        s_canvas.bind("<Configure>", lambda e: s_canvas.itemconfigure(window, width=e.width))
         s_canvas.configure(yscrollcommand=s_sb.set)
-        s_canvas.pack(side="left", fill="both", expand=True)
         s_sb.pack(side="right", fill="y")
+        s_canvas.pack(side="left", fill="both", expand=True)
         self._status_canvas = s_canvas
+        self._task_details = {}
         self._task_row_index.clear()
+
+        def fit_text(event):
+            # Both labels fill their grid cells. Account for Tk's internal padding.
+            width = max(1, event.width - 8)
+            if int(event.widget.cget("wraplength")) != width:
+                event.widget.configure(wraplength=width)
 
         for i, cls in enumerate(TASK_CLASSES):
             row_bg = t["surface"] if i % 2 == 0 else t["surface_alt"]
             rf = tk.Frame(s_inner, bg=row_bg)
             rf.pack(fill="x", pady=1)
             dot = tk.Label(rf, text="○", bg=row_bg, fg=t["text_muted"], font=(FONT_FAMILY, 8), width=2)
-            dot.pack(side="left")
-            tk.Label(rf, text=cls.display_name, bg=row_bg, fg=t["text"], font=(FONT_FAMILY, 8), width=22, anchor="w").pack(side="left")
-            st_lbl = tk.Label(rf, text="待运行", bg=row_bg, fg=t["text_muted"], font=(FONT_FAMILY, 8), anchor="w")
-            st_lbl.pack(side="left", fill="x", expand=True, padx=(4, 2))
+            rf.columnconfigure(1, weight=1)
+            dot.grid(row=0, column=0, sticky="nw")
+            name = tk.Label(rf, text=cls.display_name, bg=row_bg, fg=t["text"],
+                            font=(FONT_FAMILY, 8), wraplength=260, anchor="w", justify="left")
+            name.grid(row=0, column=1, sticky="ew")
+            st_lbl = tk.Label(rf, text="待运行", bg=row_bg, fg=t["text_muted"],
+                              font=(FONT_FAMILY, 8, "bold"), anchor="e")
+            st_lbl.grid(row=0, column=2, sticky="ne", padx=(4, 2))
+            detail = tk.Label(rf, bg=row_bg, fg=t["text_sub"], font=(FONT_FAMILY, 8),
+                              wraplength=310, anchor="w", justify="left")
+            detail.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(0, 4), pady=(0, 3))
+            detail.grid_remove()
+            name.bind("<Configure>", fit_text)
+            detail.bind("<Configure>", fit_text)
+            self._task_details[cls.task_id] = detail
             self._task_status_dots[cls.task_id] = dot
             self._task_status_labels[cls.task_id] = st_lbl
             self._task_row_index[cls.task_id] = i
@@ -5217,19 +5236,31 @@ class Nmd3AssistantGUI(tk.Tk):
             if dot:
                 dot.configure(text=dot_map.get(display_state, "○"), fg=c)
             if lbl:
-                status_text = {"completed":"今日已完成", "checked":"已巡检", "waiting":"等待复查",
-                               "pending":"待运行", "skipped":"已跳过", "running":"执行中",
-                               "partial":"未完成", "error":"异常"}.get(display_state, "待运行")
-                lbl.configure(text=status_text if display_state in ("completed", "checked", "waiting", "pending") else summary[:34], fg=c)
-            # Auto-scroll right-side progress list so the active/finished module is always visible!
-            if self._status_canvas is not None and task_id in self._task_row_index:
-                total = max(1, len(TASK_CLASSES))
-                row_i = self._task_row_index[task_id]
-                frac = max(0.0, min(1.0, (row_i - 1.5) / total))
-                try:
-                    self._status_canvas.yview_moveto(frac)
-                except Exception:
-                    pass
+                status_text = {"running": "执行中", "ok": "已完成", "partial": "未完成",
+                               "skipped": "已跳过", "error": "异常", "completed": "今日已完成",
+                               "checked": "已巡检", "waiting": "等待复查"}.get(display_state, "待运行")
+                lbl.configure(text=status_text, fg=c)
+                detail = self._task_details[task_id]
+                detail.configure(text=summary or "")
+                if summary and summary != status_text:
+                    detail.grid()
+                else:
+                    detail.grid_remove()
+                # A wrapped result may occupy several lines. Scroll by actual
+                # row bounds after layout, keeping the title visible.
+                canvas, row = self._status_canvas, lbl.master
+                def reveal():
+                    if not canvas.winfo_exists() or not row.winfo_exists():
+                        return
+                    box = canvas.bbox("all")
+                    if not box:
+                        return
+                    height = max(1, box[3] - box[1])
+                    top, bottom = canvas.yview()
+                    y, h = row.winfo_y(), row.winfo_height()
+                    if y < top*height or y+h > bottom*height:
+                        canvas.yview_moveto(max(0, y - 4) / height)
+                canvas.after_idle(lambda: canvas.after_idle(reveal))
             # Update matching Quick One-Stop button badge & inline banner live!
             if task_id in self._quick_button_map:
                 qb, orig_lbl = self._quick_button_map[task_id]
@@ -5276,6 +5307,8 @@ class Nmd3AssistantGUI(tk.Tk):
 
         target_only = set(only_task_ids) if only_task_ids else None
         for tid, lbl in self._task_status_labels.items():
+            self._task_details[tid].grid_remove()
+            self._task_details[tid].configure(text="")
             if target_only is not None and tid not in target_only:
                 lbl.configure(text="—", fg=self.theme["text_muted"])
             else:

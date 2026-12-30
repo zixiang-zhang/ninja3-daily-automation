@@ -51,6 +51,50 @@ class GuiAuditTests(unittest.TestCase):
             yield c
             yield from self.widgets(c)
 
+    def test_progress_keeps_status_and_wraps_entire_result_in_small_window(self):
+        app = self.app
+        original = app.geometry()
+        tid = "call_bounty_camp"
+        summary = "等待队友加入房间，正在重新搜索。未确认免费的接力已跳过。" * 3
+        try:
+            app.attributes("-alpha", 0)
+            app.geometry("1120x690+0+0")
+            app.deiconify()
+            app.update()
+            app._update_task_status(tid, "partial", summary)
+            app.update()
+            canvas = app._status_canvas
+            status = app._task_status_labels[tid]
+            row = status.master
+            detail = app._task_details[tid]
+            self.assertEqual(status.cget("text"), "未完成")
+            self.assertEqual(detail.cget("text"), summary)
+            self.assertGreater(detail.winfo_height(), status.winfo_height())
+            self.assertLessEqual(status.winfo_x() + status.winfo_reqwidth(), canvas.winfo_width())
+            self.assertLessEqual(detail.winfo_x() + detail.winfo_reqwidth(), canvas.winfo_width())
+            self.assertLessEqual(canvas.winfo_rootx() + canvas.winfo_width(),
+                                 app.winfo_rootx() + app.winfo_width())
+            self.assertLessEqual(row.winfo_y() + row.winfo_height(),
+                                 canvas.canvasy(canvas.winfo_height()) + 1)
+            for state, result, expected in (
+                ("ok", "本轮未刷出可加入的队伍", "已巡检"),
+                ("ok", "SS+ 悬赏次数已满", "今日已完成"),
+                ("skipped", "待开放后定时补做", "等待复查"),
+                ("pending", "新游戏日", "待运行"),
+            ):
+                app._update_task_status(tid, state, result)
+                app.update()
+                self.assertEqual(status.cget("text"), expected)
+                self.assertEqual(detail.cget("text"), result)
+                self.assertLessEqual(status.winfo_x() + status.winfo_reqwidth(), canvas.winfo_width())
+            app._update_task_status(tid, "running", "")
+            app.update()
+            self.assertFalse(detail.winfo_ismapped())
+        finally:
+            app.withdraw()
+            app.geometry(original)
+            app.attributes("-alpha", 1)
+
     def test_registered_buttons_and_visible_configurable_placeholders(self):
         app=self.app
         self.assertTrue(all(x["task_id"] in MODULE_FRONT_PAGE for x in list_module_specs()))
