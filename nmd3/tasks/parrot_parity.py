@@ -503,6 +503,7 @@ class JueshengXialuTask(SafeEventTask):
     当时无决胜狭路卡（时段/版本原因待开放验证），故决斗场优先、其余 hub 兜底。"""
 
     task_id = "juesheng_xialu"
+    checkpoint_exempt = True  # New event/league rewards may unlock later; only verified claims are acted on.
     display_name = "决胜狭路(活动巡检领奖/可选自动战斗)"
     parity_key = "juesheng_xialu"
     entry_keywords = ("决胜狭路",)
@@ -2936,9 +2937,32 @@ class WudaoDahuiTask(SafeEventTask):
         return dt.astimezone(cn_tz) if getattr(dt, "tzinfo", None) is not None else dt.replace(tzinfo=cn_tz)
 
     @classmethod
+    def calendar_phase(cls, now=None):
+        """Verified 27th tournament dates only; unknown editions use live checks."""
+        from datetime import datetime, timedelta, timezone
+        cn = cls._to_beijing_dt(now or datetime.now(timezone(timedelta(hours=8))))
+        day = (cn - timedelta(hours=5,minutes=5)).date().isoformat()
+        if day in ("2026-12-28", "2026-12-30", "2027-01-04", "2027-01-06"):
+            return "points"
+        if day in ("2026-12-29", "2026-12-31", "2027-01-05", "2027-01-07"):
+            return "knockout"
+        if "2026-12-28" <= day <= "2027-01-07":
+            return "off"
+        return "unknown"
+
+    def _checkpoint_can_skip(self, record):
+        # Only a phase with actual reward completion and no later stage today
+        # may seal the game day. Older phase-only records are not sufficient.
+        summary = record.get("summary", "")
+        return ("武道大会今日全部已核验完成" in summary and
+                (not self._claim_allowed()[0] or "领奖已核验" in summary))
+
+    @classmethod
     def knockout_guess_window_id(cls, cn_dt) -> Optional[str]:
         """Return the active Beijing-time knockout voting/reward window ID, or None outside windows."""
         dt = cls._to_beijing_dt(cn_dt)
+        if cls.calendar_phase(dt) in ("points", "off"):
+            return None
         mins = int(dt.hour) * 60 + int(dt.minute)
         for wid, start_m, end_m in cls.KNOCKOUT_GUESS_WINDOWS_CN:
             if start_m <= mins < end_m:
@@ -2949,6 +2973,8 @@ class WudaoDahuiTask(SafeEventTask):
     def seconds_until_next_guess_window(cls, cn_dt, done_windows=()) -> Optional[float]:
         """Seconds until the next uncompleted knockout voting/claim window starts today (Beijing time, 19:00~22:15)."""
         dt = cls._to_beijing_dt(cn_dt)
+        if cls.calendar_phase(dt) in ("points", "off"):
+            return None
         done = set(done_windows or ())
         cur_sec = int(dt.hour) * 3600 + int(dt.minute) * 60 + int(dt.second)
         if cur_sec < 19 * 3600 or cur_sec >= 22 * 3600 + 15 * 60:
@@ -4666,15 +4692,41 @@ class WudaoDahuiTask(SafeEventTask):
                 details.append("未回到武道大会总览，剩余分组待复核")
                 incomplete=True
                 break
-        if allow_claim and self._wudao_top_recheck:
+        from datetime import datetime, timedelta, timezone
+        cn_now = datetime.now(timezone(timedelta(hours=8)))
+        phase = self.calendar_phase(cn_now)
+        # A final camp receipt plus a final post-window scan is required to
+        # seal a knockout day; a single successful vote is not day completion.
+        final_camp_verified = False
+        if phase == "knockout" and (cn_now.hour*60+cn_now.minute >= 22*60+15 or cn_now.hour < 5):
+            try:
+                final_rec = self._checkpoint_store().get_record("_wudao_knockout_done",day=self._game_day(cn_now))
+                final_camp_verified = bool(final_rec and "淘汰赛蹲守完成" in final_rec.get("summary", "") and "已核验" in final_rec.get("summary", ""))
+            except Exception:
+                pass
+        top_status,top_summary="absent",""
+        if allow_claim and (self._wudao_top_recheck or phase=="off" or final_camp_verified):
             from nmd3.tasks.basic_daily import LimitedEventTask
             top_status,top_summary,_=LimitedEventTask.claim_wudao_top_from_home(self.nav)
             details.append(top_summary)
             if top_status=="partial":incomplete=True
-        # Multiple tournament phases can open on the same day; even a
-        # completely scanned phase is not equivalent to all-day completion.
-        result=super()._finish("partial" if incomplete else "skipped",
-                                details+["按实际阶段复核；不标全天完成"])
+        # Today's points and tomorrow's knockout are distinct, as is the
+        # next group. Only seal a day when there is no further stage today.
+        top_verified = (not allow_claim or (self._wudao_top_recheck and
+                        top_status == "ok" and all(f"{name}已领取" in top_summary
+                        for name, state, _ in states if state == "active")))
+        points_done = (phase == "points" and points_entered and not incomplete
+                       and top_verified and not self.knockout_only
+                       and not any(state in ("unknown", "knockout", "countdown") for _, state, _ in states))
+        off_done = (phase == "off" and not incomplete and (not allow_claim or top_status=="ok")
+                    and not any(state in ("active", "knockout") for _, state, _ in states))
+        knockout_done = (final_camp_verified and not incomplete and (not allow_claim or top_status=="ok")
+                         and not any(state in ("active", "knockout", "unknown") for _,state,_ in states))
+        if points_done or off_done or knockout_done:
+            result=super()._finish("ok", ["武道大会今日全部已核验完成" + ("；领奖已核验" if allow_claim else "；领奖未启用")]+details)
+        else:
+            result=super()._finish("partial" if incomplete else "skipped",
+                                    details+["待后续赛事阶段或时间窗口复核"])
         squad=self.cfg.get("squad",{}) or {}
         default_slot=int(squad.get("default_slot",0)) if squad.get("enabled",False) else 0
         if (points_entered or self._wudao_character_changed) and default_slot>0:
@@ -4697,6 +4749,7 @@ class ClanLeagueTask(SafeEventTask):
     """
 
     task_id = "clan_league"
+    checkpoint_exempt = True  # New event/league rewards may unlock later; only verified claims are acted on.
     display_name = "家族联赛(巡检领奖)"
     parity_key = "clan_league"
     entry_keywords = ("家族联赛",)

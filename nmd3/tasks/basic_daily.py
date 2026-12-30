@@ -346,6 +346,16 @@ class FriendRiceBallTask(BaseTask):
         d = self.cfg.get("daily", {})
         return bool(d.get("friend_rice_ball", True) or d.get("friend_list_extra_send", True))
 
+    def _checkpoint_can_skip(self, record):
+        # Only a real daily cap seals receipt; new friends may send more until then.
+        d = self.cfg.get("daily", {})
+        summary = record.get("summary", "")
+        counts = re.findall(r"(\d+)\s*/\s*(\d+)", summary.split("；")[0])
+        received = bool(counts and int(counts[-1][0]) >= int(counts[-1][1]) > 0)
+        sent = "已达每日赠送上限" in summary or bool(re.search(r"列表补送:\s*15人", summary))
+        return ((not d.get("friend_rice_ball", True) or received) and
+                (not d.get("friend_list_extra_send", True) or sent))
+
     def run(self) -> TaskResult:
         d = self.cfg.get("daily", {})
         want_receive = bool(d.get("friend_rice_ball", True))
@@ -459,7 +469,7 @@ class FriendRiceBallTask(BaseTask):
         self.nav.return_home()
         if not receive_verified:
             details.append("今日饭团未达领取上限或未核验，待新饭团")
-        return TaskResult(self.display_name, "ok" if receive_verified and not send_unverified else "partial", "；".join(details) or "已完成饭团互赠", details=details)
+        return TaskResult(self.display_name, "ok" if receive_verified and not send_unverified and (not want_send or send_cap_reached or sent_count >= 15) else "partial", "；".join(details) or "已完成饭团互赠", details=details)
 
 
 class RankPrestigeTask(BaseTask):
@@ -1017,6 +1027,13 @@ class BattlePassTask(BaseTask):
 
     # Exact 5 milestone chests along bottom of 每日试炼 (calibrated on e02c_bp_daily.png): (cx, required_points)
     DAILY_CHESTS = ((707, 10), (824, 20), (940, 30), (1055, 40), (1172, 50))
+
+    def _checkpoint_can_skip(self, record):
+        # At 150 the daily trial progress is full; lower values may unlock
+        # additional objectives as the rest of the daily tasks finish.
+        m = re.search(r"今日试炼进度\s*[:：]?\s*(\d+)", record.get("summary", ""))
+        return bool(m and int(m[1]) >= 150)
+
 
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("daily", {}).get("battlepass_claim", True))
@@ -2026,6 +2043,7 @@ class RedeemCodeTask(BaseTask):
 
     task_id = "redeem_codes"
     display_name = "兑换码自动获取与兑换"
+    checkpoint_exempt = True  # New codes can appear at any time; ledger deduplicates UI actions.
 
     # Calibrated 1280x720 coordinates (verified on exp_redeem_modal.png & probe_5_after_ldconsole.png)
     BTN_REDEEM_ICON = (165, 575)

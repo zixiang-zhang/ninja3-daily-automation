@@ -46,6 +46,26 @@ class ClanDailyTask(BaseTask):
             or c.get("abyss_enabled", False)
         )
 
+    def _checkpoint_can_skip(self, record):
+        c = self.cfg.get("clan", {})
+        summary = record.get("summary", "")
+        # Daily hall tasks are independent of the time-gated war and abyss.
+        if c.get("pray_free", True) and "免费祈福已完成(已核验" not in summary:
+            return False
+        if c.get("boss_claim_and_run", True) and "本周首领全部击杀并核验领奖" not in summary:
+            return False
+        if c.get("prep_dungeon", True) and "备战副本3个模块奖励全部已领取" not in summary:
+            return False
+        if c.get("clan_war", True) and self._clan_war_schedule_state()[0] == "active" and not self._is_clan_war_done_today():
+            return False
+        from datetime import datetime, timezone, timedelta
+        cn = datetime.now(timezone(timedelta(hours=8)))
+        if c.get("abyss_enabled", False) and cn.weekday() == 4 and cn.hour == 20:
+            rec = self._checkpoint_store().get_record("_scheduled_abyss_friday", day=self._game_day())
+            if not rec and not re.search(r"深渊挑战完成\s+[1-9]\d*\s*场（已结算）", summary):
+                return False
+        return True
+
     @staticmethod
     def _has_right_room_blue_portal(img) -> bool:
         """Fast <1ms HSV detector for the vivid neon-blue abyss/prep portal in Clan Right Hall (x=1050..1245, y=300..570).

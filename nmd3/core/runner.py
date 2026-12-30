@@ -230,6 +230,12 @@ def scheduled_game_event_ids(cfg,now=None):
         w_win = WudaoDahuiTask.knockout_guess_window_id(cn)
         if w_win is not None:
             due.append(w_win)
+        elif WudaoDahuiTask.calendar_phase(cn)=="knockout" and (cn.hour*60+cn.minute >= 22*60+15 or cn.hour < 5):
+            # One last verified scan after all documented voting/claim windows.
+            due.append("wudao_guess_final_verify")
+    if (w_duel.get("wudao_dahui",False) and WudaoDahuiTask.calendar_phase(cn)=="points"
+            and 20*60 <= cn.hour*60+cn.minute < 21*60+30):
+        due.append("wudao_points_open")
     return due
 
 
@@ -362,6 +368,8 @@ class DailyRunner:
         )
         cn = dt.astimezone(cn_tz)
         today_str = cn.strftime("%Y-%m-%d")
+        if WudaoDahuiTask.calendar_phase(cn) in ("points", "off"):
+            return None
         mins = cn.hour * 60 + cn.minute
         if 19 * 60 + 30 <= mins < 19 * 60 + 55 and champion_done_date != today_str:
             return ("champion", "北京时间19:30武道大会冠军竞猜已开启，停下当前任务优先前往竞猜")
@@ -544,6 +552,7 @@ class DailyRunner:
     TIMED_MAINTENANCE_IDS: tuple = (
         "beast_patrol",
         "friend_rice_ball",
+        "redeem_codes",
         "mail_claim",
         "red_dot_sweep",
         "battlepass_claim",
@@ -620,7 +629,15 @@ class DailyRunner:
         # The short voting window must not queue behind a whole 3V3 session.
         for event in sorted(due, key=lambda e: not e.startswith("wudao_guess_")):
             key="_scheduled_"+event
+            if event.startswith("wudao_"):
+                done = store.get_record(WudaoDahuiTask.task_id,day=game_day)
+                if done and WudaoDahuiTask(self.nav,self.cfg)._checkpoint_can_skip(done):
+                    continue
             event_record = store.get_record(key,day=game_day)
+            if event == "wudao_guess_final_verify":
+                camp = store.get_record("_wudao_knockout_done",day=game_day)
+                if not camp or "淘汰赛蹲守完成" not in camp.get("summary", ""):
+                    continue  # No proof of final camp; don't repeatedly reopen a settled overview.
             if event == "mode_3v3_open":
                 # Normal module execution and the scheduled hook share the same
                 # verified game-day evidence; changing claim-only to auto-match
@@ -628,7 +645,14 @@ class DailyRunner:
                 record = store.get_record(Mode3v3Task.task_id,day=game_day)
                 if any(r and Mode3v3Task.verified_daily_summary(r.get("summary",""),self.cfg) for r in (record,event_record)):
                     continue
+            elif event == "wudao_points_open":
+                rec = store.get_record(WudaoDahuiTask.task_id, day=game_day)
+                if rec and WudaoDahuiTask(self.nav,self.cfg)._checkpoint_can_skip(rec):
+                    continue
             elif event_record:
+                continue
+            retry_after = getattr(self, "_scheduled_retry_after", {})
+            if now is None and event != "mode_3v3_open" and time.monotonic() < retry_after.get((str(game_day), event), 0):
                 continue
             self.nav.check_control()
             verified = False
@@ -651,12 +675,17 @@ class DailyRunner:
                     # reward/task progress before starting any ordinary match.
                     result=task.execute(force=False)
                     verified=(result.status=="ok" and result.write_checkpoint and Mode3v3Task.verified_daily_summary(result.summary,self.cfg))
+                elif event == "wudao_points_open":
+                    task=WudaoDahuiTask(self.nav,self.cfg)
+                    self._notify(task.task_id,"running","武道积分赛已开放，核验今日奖励...")
+                    result=task.execute(force=False)
+                    verified=(result.status == "ok" or "今日已完成(checkpoint" in result.summary)
                 elif event.startswith("wudao_guess_"):
                     task=WudaoDahuiTask(self.nav,self.cfg)
                     task.knockout_only = True
                     self._notify(task.task_id,"running",f"武道大会竞猜窗口({event})自动跟风投票/领奖...")
                     result=task.execute(force=True)
-                    verified=(result.status in ("ok","skipped"))
+                    verified=(result.status == "ok" if event == "wudao_guess_final_verify" else result.status in ("ok","skipped"))
                 else:
                     task=ClanDailyTask(self.nav,self.cfg)
                     self._notify(task.task_id,"running","周五北京时间20点深渊...")
@@ -666,7 +695,17 @@ class DailyRunner:
                     import re
                     verified=bool(re.search(r"深渊挑战完成\s+[1-9]\d*\s*场（已结算）",result.summary or ""))
                 ran+=1
-                self._notify(task.task_id,result.status,result.summary)
+                if event == "arena_rank_reward" and verified:
+                    full = store.get_record(ArenaDailyTask.task_id, day=game_day)
+                    if full and task._checkpoint_can_skip(dict(full, summary=full.get("summary", "")+"；"+result.summary)):
+                        merged = full.get("summary", "").replace("未到北京时间21:00排行榜领奖时间，等待晚间调度", "")
+                        merged = merged.strip("；") + "；" + result.summary
+                        self._notify(task.task_id, "ok", merged)
+                        self._merge_interleaved_result(task.task_id, replace(result, summary=merged))
+                    else:
+                        self._notify(task.task_id, "partial", result.summary + "；其余竞技场日常尚未核验")
+                else:
+                    self._notify(task.task_id,result.status,result.summary)
                 if event == "mode_3v3_open" and verified:
                     self._merge_interleaved_result(task.task_id, result)
                     self._remember_safe_daily_retry(Mode3v3Task, result)
@@ -678,6 +717,9 @@ class DailyRunner:
                 logger.warning("[定时赛事] %s 未核验: %s，留待下次安全巡检",event,exc)
                 self.nav.return_home(max_steps=8)
             finally:
+                if not verified and now is None and event != "mode_3v3_open":
+                    retry_after[(str(game_day), event)] = time.monotonic() + 120
+                    self._scheduled_retry_after = retry_after
                 # A failed Home check or exception must not immediately
                 # interrupt the same long-running bounty/region camp again.
                 if event == "mode_3v3_open":
@@ -805,7 +847,20 @@ class DailyRunner:
         return ran
 
     def _notify(self, task_id: str, status: str, summary: str) -> None:
-        if self._on_task_update:
+        if status == "skipped" and "今日已完成(checkpoint" in (summary or ""):
+            try:
+                task = get_task_registry()[task_id](self.nav,self.cfg)
+                rec = task._checkpoint_store().get_record(task_id, day=task._game_day())
+                previous = rec.get("summary", "") if rec else ""
+                if task_id == "arena_daily":
+                    rank = task._checkpoint_store().get_record("_scheduled_arena_rank_reward", day=task._game_day())
+                    if rank:
+                        previous = previous.replace("未到北京时间21:00排行榜领奖时间，等待晚间调度", "排行榜奖励今日已领(已核验)")
+                if previous:
+                    summary += "；" + previous
+            except Exception:
+                pass
+        if getattr(self, "_on_task_update", None):
             try:
                 self._on_task_update(task_id, status, summary)
             except Exception:
@@ -1002,6 +1057,13 @@ class DailyRunner:
                     # 5-minute Wudao knockout voting windows cannot wait behind 10+ minutes of other dailies!
                     if not force_single and cls.task_id != WudaoDahuiTask.task_id:
                         self._run_due_scheduled_game_events(only_prefix="wudao_guess_")
+                        if WudaoDahuiTask.task_id in self._active_result_slots:
+                            self._run_due_scheduled_game_events(only_prefix="wudao_points_")
+                    if (not force_single and cls.task_id != ArenaDailyTask.task_id
+                            and ArenaDailyTask.task_id in self._active_result_slots):
+                        # After the normal Arena pass, a run crossing 21:00
+                        # must not miss the separate evening reward.
+                        self._run_due_scheduled_game_events(only_prefix="arena_rank_reward")
                     # If 3V3 was skipped earlier in this run before Beijing 11:00 and 11:00 has now arrived,
                     # pick it up immediately at this safe Home boundary (never wait until night or skip it!).
                     if mode_3v3_skipped_before_open and not force_single and Mode3v3Task.daily_open_window():
@@ -1072,6 +1134,12 @@ class DailyRunner:
                                     task.stay_in_hub = True
                                 break
 
+                    if cls.task_id == ArenaDailyTask.task_id and not force_single and "arena_rank_reward" in scheduled_game_event_ids(self.cfg):
+                        # With a valid earlier daytime checkpoint, service only the
+                        # time-gated reward, not the whole Arena module again.
+                        previous = task._checkpoint_store().get_record(cls.task_id, day=task._game_day())
+                        if previous and task._checkpoint_can_skip(dict(previous, summary=previous.get("summary", "")+"；已领排行榜奖励")):
+                            self._run_due_scheduled_game_events(only_prefix="arena_rank_reward")
                     self._notify(cls.task_id, "running", "执行中...")
                     # Avoid self-preempting when clan_daily / wudao_dahui itself is running
                     is_clan_self = cls.task_id in (ClanDailyTask.task_id, WudaoDahuiTask.task_id)
@@ -1188,6 +1256,10 @@ class DailyRunner:
             if mode_3v3_skipped_before_open and not cascade_aborted and not force_single and Mode3v3Task.daily_open_window():
                 mode_3v3_skipped_before_open = False
                 self._run_due_scheduled_game_events(only_prefix="mode_3v3_")
+
+            if not cascade_aborted and not force_single:
+                self._run_due_scheduled_game_events(only_prefix="arena_rank_reward")
+                self._run_due_scheduled_game_events(only_prefix="wudao_points_")
 
             # Automatic rice-ball recovery retry pass: after all other tasks (which may collect rice balls from
             # mail / friends / shop / battlepass / events or let natural regeneration tick!) finish, re-check Home
@@ -1372,6 +1444,9 @@ class DailyRunner:
                         retry_at = 0.0
                         retry_streak = 0
                         self._pending_rice_ball_ids.clear()
+                    if last_full_day is not None:
+                        for cls in TASK_CLASSES:
+                            self._notify(cls.task_id, "pending", "新游戏日，等待执行")
                     logger.info("[定时调度] 开始新一轮全量日常任务 (游戏日: %s)", effective_day)
                     day_results = self.run_once(mode_label="24h定时全量")
                     pending_daily_ids = self._daily_retry_ids(day_results)
@@ -1404,6 +1479,12 @@ class DailyRunner:
                     if not seconds_to_reset(datetime.now(cn_tz), effective_day, reset_h, reset_m):
                         continue
                     self._run_due_scheduled_game_events()
+                    registry = get_task_registry()
+                    dynamic_ids = [tid for tid in ("redeem_codes", "red_dot_sweep", "friend_rice_ball", "battlepass_claim", "clan_league")
+                                   if tid in registry and tid not in ran_this_poll and self._safe_is_enabled(registry[tid](self.nav,self.cfg))]
+                    if dynamic_ids:
+                        self.run_once(only_task_ids=dynamic_ids,mode_label="24h动态奖励巡检",force=False)
+                        ran_this_poll.update(dynamic_ids)
                     home_img=self.nav.capture(check_drift=False)
                     pending_rice_ball_ids = [t for t in self._pending_rice_ball_ids if t not in ran_this_poll]
                     if pending_rice_ball_ids:
@@ -1459,7 +1540,7 @@ class DailyRunner:
                             logger.info("[武道大会竞猜调度] 距下轮竞猜/领奖窗口约 %.0f 秒，缩短休眠至 %.0f 秒精准唤醒！", w_wait, sleep_sec)
                     # Also wake right at 19:58 Beijing if knockout camp hasn't run today yet!
                     _now_s = _now_cn.hour * 3600 + _now_cn.minute * 60 + _now_cn.second
-                    if getattr(self, "_wudao_knockout_done_cn_date", "") != _now_cn.strftime("%Y-%m-%d") and 19 * 3600 <= _now_s < 19 * 3600 + 58 * 60:
+                    if WudaoDahuiTask.calendar_phase(_now_cn) not in ("points", "off") and getattr(self, "_wudao_knockout_done_cn_date", "") != _now_cn.strftime("%Y-%m-%d") and 19 * 3600 <= _now_s < 19 * 3600 + 58 * 60:
                         _to_camp = float(19 * 3600 + 58 * 60 + 5 - _now_s)
                         if _to_camp < sleep_sec:
                             sleep_sec = max(20.0, _to_camp)
@@ -1485,7 +1566,19 @@ class DailyRunner:
                                     "[3V3防关闭调度] 3V3每日任务尚未完成且距关闭仅剩 %.0f 分钟，缩短休眠至 5 分钟及时补完！",
                                     Mode3v3Task.remaining_open_minutes(_now_cn3),
                                 )
-                sleep_sec = min(sleep_sec, seconds_to_reset(datetime.now(cn_tz), effective_day, reset_h, reset_m))
+                sleep_now = datetime.now(cn_tz)
+                # Wake exactly at the next known timed event, not a whole poll late.
+                arena_cfg = (self.cfg.get("duel", {}) or {}).get("arena", {}) or {}
+                targets = []
+                if arena_cfg.get("enabled", True) and arena_cfg.get("claim_daily_rank_reward", True):
+                    targets.append((21, 0))
+                if w_duel_d.get("wudao_dahui", False) and WudaoDahuiTask.calendar_phase(sleep_now) == "points":
+                    targets.append((20, 0))
+                for hour, minute in targets:
+                    until=(sleep_now.replace(hour=hour, minute=minute, second=0, microsecond=0)-sleep_now).total_seconds()
+                    if until > 0:
+                        sleep_sec=min(sleep_sec, until + 2)
+                sleep_sec = min(sleep_sec, seconds_to_reset(sleep_now, effective_day, reset_h, reset_m))
                 if sleep_sec <= 0:
                     continue
                 logger.info("[定时调度] 本轮完成，等待 %.1f 分钟后再次巡检...", sleep_sec / 60.0)

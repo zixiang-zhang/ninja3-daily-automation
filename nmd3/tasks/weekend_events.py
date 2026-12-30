@@ -21,6 +21,12 @@ class WeekendEventTask(BaseTask):
     display_name = "周末活动领奖与自动任务(轮换通用)"
     hub_key = "assembly"
 
+    def _checkpoint_can_skip(self, record):
+        # An event's current reward absence or completed settlement does not
+        # prove every later time-gated reward has opened. Off-weekend absence
+        # is definitive for the game day, otherwise preserve real rechecks.
+        return "非周末时段，集会所无周末活动" in record.get("summary", "")
+
     KNOWN_EVENTS = ("同屏竞速", "多人竞速", "忍界乱斗", "光影忍法帖", "忍者委托", "讨伐鬼族", "逆袭悬赏", "藏宝图", "深渊军团")
     # 排位确认文案（裸「排位模式」按钮标签不算，确认类文案才中止）
     RANKED_CONFIRM_KEYWORDS = ("排位赛", "排位匹配", "进入排位", "确认排位", "排位确认",

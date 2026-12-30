@@ -5196,6 +5196,8 @@ class Nmd3AssistantGUI(tk.Tk):
         return parts[1] if len(parts) == 2 else label
 
     def _update_task_status(self, task_id: str, status: str, summary: str) -> None:
+        from nmd3.core.task_progress import progress_state
+        display_state = progress_state(task_id, status, summary)
         t = self.theme
         color_map = {
             "running": t["accent"],
@@ -5203,17 +5205,22 @@ class Nmd3AssistantGUI(tk.Tk):
             "partial": t["warn"],
             "skipped": t["text_muted"],
             "error": t["danger"],
+            "completed": t["success"], "checked": t["accent"], "waiting": t["warn"],
         }
-        dot_map = {"running": "▶", "ok": "✓", "partial": "△", "skipped": "○", "error": "✕"}
+        dot_map = {"running": "▶", "ok": "✓", "partial": "△", "skipped": "○", "error": "✕",
+                   "completed": "✓", "checked": "✓", "waiting": "◷"}
 
         def _apply():
             lbl = self._task_status_labels.get(task_id)
             dot = self._task_status_dots.get(task_id)
-            c = color_map.get(status, t["text_sub"])
+            c = color_map.get(display_state, t["text_sub"])
             if dot:
-                dot.configure(text=dot_map.get(status, "○"), fg=c)
+                dot.configure(text=dot_map.get(display_state, "○"), fg=c)
             if lbl:
-                lbl.configure(text=summary[:34], fg=c)
+                status_text = {"completed":"今日已完成", "checked":"已巡检", "waiting":"等待复查",
+                               "pending":"待运行", "skipped":"已跳过", "running":"执行中",
+                               "partial":"未完成", "error":"异常"}.get(display_state, "待运行")
+                lbl.configure(text=status_text if display_state in ("completed", "checked", "waiting", "pending") else summary[:34], fg=c)
             # Auto-scroll right-side progress list so the active/finished module is always visible!
             if self._status_canvas is not None and task_id in self._task_row_index:
                 total = max(1, len(TASK_CLASSES))

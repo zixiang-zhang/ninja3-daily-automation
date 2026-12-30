@@ -50,7 +50,11 @@ class ArenaDailyTask(BaseTask):
         summary=record.get("summary","")
         if (a.get("claim_daily_rank_reward", True) and self.rank_reward_window()
                 and not any(k in summary for k in ("已领排行榜奖励", "排行榜奖励今日已领(已核验)"))):
-            return False  # Daytime daily completion does not seal the 21:00 grant.
+            # The narrow evening hook records its own verified reward. Once it
+            # is done, a daytime checkpoint remains valid without reentering.
+            rank = self._checkpoint_store().get_record("_scheduled_arena_rank_reward", day=self._game_day())
+            if not rank or not any(k in rank.get("summary", "") for k in ("已领排行榜奖励", "排行榜奖励今日已领(已核验)")):
+                return False
         if a.get("cat_lottery_claim_chests",False) and not any(k in summary for k in ("已领累计箱(已核验","累计箱已无待领(按钮已灰置)")):
             return False
         if a.get("cat_lottery_enabled",False) and "竞技币已抽完" not in summary:return False
@@ -1557,7 +1561,11 @@ class ArenaDailyTask(BaseTask):
 
         # Daily rank check shares the dedicated 21:00 scheduler entry.
         if a_cfg.get("claim_daily_rank_reward", True) and not still_pre_group:
-            img, rank_status, rank_msg = self._claim_rank_reward_from_lobby(img)
+            rank_record = self._checkpoint_store().get_record("_scheduled_arena_rank_reward", day=self._game_day())
+            if rank_record and any(k in rank_record.get("summary", "") for k in ("已领排行榜奖励", "排行榜奖励今日已领(已核验)")):
+                rank_status, rank_msg = "already", "排行榜奖励今日已领(已核验)"
+            else:
+                img, rank_status, rank_msg = self._claim_rank_reward_from_lobby(img)
             details.append(rank_msg)
             if rank_status in ("claimed", "already"):
                 already_in_group = True
