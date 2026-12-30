@@ -360,7 +360,7 @@ def review_missing_positions(route, result, root):
                 x = progress_position(img)
                 if x is None or target.get("progress_px") is None or abs(x-target["progress_px"]) > 3:
                     continue
-                sig = scene_signature(img)
+                sig = getattr(reference, "signature", scene_signature)(img)
                 ids = np.flatnonzero(abs(reference.times - key) <= .24)
                 if sig is not None and len(ids):
                     score = float(np.einsum("ij,j->i", reference.frames[ids], sig).max())
@@ -474,7 +474,7 @@ class SpatialJumpGate:
                 if self.scene_clock is not None:
                     expected_ref=key+(target-dist)/1000.
                     ids=np.where(abs(self.scene_clock.times-expected_ref)<=.32)[0]
-                    sig=scene_signature(img)
+                    sig = getattr(self.scene_clock, "signature", scene_signature)(img)
                     # A progress marker narrows the search to this platform. In
                     # its absence require a distinct scene match (multiplayer).
                     if sig is None or not len(ids):

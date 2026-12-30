@@ -3,9 +3,11 @@ from __future__ import annotations
 import logging
 import math
 import threading
+from zipfile import BadZipFile
 from pathlib import Path
 import cv2
 import numpy as np
+from nmd3.core.route_sections import SectionClock, automatic_sections, terrain_image, terrain_vector
 
 log=logging.getLogger("nmd3.route")
 SAMPLE_PERIOD=.10
@@ -100,6 +102,7 @@ def load_progress_guard(route,root):
 
 class RouteTrace:
     def __init__(self):
+        self.terrain = []
         self.times=[];self.frames=[];self.timers=[];self.poses=[];self.progress=[];self._lock=threading.Lock()
     def add(self,t,img):
         if t<0 or (self.times and t-self.times[-1]<SAMPLE_PERIOD):return
@@ -107,14 +110,16 @@ class RouteTrace:
         if sig is not None:
             timer=timer_signature(img)
             with self._lock:
+                self.terrain.append(terrain_image(img))
                 self.times.append(float(t));self.frames.append(sig)
                 self.timers.append(timer if timer is not None else np.zeros(864,dtype=np.float32));self.poses.append(pose_signature(img));pos=progress_position(img);self.progress.append(pos if pos is not None else -1.)
     def save(self,path):
         with self._lock:
             if len(self.times)<5:return False
+            terrain = np.array(self.terrain, dtype=np.uint8)
             t=np.array(self.times);frames=np.array(self.frames,dtype=np.float16);timers=np.array(self.timers,dtype=np.float16);poses=np.array(self.poses,dtype=np.float16);progress=np.array(self.progress,dtype=np.float32)
         path.parent.mkdir(parents=True,exist_ok=True)
-        np.savez_compressed(path,t=t,frames=frames,timers=timers,poses=poses,progress=progress)
+        np.savez_compressed(path,t=t,frames=frames,timers=timers,poses=poses,progress=progress,terrain=terrain)
         return True
 
 def _recording_path(root,value):
@@ -148,6 +153,8 @@ def export_default_trace(route,root,stem):
             t=np.asarray(d["t"],dtype=float);f=np.asarray(d["frames"],dtype=np.float16)
             if t.ndim!=1 or not 5<=len(t)<=10000 or f.shape!=(len(t),9216) or not np.isfinite(t).all() or not np.isfinite(f).all() or not np.all(np.diff(t)>0):return ""
             arrays={"t":t,"frames":f}
+            if "terrain" in d and d["terrain"].shape == (len(t), 28, 52):
+                arrays["terrain"] = d["terrain"].astype(np.uint8)
             for key,width in (("timers",864),("poses",1344)):
                 if key in d:
                     arr=np.asarray(d[key],dtype=np.float16)
@@ -159,7 +166,8 @@ def export_default_trace(route,root,stem):
         folder.mkdir(parents=True,exist_ok=True)
         if folder.resolve().parent.parent!= (base/"routes").resolve():return ""
         import hashlib,uuid
-        digest=hashlib.sha256(t.tobytes()+f.tobytes()).hexdigest()[:12]
+        digest=hashlib.sha256(t.tobytes()+f.tobytes()+
+                              (arrays["terrain"].tobytes() if "terrain" in arrays else b"")).hexdigest()[:12]
         path=folder/(stem+"_"+digest+".npz")
         tmp=folder/(stem+"_"+uuid.uuid4().hex[:8]+".tmp.npz")
         if not path.is_file():np.savez_compressed(tmp,**arrays);tmp.replace(path)
@@ -168,14 +176,29 @@ def export_default_trace(route,root,stem):
 
 
 def load_route_trace(route,root):
+    sectioned = getattr(route, "clock_mode", "") == "sections"
+    fresh = (getattr(route, "validation_state", "") == "draft"
+             and getattr(route, "clock_mode", "") == "absolute" and route.touch_frames
+             and route.segment in ("first", "second") and route.map_name != "炎之窟"
+             and not getattr(route, "spatial_anchors", None))
     path=_trace_path(root,getattr(route,"visual_trace",""))
     if path:
         try:
             with np.load(path,allow_pickle=False) as data:
                 t=data["t"].astype(float);frames=data["frames"].astype(np.float32);timers=data["timers"].astype(np.float32) if "timers" in data else None
+                if ((sectioned or fresh) and "terrain" in data and t.ndim == 1
+                        and 10 <= len(t) <= 10000 and data["terrain"].shape == (len(t), 28, 52)
+                        and np.isfinite(t).all() and 0 < t[-1] < 3600):
+                    terrain = [terrain_vector(img) for img in data["terrain"]]
+                    return SectionClock(automatic_sections(route, t[-1]), t, terrain)
+            if sectioned:
+                return None
             if t.ndim==1 and frames.shape==(len(t),9216) and len(t)>=5 and np.all(np.diff(t)>0) and np.isfinite(frames).all():
                 return VisualClock(t,frames,timers)
-        except (OSError,ValueError,KeyError):pass
+        except (OSError, ValueError, KeyError, BadZipFile, EOFError):
+            log.warning("[跑法] 地标文件无法读取，跳过该文件")
+    if sectioned:
+        return None
     # Older user drafts already have video; decode before entering game, not after HUD.
     path=_recording_path(root,getattr(route,"recording_video",""))
     if path:

@@ -384,7 +384,7 @@ class Nmd3AssistantGUI(tk.Tk):
                                 start_file=BASE_DIR / "routes" / "recordings" / f"{video_id}_start.jpg"
                                 start_file.parent.mkdir(parents=True,exist_ok=True)
                                 if cv2.imwrite(str(start_file),img):self._route_start_frame=start_file.relative_to(BASE_DIR).as_posix()
-                                def _start_video():
+                                def _start_video(video_recorder=video_recorder, combat_started_at=combat_started_at):
                                     try:
                                         video_recorder.start()
                                         video_recorder.mark_alignment(combat_started_at)
@@ -784,6 +784,42 @@ class Nmd3AssistantGUI(tk.Tk):
             self._route_comparison_window = RouteComparisonWindow(self, Route.load(path), BASE_DIR)
         except (OSError, ValueError, tk.TclError) as exc:
             self._route_status.config(text=f"无法打开对比窗口，{exc}")
+
+    def _tree_trial(self):
+        """Arm just one user-started battle without touching daily task state."""
+        from nmd3.tasks.prep_tree_route import run_tree_trial
+        if self._route_busy():
+            messagebox.showinfo("正在运行", "请先停止其他任务、录制或验证。")
+            return
+        try:
+            cfg = self._collect_ui_into_cfg(copy.deepcopy(self.cfg), strict=True)
+        except (ValueError, tk.TclError) as exc:
+            self._tree_status.config(text=f"请检查设置，{exc}")
+            return
+        stop = threading.Event()
+        self._route_verify_stop_event = stop
+        self._tree_start.config(state="disabled")
+        self._tree_stop.config(state="normal")
+        self._tree_status.config(text="正在核验雷电中的神木备战页…")
+
+        def worker():
+            def notify(text):
+                logging.info("[神木验证] %s", text)
+                self.after(0, lambda: self._tree_status.config(text=text))
+
+            def finish():
+                self._route_verify_stop_event = None
+                self._tree_start.config(state="normal")
+                self._tree_stop.config(state="disabled")
+
+            try:
+                run_tree_trial(cfg, stop, notify, BASE_DIR)
+            except Exception as exc:
+                notify(f"验证未完成，{exc}")
+            finally:
+                self.after(0, finish)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _route_verify_replay(self) -> None:
         """Thin GUI wrapper: logic lives in nmd3.core.route_verify."""
@@ -3235,7 +3271,21 @@ class Nmd3AssistantGUI(tk.Tk):
                 ("parrot.clan.chest_screenshot", "箱子奖励截图", cl.get("chest_screenshot", True), "未实现"),
             ], cols=2)
 
-            c = card("备战SSS（忍阶任务）", parent=parents.get("family"), unimplemented=True)
+            c = card("拯救神木 · 分段跑法", parent=parents.get("family"), status_badge="单局验证")
+            note(c, "先打开神木备战页，保持雷电可见。点下方按钮，待就绪后手动点游戏内的挑战。建议三段跳，不接力。")
+            row = tk.Frame(c.body, bg=t["surface"])
+            row.pack(fill="x", padx=8, pady=4)
+            self._tree_start = tk.Button(row, text="验证神木跑法", command=self._tree_trial,
+                                         bg=t["accent"], fg="white", relief="flat", padx=10)
+            self._tree_start.pack(side="left")
+            self._tree_stop = tk.Button(row, text="停止验证", state="disabled", relief="flat",
+                                        command=lambda: self._route_verify_stop_event.set())
+            self._tree_stop.pack(side="left", padx=8)
+            self._tree_status = tk.Label(c.body, text="草稿 · 目标为单局 120 个，不会自动刷取",
+                                         bg=t["surface"], fg=t["text_sub"], wraplength=490,
+                                         justify="left", anchor="w")
+            self._tree_status.pack(fill="x", padx=8, pady=3)
+            c = card("备战SSS（自动刷取）", parent=parents.get("family"), unimplemented=True)
             checks(c, [("parrot.clan.prep_sss", "启用备战SSS独立刷取（开启后仅执行此项）", cl.get("prep_sss", False))], cols=1)
             combo_row(c, "目标任务:", "parrot.clan.prep_sss_task", cl.get("prep_sss_task", "拯救神木[三段跳忍者]"),
                       ["拯救神木[三段跳忍者]", "守护春日祭[三段跳忍者+非卡屏主武器(忍刀雷顿)]",
@@ -3877,7 +3927,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 cur_row += 1
             return cell
 
-        def _make_mark(parent: tk.Widget, changed: bool) -> tk.Label:
+        def _make_mark(parent: tk.Widget, changed: bool, side="left") -> tk.Label:
             lbl = tk.Label(
                 parent,
                 text="●临时" if changed else "",
@@ -3885,7 +3935,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 fg=t["accent"],
                 font=(FONT_FAMILY, 8),
             )
-            lbl.pack(side="left", padx=(4, 0))
+            lbl.pack(side=side, padx=(4, 0))
             return lbl
 
         for path, label in specs:
@@ -3984,13 +4034,12 @@ class Nmd3AssistantGUI(tk.Tk):
                 tk.Label(cell, text=f"{label}:", bg=bg_c, fg=t["text"],
                          font=(FONT_FAMILY, 9), anchor="w").pack(side="left", padx=(0, 6))
                 bvars: Dict[str, tk.BooleanVar] = {}
-                mark_lbl = None
+                mark_lbl = _make_mark(cell, changed, side="right")
 
-                def _on_multi(p=path, ch=choices, bv_map=bvars):
+                def _on_multi(p=path, ch=choices, bv_map=bvars, mk=mark_lbl):
                     picked = [raw for raw, _disp in ch if bv_map[str(raw)].get()]
                     is_ov = self._set_module_test_override(p, picked, rerender=False)
-                    if mark_lbl is not None:
-                        mark_lbl.configure(text="●临时" if is_ov else "")
+                    mk.configure(text="●临时" if is_ov else "")
 
                 for raw, disp in choices:
                     bv = tk.BooleanVar(value=(str(raw) in cur_set))
@@ -3999,7 +4048,6 @@ class Nmd3AssistantGUI(tk.Tk):
                         cell, disp, bv, self.icons, t,
                         bg_hex=bg_c, font_size=9, command=_on_multi,
                     ).pack(side="left", padx=(0, 8))
-                mark_lbl = _make_mark(cell, changed)
 
             elif kind == "slots":
                 cnt = int(wspec.get("count", 6))
@@ -4010,13 +4058,12 @@ class Nmd3AssistantGUI(tk.Tk):
                 tk.Label(cell, text=f"{label}:", bg=bg_c, fg=t["text"],
                          font=(FONT_FAMILY, 9), anchor="w").pack(side="left", padx=(0, 5))
                 slot_vars: List[tk.StringVar] = []
-                mark_lbl = None
+                mark_lbl = _make_mark(cell, changed, side="right")
 
-                def _on_slot(_e=None, p=path, svs=slot_vars):
+                def _on_slot(_e=None, p=path, svs=slot_vars, mk=mark_lbl):
                     vals = [sv.get() for sv in svs]
                     is_ov = self._set_module_test_override(p, vals, rerender=False)
-                    if mark_lbl is not None:
-                        mark_lbl.configure(text="●临时" if is_ov else "")
+                    mk.configure(text="●临时" if is_ov else "")
 
                 for s_i in range(cnt):
                     sv = tk.StringVar(value=str(cur_list[s_i]))
@@ -4024,7 +4071,6 @@ class Nmd3AssistantGUI(tk.Tk):
                     cb = self._make_combo(cell, sv, slot_opts, width=6)
                     cb.pack(side="left", padx=2)
                     cb.bind("<<ComboboxSelected>>", _on_slot)
-                mark_lbl = _make_mark(cell, changed)
 
             else:  # text / list_str
                 tk.Label(cell, text=f"{label}:", bg=bg_c, fg=t["text"],

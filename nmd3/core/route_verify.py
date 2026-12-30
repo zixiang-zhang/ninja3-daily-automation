@@ -406,10 +406,15 @@ def _run_verify_steps(
     from nmd3.core.route_sync import load_route_trace, observed_marker, FullRouteGuard, load_progress_guard
     # A fresh/draft recording with an actual trace can use conservative
     # landmark calibration. Preserve the replay mode of already verified routes.
-    use_adaptive=(getattr(route,"clock_mode","absolute")=="adaptive" or
+    use_adaptive=(getattr(route,"clock_mode","absolute") in ("adaptive", "sections") or
                   (getattr(route,"validation_state","")=="draft" and bool(getattr(route,"visual_trace",""))))
     sync=load_route_trace(route,root_dir) if use_adaptive else None
-    if sync:log("采用地标辅助校准（保持按住时长，真实终点为准）。")
+    if route.clock_mode == "sections" and sync is None:
+        log("分段地标缺失，请重新录制。")
+        return "setup_mismatch"
+    if hasattr(sync, "sections"):
+        log(f"分段校准已就绪，共 {len(sync.sections)} 段。连续短按保留录制节奏。")
+    elif sync:log("采用地标辅助校准（保持按住时长，真实终点为准）。")
     else:log("使用录制的原始绝对时间轴，画面不改动操作时序。")
     progress_guard=load_progress_guard(route,root_dir)
     full=route.segment=="full"
@@ -728,6 +733,8 @@ def _run_verify_steps(
     finally:
         if verification_metrics is not None:
             metrics=dict(player.input_timing);metrics.pop("hold_details",None)
+            if hasattr(sync, "sections"):
+                metrics["sections"] = sync.history
             verification_metrics["input_timing"]=metrics
             verification_metrics["_input_rows"]=player.input_timing_rows
             verification_metrics["_holds"]=player.input_timing.get("hold_details",[])
@@ -756,7 +763,8 @@ def _run_verify_steps(
             return "mismatch"
         if expected_t>0 and abs(elapsed-expected_t)>max(4,expected_t*.12):
             log(f"实际终点一致，耗时差异仅供参考：实测{elapsed:.1f}s，原录制{expected_t:.1f}s。")
-        if not getattr(route,"capture_error",""):route.clock_mode="adaptive" if sync is not None else "absolute"
+        if not getattr(route,"capture_error",""):
+            route.clock_mode = "sections" if hasattr(sync, "sections") else ("adaptive" if sync else "absolute")
         if spatial and not spatial.anchors_ok():
             log("已到店，现场未核验全部起跳位置。")
             return "review_positions" if verification_metrics is not None else "spatial_mismatch"

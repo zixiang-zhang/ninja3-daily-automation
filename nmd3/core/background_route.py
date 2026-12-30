@@ -199,6 +199,13 @@ def compile_background_route(route,key_curves=None):
                     add(when,gesture,kind,x,y)
     if mouse is not None:
         _,_,_,_,x,y=events[-1];add(route.duration,mouse,UP,x,y)
+    return compile_contacts(route, events)
+
+
+def compile_contacts(route, events):
+    """Allocate Android contact slots for ordered point or gesture events."""
+    from nmd3.core.route import RouteTouchFrame
+
     active={};out=[];tracking=1000
     cutoff=float(route.end_marker_t or max((e[0] for e in events),default=route.duration))
     for t,_,gesture,kind,x,y in sorted(events):

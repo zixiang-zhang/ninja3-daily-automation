@@ -849,7 +849,8 @@ class RoutePlayer:
         self.touch_frame = touch_frame
         self.release_touches = release_touches
         self.async_stop_watcher = async_stop_watcher
-        self.stop_check_interval = max(0.1, float(stop_check_interval))
+        min_interval = .020 if getattr(visual_sync, "strict", False) else .1
+        self.stop_check_interval = max(min_interval, float(stop_check_interval))
         self.visual_sync = visual_sync
         self.input_guard = input_guard
         self.spatial_gate = spatial_gate

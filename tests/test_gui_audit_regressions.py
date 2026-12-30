@@ -178,6 +178,27 @@ class GuiAuditTests(unittest.TestCase):
         try:self.assertTrue(app._route_map_rows.winfo_manager())
         finally:app._route_match_options_btn.invoke()
 
+    def test_tree_trial_controls_share_exclusive_lock_and_manual_stop(self):
+        app = self.app
+        self.assertTrue(app._tree_start.winfo_manager())
+        self.assertFalse(app._route_busy())
+        def single_run(cfg, stop, notify, root):
+            self.assertTrue(app._route_busy())
+            self.assertEqual(app._tree_start.cget("state"), "disabled")
+            self.assertFalse(stop.is_set())
+            app._tree_stop.invoke()
+            self.assertTrue(stop.is_set())
+            notify("已停止")
+        with patch("nmd3.tasks.prep_tree_route.run_tree_trial", side_effect=single_run) as trial, \
+                patch.object(run_gui.threading, "Thread") as thread:
+            thread.side_effect = lambda target, **kw: SimpleNamespace(start=target)
+            app._tree_start.invoke()
+            app.update()
+        trial.assert_called_once()
+        self.assertFalse(app._route_busy())
+        self.assertEqual(app._tree_status.cget("text"), "已停止")
+        self.assertEqual(app._tree_stop.cget("state"), "disabled")
+
     def test_unverified_hud_retains_recorded_input_as_draft(self):
         import cv2
         from nmd3.core.route import Route,RouteTouchFrame,eligible_match_route,list_routes

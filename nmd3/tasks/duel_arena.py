@@ -2559,7 +2559,10 @@ class Mode3v3Task(BaseTask):
         prepared={}
         for seg in ("first","second"):
             route=self._resolve_route_for_segment(difficulty,map_name,seg,context_text=context_text or "")
-            sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if route and getattr(route,"clock_mode","absolute")=="adaptive" else None
+            sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if route and getattr(route,"clock_mode","absolute") in ("adaptive", "sections") else None
+            if route and getattr(route, "clock_mode", "") == "sections" and sync is None:
+                logger.warning("[决斗跑法] 缺少已验证的分段地标，跳过该跑法")
+                route = None
             if route:
                 try:route=self.nav.adb.prepare_background_route(route)
                 except Exception as exc:
@@ -2591,7 +2594,9 @@ class Mode3v3Task(BaseTask):
             route,sync=prepared
         else:
             route=self._resolve_route_for_segment(difficulty,map_name,segment)
-            sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if route and getattr(route,"clock_mode","absolute")=="adaptive" else None
+            sync=load_route_trace(route,Path(__file__).resolve().parents[2]) if route and getattr(route,"clock_mode","absolute") in ("adaptive", "sections") else None
+        if route and getattr(route, "clock_mode", "") == "sections" and sync is None:
+            return False
         if route is None:
             return False
         if getattr(route,"legacy_menu_preamble",lambda:False)():

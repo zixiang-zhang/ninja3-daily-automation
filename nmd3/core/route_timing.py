@@ -41,10 +41,12 @@ class ReplayTimeline:
         self.phase = self.phase_at = self.offset = 0.
         self.locked = {}
         self.presses = deque()
+        self.overlaps = set()
         self.queues = self._make_queues() if self.native and self.touch else {}
 
     def _make_queues(self):
         queues = {}
+        down = set()
         for index, frame in enumerate(self.items):
             slots = {v for typ, code, v in frame.events if (typ, code) == (3, 47)}
             if len(slots) != 1:
@@ -52,9 +54,15 @@ class ReplayTimeline:
                 # Preserve their original group as a single indivisible event.
                 self.presses.clear()
                 return {}
-            queues.setdefault(slots.pop(), deque()).append(index)
+            slot = slots.pop()
+            queues.setdefault(slot, deque()).append(index)
             if any(t == 3 and c == 57 and v >= 0 for t, c, v in frame.events):
+                if down:
+                    self.overlaps.add(index)
+                down.add(slot)
                 self.presses.append(index)
+            elif (3, 57, -1) in frame.events:
+                down.discard(slot)
         return queues
 
     def advance(self, elapsed):
@@ -101,6 +109,11 @@ class ReplayTimeline:
             slack = min(.045, gap * (.30 if grounded else .12))
             nominal = prev_sent + gap
             delay = min(.25, gap * .5) if grounded and gap >= .35 else slack
+            # A confirmed landmark can be much later than the recording.
+            # A 45ms cap left the entire next group firing before its platform.
+            if gap >= .25 and getattr(self.sync, "strict", False):
+                delay = min(1.5, gap * .85)
+                slack = min(.45, gap * .25)
             due = max(nominal - slack, min(nominal + delay, due))
         slide_delay = getattr(self.gate, "slide_delay", None)
         if slide_delay:
@@ -118,6 +131,15 @@ class ReplayTimeline:
         due = t + bias if bias is not None else t - self.offset - self.phase
         spatial_due = None
         if press and bias is None:
+            adjust = getattr(self.sync, "press_deadline", None)
+            if self.native and adjust:
+                shifted = adjust(t, self.last_press, self.phase)
+                if shifted is not None:
+                    due = shifted - self.offset
+                    # A jump recorded inside a held slide belongs to that
+                    # gesture, even if the slide lasts longer than 250 ms.
+                    if index in self.overlaps and self.held:
+                        due = t + max(self.held.values())
             if self.gate:
                 spatial_due = self.gate.deadline(t, elapsed)
                 if spatial_due is not None:
