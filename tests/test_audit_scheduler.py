@@ -4,11 +4,68 @@ from types import SimpleNamespace
 from unittest.mock import Mock,patch
 import numpy as np
 import cv2
-from nmd3.core.runner import DailyRunner,ready_rice_retry_ids,rice_retry_minimum,scheduled_game_event_ids
+from nmd3.core.runner import DailyRunner,ready_rice_retry_ids,rice_retry_minimum,scheduled_game_event_ids,seconds_to_reset
 from nmd3.tasks.base import TaskResult
 from nmd3.tasks.cabin_patrol import NinjaCabinTrainingTask,BeastPatrolTask
 
 class SchedulerAuditTests(unittest.TestCase):
+    def test_daemon_refreshes_clock_after_long_camp(self):
+        from nmd3.core.navigator import StopRequested
+        cn = timezone(timedelta(hours=8))
+        runner = DailyRunner.__new__(DailyRunner)
+        runner.cfg = {"safety":{"auto_accept_clan_bounty_invite":False}}
+        runner._pending_rice_ball_ids = []
+        runner.nav = Mock()
+        runner.nav.check_control.side_effect = [None, None, StopRequested()]
+        runner.run_once = Mock(return_value=[])
+        runner._daily_retry_ids = Mock(return_value=[])
+        before = datetime(2027,1,2,5,4,59,tzinfo=cn)
+        after = before + timedelta(seconds=10)
+        with patch("nmd3.core.runner.datetime") as dt:
+            dt.now.side_effect = [before, after, after, after]
+            runner.run_daemon()
+        self.assertEqual(runner.run_once.call_count, 2)
+        runner.nav.sleep.assert_called_once_with(900.)
+
+    def test_camp_crossing_reset_does_not_wait_another_poll(self):
+        cn = timezone(timedelta(hours=8))
+        for minute, sec, expected in ((4,57,3), (5,0,0), (7,5,0)):
+            now = datetime(2027,1,2,5,minute,sec,tzinfo=cn)
+            self.assertEqual(seconds_to_reset(now, "2027-01-01", 5, 5), expected)
+        self.assertEqual(seconds_to_reset(datetime(2027,1,2,5,5,tzinfo=cn), "2027-01-02",5,5),86400)
+
+    def test_camp_recovery_updates_same_run_without_overwriting_on_checkpoint_skip(self):
+        runner = DailyRunner.__new__(DailyRunner)
+        runner.nav = Mock()
+        runner.cfg = {}
+        runner._on_task_update = None
+        runner._run_due_scheduled_game_events = Mock(return_value=0)
+        runner._pending_daily_retry_ids = ["snow"]
+        runner._pending_rice_ball_ids = []
+        runner.TIMED_MAINTENANCE_IDS = ("snow",)
+        results = [TaskResult("雪落", "partial", "超时", duration_sec=1800)]
+        runner._active_result_slots = {"snow": (results, 0)}
+        cls = Mock(task_id="snow", idempotent=True)
+        cls.return_value.execute.side_effect = [TaskResult("雪落","ok","已核验",duration_sec=33),
+                                               TaskResult("雪落","skipped","今日已完成")]
+        with patch("nmd3.core.runner.get_task_registry", return_value={"snow":cls}):
+            self.assertEqual(runner.run_timed_maintenance_pass(), 1)
+            self.assertEqual(runner.run_timed_maintenance_pass(), 1)
+        self.assertEqual(runner._pending_daily_retry_ids, [])
+        self.assertEqual((results[0].status, results[0].duration_sec), ("ok",1833))
+        self.assertIn("已核验", results[0].summary)
+        runner._active_result_slots.clear()
+        runner._merge_interleaved_result("snow",TaskResult("雪落","error","新一轮"))
+        self.assertEqual(results[0].status, "ok")
+
+    def test_unconfirmed_home_never_launches_maintenance(self):
+        runner = DailyRunner.__new__(DailyRunner)
+        runner.nav = Mock()
+        runner.nav.return_home.return_value = False
+        runner._run_due_scheduled_game_events = Mock()
+        self.assertEqual(runner.run_timed_maintenance_pass(), 0)
+        runner._run_due_scheduled_game_events.assert_not_called()
+
     def test_rice_reservation(self):
         ids=["village_trial","arena_daily","ninja_cabin_training"]
         self.assertEqual(ready_rice_retry_ids(ids,4),["arena_daily"])
@@ -41,6 +98,7 @@ class SchedulerAuditTests(unittest.TestCase):
         self.assertEqual(runner._pending_rice_ball_ids,["ninja_cabin_training"])
         runner._remember_safe_daily_retry(NinjaCabinTrainingTask,TaskResult("cabin","error","进入失败"))
         self.assertEqual(runner._pending_rice_ball_ids,["ninja_cabin_training"])
+        self.assertEqual(runner._pending_daily_retry_ids,[])
         runner._remember_safe_daily_retry(NinjaCabinTrainingTask,TaskResult("cabin","ok","已继续修炼"))
         self.assertEqual(runner._pending_rice_ball_ids,[])
     def test_locked_target_identity_and_selected_preview(self):

@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+import yaml
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE_DIR))
@@ -37,6 +38,15 @@ from nmd3.tasks.base import TaskResult
 
 def _cfg():
     return copy.deepcopy(DEFAULT_CONFIG)
+
+
+def _cli_config(tmp_path):
+    # CLI tests must not replace user verdicts in logs/module_tests/history.json.
+    cfg = yaml.safe_load((BASE_DIR / "config.example.yaml").read_text(encoding="utf-8"))
+    cfg.setdefault("logging", {})["log_dir"] = str(tmp_path)
+    path = tmp_path / "inspect.yaml"
+    path.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+    return str(path)
 
 
 def test_specs_cover_whole_registry():
@@ -179,7 +189,7 @@ def test_exit_codes():
 def test_cli_test_inspect_exit_code(tmp_path):
     proc = subprocess.run(
         [sys.executable, str(BASE_DIR / "run_cli.py"), "--test", "mail_claim",
-         "--config", str(BASE_DIR / "config.example.yaml")],
+         "--config", _cli_config(tmp_path)],
         capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "未实机验证" in proc.stdout
@@ -237,14 +247,14 @@ def test_cli_test_multiple_modules(tmp_path):
     proc = subprocess.run(
         [sys.executable, str(BASE_DIR / "run_cli.py"),
          "--test", "mail_claim,daily_signin",
-         "--config", str(BASE_DIR / "config.example.yaml")],
+         "--config", _cli_config(tmp_path)],
         capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "批量测试汇总" in proc.stdout and "共 2 个模块" in proc.stdout
     proc = subprocess.run(
         [sys.executable, str(BASE_DIR / "run_cli.py"),
          "--test", "mail_claim,no_such_module",
-         "--config", str(BASE_DIR / "config.example.yaml")],
+         "--config", _cli_config(tmp_path)],
         capture_output=True, text=True, timeout=120)
     assert proc.returncode == 1, proc.stdout + proc.stderr
 
@@ -282,10 +292,10 @@ def test_parse_override_value_and_spend_warnings():
         {"daily.mystery_shop.jade_refresh_count": 0})
 
 
-def test_cli_set_temporary_override():
+def test_cli_set_temporary_override(tmp_path):
     proc = subprocess.run(
         [sys.executable, str(BASE_DIR / "run_cli.py"), "--test", "bounty_daily",
-         "--config", str(BASE_DIR / "config.example.yaml"),
+         "--config", _cli_config(tmp_path),
          "--set", "assembly.bounty.clear_own_s_bounty=true"],
         capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stdout + proc.stderr

@@ -3,10 +3,58 @@ import numpy as np
 from types import SimpleNamespace
 from unittest.mock import patch
 from nmd3.tasks.base import CombatAdapter
-from nmd3.tasks.parrot_parity import SnowRealmDailyTask, _snow_ground_action_pair, _snow_ground_templates
+from nmd3.tasks.parrot_parity import SnowRealmDailyTask, _snow_ground_action_pair, _snow_ground_templates, _SoloDrop
 from nmd3.core.vision import TextBox
 
 class SnowStrategy(unittest.TestCase):
+    def test_drop_only_refines_inspected_pair_and_bounds_failed_taps(self):
+        from unittest.mock import Mock
+        nav = Mock()
+        left = ((449,543),(549,543))
+        right = ((675,543),(775,543))
+        drop = _SoloDrop()
+        self.assertEqual(drop.act(nav, "frame", right), "wait")
+        drop.compared("refine")
+        self.assertEqual(drop.act(nav, "frame", None), "wait")
+        self.assertEqual(drop.act(nav, "frame", left), "wait")
+        self.assertEqual(nav.tap.call_args.args, left[1])
+        for _ in range(2):
+            drop.act(nav, "frame", left)
+        self.assertEqual(drop.act(nav, "frame", left), "stuck")
+        self.assertEqual(nav.tap.call_count, 4)
+        nav.save_shot.assert_called_once()
+
+    def test_solo_delayed_drop_reappearance_cannot_trigger_portal(self):
+        import time
+        from unittest.mock import Mock
+        def image():
+            f = np.zeros((720,1280,3), np.uint8)
+            f[:200] = 235
+            return f
+        home, ground, panel, refine, empty = [image() for _ in range(5)]
+        labels = {id(home): "单人模式 多人模式", id(ground): "战斗内用时",
+                  id(panel): "核心 已获得秘籍", id(refine): "选择精炼圣物的属性",
+                  id(empty): "战斗内用时"}
+        vision = Mock()
+        vision.find_text.return_value = TextBox("单人模式", .99, 150,200,360,450)
+        vision.read_text_concat.side_effect = lambda f, **kw: labels[id(f)]
+        vision.read_text_zones.side_effect = lambda f, roi: labels[id(f)]
+        nav = Mock(vision=vision)
+        task = SnowRealmDailyTask(nav, {})
+        task._capture_raw = lambda: next(frames)
+        task._choose_solo_relic = Mock(return_value="refine")
+        task._solo_ground_actions = lambda img: ((449,543),(549,543)) if img is ground else None
+        task._exit_solo_save = Mock(return_value=True)
+        task.combat._has_bottom_run_controls = lambda f: False
+        with patch.object(SnowRealmDailyTask, 'auto_combat', True):
+            # The next HUD after the confirmed refine is the lobby.
+            frames = iter([home, ground, panel, panel, empty, ground, refine, empty, home, home])
+            task._run_solo_roguelike_daily(1, time.time()+60, [('怪物',0,1),('圣物',3,3)])
+        self.assertEqual([c.args for c in nav.tap.call_args_list][1:],
+                         [(549,543), (1160,108), (449,543), (755,380)])
+        task._choose_solo_relic.assert_called_once()
+        vision.find_all_text.assert_not_called()
+
     def test_opening_and_between_bosses_conserve_swords_and_coins(self):
         taps=[]
         adb=SimpleNamespace(tap=lambda x,y,**kw:taps.append((x,y)),tap_burst=lambda pts,**kw:taps.extend(pts))

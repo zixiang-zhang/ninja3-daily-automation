@@ -1030,7 +1030,7 @@ def test_all_toggles_on_off_isolation():
             self.calls += 1
             if self.calls <= self.fail_times:
                 raise RuntimeError("模拟未知意外崩溃")
-            return TaskResult(self.display_name, "ok", "恢复成功")
+            return TaskResult(self.display_name, "ok", "恢复成功", write_checkpoint=False)
 
     dn1 = _DummyNav()
     r_heal = _FlakyTask(dn1, DEFAULT_CONFIG, fail_times=1).execute(force=True)
@@ -7293,7 +7293,7 @@ def test_invite_interruption_bounty_room_and_non_idempotent_resume():
                     raise PageDriftError({"shop"}, "bounty", by_invite=False)
                 if self.mode == "crash":
                     raise RuntimeError("模拟消费异常")
-            return TaskResult(self.display_name, "ok", "已续做买完剩余商品")
+            return TaskResult(self.display_name, "ok", "已续做买完剩余商品", write_checkpoint=False)
 
     n_inv = _ShopResumeNav()
     r_inv = _NonIdemTask(n_inv, DEFAULT_CONFIG, "invite").execute(force=True)

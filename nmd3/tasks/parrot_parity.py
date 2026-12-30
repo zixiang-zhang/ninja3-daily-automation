@@ -570,6 +570,48 @@ def _snow_hall_altar_template():
     return cv2.imread(str(root/"snow_hall_altar.png"),cv2.IMREAD_GRAYSCALE)
 
 
+class _SoloDrop:
+    """A comparison only authorizes refinement of the same visible drop."""
+
+    def __init__(self):
+        self.pair = None
+        self.refine = False
+        self.attempts = 0
+        self.missing = 0
+
+    def compared(self, result):
+        self.refine = result == "refine" and self.pair is not None
+        self.missing = 0
+
+    def act(self, nav, img, pair):
+        """Return 'clear', 'wait' or 'stuck'. A tap alone never proves progress."""
+        if pair is None and not self.refine:
+            return "clear"
+        if pair is None:
+            # The bubbles fade during the inventory closing animation. Never
+            # walk through a portal while waiting for the evaluated drop.
+            self.missing += 1
+            if self.missing <= 4:
+                nav.sleep(.5)
+                return "wait"
+        elif self.attempts < 4:
+            same = self.pair and all(abs(a-b) <= 20 for old, new in zip(self.pair, pair)
+                                     for a, b in zip(old, new))
+            if not same:
+                self.refine = False
+                self.pair = pair
+            self.attempts += 1
+            self.missing = 0
+            target = pair[0] if self.refine else pair[1]
+            logger.info("[雪落单人] 地面奖励双气泡核验，%s %s（第%d次）",
+                        "精炼" if self.refine else "拾取", target, self.attempts)
+            nav.tap(*target, wait=1.4, check_drift=False)
+            return "wait"
+        logger.warning("[雪落单人] 圣物操作未核验进展，停止重复点击，尝试保留进度。")
+        nav.save_shot(img, "snow_solo_drop_stuck", subfolder="errors")
+        return "stuck"
+
+
 class SnowRealmDailyTask(SafeEventTask):
     """雪落忍界及同类肉鸽/联机换皮活动 单人/多人每日任务（2026-12-26 实机全流程核验）。
 
@@ -1581,7 +1623,7 @@ class SnowRealmDailyTask(SafeEventTask):
         gate_taps = 0
         prev_walk_img = None
         last_start_scroll = None
-        hall_ground_decision=None
+        drop = _SoloDrop()
         talent_done=False
         vase_attempted=False
         prep_seek=0
@@ -1622,7 +1664,7 @@ class SnowRealmDailyTask(SafeEventTask):
                     if not self.nav.tap_text(["返回主界面"],roi=(670,625,925,710),wait=2.0,img=cur,check_drift=False):return False
                 talent_done=True
                 vase_attempted=False
-                hall_ground_decision=None
+                drop = _SoloDrop()
                 prep_seek=0
                 walk_dir="left"
                 continue
@@ -1630,12 +1672,18 @@ class SnowRealmDailyTask(SafeEventTask):
                 result=self._choose_solo_relic(img,txt)
                 cur=self._capture_raw()
                 if "已获得秘籍" in self.nav.vision.read_text_concat(cur):self.nav.tap(1160,108,wait=.9,check_drift=False)
-                hall_ground_decision="refine" if result=="refine" else None
+                if result == "equipped":
+                    drop = _SoloDrop()
+                else:
+                    drop.compared(result)
                 if result=="unverified":return False
                 continue
             if "选择精炼圣物的属性" in txt or "放弃精炼" in txt:
                 self.nav.tap(755,380,wait=1.3,check_drift=False)
-                hall_ground_decision=None
+                after_txt = self.nav.vision.read_text_concat(self._capture_raw())
+                if "选择精炼圣物的属性" in after_txt or "放弃精炼" in after_txt:
+                    return False
+                drop = _SoloDrop()
                 continue
 
             # 0. Reject stray invite / close tutorial letter / close accidental Build or Character modal
@@ -1679,11 +1727,10 @@ class SnowRealmDailyTask(SafeEventTask):
                 continue
 
             if "尚未开始" in txt:
-                pair=_snow_ground_action_pair(img)
-                if pair:
-                    target=pair[0] if hall_ground_decision=="refine" else pair[1]
-                    logger.info("[雪落单人-佛堂] 出生点地面圣物%s %s", "精炼" if hall_ground_decision=="refine" else "拾取",target)
-                    self.nav.tap(*target,wait=1.3,check_drift=False)
+                state = drop.act(self.nav, img, _snow_ground_action_pair(img))
+                if state == "stuck":
+                    return False
+                if state == "wait":
                     continue
                 scroll=_snow_ground_scroll(img)
                 if scroll and scroll!=last_start_scroll:
@@ -2113,7 +2160,7 @@ class SnowRealmDailyTask(SafeEventTask):
         - 若所有单人每日任务已满且配置为「完成每日任务」直接秒退；
         - 支持「当前正在对局中」直进庭院，或从「单局 尚未开始」佛堂自动选难度(细雪/狂雪)+选流派(七剑修罗·连击)+走龙门开新局；
         - 庭院按缺项智能选门：仅缺杀怪时优先「战斗/精英/首领」，否则优先「圣物/秘籍」；
-        - 宝箱房自动识别中央金色宝箱 (636,535)，掉落圣物默认走精炼加攻击（保护玩家已有橙色圣物不被覆盖，且计入获得圣物！）；
+        - 宝箱房自动识别中央金色宝箱，比较四槽后决定装备或精炼，精炼不计入新装备；
         - 支持右侧无文字发光传送门与「挑战首领 / 进入战斗」弹窗；
         - 结束时通过「右上角≡ → 左上角≡ → 暂时离开」保进度安全退回主页。
         """
@@ -2160,7 +2207,9 @@ class SnowRealmDailyTask(SafeEventTask):
         last_portal_xy = None
         same_portal_taps = 0
         portal_transition_until = 0.0
-        last_ground = None
+        drop = _SoloDrop()
+        loot_stuck = False
+        scroll_attempts = 0
         missed_reward = 0
         tome_failures = 0
         dark_since = None
@@ -2218,6 +2267,8 @@ class SnowRealmDailyTask(SafeEventTask):
                 if not self._start_fresh_solo_from_buddha_hall(is_push_avatar_mode, deadline):
                     logger.warning("[雪落单人] 未能从佛堂成功出发，结束本次单人探索。")
                     break
+                drop = _SoloDrop()
+                missed_reward = scroll_attempts = 0
                 continue
 
             # 0c. Accidental Solo-combat pause overlay ('▶ 回到游戏' only) -> tap center to resume fight!
@@ -2253,6 +2304,8 @@ class SnowRealmDailyTask(SafeEventTask):
                 # A new confirmed room may legitimately use the same portal coordinates.
                 last_portal_xy=None
                 same_portal_taps=0
+                drop = _SoloDrop()
+                missed_reward = scroll_attempts = 0
                 continue
 
             # 2. Relic Refine attribute picker ('选择精炼圣物的属性') -> tap 攻击 (755, 380)!
@@ -2264,14 +2317,20 @@ class SnowRealmDailyTask(SafeEventTask):
                 after_refine = self._capture_raw()
                 after_txt = self.nav.vision.read_text_concat(after_refine)
                 if "选择精炼圣物的属性" not in after_txt and "放弃精炼" not in after_txt:
-                    last_ground = None
+                    drop = _SoloDrop()
                     missed_reward = 0
+                else:
+                    self.nav.save_shot(after_refine, "snow_solo_refine_stuck", subfolder="errors")
+                    loot_stuck = True
+                    break
                 continue
 
             # Solo tome screen differs from multiplayer; a card tap just selects it.
             if "选择秘籍" in txt and "确认领悟" in txt:
                 if self._select_solo_tome(img):
                     tome_failures=0
+                    scroll_attempts = 0
+                    drop = _SoloDrop()
                     missed_reward=0
                     stagnant=0
                 else:
@@ -2297,14 +2356,15 @@ class SnowRealmDailyTask(SafeEventTask):
                     self.nav.tap(1160,108,wait=1.0,check_drift=False)
                 if result=="equipped":
                     relics_got+=1
-                    last_ground=None
+                    drop = _SoloDrop()
                     missed_reward=0
-                elif result=="refine":
-                    last_ground="refine"
                 else:
-                    last_ground=None
-                    stagnant+=1
-                    if stagnant>=4: break
+                    drop.compared(result)
+                    if result == "unverified":
+                        stagnant += 1
+                        if stagnant >= 4:
+                            loot_stuck = True
+                            break
                 continue
 
             # 4b. Explicit Boss / Next-Act / Unclaimed-Reward entry confirmation (MUST run BEFORE '战斗内用时'!)
@@ -2315,6 +2375,7 @@ class SnowRealmDailyTask(SafeEventTask):
                     self.nav.tap(510, 466, wait=1.2, check_drift=False)
                 missed_reward += 1
                 if missed_reward >= 5:
+                    loot_stuck = True
                     break
                 continue
             if "是否进入下一个地图" in txt or "继续前往" in txt:
@@ -2344,23 +2405,21 @@ class SnowRealmDailyTask(SafeEventTask):
                 #     (live-verified on 18_solo_chest_opened.png@(505,540), 41_solo_chest_1.png@(625,495) & Lotus drops!):
                 import cv2 as _cv2
                 import numpy as _np
-                pair = self._solo_ground_actions(img)
-                if pair:
-                    # Pick up first to inspect actual relic quality, or refine
-                    # directly on subsequent sightings of the same drop.
-                    refine_xy, pickup_xy = pair
-                    target = refine_xy if last_ground == "refine" else pickup_xy
-                    last_ground = pair
-                    logger.info("[雪落单人] 地面奖励双气泡核验，%s %s", "精炼" if target == refine_xy else "拾取", target)
-                    self.nav.tap(*target, wait=1.4, check_drift=False)
-                    missed_reward = 0
+                state = drop.act(self.nav, img, self._solo_ground_actions(img))
+                if state == "stuck":
+                    loot_stuck = True
+                    break
+                if state == "wait":
                     continue
-                last_ground = None
                 scroll = _snow_ground_scroll(img)
                 if scroll:
+                    scroll_attempts += 1
+                    if scroll_attempts > 4:
+                        self.nav.save_shot(img, "snow_solo_scroll_stuck", subfolder="errors")
+                        loot_stuck = True
+                        break
                     logger.info("[雪落单人] 识别地面秘籍卷，前往拾取 %s", scroll)
                     self.nav.tap(*scroll, wait=1.6, check_drift=False)
-                    missed_reward = 0
                     continue
                 if missed_reward:
                     # Sweep floor, not the portal labels; walking makes the
@@ -2369,6 +2428,7 @@ class SnowRealmDailyTask(SafeEventTask):
                     self.nav.tap(x, 610, wait=1.9, check_drift=False)
                     missed_reward += 1
                     if missed_reward >= 5:
+                        loot_stuck = True
                         break
                     continue
 
@@ -2384,7 +2444,7 @@ class SnowRealmDailyTask(SafeEventTask):
                     continue
 
 
-                if targets_met and not last_ground:
+                if targets_met:
                     logger.info("[雪落单人] 已完成本轮目标并核验当前庭院无待拾取书籍/圣物/宝箱，保进度离开。")
                     break
 
@@ -2557,7 +2617,10 @@ class SnowRealmDailyTask(SafeEventTask):
             rooms_done += 1
             combat_rooms_done += 1
         saved = self._exit_solo_save()
-        return rooms_done, saved and (rooms_done > 0 or relics_got > 0), f"单人模式推进 {rooms_done} 房(清怪房 {combat_rooms_done}, 获圣物/精炼 {relics_got})"
+        summary = f"单人模式推进 {rooms_done} 房(清怪房 {combat_rooms_done}, 已装备圣物 {relics_got})"
+        if loot_stuck:
+            return rooms_done, False, summary + "，地面奖励未核验，" + ("已保进度退出" if saved else "退出未核验")
+        return rooms_done, saved and (rooms_done > 0 or relics_got > 0), summary
 
     def _wait_multi_settlement_signal(self, deadline: float, max_wait: float = 45.) -> None:
         """Poll the multiplayer entry red badge while waiting for damage to post.
