@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from nmd3.tasks.base import BaseTask, BossRoomHelper, TaskResult, read_zones_safe
+from nmd3.tasks.ssplus import card_label
 from nmd3.core.vision import TextBox
 from nmd3.core.navigator import GameNavigator
 
@@ -2040,7 +2041,8 @@ class BountyDailyTask(BaseTask):
                             break
 
                         if chosen_pt is not None:
-                            status, fought = self._join_call_room(*chosen_pt, label, combat_mode)
+                            battle_label = card_label(label, img, *chosen_pt)
+                            status, fought = self._join_call_room(*chosen_pt, battle_label, combat_mode)
                             if fought:
                                 snatched += 1
                                 just_fought = True
@@ -2270,7 +2272,8 @@ class BountyDailyTask(BaseTask):
                 chosen_pt = (px, py)
                 break
             if chosen_pt is not None:
-                status, fought = self._join_call_room(*chosen_pt, lbl, combat_mode)
+                battle_label = card_label(lbl, s_img, *chosen_pt)
+                status, fought = self._join_call_room(*chosen_pt, battle_label, combat_mode)
                 if fought:
                     return helped_now + 1  # _join_call_room 已清理结算
                 if status == "blocked":

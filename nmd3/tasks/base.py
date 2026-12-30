@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
+from nmd3.tasks import ssplus
 
 from nmd3.core.navigator import (GameNavigator, arena_rank_rise_text, arena_rank_rise_layout, handle_arena_rank_rise,
     snow_spectate_scoreboard_layout, dismiss_snow_spectate_board,
@@ -1089,7 +1090,7 @@ class CombatAdapter:
         return cards
 
     @classmethod
-    def _has_bottom_run_controls(cls, img: np.ndarray) -> bool:
+    def _has_bottom_run_controls(cls, img: np.ndarray, *, strict: bool = False) -> bool:
         """Detect bottom-left Flip (190,622) + bottom-right Jump (1090,622) circular HUD controls.
         Calibrated on dark arenas AND bright orange-red lava (炎之窟):
           - Real combat frames: fw=1044..1364, jw=1254..1330, d135=(4168..6712, 6072..6417)
@@ -1105,6 +1106,8 @@ class CombatAdapter:
         if fw >= 650 and jw >= 650 and fd >= 3500 and jd >= 3500:
             return True
         # Darkened Ult overlay (e.g. arena_exp_10_run_90s or active monochrome Ult with visible white Flip/Jump glyphs)
+        if strict:
+            return False
         if fd >= 5500 and jd >= 5500 and (
             cls.is_ultimate_ready(img)
             or (fw >= 180 and jw >= 180 and cls.is_ult_monochrome_active(img))
@@ -1172,8 +1175,9 @@ class CombatAdapter:
     def _advance_daily_11(
         self, img: np.ndarray, ms: Dict[str, Any], now: float, hud_elapsed: float,
         label: str, ult_xy: Optional[Tuple[int, int]], gold_ready: bool, boss_exposed: bool,
+        y_offset: int = 0,
     ) -> bool:
-        """每日悬赏只选两次上方神炎。返回 True 时，本帧在武器之后点一次三式。"""
+        """双焰只选两次上方神炎。返回 True 时，本帧可以点三式。"""
         stage = int(ms.get("sub_stage", 0))
         if ms.get("burst_3rd_logged"):
             return False
@@ -1218,7 +1222,8 @@ class CombatAdapter:
             if not (relit or timed):
                 return False
 
-        self.nav.adb.tap(*self.ULT_SUB_ORBS[0], jitter=3, delay_after=0.02)
+        x, y = self.ULT_SUB_ORBS[0]
+        self.nav.adb.tap(x, y + y_offset, jitter=3, delay_after=0.02)
         ms["sub_stage"] = stage + 1
         ms["last_sub_tap_ts"] = now
         logger.info("[%s] 双焰11 第%d段选上方神炎 t=%.2fs，开大后 %.2fs（%s）。",
@@ -1257,6 +1262,11 @@ class CombatAdapter:
         """
         now = time.time()
         ms = mvp_state if mvp_state is not None else {}
+        if not is_arena and not seasonal_event_combat and ssplus.is_ssplus(label):
+            last_any_weapon_ts = ssplus.combat_tick(
+                self, img, label, now, hud_elapsed, ms, last_slot_tap, last_any_weapon_ts
+            )
+            return 0.0, 0.0, last_any_weapon_ts
 
         # 0. Pre-scan Ultimate readiness first so early-Ult window knows whether Ult is truly charged!
         #    In seasonal Multiplayer (雪落多人), forbid top-left (63,67) so bright snow/sky NEVER false-triggers;
@@ -2068,6 +2078,15 @@ class CombatAdapter:
             if saved_exp is not None:
                 self.nav.set_expected_pages(saved_exp)
 
+    @staticmethod
+    def _confirmed_free_relay(text: str, jade_icon: bool) -> bool:
+        text = re.sub(r"\s+", "", text)
+        return (
+            "选择忍者接力" in text and not jade_icon
+            and not any(k in text for k in ("勾玉", "消耗", "购买", "充值", "龙玉", "555"))
+            and any(k in text for k in ("每日首次接力免费", "本次接力免费", "单人训练接力免费"))
+        )
+
     def run_until_settled(
         self,
         mode: str = "auto",
@@ -2093,10 +2112,12 @@ class CombatAdapter:
             if seasonal_event_combat is not None
             else ((not is_arena) and any(k in (label or "") for k in ("雪落", "暖雪")))
         )
-        use_mvp_burst = (
+        ss_battle = not is_arena and not use_seasonal_combat and ssplus.is_ssplus(label)
+        use_mvp_burst = not ss_battle and (
             bool(bounty_mvp_burst)
             if bounty_mvp_burst is not None
-            else ((not is_arena) and (not use_seasonal_combat) and ("悬赏" in (label or "")))
+            else ((not is_arena) and (not use_seasonal_combat)
+                  and ("悬赏" in (label or "") or "帮打召令" in (label or "")))
         )
         # Only hold the 18s opening Boss runway on real Boss/Bounty/Abyss runs — NOT on Clan Prep minigames,
         # Workshop maps, Seasonal events (which handle transitions via boss_exposed), or Clan War team battles!
@@ -2105,6 +2126,8 @@ class CombatAdapter:
             or any(k in (label or "") for k in ("悬赏", "首领", "BOSS", "Boss", "boss", "深渊"))
         )
         snow_multi = use_seasonal_combat and ("多人" in (label or ""))
+        waiting_relay_until = 0.0
+        free_frames = 0
         snow_solo = use_seasonal_combat and ("单人" in (label or ""))
         snow_timed = snow_multi or snow_solo
         limit_desc = ("不限时(直至角色阵亡正常结算)" if max_seconds<=0 else
@@ -2130,6 +2153,8 @@ class CombatAdapter:
         last_ocr_ts: float = 0.0
         last_slot_tap: Dict[str, float] = {}
         mvp_state: Dict[str, Any] = {}
+        if ss_battle and allow_free_relay and relay_slot > 0:
+            mvp_state["reserve_second_link"] = True
         relay_attempts: int = 0
         unreadable_relay_streak = 0
         # CRITICAL PERFORMANCE FIX (live-profiled 1963ms per OCR call!):
@@ -2173,11 +2198,22 @@ class CombatAdapter:
             if snow_solo and (blood_recent or mvp_state.get("bloodshadow_stage")):
                 (left,_),(right,_)=self.bloodshadow_move_status(img)
                 blood_controls = (left and right) or (bool(mvp_state.get("bloodshadow_stage")) and (left or right))
-            if use_seasonal_combat:
+            if ss_battle:
+                relay_visible = self.looks_like_relay_overlay(img)
+                if not relay_visible:
+                    free_frames = 0
+                if relay_visible and now < waiting_relay_until:
+                    self.nav.sleep(.15)
+                    continue
+                hud_active = not relay_visible and self._has_bottom_run_controls(img, strict=True)
+                if hud_active:
+                    waiting_relay_until = 0.0
+                    free_frames = 0
+            elif use_seasonal_combat:
                 hud_active = self._has_bottom_run_controls(img) or mono_ult_active or blood_controls
             else:
                 hud_active = dragon_active or self._looks_like_active_combat_hud(img) or mono_ult_active
-            boss_exposed = False if (dragon_active or not hud_active) else self.has_boss_hp_bar(img)
+            boss_exposed = False if (ss_battle or dragon_active or not hud_active) else self.has_boss_hp_bar(img)
             if snow_multi and hud_active and not boss_exposed:
                 # The last HP layer can be almost white/empty; a verified boss
                 # level AND health counter still permit weapon charging.
@@ -2203,7 +2239,7 @@ class CombatAdapter:
             # suppress periodic CPU OCR (~1.5s freeze!) so 1式 -> 1式 -> 3式 fires at raw screencap speed!
             # If battle finishes early and HUD vanishes (`not hud_active`), OCR still runs immediately.
             cur_page = "unknown"
-            suppress_periodic_ocr = use_mvp_burst and hud_active and (now < ult_burst_until)
+            suppress_periodic_ocr = hud_active and (ss_battle or (use_mvp_burst and now < ult_burst_until))
             if snow_solo and hud_active:
                 # A verified cast/free phase must not wait behind multi-second OCR, but retain
                 # independent popup handling when HUD vanishes and timer checks after the burst.
@@ -2284,6 +2320,9 @@ class CombatAdapter:
                 #    WITHOUT the text '勾玉'! ALWAYS check vision.has_jade_icon() so paid jade relay NEVER triggers!
                 if cur_page == "combat_relay" or "选择忍者接力" in txt:
                     saw_combat_or_settle = True
+                    if ss_battle and now < waiting_relay_until:
+                        self.nav.sleep(.2)
+                        continue
                     slot_idx = max(1, min(3, int(relay_slot))) - 1 if relay_slot > 0 else -1
                     cur_idx = (slot_idx + relay_attempts) % len(self.RELAY_SLOT_XS) if slot_idx >= 0 else 0
                     relay_x = self.RELAY_SLOT_XS[cur_idx]
@@ -2291,21 +2330,30 @@ class CombatAdapter:
                         hasattr(self.nav.vision, "has_jade_icon")
                         and self.nav.vision.has_jade_icon(img, (360, 420, 920, 490), min_pixels=25)
                     )
-                    has_paid_relay_cue = (
-                        (any(k in txt for k in ("勾玉", "消耗", "购买", "充值", "龙玉")) or has_jade_relay_icon)
-                        and ("每日首次接力免费" not in txt)
-                    )
+                    # A price can appear a frame after the portraits. Never infer
+                    # free relay from a missing jade icon or incomplete OCR.
                     can_free_relay = (
-                        relay_slot > 0
-                        and allow_free_relay
-                        and (("每日首次接力免费" in txt) or ((not is_arena) and (not has_paid_relay_cue)))
+                        relay_slot > 0 and allow_free_relay and self._confirmed_free_relay(txt, has_jade_relay_icon)
                     )
-                    if "选择忍者接力" in txt and relay_attempts < 3 and (can_free_relay or (relay_slot > 0 and allow_paid_relay)):
+                    paid_enabled = not ss_battle and relay_slot > 0 and allow_paid_relay
+                    if ss_battle:
+                        can_free_relay = can_free_relay and relay_visible
+                        free_frames = free_frames + 1 if can_free_relay else 0
+                        if free_frames == 1:
+                            self.nav.sleep(.2)
+                            continue
+                    if "选择忍者接力" in txt and relay_attempts < 3 and (can_free_relay or paid_enabled):
                         unreadable_relay_streak = 0
                         relay_attempts += 1
                         mode_tag = "免费接力" if can_free_relay else "勾玉接力"
                         logger.info("[%s] 检测到接力界面(%s)，点击位置%d (%d,365) 接力续跑(第%d次)！", label, mode_tag, cur_idx + 1, relay_x, relay_attempts)
                         self.nav.tap(relay_x, 365, wait=1.5, check_drift=False)
+                        if ss_battle:
+                            waiting_relay_until = time.time() + 11.0
+                            free_frames = 0
+                            mvp_state.clear()
+                            last_slot_tap.clear()
+                            last_any_weapon_ts = hud_first_seen_ts = 0.0
                         chk_r = self.nav.adb.screencap_fast()
                         chk_rt = self.nav.vision.read_text_concat(chk_r, roi=self.SETTLE_MID_ROI)
                         if any(k in chk_rt for k in ("勾玉不足", "龙玉不足", "充值", "确认购买", "是否消耗")):
@@ -2437,7 +2485,7 @@ class CombatAdapter:
                 )
                 tick += 1
                 self.nav.sleep(
-                    0.04 if use_seasonal_combat
+                    0.04 if use_seasonal_combat or ss_battle
                     else (
                         0.02 if (now < ult_burst_until and use_mvp_burst)
                         else (0.12 if now < ult_burst_until else (0.15 if use_mvp_burst else (0.18 if is_arena else 0.25)))
