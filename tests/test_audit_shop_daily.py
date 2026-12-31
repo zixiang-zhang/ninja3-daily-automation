@@ -388,6 +388,37 @@ class AuditShopDailyTests(unittest.TestCase):
         with patch.object(task,"_game_day",return_value=date(2026,12,28)):
             self.assertEqual(task._rank_week_key(),date(2026,12,28))
 
+    def test_live_shenlong_renewal_2days_prompt_skips_rmb_and_checks_milestone(self):
+        from pathlib import Path
+        import cv2
+        from nmd3.core.vision import VisionEngine
+        from nmd3.tasks.shop_summon import ShenlongContractTask
+
+        img = cv2.imread(str(Path(__file__).parent / "fixtures" / "shenlong_renewal_2days_live.png"))
+        self.assertIsNotNone(img)
+        vis = VisionEngine(Path(__file__).resolve().parents[1] / "assets" / "templates")
+        taps = []
+        nav = SimpleNamespace(
+            vision=vis,
+            detect_page=lambda _i: "shop",
+            set_expected_pages=lambda _p: None,
+            capture=lambda **kw: img,
+            tap=lambda x, y, **kw: taps.append((x, y)),
+            swipe=lambda *a, **kw: None,
+            dismiss_reward_popups=lambda *a, **kw: None,
+            return_home=lambda **kw: True,
+        )
+        task = ShenlongContractTask(nav, {"daily": {"shenlong_contract": True}})
+        task._find_shenlong_card = lambda _i: SimpleNamespace(cx=200, cy=250)
+        with patch("nmd3.tasks.shop_summon._tap_shop_bottom_tab", return_value=(True, img)):
+            res = task.run()
+        self.assertEqual(res.status, "ok")
+        self.assertIn("续费提示态", res.summary)
+        self.assertIn("神龙累计奖励进度", res.summary)
+        # Only the initial card tap (200, 290); NEVER tapped the RMB renewal buttons on the right (x >= 1000)!
+        self.assertTrue(all(x < 1000 for x, _ in taps), f"unexpected right-panel RMB tap: {taps}")
+        self.assertTrue(task._checkpoint_can_skip({"summary": res.summary}))
+
 
 if __name__=="__main__":
     unittest.main()

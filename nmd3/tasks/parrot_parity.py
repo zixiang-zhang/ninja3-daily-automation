@@ -661,6 +661,23 @@ class SnowRealmDailyTask(SafeEventTask):
     MULTI_REWARD_SLOTS = ((682, 188), (781, 188), (880, 188), (980, 188), (1079, 188))
     # 常驻集会所卡片名（换皮兜底找「后结束」限时卡时严格排除）
     PERMANENT_ASSEMBLY_CARDS = ("悬赏令", "四象探秘", "创意工坊", "忍村试炼", "多人竞速", "距离悬赏令失效")
+    EVENT_ENDED_KEYWORDS = ("活动已结束", "活动已经结束", "玩法已结束", "已结束领奖", "活动结束")
+
+    def _is_event_ended(self, img) -> bool:
+        """Detect post-event redemption/display period (live-verified 2026-12-31 on snow_home_ended_live.png:
+        bottom banner '活动已结束' at (641,679), both 单人模式 & 多人模式 dimmed/locked)."""
+        if img is None:
+            return False
+        bottom_txt = ""
+        try:
+            bottom_txt = self.nav.vision.read_text_concat(img, roi=(300, 600, 980, 720)) or ""
+        except Exception:
+            bottom_txt = ""
+        if any(k in bottom_txt for k in self.EVENT_ENDED_KEYWORDS):
+            return True
+        if isinstance(img, str):
+            return any(k in img for k in self.EVENT_ENDED_KEYWORDS)
+        return False
 
     def _find_entry_box(self, img):
         """优先按活动名查找；若未来版本换皮改名，自动兜底识别集会所带「后结束」的限时活动卡。"""
@@ -1107,6 +1124,7 @@ class SnowRealmDailyTask(SafeEventTask):
         """Only click a verified homepage. Pending teammate fights are deferred,
         not hammered with blind taps; run() revisits after solo dailies."""
         self._multi_pending = False
+        self._event_ended = False
         for _ in range(max(1, int(max_retries))):
             cur = self._capture_raw()
             if self._dismiss_multi_settlement(cur):
@@ -1115,6 +1133,10 @@ class SnowRealmDailyTask(SafeEventTask):
                 self._pending_multi_badge_consumed=False
                 return True
             if not self._is_snow_entry_home(cur):
+                return False
+            if self._is_event_ended(cur):
+                self._event_ended = True
+                logger.info("[雪落多人] 检测到主页底部「活动已结束」，停止尝试进入多人大厅。")
                 return False
             box = self.nav.vision.find_text(cur, "多人模式", roi=(600, 120, 1200, 620))
             if box is None or self._text_forbidden(box.text):
@@ -1125,13 +1147,22 @@ class SnowRealmDailyTask(SafeEventTask):
                 if self._is_multi_lobby(after):
                     self._pending_multi_badge_consumed=False
                     return True
+                if self._is_event_ended(after):
+                    self._event_ended = True
+                    logger.info("[雪落多人] 点击多人模式后核验到「活动已结束」，立即停止。")
+                    return False
                 after_txt = self._page_text(after)
                 if "请等待战斗结束" in after_txt:
                     self._multi_pending = True
                     logger.info("[雪落多人] 队友尚未打完；暂缓多人，稍后复核累计伤害。")
                     return False
                 self.nav.sleep(.45)
-        if self._is_snow_entry_home(self._capture_raw()):
+        after_end = self._capture_raw()
+        if self._is_event_ended(after_end):
+            self._event_ended = True
+            logger.info("[雪落多人] 检测到「活动已结束」，不置为待复核。")
+            return False
+        if self._is_snow_entry_home(after_end):
             self._multi_pending=True
             logger.info("[雪落多人] 大厅入口暂未核验，保留待复核状态。")
         return False
@@ -2652,6 +2683,9 @@ class SnowRealmDailyTask(SafeEventTask):
         while time.time()<deadline:
             self.nav.check_control()
             cur=self._capture_raw()
+            if self._is_event_ended(cur):
+                logger.info("[雪落多人] 检测到活动已结束，停止多人复核等待并安全退出。")
+                return True,"雪落忍界活动已结束，停止等待多人结算"
             if not self._is_snow_entry_home(cur) and not self._is_multi_lobby(cur):
                 if hasattr(self.nav,"detect_page") and self.nav.detect_page(cur)=="home":
                     state,_=self._enter_event()
@@ -2681,6 +2715,9 @@ class SnowRealmDailyTask(SafeEventTask):
         if state == "unverified":
             return self._finish("partial", details + ["已点击活动入口但进页验证失败，已恢复回主界面"])
 
+        entry_frame = self._capture_raw()
+        event_ended = self._is_event_ended(entry_frame)
+
         # 先点右上角「任务」弹窗领已完成的每日/成就奖励，并读出今日每日任务进度！
         claimed_modal, daily_progress = self._claim_event_task_modal()
         if claimed_modal:
@@ -2688,6 +2725,11 @@ class SnowRealmDailyTask(SafeEventTask):
         if daily_progress:
             prog_s = "、".join(f"{t}{c}/{g}" for t, c, g in daily_progress)
             logger.info("[雪落忍界] 今日每日任务进度: %s", prog_s)
+
+        if event_ended or self._is_event_ended(self._capture_raw()):
+            logger.info("[雪落忍界] 检测到「活动已结束」（仅开放商店/领奖），跳过单人/多人模式并安全退出！")
+            details.append("雪落忍界活动已结束（仅开放领奖/兑换），已核验任务奖励并安全退出")
+            return self._finish("ok", details)
 
         # 同时兼容 GUI 的 parrot.snow_detail.multi_limit 与 parity.snow_realm_daily.max_total_minutes
         snow_detail = ((self.cfg.get("parrot", {}) or {}).get("snow_detail", {}) or {})
@@ -2714,6 +2756,9 @@ class SnowRealmDailyTask(SafeEventTask):
                 break
             if mode_label == "多人":
                 played, ok_multi, msg = self._run_multi_boss_daily(per_mode, multi_deadline)
+                if getattr(self, "_event_ended", False):
+                    details.append("雪落忍界活动已结束（仅开放领奖/兑换），已核验任务奖励并安全退出")
+                    return self._finish("ok", details)
                 if played > 0:
                     ran_any = True
                 pending_multi = not ok_multi and (getattr(self, "_multi_pending", False) or played > 0)

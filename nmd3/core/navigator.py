@@ -147,6 +147,14 @@ class StopRequested(Exception):
     """Raised cleanly when user clicks Stop / Pause."""
 
 
+class SkipTaskRequested(StopRequested):
+    """Raised cleanly when user clicks Skip on the currently running module in the GUI.
+    Inherits from StopRequested so inner module/combat exception handlers always propagate it
+    without swallowing, while DailyRunner catches SkipTaskRequested before StopRequested to
+    safely return Home, mark only that module skipped, and continue the remaining queue!
+    """
+
+
 class KickedOfflineError(Exception):
     """Raised when another device logged into the account (顶号)."""
 
@@ -244,6 +252,7 @@ class GameNavigator:
         stop_check: Optional[Callable[[], bool]] = None,
         pause_check: Optional[Callable[[], bool]] = None,
         on_screenshot: Optional[Callable[[np.ndarray], None]] = None,
+        skip_check: Optional[Callable[[], bool]] = None,
     ):
         self.adb = adb
         self.vision = vision
@@ -266,6 +275,8 @@ class GameNavigator:
 
         self._stop_check = stop_check
         self._pause_check = pause_check
+        self._skip_check = skip_check
+        self._skip_inhibited: bool = False
         self._on_screenshot = on_screenshot
 
         log_cfg = cfg.get("logging", {})
@@ -348,6 +359,8 @@ class GameNavigator:
     def check_control(self) -> None:
         if self._stop_check and self._stop_check():
             raise StopRequested("用户请求停止任务")
+        if (not getattr(self, "_skip_inhibited", False)) and self._skip_check and self._skip_check():
+            raise SkipTaskRequested("用户手动跳过当前模块")
         if self._pause_check and self._pause_check():
             # 用户暂停期间不计看门狗时间：恢复后 deadline 顺延暂停时长，
             # 避免「暂停一会儿回来任务被判超时」。
@@ -355,10 +368,14 @@ class GameNavigator:
             while self._pause_check():
                 if self._stop_check and self._stop_check():
                     raise StopRequested("用户请求停止任务")
+                if (not getattr(self, "_skip_inhibited", False)) and self._skip_check and self._skip_check():
+                    raise SkipTaskRequested("用户手动跳过当前模块")
                 time.sleep(0.3)
             # Re-check stop immediately after pause clears (GUI stop sets stop_event then clears pause_event!)
             if self._stop_check and self._stop_check():
                 raise StopRequested("用户请求停止任务")
+            if (not getattr(self, "_skip_inhibited", False)) and self._skip_check and self._skip_check():
+                raise SkipTaskRequested("用户手动跳过当前模块")
             paused_dur = time.time() - pause_started
             if self._task_deadline is not None:
                 self._task_deadline += paused_dur

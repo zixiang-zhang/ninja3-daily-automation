@@ -27,13 +27,15 @@ def find_and_tap_assembly_card(
 ) -> Optional[np.ndarray]:
     """Dynamically locate an Assembly Hall carousel card via OCR across horizontal scroll pages,
     tap its real OCR card center (never hardcoded card slot X!), and verify the target screen opened.
+    Uses slow inertia-free ~1.5-card drags so middle cards (e.g. 悬赏令 in a 7-card carousel) are
+    never leapfrogged and settled card positions never drift under a tap.
     Returns the verified landed frame, or None on failure.
     """
-    card_roi = (140, 80, 1275, 680)
+    card_roi = (90, 80, 1275, 680)
     swipe_plan = (
-        [None, "left", "left", "right", "right", "right"]
+        [None, "left", "left", "left", "left", "right", "right", "right", "right"]
         if swipe_left_first
-        else [None, "right", "left", "left", "right"]
+        else [None, "right", "left", "left", "left", "left", "right", "right", "right"]
     )
     prev_dir = None
     prev_img = None
@@ -53,10 +55,12 @@ def find_and_tap_assembly_card(
                     continue
             prev_img = cur
             prev_dir = step_dir
+            # Slow inertia-free drag (~500px in 720ms ≈ 1.5 cards) prevents leapfrogging middle cards
+            # like 悬赏令 when seasonal events add extra cards to 集会所, and prevents fling overshoot!
             if step_dir == "left":
-                nav.swipe(1100, 360, 260, 360, ms=420, wait=0.9, check_drift=False)
+                nav.swipe(900, 360, 400, 360, ms=720, wait=1.0, check_drift=False)
             else:
-                nav.swipe(250, 360, 1100, 360, ms=420, wait=0.9, check_drift=False)
+                nav.swipe(400, 360, 900, 360, ms=720, wait=1.0, check_drift=False)
             cur = nav.capture(check_drift=False)
             if verify_fn is not None and verify_fn(cur):
                 return cur
@@ -64,7 +68,18 @@ def find_and_tap_assembly_card(
         box = nav.vision.find_text(cur, keywords, roi=card_roi)
         if box is None:
             continue
-        tap_x = min(1220, max(200, box.cx))
+        # If the matched card sits clipped near the left/right screen edge, gently nudge it inward first
+        if box.cx < 200 or box.cx > 1150:
+            if box.cx < 200:
+                nav.swipe(420, 360, 700, 360, ms=620, wait=0.85, check_drift=False)
+            else:
+                nav.swipe(860, 360, 580, 360, ms=620, wait=0.85, check_drift=False)
+            cur = nav.capture(check_drift=False)
+            if verify_fn is not None and verify_fn(cur):
+                return cur
+            box = nav.vision.find_text(cur, keywords, roi=card_roi) or box
+
+        tap_x = min(1180, max(200, box.cx))
         tap_y = min(500, max(320, box.cy + 160)) if box.cy < 300 else min(520, max(280, box.cy))
         logger.info(
             "[集会所] 动态定位到卡片「%s」(%s, 点击 %d,%d)...",
@@ -83,9 +98,12 @@ def find_and_tap_assembly_card(
             landed = nav.wait_stable(timeout=2.2, interval=0.30)
             if verify_fn(landed):
                 return landed
-            # Retry tap once if Assembly loading spinner absorbed the first tap
-            if nav.vision.find_text(landed, keywords, roi=card_roi) is None:
+            # Re-locate fresh settled card center on retry (prevents stale coordinate taps after bounce!)
+            fresh_box = nav.vision.find_text(landed, keywords, roi=card_roi)
+            if fresh_box is None:
                 break
+            tap_x = min(1180, max(200, fresh_box.cx))
+            tap_y = min(500, max(320, fresh_box.cy + 160)) if fresh_box.cy < 300 else min(520, max(280, fresh_box.cy))
         return None
     return None
 
@@ -186,6 +204,7 @@ class BountyDailyTask(BaseTask):
                 ["悬赏令"],
                 verify_fn=self._is_bounty_hall,
                 card_label="悬赏令",
+                swipe_left_first=True,
             )
             if hall_img is not None:
                 return hall_img

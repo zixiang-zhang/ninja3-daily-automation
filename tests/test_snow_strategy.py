@@ -387,4 +387,32 @@ class SnowStrategy(unittest.TestCase):
         t._run_multi_boss_daily=__import__('unittest').mock.Mock(side_effect=[(0,False,'未能进入多人模式大厅'),(1,False,'队友仍在战斗'),(0,True,'多人日常伤害已达标(402万/400万)')])
         self.assertTrue(t._retry_pending_multi(10,time.time()+600)[0]);self.assertEqual([round(x) for x in sleeps],[45,45])
 
+    def test_ended_snow_event_live_fixture_exits_cleanly_without_multi_loop(self):
+        from pathlib import Path
+        import cv2
+        from nmd3.core.vision import VisionEngine
+        img = cv2.imread(str(Path(__file__).parent / "fixtures" / "snow_home_ended_live.png"))
+        self.assertIsNotNone(img)
+        vis = VisionEngine(Path(__file__).resolve().parents[1] / "assets" / "templates")
+        nav = SimpleNamespace(
+            vision=vis,
+            clear_expected_pages=lambda: None,
+            return_home=lambda **kw: True,
+            exit_to_hub_or_home=lambda *a, **kw: True,
+            tap=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not tap locked modes after event ended")),
+            sleep=lambda _: None,
+            check_control=lambda: None,
+        )
+        t = SnowRealmDailyTask(nav, {"parity": {"snow_realm_daily": {"enabled": True, "modes": ["multi", "single"]}}})
+        t._capture_raw = lambda: img
+        self.assertTrue(t._is_event_ended(img))
+        self.assertFalse(t._enter_multi_lobby())
+        self.assertTrue(t._event_ended)
+        self.assertFalse(t._multi_pending)
+        t._enter_event = lambda: ("entered", [])
+        t._claim_event_task_modal = lambda: (0, [("圣物", 3, 3), ("怪物", 3, 3)])
+        res = t.run()
+        self.assertEqual(res.status, "ok")
+        self.assertIn("活动已结束", res.summary)
+
 if __name__=='__main__': unittest.main()

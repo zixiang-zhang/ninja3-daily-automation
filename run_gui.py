@@ -115,6 +115,11 @@ class Nmd3AssistantGUI(tk.Tk):
 
         self.stop_event = threading.Event()
         self.pause_event = threading.Event()
+        self.skip_event = threading.Event()
+        self._skip_lock = threading.Lock()
+        self._preskip_task_ids: set = set()
+        self._running_task_id: str = ""
+        self._task_display_states: Dict[str, str] = {}
         self.worker_thread: Optional[threading.Thread] = None
         self._run_lock: Optional[InstanceLock] = None
         self._probe_running = False
@@ -123,6 +128,9 @@ class Nmd3AssistantGUI(tk.Tk):
         self.vars: Dict[str, tk.Variable] = {}
         self._task_status_labels: Dict[str, tk.Label] = {}
         self._task_status_dots: Dict[str, tk.Label] = {}
+        self._task_skip_btns: Dict[str, tk.Label] = {}
+        self._task_row_widgets: Dict[str, List[tk.Widget]] = {}
+        self._task_display_names: Dict[str, str] = {cls.task_id: cls.display_name for cls in TASK_CLASSES}
         self._task_row_index: Dict[str, int] = {}
         self._status_canvas: Optional[tk.Canvas] = None
         self._quick_buttons: List[RoundedButton] = []
@@ -4687,6 +4695,26 @@ class Nmd3AssistantGUI(tk.Tk):
             self._run_lock = None
         self.worker_thread = None
         self._worker_completion_pending = False
+        skip_ev = self.__dict__.get("skip_event")
+        if skip_ev is not None:
+            skip_ev.clear()
+        skip_lock = self.__dict__.get("_skip_lock")
+        preskip = self.__dict__.get("_preskip_task_ids")
+        if preskip is not None:
+            if skip_lock is not None:
+                with skip_lock:
+                    preskip.clear()
+            else:
+                preskip.clear()
+        self._running_task_id = ""
+        for tid, sb in (self.__dict__.get("_task_skip_btns") or {}).items():
+            sb.grid_remove()
+            for w in (self.__dict__.get("_task_row_widgets") or {}).get(tid, ()):
+                if w is not sb:
+                    try:
+                        w.configure(cursor="")
+                    except Exception:
+                        pass
         self._route_show_comparison()
         self._test_live_status = {}
         is_batch = isinstance(report, dict) and report.get("kind") == "batch"
@@ -4799,7 +4827,10 @@ class Nmd3AssistantGUI(tk.Tk):
         # 2. Module Execution Flow Card
         s_card = tk.Frame(parent, bg=t["surface"], highlightbackground=t["border"], highlightthickness=1, padx=10, pady=8)
         s_card.pack(fill="x", pady=(0, 8))
-        tk.Label(s_card, text="模块执行进度", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9, "bold")).pack(anchor="w", pady=(0, 5))
+        s_hdr = tk.Frame(s_card, bg=t["surface"])
+        s_hdr.pack(fill="x", pady=(0, 5))
+        tk.Label(s_hdr, text="模块执行进度", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9, "bold")).pack(side="left")
+        tk.Label(s_hdr, text="运行中点模块/跳过可跳过继续", bg=t["surface"], fg=t["text_muted"], font=(FONT_FAMILY, 8)).pack(side="right")
 
         s_wrap = tk.Frame(s_card, bg=t["surface"], height=168)
         s_wrap.pack(fill="x")
@@ -4815,6 +4846,8 @@ class Nmd3AssistantGUI(tk.Tk):
         s_canvas.pack(side="left", fill="both", expand=True)
         self._status_canvas = s_canvas
         self._task_details = {}
+        self._task_skip_btns = {}
+        self._task_row_widgets = {}
         self._task_row_index.clear()
 
         def fit_text(event):
@@ -4831,20 +4864,31 @@ class Nmd3AssistantGUI(tk.Tk):
             rf.columnconfigure(1, weight=1)
             dot.grid(row=0, column=0, sticky="nw")
             name = tk.Label(rf, text=cls.display_name, bg=row_bg, fg=t["text"],
-                            font=(FONT_FAMILY, 8), wraplength=260, anchor="w", justify="left")
+                            font=(FONT_FAMILY, 8), wraplength=240, anchor="w", justify="left")
             name.grid(row=0, column=1, sticky="ew")
             st_lbl = tk.Label(rf, text="待运行", bg=row_bg, fg=t["text_muted"],
                               font=(FONT_FAMILY, 8, "bold"), anchor="e")
             st_lbl.grid(row=0, column=2, sticky="ne", padx=(4, 2))
+            skip_btn = tk.Label(
+                rf, text="跳过", bg=t["surface_alt"] if i % 2 == 0 else t["surface"],
+                fg=t["text_sub"], font=(FONT_FAMILY, 8), padx=4, pady=0, cursor="hand2",
+            )
+            skip_btn.grid(row=0, column=3, sticky="ne", padx=(2, 2))
+            skip_btn.grid_remove()
             detail = tk.Label(rf, bg=row_bg, fg=t["text_sub"], font=(FONT_FAMILY, 8),
                               wraplength=310, anchor="w", justify="left")
-            detail.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(0, 4), pady=(0, 3))
+            detail.grid(row=1, column=1, columnspan=3, sticky="ew", padx=(0, 4), pady=(0, 3))
             detail.grid_remove()
             name.bind("<Configure>", fit_text)
             detail.bind("<Configure>", fit_text)
+            row_widgets = [rf, dot, name, st_lbl, skip_btn]
+            for w in row_widgets:
+                w.bind("<Button-1>", lambda _e, tid=cls.task_id: self._on_progress_row_click(tid))
             self._task_details[cls.task_id] = detail
             self._task_status_dots[cls.task_id] = dot
             self._task_status_labels[cls.task_id] = st_lbl
+            self._task_skip_btns[cls.task_id] = skip_btn
+            self._task_row_widgets[cls.task_id] = row_widgets
             self._task_row_index[cls.task_id] = i
 
         # 3. Dark Ink Console Card
@@ -5214,6 +5258,67 @@ class Nmd3AssistantGUI(tk.Tk):
         parts = label.split(" ", 1)
         return parts[1] if len(parts) == 2 else label
 
+    def _is_task_preskipped(self, task_id: str) -> bool:
+        with self._skip_lock:
+            return task_id in self._preskip_task_ids
+
+    def _on_progress_row_click(self, task_id: str) -> None:
+        """Click a running or pending module row (or its inline 跳过 pill) in 「模块执行进度」:
+        - Running module: immediately skip it, safely return Home, and continue the next module!
+        - Pending module: toggle pre-skip (将跳过 / 撤销) before runner reaches it.
+        """
+        if not (self.worker_thread is not None and self.worker_thread.is_alive()):
+            return
+        t = self.theme
+        state = self._task_display_states.get(task_id, "")
+        disp = self._task_display_names.get(task_id, task_id)
+        if state == "running" or task_id == self._running_task_id:
+            if self.skip_event.is_set():
+                return
+            self.skip_event.set()
+            if self.pause_event.is_set():
+                self.pause_event.clear()
+                self.btn_pause.set_text("⏸ 暂停")
+            lbl = self._task_status_labels.get(task_id)
+            if lbl:
+                lbl.configure(text="跳过中...", fg=t["warn"])
+            sb = self._task_skip_btns.get(task_id)
+            if sb:
+                sb.configure(text="跳过中...", fg=t["text_muted"])
+            logging.getLogger("nmd3.gui").warning(
+                "[手动跳过] 已请求跳过当前模块「%s」，正在安全退回主界面并继续后续模块...",
+                disp,
+            )
+            return
+        if state in ("pending", "preskipped"):
+            with self._skip_lock:
+                if task_id in self._preskip_task_ids:
+                    self._preskip_task_ids.remove(task_id)
+                    preskipped = False
+                else:
+                    self._preskip_task_ids.add(task_id)
+                    preskipped = True
+            self._task_display_states[task_id] = "preskipped" if preskipped else "pending"
+            dot = self._task_status_dots.get(task_id)
+            lbl = self._task_status_labels.get(task_id)
+            sb = self._task_skip_btns.get(task_id)
+            if preskipped:
+                if dot:
+                    dot.configure(text="⏭", fg=t["warn"])
+                if lbl:
+                    lbl.configure(text="将跳过", fg=t["warn"])
+                if sb:
+                    sb.configure(text="撤销", fg=t["warn"])
+                logging.getLogger("nmd3.gui").info("[手动跳过] 已预设跳过待运行模块「%s」（再次点击可撤销）。", disp)
+            else:
+                if dot:
+                    dot.configure(text="○", fg=t["text_muted"])
+                if lbl:
+                    lbl.configure(text="待运行", fg=t["text_muted"])
+                if sb:
+                    sb.configure(text="跳过", fg=t["text_sub"])
+                logging.getLogger("nmd3.gui").info("[手动跳过] 已取消预设跳过模块「%s」，将正常执行。", disp)
+
     def _update_task_status(self, task_id: str, status: str, summary: str) -> None:
         from nmd3.core.task_progress import progress_state
         display_state = progress_state(task_id, status, summary)
@@ -5230,11 +5335,32 @@ class Nmd3AssistantGUI(tk.Tk):
                    "completed": "✓", "checked": "✓", "waiting": "◷"}
 
         def _apply():
+            states = self.__dict__.get("_task_display_states")
+            if states is not None:
+                states[task_id] = display_state
+            if status == "running":
+                self._running_task_id = task_id
+            elif self.__dict__.get("_running_task_id") == task_id:
+                self._running_task_id = ""
             lbl = self._task_status_labels.get(task_id)
             dot = self._task_status_dots.get(task_id)
+            sb = (self.__dict__.get("_task_skip_btns") or {}).get(task_id)
+            wt = self.__dict__.get("worker_thread")
             c = color_map.get(display_state, t["text_sub"])
             if dot:
                 dot.configure(text=dot_map.get(display_state, "○"), fg=c)
+            if sb:
+                if status == "running" and wt is not None and wt.is_alive():
+                    sb.configure(text="⏭ 跳过", fg=t["warn"])
+                    sb.grid()
+                else:
+                    sb.grid_remove()
+                    for w in (self.__dict__.get("_task_row_widgets") or {}).get(task_id, ()):
+                        if w is not sb:
+                            try:
+                                w.configure(cursor="")
+                            except Exception:
+                                pass
             if lbl:
                 status_text = {"running": "执行中", "ok": "已完成", "partial": "未完成",
                                "skipped": "已跳过", "error": "异常", "completed": "今日已完成",
@@ -5304,15 +5430,39 @@ class Nmd3AssistantGUI(tk.Tk):
         run_cfg = copy.deepcopy(self.cfg)  # edits during the run must not mutate the running config
         self.stop_event.clear()
         self.pause_event.clear()
+        self.skip_event.clear()
+        with self._skip_lock:
+            self._preskip_task_ids.clear()
+        self._running_task_id = ""
+        self._task_display_states.clear()
 
         target_only = set(only_task_ids) if only_task_ids else None
         for tid, lbl in self._task_status_labels.items():
             self._task_details[tid].grid_remove()
             self._task_details[tid].configure(text="")
+            sb = self._task_skip_btns.get(tid)
             if target_only is not None and tid not in target_only:
+                self._task_display_states[tid] = "disabled"
                 lbl.configure(text="—", fg=self.theme["text_muted"])
+                if sb:
+                    sb.grid_remove()
+                for w in self._task_row_widgets.get(tid, ()):
+                    if w is not sb:
+                        try:
+                            w.configure(cursor="")
+                        except Exception:
+                            pass
             else:
+                self._task_display_states[tid] = "pending"
                 lbl.configure(text="待运行", fg=self.theme["text_muted"])
+                if sb:
+                    sb.configure(text="跳过", fg=self.theme["text_sub"])
+                    sb.grid()
+                for w in self._task_row_widgets.get(tid, ()):
+                    try:
+                        w.configure(cursor="hand2")
+                    except Exception:
+                        pass
             if tid in self._task_status_dots:
                 self._task_status_dots[tid].configure(text="○", fg=self.theme["text_muted"])
 
@@ -5350,6 +5500,9 @@ class Nmd3AssistantGUI(tk.Tk):
                     on_task_update=self._update_task_status,
                     on_screenshot=self._update_preview,
                     on_history_saved=lambda _r: self.after(0, self._refresh_history_view),
+                    skip_check=self.skip_event.is_set,
+                    consume_skip=self.skip_event.clear,
+                    preskip_check=self._is_task_preskipped,
                 )
                 if daemon:
                     runner.run_daemon()
@@ -5390,6 +5543,26 @@ class Nmd3AssistantGUI(tk.Tk):
             self._run_lock = None
         self.worker_thread = None
         self._worker_completion_pending = False
+        skip_ev = self.__dict__.get("skip_event")
+        if skip_ev is not None:
+            skip_ev.clear()
+        skip_lock = self.__dict__.get("_skip_lock")
+        preskip = self.__dict__.get("_preskip_task_ids")
+        if preskip is not None:
+            if skip_lock is not None:
+                with skip_lock:
+                    preskip.clear()
+            else:
+                preskip.clear()
+        self._running_task_id = ""
+        for tid, sb in (self.__dict__.get("_task_skip_btns") or {}).items():
+            sb.grid_remove()
+            for w in (self.__dict__.get("_task_row_widgets") or {}).get(tid, ()):
+                if w is not sb:
+                    try:
+                        w.configure(cursor="")
+                    except Exception:
+                        pass
         self._route_show_comparison()
         self.btn_start_once.set_state("normal")
         self.btn_start_daemon.set_state("normal")

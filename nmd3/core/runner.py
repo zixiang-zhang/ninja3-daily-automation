@@ -17,6 +17,7 @@ from nmd3.core.navigator import (
     ClanWarPreemptError,
     GameNavigator,
     KickedOfflineError,
+    SkipTaskRequested,
     StopRequested,
     WudaoKnockoutPreemptError,
 )
@@ -283,6 +284,9 @@ class DailyRunner:
         on_task_update: Optional[Callable[[str, str, str], None]] = None,
         on_screenshot: Optional[Callable[[np.ndarray], None]] = None,
         on_history_saved: Optional[Callable[[dict], None]] = None,
+        skip_check: Optional[Callable[[], bool]] = None,
+        consume_skip: Optional[Callable[[], None]] = None,
+        preskip_check: Optional[Callable[[str], bool]] = None,
     ):
         self.cfg = clamp_runtime_config(cfg)
         self.base_dir = Path(base_dir)
@@ -301,7 +305,10 @@ class DailyRunner:
             stop_check=stop_check,
             pause_check=pause_check,
             on_screenshot=on_screenshot,
+            skip_check=skip_check,
         )
+        self._consume_skip = consume_skip
+        self._preskip_check = preskip_check
         # Keep screenshot/error logs inside project log_dir regardless of working directory
         self.nav.log_dir = self.log_dir
         # Allow long-running camping tasks (e.g. unlimited SS+ camp / infinite Bounty helper) to
@@ -461,6 +468,49 @@ class DailyRunner:
                 return WudaoKnockoutPreemptError(w_due[1], phase=w_due[0])
         return None
 
+    def _clear_skip_signal(self) -> None:
+        fn = getattr(self, "_consume_skip", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def _is_task_preskipped(self, task_id: str) -> bool:
+        fn = getattr(self, "_preskip_check", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn(task_id))
+        except Exception:
+            return False
+
+    def _recover_after_manual_skip(self, label: str) -> bool:
+        """Consume the manual-skip flag, safely return the emulator to Home while inhibiting
+        skip/preempt (full Stop still works immediately), and reset hub handoff state."""
+        self._clear_skip_signal()
+        prev_skip_inh = bool(getattr(self.nav, "_skip_inhibited", False))
+        prev_preempt_inh = bool(getattr(self.nav, "_preempt_inhibited", False))
+        setattr(self.nav, "_skip_inhibited", True)
+        setattr(self.nav, "_preempt_inhibited", True)
+        home_ok = False
+        try:
+            logger.warning("[手动跳过] 已中止模块「%s」，正在安全退回主界面并继续后续模块...", label)
+            self.nav.clear_expected_pages()
+            if hasattr(self.nav, "clear_task_deadline"):
+                self.nav.clear_task_deadline()
+            home_ok = bool(self.nav.return_home(max_steps=10))
+        except (StopRequested, KickedOfflineError):
+            raise
+        except Exception as exc:
+            logger.warning("[手动跳过] 退回主界面异常(%s)，将交由后续门禁处理。", exc)
+        finally:
+            setattr(self.nav, "_skip_inhibited", prev_skip_inh)
+            setattr(self.nav, "_preempt_inhibited", prev_preempt_inh)
+            setattr(self.nav, "_last_task_ended_home", home_ok)
+            setattr(self.nav, "_hub_handoff_key", "")
+        return home_ok
+
     def _execute_preempted_wudao_knockout(self, reason: str, phase: str = "knockout") -> TaskResult:
         """Clan-War-style highest-priority Wudao knockout preemption: stop current daily,
         enter 武道大会 and camp all knockout rounds (crowd-follow voting + glowing gift-box claims)
@@ -496,7 +546,14 @@ class DailyRunner:
                 return TaskResult(WudaoDahuiTask.display_name, "partial", summary)
             msg = "武道大会冠军竞猜最高优先执行中..." if phase == "champion" else "武道大会淘汰赛最高优先蹲守竞猜与领奖中..."
             self._notify(WudaoDahuiTask.task_id, "running", msg)
-            res = WudaoDahuiTask(self.nav, self.cfg).run_knockout_camp(phase=phase)
+            try:
+                res = WudaoDahuiTask(self.nav, self.cfg).run_knockout_camp(phase=phase)
+            except SkipTaskRequested:
+                self._recover_after_manual_skip(WudaoDahuiTask.display_name)
+                self._wudao_preempt_retry_after = time.monotonic() + 300.0
+                res = TaskResult(WudaoDahuiTask.display_name, "skipped", "用户手动跳过武道大会抢占蹲守，恢复原任务队列", write_checkpoint=False)
+                self._notify(WudaoDahuiTask.task_id, res.status, res.summary)
+                return res
             self._mark_wudao_preempt_done_today(phase, res.status == "ok", res.summary)
             self._notify(WudaoDahuiTask.task_id, res.status, res.summary)
             # Successful camp paths verify Home themselves. Partial results can
@@ -537,7 +594,14 @@ class DailyRunner:
             if not already_in_cw:
                 self.nav.return_home(max_steps=14)
             self._notify(ClanDailyTask.task_id, "running", "周六/日20:00家族战最高优先参战领箱中...")
-            cw_res = ClanDailyTask(self.nav, self.cfg).run_clan_war_only()
+            try:
+                cw_res = ClanDailyTask(self.nav, self.cfg).run_clan_war_only()
+            except SkipTaskRequested:
+                self._recover_after_manual_skip(ClanDailyTask.display_name)
+                self._clan_war_retry_after = time.monotonic() + 300.0
+                cw_res = TaskResult(ClanDailyTask.display_name, "skipped", "用户手动跳过家族战抢占，恢复原任务队列", write_checkpoint=False)
+                self._notify(ClanDailyTask.task_id, cw_res.status, cw_res.summary)
+                return cw_res
             self._mark_clan_war_done_today(cw_res.summary)
             self._notify(ClanDailyTask.task_id, cw_res.status, cw_res.summary)
             setattr(self.nav, "_last_task_ended_home", True)
@@ -712,6 +776,9 @@ class DailyRunner:
                 if verified and not (self.cfg.get("safety",{}) or {}).get("_disable_checkpoint_write",False):
                     store.mark_completed(key,summary=result.summary,day=game_day)
                 logger.info("[定时赛事] %s %s: %s",event,result.status,result.summary)
+            except SkipTaskRequested:
+                self._recover_after_manual_skip(event)
+                logger.info("[定时赛事] 用户手动跳过 %s，继续后续任务。", event)
             except (StopRequested,KickedOfflineError,ClanWarPreemptError):raise
             except Exception as exc:
                 logger.warning("[定时赛事] %s 未核验: %s，留待下次安全巡检",event,exc)
@@ -795,6 +862,10 @@ class DailyRunner:
                 self._notify(cls.task_id, res.status, res.summary)
                 self._remember_safe_daily_retry(cls,res)
                 self._merge_interleaved_result(tid, res)
+            except SkipTaskRequested:
+                self._recover_after_manual_skip(task.display_name)
+                attempted.add(tid)
+                self._notify(cls.task_id, "skipped", "用户手动跳过定时穿插模块")
             except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                 raise
             except Exception as exc:
@@ -835,6 +906,9 @@ class DailyRunner:
                         self._merge_interleaved_result(p_tid, p_res)
                         if p_res.needs_rice_ball_retry or p_res.status=="error":
                             still_pending.append(p_tid)
+                    except SkipTaskRequested:
+                        self._recover_after_manual_skip(p_task.display_name)
+                        self._notify(p_cls.task_id, "skipped", "用户手动跳过饭团续跑")
                     except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                         raise
                     except Exception as exc:
@@ -868,7 +942,9 @@ class DailyRunner:
 
     def prepare(self) -> None:
         prev_inh = bool(getattr(self.nav, "_preempt_inhibited", False))
+        prev_skip_inh = bool(getattr(self.nav, "_skip_inhibited", False))
         setattr(self.nav, "_preempt_inhibited", True)
+        setattr(self.nav, "_skip_inhibited", True)
         try:
             serial = self.adb.connect()
             logger.info("已连接到雷电模拟器: %s", serial)
@@ -886,6 +962,7 @@ class DailyRunner:
                     self.nav._last_fg_check_ts = time.time()
             self.nav.return_home(max_steps=8)
         finally:
+            setattr(self.nav, "_skip_inhibited", prev_skip_inh)
             setattr(self.nav, "_preempt_inhibited", prev_inh)
 
     def _safe_read_resources(self) -> Dict[str, str]:
@@ -1012,6 +1089,10 @@ class DailyRunner:
                     rank_task=RankPrestigeTask(self.nav,self.cfg)
                     ret_claimed, rem_after = rank_task.claim_only_return_pass()
                     ret_dur = round(time.time() - t_ret, 1)
+                except SkipTaskRequested:
+                    self._recover_after_manual_skip("忍阶回领")
+                    rank_return_claimed = True
+                    return
                 except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                     raise
                 except Exception as exc:
@@ -1053,6 +1134,16 @@ class DailyRunner:
                 cls = ordered_classes[idx]
                 task = task_instances[idx]
                 try:
+                    if self._is_task_preskipped(cls.task_id):
+                        logger.info("[手动跳过] 模块「%s」已被用户预设跳过，直接进入下一模块。", task.display_name)
+                        skip_res = TaskResult(task.display_name, "skipped", "用户手动预设跳过", write_checkpoint=False)
+                        idx += 1
+                        res_idx = len(results)
+                        results.append(skip_res)
+                        self._active_result_slots[cls.task_id] = (results, res_idx)
+                        self._notify(cls.task_id, skip_res.status, skip_res.summary)
+                        continue
+                    self._clear_skip_signal()
                     self.nav.check_control()
                     # 5-minute Wudao knockout voting windows cannot wait behind 10+ minutes of other dailies!
                     if not force_single and cls.task_id != WudaoDahuiTask.task_id:
@@ -1101,6 +1192,12 @@ class DailyRunner:
                                 self._notify(r_cls.task_id, "running", "饭团恢复，自动续跑中...")
                                 try:
                                     rr = rt.execute(force=False)
+                                except SkipTaskRequested:
+                                    self._recover_after_manual_skip(rt.display_name)
+                                    self._notify(r_cls.task_id, "skipped", "用户手动跳过饭团续跑")
+                                    if r_cls.task_id in self._pending_rice_ball_ids:
+                                        self._pending_rice_ball_ids.remove(r_cls.task_id)
+                                    continue
                                 except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                                     raise
                                 except Exception as exc:
@@ -1140,14 +1237,26 @@ class DailyRunner:
                         previous = task._checkpoint_store().get_record(cls.task_id, day=task._game_day())
                         if previous and task._checkpoint_can_skip(dict(previous, summary=previous.get("summary", "")+"；已领排行榜奖励")):
                             self._run_due_scheduled_game_events(only_prefix="arena_rank_reward")
+                    self._clear_skip_signal()
                     self._notify(cls.task_id, "running", "执行中...")
                     # Avoid self-preempting when clan_daily / wudao_dahui itself is running
                     is_clan_self = cls.task_id in (ClanDailyTask.task_id, WudaoDahuiTask.task_id)
                     prev_inh_self = bool(getattr(self.nav, "_preempt_inhibited", False))
                     if is_clan_self:
                         setattr(self.nav, "_preempt_inhibited", True)
+                    t_task_start = time.time()
                     try:
                         res = task.execute(force=force_single)
+                    except SkipTaskRequested:
+                        task.stay_in_hub = False
+                        home_ok = self._recover_after_manual_skip(task.display_name)
+                        res = TaskResult(
+                            task.display_name,
+                            "skipped",
+                            "用户手动跳过当前模块，继续执行后续任务" + ("" if home_ok else "（未核验回主界面，将尝试恢复）"),
+                            duration_sec=round(time.time() - t_task_start, 1),
+                            write_checkpoint=False,
+                        )
                     except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                         raise
                     except Exception as exc:
@@ -1302,6 +1411,12 @@ class DailyRunner:
                         self._notify(cls.task_id, "running", "饭团恢复，自动续跑中...")
                         try:
                             retry_res = retry_task.execute(force=False)
+                        except SkipTaskRequested:
+                            self._recover_after_manual_skip(retry_task.display_name)
+                            self._notify(cls.task_id, "skipped", "用户手动跳过饭团续跑")
+                            if cls.task_id in self._pending_rice_ball_ids:
+                                self._pending_rice_ball_ids.remove(cls.task_id)
+                            continue
                         except (StopRequested, KickedOfflineError, ClanWarPreemptError):
                             raise
                         except Exception as exc:
