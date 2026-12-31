@@ -70,6 +70,18 @@ class CompletionPolicy(unittest.TestCase):
         self.assertEqual(progress_state("daily_signin","pending","新游戏日"),"pending")
         self.assertEqual(progress_state("snow_realm_event","partial","未核验"),"partial")
 
+    def test_mimic_depletion_is_waiting_not_daily_completion(self):
+        summary = "特训点已清零(0/3)；特训点复查倒计时1小时0分0秒"
+        checkpoint = "今日已完成(checkpoint 2026-12-31T10:00:00)，断点续做跳过；"
+        self.assertEqual(progress_state("mimic_training", "ok", summary), "waiting")
+        self.assertEqual(progress_state("mimic_training", "skipped", checkpoint + summary), "waiting")
+        self.assertEqual(progress_state("mimic_training", "ok", "特训点已清零(0/3)；恢复时间未读出，稍后复查"), "waiting")
+        self.assertEqual(progress_state("mimic_training", "ok", "拟态特训活动已结束，已核验任务奖励并安全退出"), "completed")
+        self.assertEqual(progress_state("mimic_training", "skipped", checkpoint + "拟态特训活动已结束，已核验任务奖励并安全退出"), "completed")
+        self.assertEqual(progress_state("mimic_training", "skipped", "配置已关闭"), "skipped")
+        self.assertEqual(progress_state("mimic_training", "partial", summary), "partial")
+        self.assertEqual(progress_state("mimic_training", "skipped", checkpoint), "checked")
+
     def test_checkpoint_game_day_reset_japan_host(self):
         task=FriendRiceBallTask(SimpleNamespace(),{})
         jp=timezone(timedelta(hours=9))
