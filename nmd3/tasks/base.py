@@ -70,6 +70,7 @@ class CombatAdapter:
     DAILY_SECOND_UPPER_SEC = 2.85
     FLIP_XY = (190, 622)
     PRIMARY_WEAPON_XY = (380, 622)
+    MIMIC_BATTLE_TIMEOUT = 750  # 实机倒计时 600 秒，另留加载及结算时间。
     SECONDARY_WEAPON_XY = (520, 622) # Also 3V3 Season Active Skill (522, 619)
     ACTIVE_SKILL_XY = (636, 622)     # Also 3V3 Bought Active Battle Card #1
     SUMMON_BEAST_XY = (745, 622)     # Also 3V3 Bought Active Battle Card #2
@@ -120,6 +121,7 @@ class CombatAdapter:
 
     _OCT_MASKS, _RING_ALL, _INNER_DISC = _build_skill_masks.__func__()
     _ULT_SECTORS = _build_ult_sectors.__func__(62, 44.0, 58.0)
+    _MIMIC_LARGE_SECTORS = _build_ult_sectors.__func__(74, 55.0, 69.0)
     _ULT_TOP_SECTORS = _build_ult_sectors.__func__(62, 45.0, 59.0)
     _ULT_3V3_BOSS_SECTORS = _build_ult_sectors.__func__(62, 38.0, 50.0)
 
@@ -1932,7 +1934,17 @@ class CombatAdapter:
         Requires ALL 12 ring sectors bright white AND 0 yellow uncharged gap sectors so 75-98%
         partially charged rings (f_018/f_022/f_025/f_028) NEVER falsely trigger early Ult!
         """
-        if img is None or img.size == 0 or img.shape[0] < 450 or img.shape[1] < 150:
+        if img is None or img.size == 0 or img.shape[0] < 450 or img.shape[1] < 156:
+            return None
+        # 回归号无左侧小技能时忍术球会上移并放大，检查实际外环而非发白的图标。
+        orb = ssplus.ready_orb(img)
+        if orb and orb[1] == 0:
+            hue, sat, val = cv2.split(cv2.cvtColor(img[265:413, 8:156], cv2.COLOR_BGR2HSV))
+            white = (sat <= 65) & (val >= 220)
+            gold = (hue <= 34) & (sat >= 120) & (val >= 180)
+            if all(np.count_nonzero(m & white) >= 5 and np.count_nonzero(m & gold) < 5
+                   for m in cls._MIMIC_LARGE_SECTORS):
+                return cls.ULTIMATE_XY
             return None
         for cx, cy in (cls.ULTIMATE_MID_LOW_XY, cls.ULTIMATE_XY):
             if cy - 62 < 0 or cy + 62 > img.shape[0] or cx - 62 < 0 or cx + 62 > img.shape[1]:
@@ -1942,7 +1954,8 @@ class CombatAdapter:
             y_mask = (patch[:, :, 0] <= 34) & (patch[:, :, 1] >= 120) & (patch[:, :, 2] >= 180)
             w_sec = sum(1 for m in cls._ULT_SECTORS if int(np.count_nonzero(m & w_mask)) >= 5)
             y_sec = sum(1 for m in cls._ULT_SECTORS if int(np.count_nonzero(m & y_mask)) >= 5)
-            if w_sec >= len(cls._ULT_SECTORS) and y_sec == 0:
+            # 雪怪的白色冰刺和全屏白闪也能覆盖所有扇区，真按钮还有深色图标。
+            if w_sec >= len(cls._ULT_SECTORS) and y_sec == 0 and np.count_nonzero(patch[34:90, 34:90, 2] < 140) >= 110:
                 return (cx, cy)
         # Top-left Ult orb (63, 67) fallback when strictly 100% white with 0 yellow gap
         tx, ty = cls.ULTIMATE_TOP_XY
@@ -1964,7 +1977,14 @@ class CombatAdapter:
         patch = cv2.cvtColor(img[cy - 52 : cy + 52, cx - 52 : cx + 52], cv2.COLOR_BGR2HSV)
         rm = ((patch[:, :, 0] <= 7) | (patch[:, :, 0] >= 172)) & (patch[:, :, 1] >= 150) & (patch[:, :, 2] >= 140)
         roct = sum(1 for m in cls._OCT_MASKS if int(np.count_nonzero(m & rm)) >= 12)
-        return roct >= 6
+        if roct >= 6:
+            return True
+        # 禁用标志闪白时红色会褪掉。识别斜杠和浅红外圈，避免把冷却中的技能当成可用。
+        pale_red = ((patch[:, :, 0] <= 9) | (patch[:, :, 0] >= 171)) & (patch[:, :, 1] > 38) & (patch[:, :, 2] > 95)
+        if sum(np.count_nonzero(m & pale_red) >= 8 for m in cls._OCT_MASKS) < 6:
+            return False
+        white = (patch[:, :, 1] < 75) & (patch[:, :, 2] > 190)
+        return sum(np.trace(white[:, ::-1], offset=d) for d in range(-4, 5)) >= 450
 
     @staticmethod
     def detect_mimic_floating_card(img: np.ndarray) -> Optional[Tuple[int, int]]:
@@ -2018,14 +2038,11 @@ class CombatAdapter:
         now = time.time()
         if boss_exposed:
             ms["last_boss_seen_ts"] = now
-        # Tight 0.9s flicker tolerance (NOT 4.5s!) so Boss death immediately locks skills & enters coin-vacuum mode!
-        boss_alive = boss_exposed or (
-            float(ms.get("last_boss_seen_ts", 0.0)) > 0.0
-            and (now - float(ms.get("last_boss_seen_ts", 0.0))) <= 0.9
-        )
-        is_upside_down = self.is_upside_down_hud(img)
 
-        if not boss_alive:
+        if not boss_exposed:
+            # 短暂丢帧可以保留连招计时，不能沿用上一只 Boss 的血条发出动作。
+            if now - ms.get("last_boss_seen_ts", -100.) <= .9:
+                return ult_burst_until, ult_ready_since, last_any_weapon_ts
             if ms.get("mimic_boss_was_alive"):
                 logger.info("[%s] Boss已退场/换场跑道：停止释放技能与跳跃，贴地吃满两排银币攒能量...", label)
                 ms["mimic_boss_was_alive"] = False
@@ -2035,12 +2052,9 @@ class CombatAdapter:
             # Immediately drop any stale Ult burst timer so sub-orbs/finishers never fire into empty air!
             ult_burst_until = 0.0
             ult_ready_since = 0.0
-            # Only recover if somehow upside-down under the rope so we run on top of both coin rows!
-            if is_upside_down and (now - last_slot_tap.get("__mimic_flip_up__", 0.0)) >= 0.45:
-                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.02)
-                last_slot_tap["__mimic_flip_up__"] = time.time()
             return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
+        is_upside_down = self.is_upside_down_hud(img)
         if not ms.get("mimic_boss_was_alive"):
             logger.info("[%s] Boss血条已出现(t=%.1fs)，启动全技能/大招/卡牌爆发输出！", label, hud_elapsed)
             ms["mimic_boss_was_alive"] = True
@@ -2062,9 +2076,15 @@ class CombatAdapter:
                 return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
         # 2. Strict 100%-full Ult firing & multi-stage sub-orb/finisher execution (ONLY while Boss is alive!)
+        weili = ssplus.weili_offset(img, ms)
         ult_xy = self.mimic_ult_ready_xy(img)
+        if weili is not None and ult_xy is not None:
+            orb = ssplus.ready_orb(img)
+            ult_xy = orb[0] if orb and orb[1] == weili else None
         mono_now = self.is_ult_monochrome_active(img)
-        if now < ult_burst_until or mono_now:
+        if weili is not None and (now < ult_burst_until or ssplus.weili_active(img, weili)):
+            ssplus.cast_flying_sword(self, img, weili, now, last_slot_tap, label, hud_elapsed)
+        elif weili is None and (now < ult_burst_until or mono_now):
             if mono_now and now >= ult_burst_until:
                 ult_burst_until = now + 11.5
                 ms["ult_opened_ts"] = now
@@ -2105,7 +2125,7 @@ class CombatAdapter:
             if self.is_skill_slot_silenced(img, sx, sy):
                 continue
             is_ready = self.is_skill_slot_ready(img, sx, sy) or self.is_skill_slot_ready(img, sx - 8, sy - 6)
-            if (not is_ready) and (name == "武器卡牌" or (recent_card_catch and name == "连携技")):
+            if (not is_ready) and recent_card_catch and name in ("武器卡牌", "连携技"):
                 # Picked-up Weapon Cards may display a vivid card icon inside a dark circle without a white halo
                 is_ready = self.is_3v3_slot_ready(img, sx, sy) or (name == "武器卡牌" and self.is_3v3_slot_ready(img, 768, 622))
             if is_ready:
@@ -2177,6 +2197,19 @@ class CombatAdapter:
                 s_img = self.nav.adb.screencap()
                 s_txt = read_zones_safe(self.nav.vision, s_img, (self.SETTLE_TOP_ROI, self.SETTLE_BOT_ROI))
                 cur_page = self.nav.detect_page(s_img)
+                if ("拟态特训" in label and ("胜利" in s_txt or "失败" in s_txt)
+                        and not GameNavigator.looks_like_payment_request_text(s_txt)):
+                    # 失败时只有居中的确定，胜利时确定在左侧。失败页可能被识别为 unknown。
+                    btn = self.nav.vision.find_text(s_img, ["确定", "确认"], roi=(240, 520, 790, 650), exact=True)
+                    if btn and self.nav.vision.is_safe_non_jade_roi(
+                        s_img, (btn.x1-45, btn.y1-25, btn.x2+45, btn.y2+25), strict_no_jade=True
+                    ):
+                        self.nav.tap(btn.cx, btn.cy, wait=1.3, check_drift=False)
+                        continue
+                    unrecognized_streak += 1
+                    if unrecognized_streak >= 3:
+                        break
+                    continue
                 rank_result=handle_arena_rank_rise(self.nav,s_img,s_txt)
                 if rank_result is not None:
                     unrecognized_streak=0
@@ -2493,13 +2526,20 @@ class CombatAdapter:
             # suppress periodic CPU OCR (~1.5s freeze!) so 1式 -> 1式 -> 3式 fires at raw screencap speed!
             # If battle finishes early and HUD vanishes (`not hud_active`), OCR still runs immediately.
             cur_page = "unknown"
-            suppress_periodic_ocr = hud_active and (ss_battle or (use_mvp_burst and now < ult_burst_until))
+            suppress_periodic_ocr = hud_active and (ss_battle or (use_mimic_combat and boss_exposed) or (use_mvp_burst and now < ult_burst_until))
             if snow_solo and hud_active:
                 # A verified cast/free phase must not wait behind multi-second OCR, but retain
                 # independent popup handling when HUD vanishes and timer checks after the burst.
                 _,blood_full_now=self.bloodshadow_ult_orb(img) if boss_exposed else (None,False)
                 ready_to_cast = blood_full_now and now-last_slot_tap.get("__seasonal_ult_probe__",-100.0)>=.80
                 suppress_periodic_ocr = suppress_periodic_ocr or blood_controls or ready_to_cast or (blood_recent and now-float(mvp_state.get("bloodshadow_cast_probe_ts",0.0))<.8)
+            if use_mimic_combat and saw_combat_or_settle and not hud_active and snow_spectate_scoreboard_layout(img, mimic=True):
+                if not saw_spectate:
+                    logger.info("[%s] 已阵亡进入观战，等待队友结算。", label)
+                    saw_spectate = True
+                ult_burst_until = 0.0
+                self.nav.sleep(1.0)
+                continue
             need_ocr = (not hud_active) or ((not suppress_periodic_ocr) and (now - last_ocr_ts >= ocr_interval))
             if need_ocr:
                 last_ocr_ts = now
@@ -2602,6 +2642,11 @@ class CombatAdapter:
                         mode_tag = "免费接力" if can_free_relay else "勾玉接力"
                         logger.info("[%s] 检测到接力界面(%s)，点击位置%d (%d,365) 接力续跑(第%d次)！", label, mode_tag, cur_idx + 1, relay_x, relay_attempts)
                         self.nav.tap(relay_x, 365, wait=1.5, check_drift=False)
+                        if use_mimic_combat:
+                            # 接力会更换忍者并刷新武器，不沿用前一位的飞剑/多段大招状态。
+                            mvp_state.clear()
+                            last_slot_tap.clear()
+                            ult_burst_until = ult_ready_since = last_any_weapon_ts = 0.0
                         if ss_battle:
                             waiting_relay_until = time.time() + 11.0
                             free_frames = 0
@@ -2782,6 +2827,9 @@ class CombatAdapter:
             else:
                 self.nav.sleep(0.40 if effective_mode == "auto" else 2.0)
 
+        if use_mimic_combat:
+            logger.warning("[%s] 未核验拟态特训结算，保留现场，不自动放弃或退出观战。", label)
+            return False
         if snow_timed:
             # Never press a presumed solo Pause icon on multiplayer
             # combat/spectator. A local inactivity timeout is partial, not
@@ -3661,8 +3709,8 @@ class BaseTask(ABC):
             logger.warning("[页面恢复] 未能恢复到主界面，顺现状继续执行「%s」（靠模块入口与偏离守卫兜底）。", self.display_name)
 
     @staticmethod
-    def _checkpoint_timer_still_running(record, now=None) -> bool:
-        """A verified remaining timer is valid until its expected expiry (minus 2 min)."""
+    def _checkpoint_timer_still_running(record, now=None, *, margin_seconds=120) -> bool:
+        """A verified timer is valid until expiry minus the requested margin."""
         summary=record.get("summary","")
         # Match contiguous Chinese countdown units, not arbitrary resource numbers.
         timers=list(re.finditer(r"(?:(\d+)天)?\s*(?:(\d+)小时)?\s*(?:(\d+)分(?:钟)?)?\s*(?:(\d+)秒)?",summary))
@@ -3678,7 +3726,7 @@ class BaseTask(ABC):
         except (TypeError,ValueError,KeyError):return False
         # When dispatch text includes both nominal duration and remaining time,
         # use the last (actual) timer, not the full nominal duration.
-        return 0<=elapsed<seconds[-1]-120
+        return 0<=elapsed<seconds[-1]-margin_seconds
 
     def _home_badge_absent(self,roi) -> bool:
         try:

@@ -804,16 +804,23 @@ class DailyRunner:
         if not self.nav.is_home(home_img):return []
         due=[]
         rice=self.vision.read_rice_balls(home_img)
-        for cls in (NinjaCabinTrainingTask,BeastPatrolTask):
+        for cls in (NinjaCabinTrainingTask,BeastPatrolTask,MimicTrainingTask):
             if cls.task_id in exclude:continue
             task=cls(self.nav,self.cfg)
             if not self._safe_is_enabled(task):continue
+            if cls is MimicTrainingTask and getattr(self, "_mimic_timer_blocked", False):
+                continue
             if cls.task_id in getattr(self,"_pending_rice_ball_ids",[]) and cls.task_id=="ninja_cabin_training":
                 if rice is None or rice<rice_retry_minimum(cls.task_id,self.cfg):continue
             try:
                 rec=task._checkpoint_store().get_record(cls.task_id,day=task._game_day())
+                if cls is MimicTrainingTask and (not rec or "特训点已清零" not in rec.get("summary", "")):
+                    continue
                 if rec and task._checkpoint_can_skip(rec):continue
             except Exception as exc:
+                if cls is MimicTrainingTask:
+                    logger.warning("[定时周期] 无法核验拟态特训倒计时(%s)，本次跳过", exc)
+                    continue
                 logger.warning("[定时周期] %s 倒计时证据读取失败(%s)，重新核验",cls.task_id,exc)
             due.append(cls.task_id)
         return due
@@ -1526,6 +1533,12 @@ class DailyRunner:
             r = by_name.get(cls.display_name)
             if cls.task_id in getattr(self, "_pending_rice_ball_ids", []):
                 continue
+            if cls is MimicTrainingTask and r is not None:
+                # 旧的清零记录不能让本轮结果未知的出售/分享每次巡检都重放。
+                self._mimic_timer_blocked = r.status in ("partial", "error")
+                if r.status == "partial" and cls.PRICE_RECHECK in r.details:
+                    pending.append(cls.task_id)
+                continue
             if r is None or (r.status in ("partial","error") and cls.idempotent and not r.needs_rice_ball_retry):
                 pending.append(cls.task_id)
         return pending
@@ -1633,8 +1646,12 @@ class DailyRunner:
                         home_img=self.nav.capture(check_drift=False)
                     due_timers=self._due_timer_task_ids(home_img,ran_this_poll)
                     if due_timers:
-                        logger.info("[定时周期] 倒计时到期或尚未核验: %s，立即复核续练/巡逻",due_timers)
-                        self.run_once(only_task_ids=due_timers,mode_label="24h倒计时到期巡检",force=False)
+                        logger.info("[定时周期] 倒计时到期或尚未核验: %s，立即复核",due_timers)
+                        timed_results = self.run_once(only_task_ids=due_timers,mode_label="24h倒计时到期巡检",force=False)
+                        if MimicTrainingTask.task_id in due_timers:
+                            retry_mimic = self._daily_retry_ids(timed_results, [MimicTrainingTask.task_id])
+                            if retry_mimic and MimicTrainingTask.task_id not in pending_daily_ids:
+                                pending_daily_ids.extend(retry_mimic)
                     elif not run_ids and not pending_rice_ball_ids:
                         logger.info("[智能红点巡检] 无新红点且定时任务仍在运行，本轮零打扰跳过。")
 

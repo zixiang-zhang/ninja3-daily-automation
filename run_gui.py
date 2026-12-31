@@ -1785,9 +1785,9 @@ class Nmd3AssistantGUI(tk.Tk):
             width=5,
         ).pack(side="left")
         tk.Label(nt_sell_row, text="β币", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(3, 0))
-        _add_tip(p_nt, "① 一键日常自动进集会所打空特训点（选定难度，优先进公开房/兜底建房），地区挂机同步支持招募卡片；绝不点30勾玉重抽或买能量。", "blue")
-        _add_tip(p_nt, "② 勾选「找最高价出售」后：对比自己小屋价格与家族频道分享卡片（同家族好友+5%实际到手价），按从高到低依次拜访跳过非好友/已满摊位，找到最高价且≥最低价直接全部出售；均低于阈值则保留核心，24h托管下轮继续蹲高价。", "blue")
-        _add_tip(p_nt, "• 未勾选「找最高价出售」而仅勾每日任务时，只在自己小屋点「出售一个」绝不点全部出售；两项同勾时会先高价出售并自动顺带完成每日出售目标。", "red")
+        _add_tip(p_nt, "① 优先加入公开队伍，找不到队伍时建房。特训点用完后，24h 托管会在恢复倒计时结束后巡检。不会购买能量或重抽环境。", "blue")
+        _add_tip(p_nt, "② 高价出售会比较自家和家族好友的实际回收价，跳过非好友及满额摊位。达到底价才全部出售，低于底价时保留核心，托管时再查。", "blue")
+        _add_tip(p_nt, "• 只勾每日任务时在自家出售一个。两项同勾时底价优先，低于底价不会为了每日任务单卖。", "red")
 
         # ----- 3.4 天权演武 -----
         tq = s_cfgs.get("天权演武", {})
@@ -4458,6 +4458,28 @@ class Nmd3AssistantGUI(tk.Tk):
         tk.Label(nr1, text="难度:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(0, 5))
         _ev_combo(nr1, "region.seasonal_configs.拟态特训.difficulty", str(nt.get("difficulty", "精英")), ["入门", "标准", "精英"], width=8).pack(side="left", padx=(0, 14))
         _ev_bool(nr1, "做每日任务并领奖", "region.seasonal_configs.拟态特训.do_daily_tasks", bool(nt.get("do_daily_tasks", False)), t_nt, ev_vars["拟态特训"]).pack(side="left")
+        nr2 = tk.Frame(p_nt, bg=t["surface"])
+        nr2.pack(fill="x", pady=2)
+        _ev_bool(nr2, "高价出售β核心", "region.seasonal_configs.拟态特训.auto_sell_highest", bool(nt.get("auto_sell_highest", False)), t_nt, ev_vars["拟态特训"]).pack(side="left", padx=(0, 12))
+        tk.Label(nr2, text="底价（β币）", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left")
+        nt_key = "region.seasonal_configs.拟态特训.min_sell_price"
+        nt_price = tk.StringVar(value=str(overrides.get(nt_key, nt.get("min_sell_price", 400))))
+        nt_spin = ttk.Spinbox(nr2, from_=300, to=525, increment=10, textvariable=nt_price, width=5, style="Nmd.TSpinbox", font=(FONT_FAMILY, 8))
+        nt_spin.pack(side="left")
+
+        def _commit_nt_price(_event=None):
+            try:
+                price = max(300, min(525, int(nt_price.get())))
+            except ValueError:
+                price = int(overrides.get(nt_key, nt.get("min_sell_price", 400)))
+            nt_price.set(str(price))
+            self._set_module_test_override(nt_key, price, rerender=False)
+            _refresh_cnt()
+
+        nt_spin.configure(command=_commit_nt_price)
+        nt_spin.bind("<FocusOut>", _commit_nt_price)
+        nt_spin.bind("<Return>", _commit_nt_price)
+        self._test_option_committers.append(_commit_nt_price)
 
         # 天权演武
         tq = s_cfgs.get("天权演武", {}) or {}

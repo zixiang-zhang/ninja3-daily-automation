@@ -77,7 +77,9 @@ def find_and_tap_assembly_card(
             cur = nav.capture(check_drift=False)
             if verify_fn is not None and verify_fn(cur):
                 return cur
-            box = nav.vision.find_text(cur, keywords, roi=card_roi) or box
+            box = nav.vision.find_text(cur, keywords, roi=card_roi)
+            if box is None or not 200 <= box.cx <= 1150:
+                continue
 
         tap_x = min(1180, max(200, box.cx))
         tap_y = min(500, max(320, box.cy + 160)) if box.cy < 300 else min(520, max(280, box.cy))

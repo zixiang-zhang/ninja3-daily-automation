@@ -5,7 +5,7 @@ Live-verified 2026-12-31 on LDPlayer (1280x720):
   top-right 「任务」 (每日目标) & bottom-right 「特训点 (cur/3)」.
 - Normal Mode (普通模式): 入门 / 标准 / 精英 -> live 5-player room list (组队中 x/5 + 「+」 join circles,
   刷新, 1 创建队伍) -> Stage 1 room (准备 -> 取消准备) -> Stage 2 3-boss preview (战斗将在XX秒后开始,
-  准备 -> 已准备) -> 3-boss combat (standard Boss HUD, max_seconds=360) -> 胜利 / 获得奖励 / 确定(388,586).
+  准备 -> 已准备) -> 3-boss combat -> 胜利 / 失败，识别对应的确定按钮。
   Challenge failures do NOT deduct 特训点; strictly NEVER taps 「30 重新抽取」 or 「+」 jade purchase!
 - Optional Daily Tasks (region.seasonal_configs.拟态特训.do_daily_tasks):
   1. 「成功挑战一次普通模式」 (satisfied by Normal Mode clear above)
@@ -38,7 +38,7 @@ class MimicTrainingTask(BaseTask):
     idempotent = False
     expectations = (
         "仅打配置的普通模式难度(入门/标准/精英)，绝不碰30勾玉重抽或购买特训点",
-        "勾选做每日任务时自动分享小屋云游商人、仅出售1个β核心(绝不全部出售)并领取每日目标奖励",
+        "只做每日任务时出售1个β核心；开启高价出售时仅按满足底价的报价出售",
     )
 
     DIFFICULTIES = ("入门", "标准", "精英")
@@ -57,13 +57,11 @@ class MimicTrainingTask(BaseTask):
     MERCHANT_CLOSE_FALLBACK_XY = (1082, 120)
     CABIN_CHAT_XY = (48, 660)
     CABIN_MY_HOME_XY = (325, 660)  # Fixed icon center (OCR often merges '好友随机访问我的小屋' into one box!)
-    MERCHANT_SHARE_XY = (234, 316)
     MERCHANT_SHARE_INGAME_XY = (865, 567)  # Dark-blue in-game player/clan share icon (NOT QQ/WeChat/Douyin)
-    MERCHANT_SHARE_CLAN_TAB_XY = (589, 203)
-    MERCHANT_SHARE_FRIEND_TAB_XY = (402, 204)
     MERCHANT_SHARE_FIRST_CARD_XY = (474, 302)
-    MERCHANT_SHARE_CONFIRM_XY = (641, 622)
     EVENT_ENDED_KEYWORDS = ("活动已结束", "活动已经结束", "玩法已结束", "已结束领奖")
+    PRICE_RECHECK = "已核验保留核心待复查价格"
+    POINTS_ROI = (960, 580, 1265, 695)
 
     def _nt_cfg(self) -> dict:
         reg = (self.cfg.get("region", {}) or {}) if isinstance(self.cfg, dict) else {}
@@ -89,7 +87,22 @@ class MimicTrainingTask(BaseTask):
             return False
         if bool(nt_cfg.get("auto_sell_highest", False)) and "核心已售空" not in summary:
             return False
-        return True
+        # 旧版已落盘的清零记录没有倒计时，下一次巡检重新核验。
+        return "completed_at" not in record or self._checkpoint_timer_still_running(record, margin_seconds=0)
+
+    @staticmethod
+    def parse_recovery_seconds(text: str) -> Optional[int]:
+        # 只读特训点旁的倒计时，不把活动结束时间或环境刷新时间当成能量。
+        match = re.search(
+            r"恢复1点能量还需[:：]?(?:(\d{1,2})小时)?(?:(\d{1,2})分(?:钟)?)?(?:(\d{1,2})秒)?",
+            re.sub(r"\s+", "", text or ""),
+        )
+        if not match or not any(match.groups()):
+            return None
+        hours, minutes, seconds = (int(n or 0) for n in match.groups())
+        if hours > 23 or minutes > 59 or seconds > 59:
+            return None
+        return hours * 3600 + minutes * 60 + seconds
 
     def _relay_settings(self) -> Tuple[bool, int]:
         """Honor parrot.relay_extra.拟态特训接力 first, falling back to region.relay_slot."""
@@ -151,7 +164,9 @@ class MimicTrainingTask(BaseTask):
             return None, None
         base = int(m.group(1))
         eff = int(m.group(2)) if m.group(2) else base
-        if not (100 <= base <= 999 and 100 <= eff <= 999):
+        if not (100 <= base <= 500 and 100 <= eff <= 525):
+            return None, None
+        if m.group(2) and eff != MimicTrainingTask.clan_effective_price(base):
             return None, None
         return base, eff
 
@@ -194,7 +209,7 @@ class MimicTrainingTask(BaseTask):
             if not m:
                 continue
             price = int(m.group(1))
-            if not (100 <= price <= 999):
+            if not (100 <= price <= 500):
                 continue
             # Match the yellow '前往' button directly below this card's price line
             matched_go = None
@@ -242,7 +257,7 @@ class MimicTrainingTask(BaseTask):
 
     @classmethod
     def parse_daily_targets(cls, boxes) -> Dict[str, str]:
-        """Parse 拟态特训「每日目标」 modal rows -> {'challenge'|'sell'|'share'|'visit': 'done'|'claimable'|'todo'}."""
+        """Parse daily progress. Missing right-hand text is unknown, never permission to sell/share."""
         out: Dict[str, str] = {}
         rows = []
         for b in boxes or ():
@@ -263,7 +278,7 @@ class MimicTrainingTask(BaseTask):
 
         for key, ry in rows:
             right_boxes = [x for x in (boxes or ()) if x.cx >= 840 and abs(x.cy - ry) <= 45]
-            state = "todo"
+            state = "unknown"
             for rb in right_boxes:
                 rt = re.sub(r"\s+", "", str(rb.text or ""))
                 if any(k in rt for k in ("已领取", "己领取", "已领")):
@@ -272,7 +287,11 @@ class MimicTrainingTask(BaseTask):
                 if rt in ("领取", "可领取", "领取奖励"):
                     state = "claimable"
                     break
-                m = re.search(r"(\d+)/(\d+)", rt)
+                # 小字号的 0/1 有时被识别为 071。挑战只影响领奖，出售和分享必须读到明确进度。
+                if key == "challenge" and rt == "071":
+                    state = "todo"
+                    break
+                m = re.fullmatch(r"(\d+)[/／](\d+)", rt)
                 if m and int(m.group(2)) > 0:
                     state = "claimable" if int(m.group(1)) >= int(m.group(2)) else "todo"
                     break
@@ -286,6 +305,17 @@ class MimicTrainingTask(BaseTask):
         if "集会所" in txt or "四象探秘" in txt:
             return False
         return "拟态特训" in txt and any(k in txt for k in ("普通模式", "挑战模式", "特训点", "环境生成中", "环境已生成", "活动已结束"))
+
+    def _dismiss_first_visit_guide(self, img):
+        # 回归号首次入场时底层主页和点数仍能被 OCR 读到。
+        footer = self.nav.vision.read_text_concat(img, roi=(610, 548, 1220, 645)) or ""
+        if "下一页" in footer or "上一页" in footer:
+            body = self.nav.vision.read_text_concat(img, roi=(525, 125, 1275, 547)) or ""
+            if any(k in body for k in ("组队完成挑战", "需要消耗1点", "组队进行挑战",
+                                        "无尽难度", "云游商人", "相关功能入口")):
+                self.nav.tap(634, 47, wait=.9, check_drift=False)
+                return self.nav.capture(check_drift=False)
+        return img
 
     def _is_normal_diff_select(self, img) -> bool:
         txt = read_zones_safe(self.nav.vision, img, ((680, 180, 1160, 660),))
@@ -302,19 +332,18 @@ class MimicTrainingTask(BaseTask):
         return any(k in bot for k in self.EVENT_ENDED_KEYWORDS)
 
     def _read_main_points(self, img) -> Optional[Tuple[int, int]]:
-        txt = self.nav.vision.read_text_concat(img, roi=(960, 580, 1265, 695)) or ""
+        txt = self.nav.vision.read_text_concat(img, roi=self.POINTS_ROI) or ""
         return self.parse_main_training_points(txt)
 
     def _read_lobby_points(self, img) -> Optional[int]:
         """Read top-right 特训点 digit next to purple triangle on difficulty lobby.
-        Tries both cubic 3x and high-contrast binary 3x (needed for skinny digit '1'!).
+        The thin '1' on a scaled 1600×900 screen needs an unpadded 4x crop.
         """
         if img is not None and hasattr(img, "shape") and len(getattr(img, "shape", ())) >= 2:
             h, w = img.shape[:2]
             if h >= 50 and w >= 980:
                 crop = img[6:46, 902:970]
-                big = cv2.resize(crop, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
-                big = cv2.copyMakeBorder(big, 16, 16, 24, 24, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+                big = cv2.resize(crop, (0, 0), fx=4.0, fy=4.0, interpolation=cv2.INTER_CUBIC)
                 val = self.parse_lobby_training_points(self.nav.vision.read_text_concat(big) or "")
                 if val is not None:
                     return val
@@ -332,6 +361,11 @@ class MimicTrainingTask(BaseTask):
         """Return cleanly from diff select / lobby / modal back to 拟态特训 main screen."""
         for _ in range(5):
             cur = self.nav.capture(check_drift=False)
+            mid = self.nav.vision.read_text_concat(cur, roi=(420, 100, 880, 200)) or ""
+            if "每日目标" in mid or "增益" in mid:
+                xb = self.nav.vision.find_close_x_button(cur, roi=(800, 40, 1260, 240)) or (1128, 98)
+                self.nav.tap(xb[0], xb[1], wait=1.0, check_drift=False)
+                continue
             if self._is_mimic_main(cur) and not self._is_normal_diff_select(cur) and not self._is_diff_lobby(cur):
                 return cur
             if self.nav.detect_page(cur) in ("home", "assembly"):
@@ -340,14 +374,11 @@ class MimicTrainingTask(BaseTask):
                 if not self.nav.tap_text(["返回"], roi=(960, 560, 1220, 660), wait=1.0, img=cur, check_drift=False):
                     self.nav.tap(1083, 609, wait=1.0, check_drift=False)
                 continue
-            mid = self.nav.vision.read_text_concat(cur, roi=(420, 100, 880, 200)) or ""
-            if "每日目标" in mid or "增益" in mid:
-                xb = self.nav.vision.find_close_x_button(cur, roi=(800, 40, 1260, 240)) or (1128, 98)
-                self.nav.tap(xb[0], xb[1], wait=1.0, check_drift=False)
-                continue
-            self.nav.tap(56, 52, wait=1.3, check_drift=False)
-        cur = self.nav.capture(check_drift=False)
-        return cur if (self._is_mimic_main(cur) and not self._is_normal_diff_select(cur) and not self._is_diff_lobby(cur)) else None
+            if self._is_diff_lobby(cur):
+                self.nav.tap(56, 52, wait=1.3, check_drift=False)
+            else:
+                self.nav.sleep(.5)
+        return None
 
     # ---------- 每日目标 (任务) modal ----------
 
@@ -413,6 +444,8 @@ class MimicTrainingTask(BaseTask):
                 break
 
         final_modal = self.nav.capture(check_drift=False)
+        if "每日目标" not in (self.nav.vision.read_text_concat(final_modal, roi=(450, 100, 850, 190)) or ""):
+            return claimed, {}, False
         boxes = self.nav.vision.ocr(final_modal, roi=(180, 160, 1120, 540))
         states = self.parse_daily_targets(boxes)
         # Close modal cleanly via X (1128, 98)
@@ -450,16 +483,49 @@ class MimicTrainingTask(BaseTask):
         return lob if self._is_diff_lobby(lob) else None
 
     def _is_mimic_team_room(self, img) -> bool:
-        txt = read_zones_safe(self.nav.vision, img, ((40, 10, 820, 110), (700, 560, 1270, 718)))
-        if "创建队伍" in txt and "刷新" in txt:
+        # 加入最后一个空位时会直接切到预览，倒计时在 y=125，标题栏没有活动名。
+        txt = read_zones_safe(self.nav.vision, img, ((40, 10, 820, 152), (700, 560, 1270, 718)))
+        if "创建队伍" in txt:
             return False
         return (
-            ("拟态特训" in txt and any(k in txt for k in ("准备", "取消准备", "出发", "点击邀请好友", "发送招募")))
+            ("拟态特训" in txt and any(k in txt for k in ("准备", "出发", "点击邀请好友", "发送招募", "队伍至少需要", "开始挑战", "开始战斗")))
             or ("战斗将在" in txt and any(k in txt for k in ("准备", "已准备")))
         )
 
+    @classmethod
+    def _open_rooms(cls, boxes):
+        candidates = []
+        for ry in cls.ROOM_ROW_YS:
+            text = " ".join(b.text for b in boxes if abs(b.cy - ry) <= 46)
+            if any(k in text for k in ("战斗中", "已满", "已开始")):
+                continue
+            count = re.search(r"(\d+)\s*[/／]\s*(\d+)", text)
+            if count:
+                players, capacity = map(int, count.groups())
+                if 1 <= players < capacity <= 5:
+                    candidates.append((players, ry))
+            elif "组队中" in text:
+                candidates.append((1, ry))
+        return sorted(candidates, key=lambda item: -item[0])
+
+    def _room_after_tap(self) -> str:
+        """首帧可能仍是旧列表，切页完成前不要刷新或再次建房。"""
+        for attempt in range(3):
+            if attempt:
+                self.nav.sleep(.45)
+            img = self.nav.capture(check_drift=False)
+            if self._is_mimic_team_room(img) or CombatAdapter._has_bottom_run_controls(img, strict=True):
+                return "room"
+            mid = self.nav.vision.read_text_concat(img, roi=(240, 180, 1040, 520)) or ""
+            if BossRoomHelper.check_abort_reason(mid) == "cap_reached":
+                return "empty"
+            if "房间人数已满" in mid or BossRoomHelper.check_abort_reason(mid) == "full_or_closed":
+                break
+        return "lobby" if self._is_diff_lobby(img) else "unknown"
+
     def _join_or_create_room(self, difficulty: str) -> bool:
-        """Join an open 组队中 room (preferring 4/5 -> 3/5 -> 2/5 -> 1/5) via '+', or create a room."""
+        """入门为三人房，按画面实际容量选择未满的队伍。"""
+        refresh_at = 0.0
         for refresh_i in range(4):
             self.nav.check_control()
             lob = self.nav.capture(check_drift=False)
@@ -469,39 +535,39 @@ class MimicTrainingTask(BaseTask):
                 return False
             # Parse open rooms and prefer highest current member count (< 5) so battle starts quickly!
             boxes = self.nav.vision.ocr(lob, roi=(1020, 180, 1265, 610))
-            candidates: List[Tuple[int, int]] = []
-            for ry in self.ROOM_ROW_YS:
-                row_txt = " ".join(b.text for b in boxes if abs(b.cy - ry) <= 46)
-                m = re.search(r"(\d)\s*/\s*5", row_txt)
-                if m and int(m.group(1)) < 5:
-                    candidates.append((int(m.group(1)), ry))
-                elif "组队中" in row_txt:
-                    candidates.append((1, ry))
-            candidates.sort(key=lambda item: -item[0])
-
-            for cnt, ry in candidates:
-                logger.info("[拟态特训-%s] 尝试点击「+」加入公开队伍 (%d/5, y=%d)...", difficulty, cnt, ry)
+            for cnt, ry in self._open_rooms(boxes):
+                logger.info("[拟态特训-%s] 尝试加入公开队伍 (%d人, y=%d)...", difficulty, cnt, ry)
                 self.nav.tap(self.ROOM_JOIN_PLUS_X, ry, wait=1.2, check_drift=False)
-                after = self.nav.capture(check_drift=False)
-                if self._is_mimic_team_room(after):
+                result = self._room_after_tap()
+                if result == "room":
                     return True
-                mid = self.nav.vision.read_text_concat(after, roi=(240, 180, 1040, 520)) or ""
-                if BossRoomHelper.check_abort_reason(mid) == "cap_reached":
-                    logger.info("[拟态特训-%s] 检测到特训点不足提示，停止加入。", difficulty)
+                if result != "lobby":
                     return False
+                # 等列表刷新后重新识别，避免用过期行号点到另一个房间。
+                break
 
             if refresh_i < 3:
+                if refresh_at > time.monotonic():
+                    self.nav.sleep(max(0, refresh_at - time.monotonic()))
+                    fresh = self.nav.capture(check_drift=False)
+                    if self._is_mimic_team_room(fresh):
+                        return True
+                    if not self._is_diff_lobby(fresh):
+                        return False
+                refresh_at = time.monotonic() + 5.5
                 self.nav.tap(*self.LOBBY_REFRESH_XY, wait=1.4, check_drift=False)
 
         # Fallback: create our own room (uses 1 特训点 only on win!)
         lob = self.nav.capture(check_drift=False)
-        if not self._is_diff_lobby(lob):
+        if self._is_mimic_team_room(lob):
+            return True
+        if not self._is_diff_lobby(lob) or not self._read_lobby_points(lob):
             return False
         c_btn = self.nav.vision.find_text(lob, ["创建队伍"], roi=(980, 600, 1265, 710))
         cx, cy = (c_btn.cx, c_btn.cy) if c_btn else self.LOBBY_CREATE_XY
         logger.info("[拟态特训-%s] 公开列表暂无可进房间，点击「创建队伍」(%d, %d)...", difficulty, cx, cy)
         self.nav.tap(cx, cy, wait=1.6, check_drift=False)
-        return self._is_mimic_team_room(self.nav.capture(check_drift=False))
+        return self._room_after_tap() == "room"
 
     def _wait_room_and_fight(self, difficulty: str, combat_mode: str, relay_on: bool, relay_slot: int) -> Tuple[str, str]:
         """Handle Stage 1 (5-player room 准备) -> Stage 2 (3-boss 战斗将在XX秒后开始 准备) ->
@@ -516,18 +582,15 @@ class MimicTrainingTask(BaseTask):
         recruited = False
         in_boss_preview = False
 
-        while time.monotonic() - room_t0 < wait_limit:
+        hard_deadline = room_t0 + wait_limit + 60
+        while time.monotonic() < min(hard_deadline, room_t0 + wait_limit):
             self.nav.check_control()
             cur = self.nav.adb.screencap_fast() if self.nav.adb is not None else self.nav.capture(check_drift=False)
-            page = self.nav.detect_page(cur)
-            if page in ("combat_settle", "combat_result"):
-                BossRoomHelper.clear_post_battle_and_exit(self.nav, label, save_settlement=False, return_home=False)
-                return "settled", "已完成结算"
             if combat._has_bottom_run_controls(cur) or combat._looks_like_active_combat_hud(cur):
                 logger.info("[%s] 已进入3-Boss拟态实战，启动自动战斗(%s, 接力=%s)...", label, combat_mode, relay_on)
                 settled = combat.run_until_settled(
                     mode=combat_mode,
-                    max_seconds=360,
+                    max_seconds=CombatAdapter.MIMIC_BATTLE_TIMEOUT,
                     allow_free_relay=relay_on,
                     relay_slot=relay_slot,
                     label=label,
@@ -537,9 +600,17 @@ class MimicTrainingTask(BaseTask):
                 BossRoomHelper.clear_post_battle_and_exit(self.nav, label, save_settlement=False, return_home=False)
                 return ("settled" if settled else "aborted"), ("战斗正常结算" if settled else "战斗未核验结算")
 
+            page = self.nav.detect_page(cur)
+            if page in ("combat_settle", "combat_result"):
+                settled = combat._clear_settlement_screens(label, cur, save_settlement=False)
+                return ("settled", "已完成结算") if settled else ("aborted", "战斗未核验结算")
+
             hdr = read_zones_safe(self.nav.vision, cur, ((20, 10, 820, 145), (20, 520, 1265, 718)))
             mid = self.nav.vision.read_text_concat(cur, roi=(220, 150, 1060, 520)) or ""
             txt = hdr + "\n" + mid
+            if GameNavigator.looks_like_payment_request_text(mid):
+                self.nav.tap_text(["取消", "关闭"], roi=(220, 400, 760, 640), wait=.7, img=cur, check_drift=False)
+                return "aborted", "出现消费确认，停止匹配"
 
             if BossRoomHelper.is_loading_screen(cur, txt):
                 room_t0 = max(room_t0, time.monotonic() - 30.0)
@@ -556,9 +627,10 @@ class MimicTrainingTask(BaseTask):
                 return "aborted", "特训点不足"
 
             # Stage 2: 3-boss preview screen ('战斗将在XX秒后开始' + '特性：' + bottom-right '准备')
-            if "战斗将在" in txt and "特性" in txt:
+            if "战斗将在" in txt and ("特性" in txt or "准备" in txt):
                 if not in_boss_preview:
                     in_boss_preview = True
+                    room_t0 = time.monotonic()
                     last_ready_ts = 0.0
                     logger.info("[%s] 进入战前3-Boss特性预览，点击「准备」加速开战...", label)
                 _, _, last_ready_ts = BossRoomHelper.ensure_ready(self.nav, cur, label, last_ready_ts)
@@ -583,11 +655,15 @@ class MimicTrainingTask(BaseTask):
                 continue
 
             # Stage 1: Member ready button
-            _, _, last_ready_ts = BossRoomHelper.ensure_ready(self.nav, cur, label, last_ready_ts)
+            if self._is_mimic_team_room(cur):
+                _, _, last_ready_ts = BossRoomHelper.ensure_ready(self.nav, cur, label, last_ready_ts)
             self.nav.sleep(1.2)
 
-        BossRoomHelper.leave_room(self.nav)
-        return "aborted", "房间等待超时已退出"
+        cur = self.nav.capture(check_drift=False)
+        if self._is_mimic_team_room(cur) and not in_boss_preview:
+            BossRoomHelper.leave_room(self.nav)
+            return "aborted", "房间等待超时已请求退出"
+        return "aborted", "房间切换超时，停止匹配"
 
     def _run_normal_clears(self, difficulty: str, combat_mode: str, relay_on: bool, relay_slot: int) -> Tuple[int, Optional[int], List[str]]:
         """Spend remaining 特训点 in 普通模式·<difficulty>. Returns (clears_count, remaining_points, notes)."""
@@ -603,11 +679,18 @@ class MimicTrainingTask(BaseTask):
                 notes.append(f"未能进入普通模式·{difficulty}大厅")
                 break
             pts_before = self._read_lobby_points(lob)
-            if pts_before is not None:
-                remaining = pts_before
-                if pts_before <= 0:
-                    logger.info("[拟态特训] 当前特训点=0，无需继续挑战普通模式。")
+            if pts_before is None:
+                self.nav.sleep(.6)
+                fresh = self.nav.capture(check_drift=False)
+                if self._is_diff_lobby(fresh):
+                    pts_before = self._read_lobby_points(fresh)
+                if pts_before is None:
+                    notes.append("特训点未读出，停止匹配")
                     break
+            remaining = pts_before
+            if pts_before <= 0:
+                logger.info("[拟态特训] 当前特训点=0，无需继续挑战普通模式。")
+                break
             logger.info("[拟态特训-%s] 当前特训点=%s，开始第 %d 场匹配/挑战...", difficulty, pts_before, _round + 1)
             if not self._join_or_create_room(difficulty):
                 consec_fails += 1
@@ -620,6 +703,9 @@ class MimicTrainingTask(BaseTask):
             if status != "settled":
                 consec_fails += 1
                 notes.append(fight_note)
+                if "战斗未核验结算" in fight_note or "停止匹配" in fight_note:
+                    remaining = None
+                    break
                 if "特训点不足" in fight_note:
                     remaining = 0
                     break
@@ -635,15 +721,23 @@ class MimicTrainingTask(BaseTask):
                 if self.nav.detect_page(cur_after) in ("home", "assembly"):
                     break
                 self.nav.sleep(1.0)
-            after_lob = self._enter_difficulty_lobby(difficulty)
-            pts_after = self._read_lobby_points(after_lob) if after_lob is not None else None
+            # 实战结算通常直接回活动主页。最后一点用完时不再点普通模式。
+            pts_after = None
+            if self._is_mimic_main(cur_after) and not self._is_normal_diff_select(cur_after):
+                points = self._read_main_points(cur_after)
+                if points is not None:
+                    pts_after = points[0]
+            if pts_after is None:
+                after_lob = self._enter_difficulty_lobby(difficulty)
+                pts_after = self._read_lobby_points(after_lob) if after_lob is not None else None
             if pts_after is not None:
                 remaining = pts_after
-            if pts_before is not None and pts_after is not None:
                 if pts_after < pts_before:
                     clears += 1
                     consec_fails = 0
                     logger.info("[拟态特训-%s] ✓ 挑战成功！特训点 %d -> %d。", difficulty, pts_before, pts_after)
+                    if not remaining:
+                        break
                 else:
                     consec_fails += 1
                     logger.info("[拟态特训-%s] 本场未扣特训点(%d -> %d，挑战失败不扣能量)，累计失败 %d 次。",
@@ -652,10 +746,9 @@ class MimicTrainingTask(BaseTask):
                         notes.append(f"普通模式·{difficulty}连续挑战失败{consec_fails}次（未消耗特训点），停止重试")
                         break
             else:
-                clears += 1
-                consec_fails = 0
-                if clears >= 3:
-                    break
+                remaining = None
+                notes.append("战后特训点未核验，不计通关，停止重试")
+                break
 
         return clears, remaining, notes
 
@@ -881,7 +974,10 @@ class MimicTrainingTask(BaseTask):
         if owned <= 0:
             self._close_merchant_modal()
             return 0, 0, ["核心已售空(拥有0)"]
-        own_p = own_price or 0
+        if own_price is None:
+            self._close_merchant_modal()
+            return 0, owned, ["未核验自家回收价，取消比价出售"]
+        own_p = own_price
         logger.info("[拟态特训·高价出售] 自己小屋云游商人：持有=%d，今日回收价=%s，最低出售阈值=%d", owned, own_price, min_price)
         self._close_merchant_modal()
 
@@ -924,9 +1020,16 @@ class MimicTrainingTask(BaseTask):
                 )
                 self._close_merchant_modal()
                 continue
-            if quota is not None and quota[0] <= 0:
+            if quota is None:
+                self._close_merchant_modal()
+                continue
+            if quota[0] <= 0:
                 logger.info("[拟态特训·高价出售] 好友「%s」(%dβ币) 可回收次数已满(0/%d)，换下一位。", sender_lbl, real_eff, quota[1])
                 self._close_merchant_modal()
+                continue
+            if real_eff != int(cand["effective_price"]):
+                self._close_merchant_modal()
+                notes.append("好友实际报价与分享不符，跳过过期摊位")
                 continue
             sold, rem, s_note = self._sell_all_in_open_merchant(f_modal, dry_run=dry_run)
             self._close_merchant_modal()
@@ -938,11 +1041,18 @@ class MimicTrainingTask(BaseTask):
                 total_sold += sold
                 owned = rem
                 notes.append(f"家族好友「{sender_lbl}」高价({real_eff}β币)售出{sold}个")
+            elif "未核验减少" in s_note:
+                return total_sold, -1, notes + [s_note]
 
         # Fallback: sell remaining cores at our own merchant if own_price >= min_price!
         if owned > 0 and own_p >= min_price:
             own_modal2 = self._open_cabin_merchant()
             if own_modal2 is not None:
+                current = self.nav.vision.read_text_concat(own_modal2, roi=(280, 330, 860, 560)) or ""
+                _, live_price = self.parse_merchant_price(current)
+                if live_price != own_p or live_price < min_price:
+                    self._close_merchant_modal()
+                    return total_sold, owned, notes + ["自家回收价变化或未核验，取消出售"]
                 sold, rem, s_note = self._sell_all_in_open_merchant(own_modal2, dry_run=dry_run)
                 self._close_merchant_modal()
                 if dry_run:
@@ -952,6 +1062,8 @@ class MimicTrainingTask(BaseTask):
                     total_sold += sold
                     owned = rem
                     notes.append(f"自己高价小屋({own_p}β币)售出{sold}个")
+                else:
+                    notes.append(s_note)
         elif owned > 0:
             notes.append(f"保留{owned}个β核心待高价(自价{own_p}<{min_price}且家族暂无更高价好友)")
 
@@ -963,8 +1075,9 @@ class MimicTrainingTask(BaseTask):
         """Inside 云游商人 modal: tap 分享 -> in-game share icon -> 家族 tab -> 1st player -> 分享 -> verify."""
         modal = self.nav.capture(check_drift=False)
         s_btn = self.nav.vision.find_text(modal, ["分享"], roi=(140, 260, 320, 370))
-        sx, sy = (s_btn.cx, s_btn.cy) if s_btn else self.MERCHANT_SHARE_XY
-        self.nav.tap(sx, sy, wait=1.2, check_drift=False)
+        if not s_btn:
+            return False
+        self.nav.tap(s_btn.cx, s_btn.cy, wait=1.2, check_drift=False)
         sh = self.nav.capture(check_drift=False)
         sh_txt = self.nav.vision.read_text_concat(sh, roi=(260, 70, 980, 560)) or ""
         if "分享摊位" not in sh_txt and "我的摊位码" not in sh_txt:
@@ -981,20 +1094,23 @@ class MimicTrainingTask(BaseTask):
             self.nav.tap(xb[0], xb[1], wait=0.9, check_drift=False)
             return False
 
-        # Prefer 家族 tab so we don't spam private friends; fall back to 好友 if 家族 list is empty
+        # 不因未加入家族或列表识别失败改发给私人好友。
         clan_tab = self.nav.vision.find_text(pick, ["家族"], roi=(500, 165, 680, 240))
-        self.nav.tap(*( (clan_tab.cx, clan_tab.cy) if clan_tab else self.MERCHANT_SHARE_CLAN_TAB_XY ), wait=0.9, check_drift=False)
+        if not clan_tab:
+            return False
+        self.nav.tap(clan_tab.cx, clan_tab.cy, wait=0.9, check_drift=False)
         pick = self.nav.capture(check_drift=False)
-        cards_txt = self.nav.vision.read_text_concat(pick, roi=(340, 250, 940, 580)) or ""
-        if not cards_txt.strip():
-            f_tab = self.nav.vision.find_text(pick, ["好友"], roi=(320, 165, 480, 240))
-            self.nav.tap(*( (f_tab.cx, f_tab.cy) if f_tab else self.MERCHANT_SHARE_FRIEND_TAB_XY ), wait=0.9, check_drift=False)
+        cards_txt = self.nav.vision.read_text_concat(pick, roi=(340, 250, 635, 355)) or ""
+        if not cards_txt.strip() or any(k in cards_txt for k in ("暂无", "未加入", "尚未", "没有")):
+            logger.info("[拟态特训] 未核验到家族成员，跳过分享。")
+            return False
 
         # Select 1st player card (474, 302) -> tap bottom gold 分享 (641, 622)
         self.nav.tap(*self.MERCHANT_SHARE_FIRST_CARD_XY, wait=0.6, check_drift=False)
         confirm = self.nav.vision.find_text(self.nav.capture(check_drift=False), ["分享"], roi=(540, 580, 740, 665))
-        cx, cy = (confirm.cx, confirm.cy) if confirm else self.MERCHANT_SHARE_CONFIRM_XY
-        self.nav.tap(cx, cy, wait=0.8, check_drift=False)
+        if not confirm:
+            return False
+        self.nav.tap(confirm.cx, confirm.cy, wait=0.8, check_drift=False)
         after = self.nav.capture(check_drift=False)
         after_txt = self.nav.vision.read_text_concat(after, roi=(280, 80, 980, 560)) or ""
         ok = ("分享成功" in after_txt) or ("分享摊位" in after_txt and "选择玩家" not in after_txt)
@@ -1066,18 +1182,23 @@ class MimicTrainingTask(BaseTask):
                 return TaskResult(self.display_name, "skipped", "当前集会所未开放「拟态特训」，跳过")
             return TaskResult(self.display_name, "error", "未能进入拟态特训界面(未核验)")
 
+        main_img = self._dismiss_first_visit_guide(main_img)
         self.nav.set_expected_pages({"assembly", "mimic_training"})
         details: List[str] = []
 
         # 1. Check ended state & pre-claim any already completed 每日目标 rewards
         #    (Dismiss any delayed reward toast from an earlier match before reading 特训点!)
         ended = self._is_event_ended(main_img)
+        points_img = main_img
+        points_at = time.monotonic()
         pts_info = self._read_main_points(main_img)
         if pts_info is None and not ended:
             self.nav.dismiss_reward_popups(2)
             refreshed = self._ensure_on_mimic_main()
             if refreshed is not None:
                 main_img = refreshed
+                points_img = refreshed
+                points_at = time.monotonic()
                 ended = self._is_event_ended(main_img)
                 pts_info = self._read_main_points(main_img)
         total_claimed, target_states, modal_ok = self._open_and_claim_daily_targets()
@@ -1096,14 +1217,30 @@ class MimicTrainingTask(BaseTask):
             if clears > 0:
                 details.append(f"普通模式·{difficulty}通关{clears}场")
             details.extend(clear_notes)
+            if rem_pts == 0:
+                points_img = self._ensure_on_mimic_main()
+                points_at = time.monotonic()
+        recovery_due = None
         if rem_pts == 0:
-            details.append("特训点已清零(0/3)")
+            text = self.nav.vision.read_text_concat(points_img, roi=self.POINTS_ROI) if points_img is not None else ""
+            verified = self.parse_main_training_points(text)
+            if verified and verified[0] > 0:
+                rem_pts = verified[0]
+                details.append(f"复核时特训点已恢复至{rem_pts}")
+            else:
+                details.append("特训点已清零(0/3)")
+                recovery = self.parse_recovery_seconds(text)
+                if recovery is None:
+                    details.append("恢复时间未读出，稍后复查")
+                    recovery = 1800
+                recovery_due = points_at + recovery
         elif rem_pts is not None:
             details.append(f"剩余特训点{rem_pts}")
 
         # 3. Optional Ninja Cabin 云游商人 tasks: share, highest-price auto-sell, and/or daily 1-core sell!
         reclaimed_after_clears = False
         sold_at_high_price = 0
+        retained = False
         cores_cleared = True
         need_share = False
         need_sell = False
@@ -1131,11 +1268,11 @@ class MimicTrainingTask(BaseTask):
                 sold_cnt, rem_cores, sell_notes = self._sell_cores_at_highest_price(min_sell_price)
                 sold_at_high_price = sold_cnt
                 cores_cleared = (rem_cores == 0)
+                retained = rem_cores > 0 and any(n.startswith("保留") for n in sell_notes)
                 details.extend(sell_notes)
 
-            # Only fall back to selling 1 core at own merchant if daily sell task is STILL needed
-            # and high-price selling didn't already sell a core (e.g. no 400+ stall available yet)!
-            if need_sell and sold_at_high_price <= 0:
+            # 两项同时勾选时底价优先，不得绕过底价执行每日单卖。
+            if need_sell and not auto_sell_highest:
                 m_img = self._open_cabin_merchant()
                 if m_img is not None:
                     sold_ok, sold_note = self._sell_one_core()
@@ -1165,11 +1302,14 @@ class MimicTrainingTask(BaseTask):
                 total_claimed += c2
                 details.append(f"领普通模式每日奖{c2}项")
 
-        all_targets_done = bool(modal_ok and target_states and all(v == "done" for v in target_states.values()))
+        required = {"challenge", "sell", "share"}
+        all_targets_done = modal_ok and required.issubset(target_states) and all(
+            v == "done" for v in target_states.values()
+        )
         if all_targets_done:
             details.append("每日目标已全领(已核验)")
-        elif do_daily_tasks and target_states:
-            rem_t = [k for k, v in target_states.items() if v != "done"]
+        elif do_daily_tasks:
+            rem_t = sorted(k for k in required.union(target_states) if target_states.get(k) != "done")
             if rem_t:
                 details.append(f"每日目标待完成:{','.join(rem_t)}")
 
@@ -1180,6 +1320,14 @@ class MimicTrainingTask(BaseTask):
         ok_points = (rem_pts == 0)
         ok_dailies = (not do_daily_tasks) or all_targets_done
         ok_sell = (not auto_sell_highest) or cores_cleared
+        if recovery_due is not None:
+            seconds = max(0, math.ceil(recovery_due - time.monotonic()))
+            details.append(f"特训点复查倒计时{seconds // 3600}小时{seconds // 60 % 60}分{seconds % 60}秒")
+        if ok_points and retained and (not do_daily_tasks or (
+            modal_ok and target_states.get("share") == "done" and target_states.get("challenge") == "done"
+            and target_states.get("sell") in ("todo", "done")
+        )):
+            details.append(self.PRICE_RECHECK)
         status = "ok" if (ok_points and ok_dailies and ok_sell) else "partial"
         if not details:
             details.append(f"拟态特训·{difficulty}检查完成")

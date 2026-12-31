@@ -60,7 +60,7 @@ def handle_arena_rank_rise(nav, img, observed_text: str = "") -> Optional[bool]:
     return True
 
 
-def snow_spectate_scoreboard_layout(img) -> bool:
+def snow_spectate_scoreboard_layout(img, *, mimic=False) -> bool:
     """Real multiplayer post-death board: black side panels, five blue/gray
     damage rows, and a centered yellow 返回 button (08_combat_154s/31_resume).
     Fast reject active colorful combat; never infer death from monochrome alone.
@@ -73,12 +73,14 @@ def snow_spectate_scoreboard_layout(img) -> bool:
     for side in (img[270:560,280:390],img[270:560,900:1050]):
         if float((side.max(axis=2)<28).mean())<.82:
             return False
-    rows=0
-    for y in (283,346,407,468,530):
+    def is_score_row(y):
         h=cv2.cvtColor(img[y-22:y+22,420:875],cv2.COLOR_BGR2HSV)
         band=((h[:,:,0]>=88)&(h[:,:,0]<=126)&(h[:,:,1]>=65)&(h[:,:,2]>=80))|((h[:,:,1]<=45)&(h[:,:,2]>=65)&(h[:,:,2]<=200))
-        rows+=float(band.mean())>=.63
-    return rows>=4
+        return float(band.mean()) >= .63
+    if mimic:
+        # 拟态 2-5 人伤害榜居中。偶数队伍核验中间两行，奇数队伍核验中间三行。
+        return all(map(is_score_row, (376, 438))) or all(map(is_score_row, (345, 407, 469)))
+    return sum(map(is_score_row, (283,346,407,468,530))) >= 4
 
 
 def snow_spectate_confirm_text(text: str) -> bool:
@@ -838,7 +840,7 @@ class GameNavigator:
             or (
                 "点击邀请好友" in txt
                 and "战斗部署" in txt
-                and not any(b in txt for b in ("悬赏", "家族首领", "最大接力次数"))
+                and not any(b in txt for b in ("悬赏", "家族首领", "最大接力次数", "拟态特训", "使用体验忍者"))
                 and any(s in txt for s in ("日常挑战", "冲榜挑战", "允许队员邀请好友", "队伍至少需要", "何罗神", "雪落"))
             )
             or ("每日任务" in txt and "成就任务" in txt and "活动剩余" in txt)
@@ -856,7 +858,7 @@ class GameNavigator:
         # 拟态特训 (BEFORE bounty & village_trial because lobby has '创建队伍/组队中' and room/preview has '战斗部署'!
         # Exclude 5-player post-death spectate board 'Lv.100 拟态特训-精英' + yellow '返回' so combat waits for teammates!):
         if (
-            not snow_spectate_scoreboard_layout(img)
+            not snow_spectate_scoreboard_layout(img, mimic=True)
             and (
                 (
                     "拟态特训" in txt

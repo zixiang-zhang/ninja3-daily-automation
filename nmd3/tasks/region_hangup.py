@@ -1189,12 +1189,14 @@ class RegionHangupTask(BaseTask):
         loading_progress_at = 0.0
         progress = -1
         saw_room = False
+        mimic_preview = False
+        header = (20, 10, 820, 152) if "拟态特训" in label else (20, 10, 560, 145)
 
         while True:
             self.nav.check_control()
             cur = self.nav.adb.screencap_fast()
             page = self.nav.detect_page(cur)
-            hdr = read_zones_safe(self.nav.vision, cur, ((20, 10, 560, 145), (20, 520, 1265, 718)))
+            hdr = read_zones_safe(self.nav.vision, cur, (header, (20, 520, 1265, 718)))
             mid = self.nav.vision.read_text_concat(cur, roi=(220, 160, 1060, 520)) or ""
             txt = hdr + "\n" + mid
             if GameNavigator.looks_like_payment_request_text(mid):
@@ -1249,7 +1251,7 @@ class RegionHangupTask(BaseTask):
 
             if self._looks_like_in_combat(cur, txt):
                 logger.info("[组队房间] 「%s」已进入战斗，启动自动战斗适配器(%s)...", label, combat_mode)
-                max_fight_sec = 360 if "拟态特训" in label else 210
+                max_fight_sec = CombatAdapter.MIMIC_BATTLE_TIMEOUT if "拟态特训" in label else 210
                 settled = combat.run_until_settled(
                     mode=combat_mode, max_seconds=max_fight_sec, allow_free_relay=(relay_slot > 0),
                     relay_slot=max(1, relay_slot), label=label, save_settlement=save_settle,
@@ -1265,10 +1267,13 @@ class RegionHangupTask(BaseTask):
 
             is_room = BossRoomHelper.is_team_room(mid, hdr)
             # 拟态特训 Stage 2 (3-boss 特性 preview with '战斗将在XX秒后开始'): requires a second 准备 click!
-            if "拟态特训" in label and "战斗将在" in txt and "特性" in txt:
-                if pressed_ready and "已准备" not in hdr:
+            if "拟态特训" in label and "战斗将在" in txt and ("特性" in txt or "准备" in hdr):
+                # 左上角可能只是队友「已准备」，第二阶段重新核验自己的右下角按钮。
+                if not mimic_preview:
+                    mimic_preview = True
                     pressed_ready = False
                     last_ready_tap_ts = 0.0
+                    room_start = time.monotonic()
                 is_room = True
             if is_room and not saw_room:
                 saw_room = True
