@@ -293,6 +293,8 @@ class GameNavigator:
         self._last_fg_check_ts: float = 0.0
         self._fg_check_interval: float = 10.0
         self._last_change_ts: float = time.time()
+        self._freeze_inhibited: bool = False
+        self._promo_fallback_idx: int = 0
         self._expected_pages: Optional[Set[str]] = None
         # 抗干扰状态：上一模块是否结束在主界面 / 是否留在共享 hub 等下一模块衔接
         # （hub_key 如 "assembly"/"duel"/"chat"，空 = 无衔接）。BaseTask 维护，
@@ -1042,20 +1044,37 @@ class GameNavigator:
                 pass
 
         if self._last_img is not None:
-            if self.vision.screen_diff(self._last_img, img) > 0.8:
+            if (
+                getattr(self, "_freeze_inhibited", False)
+                or getattr(self, "_in_clan_war", False)
+                or self.vision.screen_diff(self._last_img, img) > 0.8
+            ):
                 self._last_change_ts = time.time()
             elif self.safety.get("freeze_auto_restart", False):
                 freeze_sec = max(60, int(self.safety.get("freeze_restart_seconds", 180)))
                 if time.time() - self._last_change_ts >= freeze_sec:
                     self._last_change_ts = time.time()
-                    if not self.auto_launch_game:
+                    # Intentional static waiting/camping screens (武道大会淘汰赛/对阵图/家族战等) MUST NOT be killed!
+                    cur_pg = self.detect_page(img)
+                    if cur_pg in ("wudao_knockout", "wudao_bracket", "wudao", "clan_war", "clan_war_wait"):
+                        logger.debug("[卡屏检测] 当前处于正常蹲守/等待页(%s)，重置计时不重启。", cur_pg)
+                    elif not self.auto_launch_game:
                         logger.warning("[卡屏重启] 画面连续 %ds 无变化，但 auto_launch_game=False，不自动重启游戏。", freeze_sec)
                     else:
                         logger.warning("[卡屏重启] 画面连续 %ds 无变化，强制重启游戏恢复...", freeze_sec)
                         self.adb.force_stop_game()
                         self.sleep(3.0)
                         self.adb.launch_game()
-                        self.sleep(10.0)
+                        prev_fi = bool(getattr(self, "_freeze_inhibited", False))
+                        self._freeze_inhibited = True
+                        try:
+                            if hasattr(self, "boot_game_to_home"):
+                                self.boot_game_to_home(max_wait_sec=120.0, launch_if_needed=False)
+                            else:
+                                self.sleep(10.0)
+                        finally:
+                            self._freeze_inhibited = prev_fi
+                            self._last_change_ts = time.time()
                         img = self.adb.screencap()
 
         if handle_interrupts:
@@ -1471,11 +1490,19 @@ class GameNavigator:
         if self.tap_text(["跳过", "关闭", "我知道了"], roi=(750, 20, 1265, 220), wait=1.0, img=cur, check_drift=False):
             logger.info("[弹窗] 检测到活动/广告弹窗，点击文字关闭按钮...")
             return True, self.adb.screencap()
-        # Confirmed promo_popup whose stylized X wasn't matched: tap standard top-right modal X corner (1179, 133)
+        # Confirmed promo_popup whose stylized X wasn't matched: rotate standard modal close corners so a
+        # mismatched X position (e.g. channel upgrade modal at 996,91) never loops endlessly on (1179,133)!
         if self.detect_page(cur) == "promo_popup":
-            logger.info("[弹窗] 检测到限时礼包弹窗，点击右上角默认 X (1179, 133) 关闭...")
-            self.tap(1179, 133, wait=1.0, check_drift=False)
-            return True, self.adb.screencap()
+            corners = ((1179, 133), (996, 91), (1110, 108), (35, 360))
+            idx = int(getattr(self, "_promo_fallback_idx", 0)) % len(corners)
+            self._promo_fallback_idx = idx + 1
+            fx, fy = corners[idx]
+            logger.info("[弹窗] 检测到限时礼包弹窗，点击右上角默认关闭位 (%d, %d) 关闭...", fx, fy)
+            self.tap(fx, fy, wait=1.0, check_drift=False)
+            nxt = self.adb.screencap()
+            if self.vision.screen_diff(cur, nxt) > 2.5:
+                self._promo_fallback_idx = 0
+            return True, nxt
         return (claimed > 0), cur
 
     @staticmethod

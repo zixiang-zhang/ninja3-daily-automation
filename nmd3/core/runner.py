@@ -13,6 +13,7 @@ import numpy as np
 
 from nmd3.core.adb_client import AdbClient
 from nmd3.core.history import HistoryStore
+from nmd3.core.license import require_active_license
 from nmd3.core.navigator import (
     ClanWarPreemptError,
     GameNavigator,
@@ -995,6 +996,7 @@ class DailyRunner:
         mode_label: Optional[str] = None,
         force: Optional[bool] = None,
     ) -> List[TaskResult]:
+        require_active_license()
         started_at = datetime.now()
         prev_inh_prep = bool(getattr(self.nav, "_preempt_inhibited", False))
         setattr(self.nav, "_preempt_inhibited", True)
@@ -1545,6 +1547,7 @@ class DailyRunner:
 
     def run_daemon(self) -> None:
         """24/7 unattended mode: full run at start & after daily 5:05 reset + periodic patrol/cabin checks."""
+        require_active_license()
         sched = self.cfg.get("schedule", {})
         poll_min = max(5, int(sched.get("daemon_poll_minutes", 15)))
         reset_h = int(sched.get("daily_reset_hour", 5))

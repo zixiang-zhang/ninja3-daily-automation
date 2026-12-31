@@ -27,8 +27,26 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
-BASE_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(BASE_DIR))
+from nmd3.core import version as app_version
+from nmd3.core.license import (
+    LicenseManager,
+    format_device_code,
+    get_license_manager,
+    is_compiled_release,
+)
+from nmd3.core.updater import (
+    check_for_update,
+    download_update_zip,
+    prepare_and_launch_hot_update,
+)
+
+BASE_DIR = (
+    Path(sys.executable).resolve().parent
+    if is_compiled_release()
+    else Path(__file__).resolve().parent
+)
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
 
 from nmd3.core.config import (
     delete_preset,
@@ -108,7 +126,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self.theme = THEMES[theme_name]
         self.icons = IconCache(self.theme)
 
-        self.title("忍卷 · 忍者必须死3 每日清日常助手")
+        self.title(f"忍卷 · 忍者必须死3 每日清日常助手 v{app_version.APP_VERSION}")
         self.geometry("1280x795")
         self.minsize(1120, 690)
         self.configure(bg=self.theme["bg"])
@@ -180,6 +198,7 @@ class Nmd3AssistantGUI(tk.Tk):
         self._build_ui()
         self._poll_logs()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(1200, self._startup_license_and_update_check)
 
     # ---------- Shared Variable Registry (keeps mirrored toggles 100% synced across tabs!) ----------
 
@@ -1242,10 +1261,13 @@ class Nmd3AssistantGUI(tk.Tk):
                 ("history", "📜", "战果历史"),
                 ("settings", "⚙", "引擎设置"),
             ]),
-            ("调试", [
-                ("module_test", "🧪", "单模块测试"),
-            ]),
         ]
+        if not bool(getattr(app_version, "HIDE_DEV_TABS", False)):
+            nav_groups.append(
+                ("调试", [
+                    ("module_test", "🧪", "单模块测试"),
+                ])
+            )
         self.sidebar = SidebarNav(main, nav_groups, t, on_select=self._switch_tab, width=146)
         self.sidebar.pack(side="left", fill="y", padx=(0, 10))
 
@@ -1268,7 +1290,8 @@ class Nmd3AssistantGUI(tk.Tk):
         self._build_page_region()
         self._build_page_history()
         self._build_page_settings()
-        self._build_page_module_test()
+        if not bool(getattr(app_version, "HIDE_DEV_TABS", False)):
+            self._build_page_module_test()
 
         if self._active_tab_key not in self._pages:
             self._active_tab_key = "dashboard"
@@ -2824,6 +2847,58 @@ class Nmd3AssistantGUI(tk.Tk):
         sch = self.cfg["schedule"]
         sq = self.cfg.get("squad", {})
         emu = self.cfg["emulator"]
+
+        # 0. License Status & One-Click Online Auto-Update
+        c0 = SectionCard(
+            page,
+            "授权状态与在线更新",
+            self.icons,
+            t,
+            tooltip="邀请码与当前电脑硬件绑定（跨机拷贝自动失效）；支持一键在线检查并自动覆盖更新，更新后保留全部个人配置。",
+        )
+        c0.pack(fill="x", pady=(0, 10))
+        lm = get_license_manager()
+        st = lm.check_local()
+        dev_code = format_device_code(st.machine_id)
+        lic_line = (
+            f"当前版本：v{app_version.APP_VERSION}   |   授权状态：{st.expiry_text}"
+            + (f"   |   邀请码：{st.masked_code}" if st.code else "")
+        )
+        self._lic_status_label = tk.Label(
+            c0.body, text=lic_line, bg=t["surface"], fg=t["text"],
+            font=(FONT_FAMILY, 9, "bold"), anchor="w",
+        )
+        self._lic_status_label.pack(fill="x", padx=6, pady=(2, 4))
+
+        dev_row = tk.Frame(c0.body, bg=t["surface"])
+        dev_row.pack(fill="x", padx=6, pady=(0, 6))
+        tk.Label(
+            dev_row, text=f"本机设备码：{dev_code}",
+            bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9),
+        ).pack(side="left", padx=(0, 10))
+        RoundedButton(
+            dev_row, "📋 复制设备码", self._copy_device_code,
+            self.icons, t, style="ghost", width=98, height=26,
+        ).pack(side="left", padx=(0, 6))
+        RoundedButton(
+            dev_row, "🔑 激活/换卡", self._open_activation_dialog_from_settings,
+            self.icons, t, style="chip", width=96, height=26,
+        ).pack(side="left", padx=(0, 6))
+        RoundedButton(
+            dev_row, "💳 以卡充卡", self._open_recharge_dialog_from_settings,
+            self.icons, t, style="success", width=92, height=26,
+        ).pack(side="left", padx=(0, 6))
+        self._btn_check_update = RoundedButton(
+            dev_row, "🔄 检查更新", self._check_update_interactive,
+            self.icons, t, style="primary", width=94, height=26,
+        )
+        self._btn_check_update.pack(side="left")
+
+        self._update_progress_label = tk.Label(
+            c0.body, text="", bg=t["surface"], fg=t["accent"],
+            font=(FONT_FAMILY, 8), anchor="w",
+        )
+        self._update_progress_label.pack(fill="x", padx=6, pady=(0, 2))
 
         # 1. Execution Speed & Safety Guards
         c1 = SectionCard(
@@ -5762,7 +5837,672 @@ class Nmd3AssistantGUI(tk.Tk):
         self._save_ui_to_config(silent=True)
         self.destroy()
 
+    # ==================== LICENSE & ONE-CLICK ONLINE AUTO-UPDATE ====================
+
+    def _refresh_license_status_banner(self) -> None:
+        lbl = self.__dict__.get("_lic_status_label")
+        if lbl is None:
+            return
+        st = get_license_manager().check_local()
+        lic_line = (
+            f"当前版本：v{app_version.APP_VERSION}   |   授权状态：{st.expiry_text}"
+            + (f"   |   邀请码：{st.masked_code}" if st.code else "")
+        )
+        lbl.configure(text=lic_line)
+
+    def _copy_device_code(self) -> None:
+        code = format_device_code()
+        self.clipboard_clear()
+        self.clipboard_append(code)
+        self.update()
+        self._show_completion_toast("ok", "已复制本机设备码", f"设备码 {code} 已复制，换机解绑时可发给作者。")
+
+    def _open_activation_dialog_from_settings(self) -> None:
+        lm = get_license_manager()
+        if not lm.server_url or not lm.public_key_b64:
+            messagebox.showinfo(
+                "卡密激活",
+                "当前为开发源码模式（尚未绑定线上授权服务器）。\n通过 build_release.py 编译发布后会自动启用卡密激活与以卡充卡。",
+            )
+            return
+        ok = show_activation_dialog(lm, parent=self, theme=self.theme, allow_cancel=True)
+        if ok:
+            self._refresh_license_status_banner()
+            self._show_completion_toast("ok", "授权已更新", "当前设备卡密激活/续费已生效。")
+
+    def _open_recharge_dialog_from_settings(self) -> None:
+        lm = get_license_manager()
+        if not lm.server_url or not lm.public_key_b64:
+            messagebox.showinfo("以卡充卡", "当前为开发源码模式，请使用编译发布版进行以卡充卡续费。")
+            return
+        ok, msg = show_recharge_dialog(lm, parent=self, theme=self.theme)
+        if ok:
+            self._refresh_license_status_banner()
+            self._show_completion_toast("ok", "以卡充卡成功", msg or "卡号有效期已成功叠加延长！")
+
+    def _startup_license_and_update_check(self) -> None:
+        lm = get_license_manager()
+        if not lm.server_url:
+            return
+
+        def worker() -> None:
+            st = lm.verify_online(require_network=False)
+            if lm.enforced and not st.valid:
+                self.after(0, lambda: self._handle_remote_revocation(st.reason))
+                return
+            upd = check_for_update(lm)
+            if upd.force_required:
+                self.after(0, lambda: self._prompt_update(upd, forced=True))
+            elif upd.update_available:
+                self.after(
+                    0,
+                    lambda: self._show_completion_toast(
+                        "partial",
+                        f"发现新版本 v{upd.latest_version}",
+                        f"可前往「引擎设置 → 检查更新」一键更新。{upd.release_notes[:60]}",
+                    ),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_remote_revocation(self, reason: str) -> None:
+        messagebox.showwarning(
+            "授权已失效",
+            f"{reason or '当前邀请码已被停用或解绑。'}\n请重新输入有效邀请码后继续使用。",
+        )
+        ok = show_activation_dialog(get_license_manager(), parent=self, theme=self.theme, allow_cancel=False)
+        if ok:
+            self._refresh_license_status_banner()
+        else:
+            self.destroy()
+
+    def _check_update_interactive(self) -> None:
+        lm = get_license_manager()
+        btn = self.__dict__.get("_btn_check_update")
+        lbl = self.__dict__.get("_update_progress_label")
+        if btn is not None:
+            btn.set_state("disabled")
+        if lbl is not None:
+            lbl.configure(text="正在连接云端检查最新版本...")
+
+        def worker() -> None:
+            upd = check_for_update(lm)
+
+            def on_done() -> None:
+                if btn is not None:
+                    btn.set_state("normal")
+                if upd.error:
+                    if lbl is not None:
+                        lbl.configure(text=f"检查失败：{upd.error}")
+                    return
+                if not upd.update_available:
+                    if lbl is not None:
+                        lbl.configure(text=f"✓ 当前 v{upd.current_version} 已是最新版本。")
+                    return
+                if lbl is not None:
+                    lbl.configure(text=f"发现新版本 v{upd.latest_version}（当前 v{upd.current_version}）")
+                self._prompt_update(upd, forced=upd.force_required)
+
+            self.after(0, on_done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _prompt_update(self, upd, *, forced: bool = False) -> None:
+        started = show_update_download_dialog(
+            get_license_manager(),
+            upd,
+            parent=self,
+            theme=self.theme,
+            forced=forced,
+        )
+        if started:
+            self._finish_exit_for_update()
+        elif forced:
+            self.destroy()
+
+    def _start_one_click_update(self, upd) -> None:
+        if not is_compiled_release():
+            messagebox.showinfo("开发源码模式", "源码模式不支持自动覆盖更新，请直接使用 git pull 更新代码。")
+            return
+        lbl = self.__dict__.get("_update_progress_label")
+        btn = self.__dict__.get("_btn_check_update")
+        if btn is not None:
+            btn.set_state("disabled")
+
+        def progress_cb(done: int, total: int) -> None:
+            if total > 0:
+                pct = min(100, int(done * 100 / total))
+                txt = f"正在下载 v{upd.latest_version}：{pct}% ({done / (1024*1024):.1f} / {total / (1024*1024):.1f} MB)"
+            else:
+                txt = f"正在下载 v{upd.latest_version}：{done / (1024*1024):.1f} MB..."
+            if lbl is not None:
+                self.after(0, lambda t_s=txt: lbl.configure(text=t_s))
+
+        def worker() -> None:
+            try:
+                lm = get_license_manager()
+                zpath = download_update_zip(lm, expected_sha256=upd.sha256, progress_cb=progress_cb)
+                if lbl is not None:
+                    self.after(0, lambda: lbl.configure(text="校验通过，正在准备重启应用新版本..."))
+                prepare_and_launch_hot_update(zpath, launch=True)
+                self.after(200, self._finish_exit_for_update)
+            except Exception as exc:
+                def on_err() -> None:
+                    if btn is not None:
+                        btn.set_state("normal")
+                    if lbl is not None:
+                        lbl.configure(text=f"更新失败：{exc}")
+                    messagebox.showerror("更新失败", str(exc))
+
+                self.after(0, on_err)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_exit_for_update(self) -> None:
+        self._save_ui_to_config(silent=True)
+        self.destroy()
+
+
+def show_recharge_dialog(
+    license_mgr: LicenseManager,
+    *,
+    parent: Optional[tk.Misc] = None,
+    theme: Optional[dict] = None,
+    default_primary: str = "",
+) -> Tuple[bool, str]:
+    """以卡充卡 dialog: top up remaining duration onto an existing bound primary card."""
+    t = theme or THEMES["雪月青岚"]
+    own_root = parent is None
+    win = tk.Tk() if own_root else tk.Toplevel(parent)
+    win.title("以卡充卡 · 续费叠加时长")
+    win.geometry("460x300")
+    win.resizable(False, False)
+    win.configure(bg=t["bg"])
+    if not own_root and parent is not None:
+        win.transient(parent)
+        win.grab_set()
+    win.update_idletasks()
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    win.geometry(f"460x300+{(sw - 460) // 2}+{(sh - 300) // 2}")
+
+    res = {"ok": False, "msg": ""}
+    card = tk.Frame(win, bg=t["surface"], highlightbackground=t["border"], highlightthickness=1, padx=22, pady=18)
+    card.pack(fill="both", expand=True, padx=14, pady=14)
+
+    tk.Label(card, text="💳 以卡充卡（时间无缝叠加）", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 12, "bold"), anchor="w").pack(fill="x")
+    tk.Label(card, text="用一张全新的未激活卡密，给本机当前主卡号叠加时长（到期后也可续费）。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8), anchor="w", wraplength=390, justify="left").pack(fill="x", pady=(2, 12))
+
+    saved_primary = default_primary or license_mgr.get_saved_code()
+    if saved_primary == "TRIAL":
+        saved_primary = ""
+    tk.Label(card, text="本机主卡号：", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x")
+    p_var = tk.StringVar(value=saved_primary)
+    tk.Entry(card, textvariable=p_var, font=(FONT_FAMILY, 10), relief="flat", bg=t["surface_alt"], fg=t["text"], highlightbackground=t["border"], highlightthickness=1).pack(fill="x", ipady=4, pady=(2, 8))
+
+    tk.Label(card, text="新充值卡密（未使用过）：", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x")
+    r_var = tk.StringVar()
+    r_ent = tk.Entry(card, textvariable=r_var, font=(FONT_FAMILY, 10), relief="flat", bg=t["surface_alt"], fg=t["text"], highlightbackground=t["accent"], highlightthickness=1)
+    r_ent.pack(fill="x", ipady=4, pady=(2, 8))
+    r_ent.focus_set()
+
+    st_var = tk.StringVar(value="")
+    st_lbl = tk.Label(card, textvariable=st_var, bg=t["surface"], fg="#c93b3b", font=(FONT_FAMILY, 8), anchor="w", wraplength=390, justify="left")
+    st_lbl.pack(fill="x", pady=(0, 8))
+
+    brow = tk.Frame(card, bg=t["surface"])
+    brow.pack(fill="x")
+
+    def do_recharge(_evt=None) -> None:
+        pc, rc = p_var.get().strip(), r_var.get().strip()
+        if not pc or not rc:
+            st_var.set("请同时填写本机主卡号和新的充值卡密")
+            st_lbl.configure(fg="#c93b3b")
+            return
+        btn_go.configure(state="disabled", text="正在充卡...")
+        st_var.set("正在核验卡密并叠加有效期...")
+        st_lbl.configure(fg=t["accent"])
+
+        def worker() -> None:
+            st, msg = license_mgr.recharge(pc, rc)
+
+            def done() -> None:
+                if st.valid:
+                    res["ok"] = True
+                    res["msg"] = msg
+                    st_var.set(f"✓ {msg}")
+                    st_lbl.configure(fg="#1f8a5b")
+                    win.after(600, win.destroy)
+                else:
+                    btn_go.configure(state="normal", text="确认充卡")
+                    st_var.set(st.reason or "充卡失败")
+                    st_lbl.configure(fg="#c93b3b")
+
+            win.after(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    btn_go = tk.Button(brow, text="确认充卡", command=do_recharge, relief="flat", bg="#1f8a5b", fg="#ffffff", font=(FONT_FAMILY, 10, "bold"), padx=18, pady=5, cursor="hand2")
+    btn_go.pack(side="left")
+    tk.Button(brow, text="取消", command=win.destroy, relief="flat", bg=t["surface_alt"], fg=t["text"], font=(FONT_FAMILY, 10), padx=14, pady=5, cursor="hand2").pack(side="right")
+    r_ent.bind("<Return>", do_recharge)
+    win.protocol("WM_DELETE_WINDOW", win.destroy)
+    if own_root:
+        win.mainloop()
+    else:
+        win.wait_window()
+    return res["ok"], res["msg"]
+
+
+def show_activation_dialog(
+    license_mgr: LicenseManager,
+    *,
+    parent: Optional[tk.Misc] = None,
+    theme: Optional[dict] = None,
+    initial_reason: str = "",
+    allow_cancel: bool = False,
+) -> bool:
+    """Clean themed card-key activation dialog supporting 激活卡号 / 以卡充卡 / 免费试用 / 自助换绑 / 云端公告."""
+    t = theme or THEMES["雪月青岚"]
+    own_root = parent is None
+    win = tk.Tk() if own_root else tk.Toplevel(parent)
+    win.title(f"忍卷 · 卡密激活与续费 (v{app_version.APP_VERSION})")
+    win.geometry("500x400")
+    win.resizable(False, False)
+    win.configure(bg=t["bg"])
+    if not own_root and parent is not None:
+        win.transient(parent)
+        win.grab_set()
+
+    win.update_idletasks()
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    win.geometry(f"500x400+{(sw - 500) // 2}+{(sh - 400) // 2}")
+
+    result = {"ok": False}
+
+    card = tk.Frame(
+        win, bg=t["surface"], highlightbackground=t["border"], highlightthickness=1, padx=22, pady=18
+    )
+    card.pack(fill="both", expand=True, padx=14, pady=14)
+
+    tk.Label(
+        card, text="忍卷 · 忍者必须死3 日常助手", bg=t["surface"], fg=t["text"],
+        font=(FONT_FAMILY, 13, "bold"), anchor="w",
+    ).pack(fill="x")
+    tk.Label(
+        card, text="支持「激活卡号」「以卡充卡续费」与本机硬件绑定（未激活卡密不计时）",
+        bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8), anchor="w",
+    ).pack(fill="x", pady=(2, 10))
+
+    dev_code = format_device_code(license_mgr.machine_id())
+    dev_row = tk.Frame(card, bg=t["surface"])
+    dev_row.pack(fill="x", pady=(0, 8))
+    tk.Label(
+        dev_row, text=f"本机设备码：{dev_code}",
+        bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9),
+    ).pack(side="left")
+
+    def copy_dev() -> None:
+        win.clipboard_clear()
+        win.clipboard_append(dev_code)
+        win.update()
+        status_var.set("✓ 已复制本机设备码")
+        status_lbl.configure(fg="#1f8a5b")
+
+    tk.Button(
+        dev_row, text="复制设备码", command=copy_dev, relief="flat",
+        bg=t["surface_alt"], fg=t["text"], font=(FONT_FAMILY, 8), padx=8, pady=2, cursor="hand2",
+    ).pack(side="right")
+
+    tk.Label(
+        card, text="卡号 / 邀请码：", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9, "bold"), anchor="w"
+    ).pack(fill="x")
+    saved = license_mgr.get_saved_code()
+    code_var = tk.StringVar(value="" if saved == "TRIAL" else saved)
+    entry = tk.Entry(
+        card, textvariable=code_var, font=(FONT_FAMILY, 11), relief="flat",
+        bg=t["surface_alt"], fg=t["text"], highlightbackground=t["accent"], highlightthickness=1,
+    )
+    entry.pack(fill="x", ipady=5, pady=(4, 8))
+    entry.focus_set()
+
+    btn_row = tk.Frame(card, bg=t["surface"])
+    btn_row.pack(fill="x", pady=(0, 8))
+
+    status_var = tk.StringVar(value=initial_reason)
+    status_lbl = tk.Label(
+        card, textvariable=status_var, bg=t["surface"], fg="#c93b3b",
+        font=(FONT_FAMILY, 8), anchor="w", wraplength=430, justify="left",
+    )
+    status_lbl.pack(fill="x", pady=(0, 8))
+
+    # Dynamic cloud notice box (pricing / Q-group / purchase instructions)
+    notice_var = tk.StringVar(value="正在获取云端公告与试用政策...")
+    notice_box = tk.Label(
+        card, textvariable=notice_var, bg=t["surface_alt"], fg=t["text_sub"],
+        font=(FONT_FAMILY, 8), anchor="nw", justify="left", wraplength=420, padx=10, pady=8,
+        highlightbackground=t["border"], highlightthickness=1,
+    )
+    notice_box.pack(fill="both", expand=True, pady=(2, 0))
+
+    rebind_btn_holder = {"btn": None}
+
+    def _show_rebind_button() -> None:
+        if rebind_btn_holder["btn"] is not None:
+            return
+        b = tk.Button(
+            btn_row, text="自助换绑本机", command=do_rebind, relief="flat",
+            bg="#d97706", fg="#ffffff", font=(FONT_FAMILY, 9, "bold"),
+            padx=10, pady=5, cursor="hand2",
+        )
+        b.pack(side="left", padx=(6, 0))
+        rebind_btn_holder["btn"] = b
+
+    def do_activate(_evt=None) -> None:
+        code = code_var.get().strip()
+        if not code:
+            status_var.set("请先输入卡号 / 邀请码")
+            status_lbl.configure(fg="#c93b3b")
+            return
+        btn_ok.configure(state="disabled", text="验证中...")
+        status_var.set("正在连接云端核验卡号与本机绑定...")
+        status_lbl.configure(fg=t["accent"])
+
+        def run_act() -> None:
+            st = license_mgr.activate(code)
+
+            def finish() -> None:
+                if st.valid:
+                    result["ok"] = True
+                    status_var.set(f"✓ 激活成功（{st.expiry_text}）！")
+                    status_lbl.configure(fg="#1f8a5b")
+                    win.after(350, win.destroy)
+                else:
+                    btn_ok.configure(state="normal", text="激活卡号")
+                    status_var.set(st.reason or "激活失败，请检查卡号")
+                    status_lbl.configure(fg="#c93b3b")
+                    if st.error_code == "device_limit_reached":
+                        _show_rebind_button()
+
+            win.after(0, finish)
+
+        threading.Thread(target=run_act, daemon=True).start()
+
+    def do_rebind() -> None:
+        code = code_var.get().strip()
+        if not code:
+            return
+        if not messagebox.askyesno("确认自助换绑", f"确定将卡号 {code} 从旧电脑解绑并改绑到当前电脑吗？\n（旧电脑将立刻失效，换绑存在冷却限制）", parent=win):
+            return
+        status_var.set("正在执行自助换绑...")
+        status_lbl.configure(fg=t["accent"])
+
+        def worker() -> None:
+            st = license_mgr.self_rebind(code)
+
+            def finish() -> None:
+                if st.valid:
+                    result["ok"] = True
+                    status_var.set(f"✓ 换绑并激活成功（{st.expiry_text}）！")
+                    status_lbl.configure(fg="#1f8a5b")
+                    win.after(400, win.destroy)
+                else:
+                    status_var.set(st.reason or "自助换绑失败")
+                    status_lbl.configure(fg="#c93b3b")
+
+            win.after(0, finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def do_open_recharge() -> None:
+        ok, msg = show_recharge_dialog(license_mgr, parent=win, theme=t, default_primary=code_var.get().strip())
+        if ok:
+            result["ok"] = True
+            status_var.set(f"✓ {msg}")
+            status_lbl.configure(fg="#1f8a5b")
+            win.after(450, win.destroy)
+
+    def do_trial() -> None:
+        btn_trial.configure(state="disabled", text="申请中...")
+        status_var.set("正在为本机开通一次性免费试用...")
+        status_lbl.configure(fg=t["accent"])
+
+        def worker() -> None:
+            st = license_mgr.start_trial()
+
+            def finish() -> None:
+                if st.valid:
+                    result["ok"] = True
+                    status_var.set(f"✓ 试用已开通（{st.expiry_text}）！")
+                    status_lbl.configure(fg="#1f8a5b")
+                    win.after(400, win.destroy)
+                else:
+                    btn_trial.configure(state="normal", text="免费试用")
+                    status_var.set(st.reason or "免费试用不可用")
+                    status_lbl.configure(fg="#c93b3b")
+
+            win.after(0, finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    btn_ok = tk.Button(
+        btn_row, text="激活卡号", command=do_activate, relief="flat",
+        bg=t["accent"], fg="#ffffff", font=(FONT_FAMILY, 9, "bold"),
+        padx=14, pady=5, cursor="hand2",
+    )
+    btn_ok.pack(side="left")
+
+    tk.Button(
+        btn_row, text="以卡充卡", command=do_open_recharge, relief="flat",
+        bg="#1f8a5b", fg="#ffffff", font=(FONT_FAMILY, 9, "bold"),
+        padx=12, pady=5, cursor="hand2",
+    ).pack(side="left", padx=(6, 0))
+
+    btn_trial = tk.Button(
+        btn_row, text="免费试用", command=do_trial, relief="flat",
+        bg="#475569", fg="#ffffff", font=(FONT_FAMILY, 9),
+        padx=10, pady=5, cursor="hand2",
+    )
+
+    tk.Button(
+        btn_row, text="取消" if allow_cancel else "退出", command=win.destroy, relief="flat",
+        bg=t["surface_alt"], fg=t["text"], font=(FONT_FAMILY, 9),
+        padx=12, pady=5, cursor="hand2",
+    ).pack(side="right")
+
+    def load_public_info() -> None:
+        rel = license_mgr.fetch_public_info()
+
+        def apply_info() -> None:
+            if not win.winfo_exists():
+                return
+            lines = []
+            if rel.notice_text:
+                lines.append(rel.notice_text)
+            if rel.trial_minutes > 0:
+                btn_trial.configure(text=f"免费试用({rel.trial_minutes}分)")
+                btn_trial.pack(side="left", padx=(6, 0))
+                lines.append(f"※ 新人无需卡号也可点击「免费试用」体验 {rel.trial_minutes} 分钟（每台电脑限 1 次）")
+            if rel.rebind_cooldown_days > 0:
+                lines.append(f"※ 换电脑支持自助换绑（每 {rel.rebind_cooldown_days} 天限 1 次）")
+            notice_var.set("\n".join(lines) if lines else "提示：首次激活后开始计算有效期；续费请点「以卡充卡」叠加天数。")
+
+        try:
+            win.after(0, apply_info)
+        except Exception:
+            pass
+
+    threading.Thread(target=load_public_info, daemon=True).start()
+
+    entry.bind("<Return>", do_activate)
+    win.protocol("WM_DELETE_WINDOW", win.destroy)
+    if own_root:
+        win.mainloop()
+    else:
+        win.wait_window()
+    return result["ok"]
+
+
+def show_update_download_dialog(
+    license_mgr: LicenseManager,
+    upd,
+    *,
+    parent: Optional[tk.Misc] = None,
+    theme: Optional[dict] = None,
+    forced: bool = True,
+) -> bool:
+    """Dedicated download & hot-update progress window.
+
+    When ``forced=True`` (current version < server ``min_version``), there is NO skip button:
+    the user must download & apply the latest version or exit; old versions cannot enter the app!
+    Returns True ONLY if hot-update was successfully downloaded, verified, and launched (caller should exit).
+    """
+    t = theme or THEMES["雪月青岚"]
+    own_root = parent is None
+    win = tk.Tk() if own_root else tk.Toplevel(parent)
+    win.title(f"忍卷 · {'必须更新到最新版本' if forced else '发现新版本'} (v{upd.latest_version})")
+    win.geometry("490x340")
+    win.resizable(False, False)
+    win.configure(bg=t["bg"])
+    if not own_root and parent is not None:
+        win.transient(parent)
+        win.grab_set()
+    win.update_idletasks()
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    win.geometry(f"490x340+{(sw - 490) // 2}+{(sh - 340) // 2}")
+
+    result = {"launched": False}
+    card = tk.Frame(win, bg=t["surface"], highlightbackground=t["border"], highlightthickness=1, padx=22, pady=18)
+    card.pack(fill="both", expand=True, padx=14, pady=14)
+
+    hdr = f"⚠ 必须更新后才能使用（v{upd.current_version} → v{upd.latest_version}）" if forced else f"✨ 发现新版本（v{upd.current_version} → v{upd.latest_version}）"
+    tk.Label(
+        card, text=hdr, bg=t["surface"], fg="#c93b3b" if forced else t["text"],
+        font=(FONT_FAMILY, 11, "bold"), anchor="w",
+    ).pack(fill="x")
+    sub_msg = (
+        "游戏内容或脚本逻辑已更新，旧版本已停用。请点击下方按钮自动下载并覆盖升级（自动保留你的配置与卡密）。"
+        if forced
+        else "点击下方按钮将自动下载、校验并覆盖重启为最新版本（自动保留你的配置与卡密）。"
+    )
+    tk.Label(
+        card, text=sub_msg, bg=t["surface"], fg=t["text_sub"],
+        font=(FONT_FAMILY, 8), anchor="w", wraplength=420, justify="left",
+    ).pack(fill="x", pady=(4, 10))
+
+    notes = upd.release_notes or "修复与适配最新游戏版本逻辑，提升稳定性。"
+    tk.Label(
+        card, text=f"本次更新内容：\n{notes}", bg=t["surface_alt"], fg=t["text"],
+        font=(FONT_FAMILY, 9), anchor="nw", justify="left", wraplength=415, padx=10, pady=8,
+        highlightbackground=t["border"], highlightthickness=1,
+    ).pack(fill="both", expand=True, pady=(0, 10))
+
+    pbar = ttk.Progressbar(card, orient="horizontal", mode="determinate", maximum=100)
+    pbar.pack(fill="x", pady=(0, 6))
+
+    st_var = tk.StringVar(value="点击「立即下载并更新」开始自动升级" if upd.has_package else "云端暂未上传更新包，请联系作者获取新版")
+    st_lbl = tk.Label(card, textvariable=st_var, bg=t["surface"], fg=t["accent"], font=(FONT_FAMILY, 8), anchor="w", wraplength=420)
+    st_lbl.pack(fill="x", pady=(0, 10))
+
+    brow = tk.Frame(card, bg=t["surface"])
+    brow.pack(fill="x")
+
+    def do_download() -> None:
+        if not upd.has_package:
+            st_var.set("服务端尚未配置更新包下载地址，请联系作者")
+            st_lbl.configure(fg="#c93b3b")
+            return
+        if not is_compiled_release():
+            st_var.set("当前为源码开发模式，请直接 git pull 更新源码")
+            st_lbl.configure(fg="#d97706")
+            return
+        btn_dl.configure(state="disabled", text="正在下载...")
+        st_var.set("正在连接云端安全下载最新版本...")
+        st_lbl.configure(fg=t["accent"])
+
+        def progress_cb(done: int, total: int) -> None:
+            def ui_upd() -> None:
+                if not win.winfo_exists():
+                    return
+                if total > 0:
+                    pct = min(100, int(done * 100 / total))
+                    pbar["value"] = pct
+                    st_var.set(f"正在下载 v{upd.latest_version}：{pct}%  ({done/(1024*1024):.1f} / {total/(1024*1024):.1f} MB)")
+                else:
+                    st_var.set(f"正在下载 v{upd.latest_version}：{done/(1024*1024):.1f} MB...")
+            try:
+                win.after(0, ui_upd)
+            except Exception:
+                pass
+
+        def worker() -> None:
+            try:
+                zpath = download_update_zip(license_mgr, expected_sha256=upd.sha256, progress_cb=progress_cb)
+                win.after(0, lambda: (pbar.configure(value=100), st_var.set("✓ SHA-256 校验通过，正在自动覆盖并重启新版...")))
+                prepare_and_launch_hot_update(zpath, launch=True)
+                result["launched"] = True
+                win.after(350, win.destroy)
+            except Exception as exc:
+                def on_err() -> None:
+                    if not win.winfo_exists():
+                        return
+                    btn_dl.configure(state="normal", text="重试下载更新")
+                    st_var.set(f"下载失败：{exc}")
+                    st_lbl.configure(fg="#c93b3b")
+                try:
+                    win.after(0, on_err)
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    btn_dl = tk.Button(
+        brow, text="立即下载并更新", command=do_download, relief="flat",
+        bg=t["accent"], fg="#ffffff", font=(FONT_FAMILY, 10, "bold"),
+        padx=18, pady=6, cursor="hand2",
+    )
+    btn_dl.pack(side="left")
+    if not upd.has_package:
+        btn_dl.configure(state="disabled")
+
+    tk.Button(
+        brow, text="退出程序" if forced else "稍后再说", command=win.destroy, relief="flat",
+        bg=t["surface_alt"], fg=t["text"], font=(FONT_FAMILY, 10),
+        padx=14, pady=6, cursor="hand2",
+    ).pack(side="right")
+
+    win.protocol("WM_DELETE_WINDOW", win.destroy)
+    if own_root:
+        win.mainloop()
+    else:
+        win.wait_window()
+    return result["launched"]
+
+
+def _ensure_gui_startup_license() -> bool:
+    lm = get_license_manager()
+    st = lm.check_local()
+    if not lm.enforced:
+        return True
+    # 1. Verify license activation first (or activate via dialog)
+    authed = False
+    if st.valid and not st.needs_online_verify:
+        authed = True
+    elif st.valid and st.needs_online_verify:
+        st = lm.verify_online(require_network=True)
+        authed = st.valid
+    if not authed:
+        if not show_activation_dialog(lm, initial_reason=st.reason, allow_cancel=False):
+            return False
+    # 2. Blocking startup force-update check: if current version < server min_version, MUST update!
+    upd = check_for_update(lm)
+    if upd.force_required:
+        show_update_download_dialog(lm, upd, forced=True)
+        return False  # Either updater launched & replacing exe, or user exited without updating!
+    return True
+
 
 if __name__ == "__main__":
+    if not _ensure_gui_startup_license():
+        sys.exit(0)
     app = Nmd3AssistantGUI()
     app.mainloop()

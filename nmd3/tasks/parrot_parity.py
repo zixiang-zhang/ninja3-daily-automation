@@ -4535,149 +4535,157 @@ class WudaoDahuiTask(SafeEventTask):
         completed = False
         end_at = datetime.now(cn_tz).replace(hour=21, minute=55, second=0, microsecond=0)
 
-        while True:
-            self.nav.check_control()
-            cn_now = datetime.now(cn_tz)
-            cn_mins = cn_now.hour * 60 + cn_now.minute
-            if cn_now >= end_at:
-                details.append("到达21:55截止时间，未核验决赛结束")
-                logger.info("[武道大会蹲守] 已过北京时间 21:55，执行收尾扫箱后退出蹲守。")
-                if allow_claim and self._knockout(self._capture_raw()):
-                    total_claimed += self._claim_knockout_rewards_in_current_view(name, "收尾")
-                    total_claimed += self._sweep_previous_knockout_rewards(name)
-                break
-
-            cur = self._capture_raw()
-            if self._dismiss_player_profile_modal(cur):
-                continue
-
-            # Still on 对阵图 just before 20:00 (e.g. 19:58): finish champion guess, wait for 20:00:15, then re-enter!
-            if self._bracket(cur):
-                if not champion_done_here:
-                    self._run_bracket_group(name, allow_claim, details)
-                    champion_done_here = True
-                if cn_mins >= 20 * 60:
-                    logger.info("[武道大会蹲守] 已到 20:00 淘汰赛开赛时间，退回总览重进「%s组」加载16强赛...", name)
-                    self._camp_sleep_with_invite_reject(15.0)
-                    re_f = self._reenter_knockout_group(index)
-                    if re_f is None:
-                        details.append("对阵图重进失败")
-                        break
-                else:
-                    wait_to_20 = max(5.0, min(20.0, (20 * 60 - cn_mins) * 60 - cn_now.second + 5.0))
-                    logger.info("[武道大会蹲守] 当前在「%s组」对阵图，等待 20:00 16强赛开启 (%.0fs)...", name, wait_to_20)
-                    self._camp_sleep_with_invite_reject(wait_to_20)
-                continue
-
-            # Kicked back to overview (e.g. tournament just settled or reconnect)
-            if self.nav.detect_page(cur) == "wudao":
-                st_now = self._group_states(cur)[index][1]
-                if st_now == "settled":
-                    completed = True
-                    logger.info("[武道大会蹲守] 「%s组」已变为已结束状态，蹲守圆满结束！", name)
-                    break
-                re_f = self._enter_group(index)
-                if re_f is None:
-                    self._camp_sleep_with_invite_reject(10.0)
-                continue
-
-            if not self._knockout(cur):
-                # Recover back into wudao -> group if drifted (e.g. network hiccup)
-                self.nav.return_home(max_steps=8)
-                st_ent, _ = self._enter_event()
-                if st_ent != "entered":
-                    return TaskResult(self.display_name, "partial", "武道大会蹲守中断且未能重进", details=details)
-                if self._enter_group(index) is None:
-                    details.append("重连后未能回到淘汰赛分组")
-                    break
-                continue
-
-            # Step right ▶ to latest open round if needed
-            for _ in range(4):
-                c_ar = self._capture_raw()
-                if not self._knockout(c_ar) or not self._knockout_arrow_visible(c_ar, *self.KNOCKOUT_NEXT_ARROW_XY):
-                    break
-                pt, _ = self._read_knockout_round_header(c_ar)
-                self.nav.tap(self.KNOCKOUT_NEXT_ARROW_XY[0], self.KNOCKOUT_NEXT_ARROW_XY[1], wait=1.0, check_drift=False)
-                nt, _ = self._read_knockout_round_header(self._capture_raw())
-                if nt == pt:
-                    break
-
-            cur = self._capture_raw()
-            round_title, sub_txt = self._read_knockout_round_header(cur)
-
-            # 1) Claim any glowing winning gift boxes visible on the current round immediately!
-            if allow_claim:
-                c_now = self._claim_knockout_rewards_in_current_view(name, round_title)
-                total_claimed += c_now
-                if "16强" in round_title and c_now > 0:
-                    self.nav.swipe(640, 540, 640, 190, ms=420, wait=0.8, check_drift=False)
-                    total_claimed += self._claim_knockout_rewards_in_current_view(name, round_title)
-                    self.nav.swipe(640, 190, 640, 540, ms=420, wait=0.8, check_drift=False)
-                # Sweep ◀ previous rounds once every time we land on a new round (claims finished prev-round boxes!)
-                if round_title not in swept_rounds:
-                    total_claimed += self._sweep_previous_knockout_rewards(name)
-                    swept_rounds.add(round_title)
-                    cur = self._capture_raw()
-                    round_title, sub_txt = self._read_knockout_round_header(cur)
-
-            # 2) If voting is open on this round -> wait ~35s + re-enter if 0.0%, then follow-the-crowd vote!
-            if guess_enabled:
-                has_open, all_zero = self._knockout_has_open_vote(cur, round_title)
-                if has_open:
-                    if all_zero and any(k in sub_txt for k in ("分钟", "后比赛开始")) and not sub_txt.startswith("0分钟"):
-                        logger.info("[武道大会蹲守] %s组%s刚开票(0.0%%)，等待35秒后重进拉取大众跟风比例...", name, round_title)
-                        self._camp_sleep_with_invite_reject(35.0)
-                        re_f = self._reenter_knockout_group(index)
-                        if re_f is None or not self._knockout(re_f):
-                            continue
-                    v_now, _, _ = self._vote_knockout_current_round(name, details, group_index=index)
-                    total_voted += v_now
-                    # After voting a newly-opened round, sweep ◀ once more in case previous round just finished!
-                    if allow_claim and v_now > 0:
+        # Camping inside 武道大会淘汰赛 naturally shows a mostly-static countdown screen;
+        # inhibit freeze_auto_restart for the entire camp so it NEVER force-kills the game mid-round!
+        prev_freeze_inh = bool(getattr(self.nav, "_freeze_inhibited", False))
+        setattr(self.nav, "_freeze_inhibited", True)
+        try:
+            while True:
+                self.nav.check_control()
+                cn_now = datetime.now(cn_tz)
+                cn_mins = cn_now.hour * 60 + cn_now.minute
+                if cn_now >= end_at:
+                    details.append("到达21:55截止时间，未核验决赛结束")
+                    logger.info("[武道大会蹲守] 已过北京时间 21:55，执行收尾扫箱后退出蹲守。")
+                    if allow_claim and self._knockout(self._capture_raw()):
+                        total_claimed += self._claim_knockout_rewards_in_current_view(name, "收尾")
                         total_claimed += self._sweep_previous_knockout_rewards(name)
+                    break
+
+                cur = self._capture_raw()
+                if self._dismiss_player_profile_modal(cur):
                     continue
 
-            # 3) Check if 决赛 / 冠军赛 (Bo3: 3局两胜!) has genuinely finished -> final full sweep across all rounds & 对阵图!
-            #    During Bo3 Game 2/3 intermission, subtitle shows 「X分钟XX秒后比赛开始」 (NOT 「已结束」),
-            #    so we NEVER exit early between games of a Bo3!
-            is_final_round = round_title in ("决赛", "冠军赛")
-            if is_final_round and self._knockout_round_is_finished(cur, sub_txt, round_title):
-                completed = True
-                logger.info("[武道大会蹲守] %s组%s已结束，等待2.5秒后执行全轮次收尾领箱核验...", name, round_title)
-                self._camp_sleep_with_invite_reject(2.5)
+                # Still on 对阵图 just before 20:00 (e.g. 19:58): finish champion guess, wait for 20:00:15, then re-enter!
+                if self._bracket(cur):
+                    if not champion_done_here:
+                        self._run_bracket_group(name, allow_claim, details)
+                        champion_done_here = True
+                    if cn_mins >= 20 * 60:
+                        logger.info("[武道大会蹲守] 已到 20:00 淘汰赛开赛时间，退回总览重进「%s组」加载16强赛...", name)
+                        self._camp_sleep_with_invite_reject(15.0)
+                        re_f = self._reenter_knockout_group(index)
+                        if re_f is None:
+                            details.append("对阵图重进失败")
+                            break
+                    else:
+                        wait_to_20 = max(5.0, min(20.0, (20 * 60 - cn_mins) * 60 - cn_now.second + 5.0))
+                        logger.info("[武道大会蹲守] 当前在「%s组」对阵图，等待 20:00 16强赛开启 (%.0fs)...", name, wait_to_20)
+                        self._camp_sleep_with_invite_reject(wait_to_20)
+                    continue
+
+                # Kicked back to overview (e.g. tournament just settled or reconnect)
+                if self.nav.detect_page(cur) == "wudao":
+                    st_now = self._group_states(cur)[index][1]
+                    if st_now == "settled":
+                        completed = True
+                        logger.info("[武道大会蹲守] 「%s组」已变为已结束状态，蹲守圆满结束！", name)
+                        break
+                    re_f = self._enter_group(index)
+                    if re_f is None:
+                        self._camp_sleep_with_invite_reject(10.0)
+                    continue
+
+                if not self._knockout(cur):
+                    # Recover back into wudao -> group if drifted (e.g. network hiccup)
+                    self.nav.return_home(max_steps=8)
+                    st_ent, _ = self._enter_event()
+                    if st_ent != "entered":
+                        return TaskResult(self.display_name, "partial", "武道大会蹲守中断且未能重进", details=details)
+                    if self._enter_group(index) is None:
+                        details.append("重连后未能回到淘汰赛分组")
+                        break
+                    continue
+
+                # Step right ▶ to latest open round if needed
+                for _ in range(4):
+                    c_ar = self._capture_raw()
+                    if not self._knockout(c_ar) or not self._knockout_arrow_visible(c_ar, *self.KNOCKOUT_NEXT_ARROW_XY):
+                        break
+                    pt, _ = self._read_knockout_round_header(c_ar)
+                    self.nav.tap(self.KNOCKOUT_NEXT_ARROW_XY[0], self.KNOCKOUT_NEXT_ARROW_XY[1], wait=1.0, check_drift=False)
+                    nt, _ = self._read_knockout_round_header(self._capture_raw())
+                    if nt == pt:
+                        break
+
+                cur = self._capture_raw()
+                round_title, sub_txt = self._read_knockout_round_header(cur)
+
+                # 1) Claim any glowing winning gift boxes visible on the current round immediately!
                 if allow_claim:
-                    total_claimed += self._claim_knockout_rewards_in_current_view(name, round_title)
-                    total_claimed += self._sweep_previous_knockout_rewards(name)
-                    # Also check 赛事对阵 (1214,109) -> 对阵图「冠军竞猜」 red dot in case champion-guess reward unlocked!
-                    cur_f = self._capture_raw()
-                    if self._knockout(cur_f):
-                        br_btn = self.nav.vision.find_text(cur_f, "赛事对阵", roi=(1135, 70, 1275, 140))
-                        if br_btn is not None:
-                            self.nav.tap(br_btn.cx, br_btn.cy, wait=1.3, check_drift=False)
-                            br_img = self._capture_raw()
-                            if self._bracket(br_img) and self.guess_button_has_red_dot(br_img):
-                                logger.info("[武道大会蹲守] 对阵图「冠军竞猜」检测到红点，进入核验领取冠军竞猜奖励...")
-                                self._run_bracket_group(name, allow_claim=True, details=details)
-                            if self._bracket(self._capture_raw()):
-                                self.nav.tap(55, 53, wait=1.0, check_drift=False)
-                logger.info("[武道大会蹲守] ✓ %s组淘汰赛全部轮次蹲守完成（累计跟风投票%d场，领取获胜礼盒%d个）！",
-                            name, total_voted, total_claimed)
-                break
+                    c_now = self._claim_knockout_rewards_in_current_view(name, round_title)
+                    total_claimed += c_now
+                    if "16强" in round_title and c_now > 0:
+                        self.nav.swipe(640, 540, 640, 190, ms=420, wait=0.8, check_drift=False)
+                        total_claimed += self._claim_knockout_rewards_in_current_view(name, round_title)
+                        self.nav.swipe(640, 190, 640, 540, ms=420, wait=0.8, check_drift=False)
+                    # Sweep ◀ previous rounds once every time we land on a new round (claims finished prev-round boxes!)
+                    if round_title not in swept_rounds:
+                        total_claimed += self._sweep_previous_knockout_rewards(name)
+                        swept_rounds.add(round_title)
+                        cur = self._capture_raw()
+                        round_title, sub_txt = self._read_knockout_round_header(cur)
 
-            # 4) Refresh client view right after each round boundary (:00/:15/:30/:45 + 35s) in case the
-            #    screen stayed cached on the old finished round or 0.0%!
-            cur_slot = cn_mins // 15
-            if (cn_mins % 15 == 0 and cn_now.second >= 35) and last_refresh_slot != cur_slot:
-                last_refresh_slot = cur_slot
-                logger.info("[武道大会蹲守] 已过整点开票窗口(%02d:%02d:%02d)，刷新重进「%s组」读取新一轮与大众比例...",
-                            cn_now.hour, cn_now.minute, cn_now.second, name)
-                self._reenter_knockout_group(index)
-                continue
+                # 2) If voting is open on this round -> wait ~35s + re-enter if 0.0%, then follow-the-crowd vote!
+                if guess_enabled:
+                    has_open, all_zero = self._knockout_has_open_vote(cur, round_title)
+                    if has_open:
+                        if all_zero and any(k in sub_txt for k in ("分钟", "后比赛开始")) and not sub_txt.startswith("0分钟"):
+                            logger.info("[武道大会蹲守] %s组%s刚开票(0.0%%)，等待35秒后重进拉取大众跟风比例...", name, round_title)
+                            self._camp_sleep_with_invite_reject(35.0)
+                            re_f = self._reenter_knockout_group(index)
+                            if re_f is None or not self._knockout(re_f):
+                                continue
+                        v_now, _, _ = self._vote_knockout_current_round(name, details, group_index=index)
+                        total_voted += v_now
+                        # After voting a newly-opened round, sweep ◀ once more in case previous round just finished!
+                        if allow_claim and v_now > 0:
+                            total_claimed += self._sweep_previous_knockout_rewards(name)
+                        continue
 
-            logger.info("[武道大会蹲守] 驻守「%s组·%s」等待下一轮开票/开箱 (%s，累计投%d场/领%d箱)...",
-                        name, round_title, sub_txt[:22] or "进行中", total_voted, total_claimed)
-            self._camp_sleep_with_invite_reject(15.0)
+                # 3) Check if 决赛 / 冠军赛 (Bo3: 3局两胜!) has genuinely finished -> final full sweep across all rounds & 对阵图!
+                #    During Bo3 Game 2/3 intermission, subtitle shows 「X分钟XX秒后比赛开始」 (NOT 「已结束」),
+                #    so we NEVER exit early between games of a Bo3!
+                is_final_round = round_title in ("决赛", "冠军赛")
+                if is_final_round and self._knockout_round_is_finished(cur, sub_txt, round_title):
+                    completed = True
+                    logger.info("[武道大会蹲守] %s组%s已结束，等待2.5秒后执行全轮次收尾领箱核验...", name, round_title)
+                    self._camp_sleep_with_invite_reject(2.5)
+                    if allow_claim:
+                        total_claimed += self._claim_knockout_rewards_in_current_view(name, round_title)
+                        total_claimed += self._sweep_previous_knockout_rewards(name)
+                        # Also check 赛事对阵 (1214,109) -> 对阵图「冠军竞猜」 red dot in case champion-guess reward unlocked!
+                        cur_f = self._capture_raw()
+                        if self._knockout(cur_f):
+                            br_btn = self.nav.vision.find_text(cur_f, "赛事对阵", roi=(1135, 70, 1275, 140))
+                            if br_btn is not None:
+                                self.nav.tap(br_btn.cx, br_btn.cy, wait=1.3, check_drift=False)
+                                br_img = self._capture_raw()
+                                if self._bracket(br_img) and self.guess_button_has_red_dot(br_img):
+                                    logger.info("[武道大会蹲守] 对阵图「冠军竞猜」检测到红点，进入核验领取冠军竞猜奖励...")
+                                    self._run_bracket_group(name, allow_claim=True, details=details)
+                                if self._bracket(self._capture_raw()):
+                                    self.nav.tap(55, 53, wait=1.0, check_drift=False)
+                    logger.info("[武道大会蹲守] ✓ %s组淘汰赛全部轮次蹲守完成（累计跟风投票%d场，领取获胜礼盒%d个）！",
+                                name, total_voted, total_claimed)
+                    break
+
+                # 4) Refresh client view right after each round boundary (:00/:15/:30/:45 + 35s) in case the
+                #    screen stayed cached on the old finished round or 0.0%!
+                cur_slot = cn_mins // 15
+                if (cn_mins % 15 == 0 and cn_now.second >= 35) and last_refresh_slot != cur_slot:
+                    last_refresh_slot = cur_slot
+                    logger.info("[武道大会蹲守] 已过整点开票窗口(%02d:%02d:%02d)，刷新重进「%s组」读取新一轮与大众比例...",
+                                cn_now.hour, cn_now.minute, cn_now.second, name)
+                    self._reenter_knockout_group(index)
+                    continue
+
+                logger.info("[武道大会蹲守] 驻守「%s组·%s」等待下一轮开票/开箱 (%s，累计投%d场/领%d箱)...",
+                            name, round_title, sub_txt[:22] or "进行中", total_voted, total_claimed)
+                self._camp_sleep_with_invite_reject(15.0)
+        finally:
+            setattr(self.nav, "_freeze_inhibited", prev_freeze_inh)
+            setattr(self.nav, "_last_change_ts", time.time())
 
         # Cleanly exit back to Home!
         for _ in range(2):
