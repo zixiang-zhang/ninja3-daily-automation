@@ -93,7 +93,7 @@ class LicenseStatus:
                 return "系统时间异常"
             return "未激活"
         if not self.enforced and not self.code:
-            return "开发源码模式"
+            return "开发源码模式（免激活，编译版 .exe 强制验码）"
         if self.expires_at is None:
             return "永久有效"
         rem = int(self.expires_at - time.time())
@@ -355,12 +355,21 @@ class LicenseManager:
         store = self._read_store()
         token = str(store.get("token") or "")
 
+        if not self.enforced and not self.public_key_b64:
+            return LicenseStatus(
+                valid=True,
+                enforced=False,
+                reason="开发源码模式（免激活，仅限源码运行；编译发布版 .exe 强制验证邀请码）",
+                machine_id=mid,
+                release=self._last_release,
+            )
+
         if not token:
             if not self.enforced:
                 return LicenseStatus(
                     valid=True,
                     enforced=False,
-                    reason="开发源码模式（编译发布版将强制验证邀请码）",
+                    reason="开发源码模式（免激活，仅限源码运行；编译发布版 .exe 强制验证邀请码）",
                     machine_id=mid,
                     release=self._last_release,
                 )

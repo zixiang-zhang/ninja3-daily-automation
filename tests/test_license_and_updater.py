@@ -232,6 +232,19 @@ class TestLicenseSecurity(unittest.TestCase):
             self.assertIn("+30 天", msg)
             self.assertIn("邀请码续费成功", msg)
 
+            # Dev source mode (require_license=False, no embedded pubkey) reading the same license.dat
+            # must display dev-source mode cleanly instead of misleading "未激活".
+            lm_dev = LicenseManager(
+                server_url="",
+                public_key_b64="",
+                license_path=Path(td) / "lic.dat",
+                machine_id_fn=lambda: pc_a,
+                require_license=False,
+            )
+            st_dev = lm_dev.check_local()
+            self.assertTrue(st_dev.valid)
+            self.assertIn("开发源码模式", st_dev.expiry_text)
+
 
 class TestUpdaterAndReleaseAudit(unittest.TestCase):
     def test_version_compare_and_update_download_sha_and_preserve_user_files(self):
