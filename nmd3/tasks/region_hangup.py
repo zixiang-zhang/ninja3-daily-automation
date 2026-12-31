@@ -1153,6 +1153,7 @@ class RegionHangupTask(BaseTask):
             "协助次数已达上限", "助战次数已满", "今日次数已达上限",
             "今日奖励次数已用完", "今日奖励次数已满", "今日奖励次数已达上限",
             "今日奖励次数为0", "本周奖励次数已用完", "本期奖励次数已满",
+            "特训点不足", "特训点数不足",
         ))
 
     def _ready_and_fight_room(self, label: str, rcfg: Dict) -> Tuple[str, str]:
@@ -1164,6 +1165,14 @@ class RegionHangupTask(BaseTask):
             s_cfgs = rcfg.get("seasonal_configs") or {}
             if "海音长鸣" in label or "落铃谷" in label:
                 relay_slot = int((s_cfgs.get("海音长鸣") or {}).get("relay_slot", relay_slot))
+            elif "拟态特训" in label:
+                nt_re = (((self.cfg.get("parrot", {}) or {}).get("relay_extra", {}) or {}).get("拟态特训接力", {}) or {})
+                if isinstance(nt_re, dict) and "enabled" in nt_re:
+                    if not bool(nt_re.get("enabled", False)):
+                        relay_slot = 0
+                    else:
+                        m_s = re.search(r"(\d+)", str(nt_re.get("slot1", "位置1")))
+                        relay_slot = max(1, min(2, int(m_s.group(1)))) if m_s else 1
         except (TypeError, ValueError):
             return "blocked", "组队房间配置无效"
         combat_mode = str(rcfg.get("combat_mode", "auto"))
@@ -1240,8 +1249,9 @@ class RegionHangupTask(BaseTask):
 
             if self._looks_like_in_combat(cur, txt):
                 logger.info("[组队房间] 「%s」已进入战斗，启动自动战斗适配器(%s)...", label, combat_mode)
+                max_fight_sec = 360 if "拟态特训" in label else 210
                 settled = combat.run_until_settled(
-                    mode=combat_mode, max_seconds=210, allow_free_relay=(relay_slot > 0),
+                    mode=combat_mode, max_seconds=max_fight_sec, allow_free_relay=(relay_slot > 0),
                     relay_slot=max(1, relay_slot), label=label, save_settlement=save_settle,
                 )
                 if not settled:
@@ -1254,6 +1264,12 @@ class RegionHangupTask(BaseTask):
                 return "unsettled", f"{label} 战斗结算后未核验返回主页"
 
             is_room = BossRoomHelper.is_team_room(mid, hdr)
+            # 拟态特训 Stage 2 (3-boss 特性 preview with '战斗将在XX秒后开始'): requires a second 准备 click!
+            if "拟态特训" in label and "战斗将在" in txt and "特性" in txt:
+                if pressed_ready and "已准备" not in hdr:
+                    pressed_ready = False
+                    last_ready_tap_ts = 0.0
+                is_room = True
             if is_room and not saw_room:
                 saw_room = True
                 room_start = time.monotonic()

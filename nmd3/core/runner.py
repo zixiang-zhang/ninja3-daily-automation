@@ -37,6 +37,7 @@ from nmd3.tasks.basic_daily import (
 from nmd3.tasks.cabin_patrol import BeastPatrolTask, NinjaCabinTrainingTask
 from nmd3.tasks.clan import ClanDailyTask, clan_war_verified_complete
 from nmd3.tasks.duel_arena import ArenaDailyTask, Mode3v3Task
+from nmd3.tasks.mimic_training import MimicTrainingTask
 from nmd3.tasks.region_hangup import RegionHangupTask
 from nmd3.tasks.shop_summon import (
     BountyShopBooksTask,
@@ -148,6 +149,7 @@ TASK_CLASSES: List[Type[BaseTask]] = [
     WorkshopDailyTask,
     SnowRealmEventTask,
     WeekendEventTask,
+    MimicTrainingTask,
     SnowRealmDailyTask,
     BattlePassTask,
     RedDotSweepTask,
@@ -163,7 +165,7 @@ EXECUTION_ORDER_ALIASES = {
     "创意工坊": "workshop_daily", "周末活动": "weekend_event", "备战副本": "clan_daily",
     "单次操作": "daily_signin", "神秘商店": "shop_all", "竞技场": "arena_daily",
     "新版悬赏": "bounty_daily", "地区挂机": "region_hangup", "雪落忍界": "snow_realm_event",
-    "武道大会": "wudao_dahui", "家族联赛": "clan_league",
+    "拟态特训": "mimic_training", "武道大会": "wudao_dahui", "家族联赛": "clan_league",
 }
 
 

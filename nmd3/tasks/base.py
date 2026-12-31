@@ -92,7 +92,7 @@ class CombatAdapter:
     LOBBY_PAGES = (
         "home", "bounty", "arena", "duel", "mode_3v3", "assembly",
         "clan", "clan_prep", "abyss_home", "clan_boss", "clan_war", "rank", "workshop",
-        "snow_realm", "chat",
+        "snow_realm", "mimic_training", "chat",
     )
 
     # Precomputed 8-octant outer-ring masks (35 <= r <= 48) + inner disc (r <= 28) — 55/55 (100%) accuracy
@@ -3771,6 +3771,7 @@ class BossRoomHelper:
         "点击此处返回",
         "分享和收藏",
         "本局获得宝箱",
+        "获得奖励",
     )
     CAP_REACHED_CUES = (
         "协助次数已达上限",
@@ -3786,6 +3787,8 @@ class BossRoomHelper:
         "不会获得奖励",
         "无奖励",
         "挑战次数不足",
+        "特训点不足",
+        "特训点数不足",
         "能量不足",
         "音符不足",
         "体力不足",

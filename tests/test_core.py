@@ -158,7 +158,7 @@ def test_win_ocr_accuracy():
 def test_all_tasks_instantiable():
     from nmd3.core.runner import TASK_CLASSES, get_task_registry
 
-    assert len(TASK_CLASSES) == 28  # +武道大会/家族联赛巡检(2026-12-21)
+    assert len(TASK_CLASSES) == 29  # +拟态特训(2026-12-31)
     reg = get_task_registry()
     assert "shop_all" in reg
     assert "shenlong_contract" in reg
@@ -166,6 +166,7 @@ def test_all_tasks_instantiable():
     assert "bounty_shop_books" in reg
     assert "call_bounty_camp" in reg
     assert "maotai_daily_gift" in reg
+    assert "mimic_training" in reg
     assert "weekend_event" in reg
     seen_ids = set()
     for cls in TASK_CLASSES:
@@ -1640,9 +1641,9 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
     from nmd3.core.runner import TASK_CLASSES
 
     ids = [c.task_id for c in TASK_CLASSES]
-    # All 5 Assembly hub tasks MUST be contiguous so DailyRunner enters 集会所 ONCE!
-    asm_idxs = [ids.index(t) for t in ("bounty_daily", "village_trial", "workshop_daily", "snow_realm_event", "weekend_event")]
-    assert asm_idxs == list(range(asm_idxs[0], asm_idxs[0] + 5)), f"Assembly tasks not contiguous: {asm_idxs}"
+    # All 6 Assembly hub tasks MUST be contiguous so DailyRunner enters 集会所 ONCE!
+    asm_idxs = [ids.index(t) for t in ("bounty_daily", "village_trial", "workshop_daily", "snow_realm_event", "weekend_event", "mimic_training")]
+    assert asm_idxs == list(range(asm_idxs[0], asm_idxs[0] + 6)), f"Assembly tasks not contiguous: {asm_idxs}"
     # Both Duel hub tasks MUST be contiguous so DailyRunner enters 决斗场 ONCE!
     assert ids.index("mode_3v3") == ids.index("arena_daily") + 1
     # Both Chat hub tasks MUST be contiguous so DailyRunner opens 聊天 ONCE!

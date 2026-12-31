@@ -731,6 +731,12 @@ class GameNavigator:
                 and any(k in bot_bar for k in ("确定", "确认", "点击此处返回", "点击继续", "点击任意位置继续", "点击任意"))
                 and not self.looks_like_purchase_dialog(txt)
             )
+            or (
+                any(k in txt for k in ("胜利", "失败"))
+                and "获得奖励" in txt
+                and "确定" in txt
+                and not self.looks_like_purchase_dialog(txt)
+            )
         ):
             return "combat_settle"
         if any(k in txt for k in ("再抽一", "再抽十", "再抽", "再炼化", "再炼")) or (
@@ -846,6 +852,23 @@ class GameNavigator:
             or ("暂时离开" in txt and "放弃本局" in txt)
         ):
             return "snow_realm"
+
+        # 拟态特训 (BEFORE bounty & village_trial because lobby has '创建队伍/组队中' and room/preview has '战斗部署'!):
+        if (
+            (
+                "拟态特训" in txt
+                and "集会所" not in txt
+                and any(
+                    k in txt
+                    for k in (
+                        "普通模式", "挑战模式", "特训点", "环境生成中", "环境已生成",
+                        "每日目标", "入门", "标准", "精英", "使用体验忍者", "组队中",
+                    )
+                )
+            )
+            or ("战斗将在" in txt and "特性" in txt and any(k in txt for k in ("准备", "已准备", "战斗部署")))
+        ):
+            return "mimic_training"
 
         # Check Bounty screens BEFORE Shop/Workshop/Duel because 我的召令悬赏 empty-state tip says
         # '召令悬赏获取途径：竞技场抽奖，神秘商店，悬赏令商店，创意工坊商店'!
@@ -1615,7 +1638,7 @@ class GameNavigator:
                 # Left room without HUD (e.g. dissolved/expired/kicked back to Hall or original page)
                 if pg_now in (
                     "home", "clan", "clan_boss", "assembly", "duel", "arena", "mode_3v3",
-                    "bounty", "shop", "mail", "cabin", "chat", "snow_realm",
+                    "bounty", "shop", "mail", "cabin", "chat", "snow_realm", "mimic_training",
                     "village_trial", "summon", "rank", "battlepass", "friends",
                 ):
                     # Give 4.5s post-Agree join grace before assuming join failed on the original page!
@@ -2496,7 +2519,7 @@ class GameNavigator:
             # all tagged the same page; don't trip stagnation while the screen keeps changing!
             effective_stuck = (
                 stuck_count
-                if ((page == "snow_realm" and same_page_streak < 8) or (page == "clan_war" and same_page_streak < 5))
+                if ((page in ("snow_realm", "mimic_training") and same_page_streak < 8) or (page == "clan_war" and same_page_streak < 5))
                 else max(stuck_count, same_page_streak)
             )
 
@@ -2811,7 +2834,10 @@ class GameNavigator:
                         return True
                 continue
             if page == "cabin":
-                if "小屋商店" in full_txt and "主题" in full_txt:
+                if any(k in full_txt for k in ("分享摊位", "选择玩家", "今日回收价格", "出售一个")):
+                    x_cb = self._find_close_x(img, roi=(800, 40, 1220, 220)) or (1082, 120)
+                    self.tap(x_cb[0], x_cb[1], wait=0.9, check_drift=False)
+                elif "小屋商店" in full_txt and "主题" in full_txt:
                     self.tap(1144, 72, wait=0.8)
                 else:
                     # Cabin is a heavy 3D/animated room whose exit to Home takes ~2.0-2.5s!
@@ -2841,6 +2867,18 @@ class GameNavigator:
             if page == "limited_event":
                 if _tap_top_left_back(62, 60, wait=1.45):
                     return True
+                continue
+            if page == "mimic_training":
+                mt_txt = f"{full_txt} {self.vision.read_text_concat(img, roi=(140, 100, 1220, 680))}"
+                if "每日目标" in mt_txt or ("随机升级" in mt_txt and "重新抽取" in mt_txt):
+                    x_mt = self._find_close_x(img, roi=(800, 40, 1260, 240)) or (1130, 102)
+                    self.tap(x_mt[0], x_mt[1], wait=1.0, check_drift=False)
+                elif "返回" in mt_txt and "入门" in mt_txt and "精英" in mt_txt:
+                    if not self.tap_text(["返回"], roi=(960, 560, 1220, 660), wait=1.0, img=img, check_drift=False):
+                        self.tap(1083, 609, wait=1.0, check_drift=False)
+                else:
+                    if _tap_top_left_back(56, 52, wait=1.4):
+                        return True
                 continue
             if page == "snow_realm":
                 # Clean progress-preserving escape from Solo Refine / Diff / Sect / 佛堂 / Courtyard / Build / Pause / Task Modal / Multi Lobby/Room

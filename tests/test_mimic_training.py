@@ -1,0 +1,226 @@
+"""Offline & live-fixture regressions for 拟态特训 (MimicTrainingTask)."""
+
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import cv2
+
+from nmd3.core.navigator import GameNavigator
+from nmd3.core.vision import TextBox, VisionEngine
+from nmd3.tasks.mimic_training import MimicTrainingTask
+from nmd3.tasks.region_hangup import RegionHangupTask, match_region_card
+
+FIXTURES = Path(__file__).parent / "fixtures"
+TEMPLATES = Path(__file__).resolve().parents[1] / "assets" / "templates"
+
+
+class TestMimicTraining(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.vision = VisionEngine(TEMPLATES)
+        cls.nav = object.__new__(GameNavigator)
+        cls.nav.vision = cls.vision
+        cls.nav.cfg = {}
+        cls.nav.safety = {}
+
+    def test_live_fixtures_detect_pages_and_parse_ui(self):
+        main_img = cv2.imread(str(FIXTURES / "nt_main_live.png"))
+        lobby_img = cv2.imread(str(FIXTURES / "nt_elite_lobby_live.png"))
+        task_img = cv2.imread(str(FIXTURES / "nt_task_claimable_live.png"))
+        win_img = cv2.imread(str(FIXTURES / "nt_win_settle_live.png"))
+        merc_img = cv2.imread(str(FIXTURES / "nt_merchant_live.png"))
+        self.assertIsNotNone(main_img)
+        self.assertIsNotNone(lobby_img)
+        self.assertIsNotNone(task_img)
+        self.assertIsNotNone(win_img)
+        self.assertIsNotNone(merc_img)
+
+        # Page detection: 拟态特训 main, elite lobby & victory settlement
+        self.assertEqual(self.nav.detect_page(main_img), "mimic_training")
+        self.assertEqual(self.nav.detect_page(lobby_img), "mimic_training")
+        self.assertEqual(self.nav.detect_page(win_img), "combat_settle")
+        self.assertEqual(self.nav.detect_page(merc_img), "cabin")
+
+        # Settlement confirm button (388, 586) is inside _clear_settlement_screens ROI & passes non-jade safety
+        win_btn = self.vision.find_text(win_img, ["确定", "确认"], roi=(160, 460, 1240, 718), exact=True)
+        self.assertIsNotNone(win_btn)
+        w_local = (max(0, win_btn.x1 - 50), max(0, win_btn.y1 - 35), min(1280, win_btn.x2 + 50), min(720, win_btn.y2 + 35))
+        self.assertTrue(self.vision.is_safe_non_jade_roi(win_img, w_local, strict_no_jade=True))
+
+        # Training points on main screen: (3/3) and on lobby screen (3x upscaled pill): 3
+        pts_txt = self.vision.read_text_concat(main_img, roi=(960, 580, 1265, 695))
+        self.assertEqual(MimicTrainingTask.parse_main_training_points(pts_txt), (3, 3))
+        probe_task = MimicTrainingTask(self.nav, {})
+        self.assertTrue(probe_task._is_diff_lobby(lobby_img))
+        self.assertEqual(probe_task._read_lobby_points(lobby_img), 3)
+
+        # Claimable daily targets modal
+        boxes = self.vision.ocr(task_img, roi=(180, 160, 1120, 540))
+        states = MimicTrainingTask.parse_daily_targets(boxes)
+        self.assertEqual(states.get("share"), "claimable")
+        self.assertEqual(states.get("challenge"), "todo")
+        self.assertEqual(states.get("sell"), "todo")
+
+        # 云游商人 owned β核心 count: 5
+        own_txt = self.vision.read_text_concat(merc_img, roi=(460, 340, 740, 430))
+        self.assertEqual(MimicTrainingTask.parse_merchant_owned(own_txt), 5)
+
+    def test_sell_one_core_never_taps_sell_all_and_verifies_decrement(self):
+        taps = []
+        frames = iter(["before", "after"])
+        vis = SimpleNamespace(
+            read_text_concat=lambda f, roi=None: "拥有：5" if f == "before" else "拥有：4",
+            find_text=lambda f, kws, roi=None: TextBox("出售一个", 0.99, 528, 590, 629, 624),
+            is_safe_non_jade_roi=lambda f, r, **kw: True,
+        )
+        nav = SimpleNamespace(
+            vision=vis,
+            capture=lambda **kw: next(frames),
+            tap=lambda x, y, **kw: taps.append((x, y)),
+            dismiss_reward_popups=lambda n=2: None,
+        )
+        task = MimicTrainingTask(nav, {})
+        ok, note = task._sell_one_core()
+        self.assertTrue(ok)
+        self.assertIn("5->4", note)
+        self.assertEqual(taps, [(578, 607)])
+
+        # Zero cores -> refuses to tap anything
+        taps.clear()
+        nav.capture = lambda **kw: "zero"
+        vis.read_text_concat = lambda f, roi=None: "拥有：0"
+        ok0, _ = task._sell_one_core()
+        self.assertFalse(ok0)
+        self.assertEqual(taps, [])
+
+        # Missing exact '出售一个' (e.g. OCR returns '全部出售') -> refuses to tap!
+        vis.read_text_concat = lambda f, roi=None: "拥有：5"
+        vis.find_text = lambda f, kws, roi=None: TextBox("全部出售", 0.99, 769, 589, 873, 623)
+        ok_all, _ = task._sell_one_core()
+        self.assertFalse(ok_all)
+        self.assertEqual(taps, [])
+
+    def test_checkpoint_skip_requires_zero_points_and_dailies_if_enabled(self):
+        cfg_no_daily = {"region": {"seasonal_configs": {"拟态特训": {"enabled": True, "do_daily_tasks": False}}}}
+        cfg_daily = {"region": {"seasonal_configs": {"拟态特训": {"enabled": True, "do_daily_tasks": True}}}}
+        t0 = MimicTrainingTask(SimpleNamespace(), cfg_no_daily)
+        t1 = MimicTrainingTask(SimpleNamespace(), cfg_daily)
+        self.assertTrue(t0._checkpoint_can_skip({"summary": "普通模式·精英通关3场；特训点已清零(0/3)"}))
+        self.assertFalse(t1._checkpoint_can_skip({"summary": "普通模式·精英通关3场；特训点已清零(0/3)"}))
+        self.assertTrue(t1._checkpoint_can_skip({"summary": "特训点已清零(0/3)；每日目标已全领(已核验)"}))
+        self.assertTrue(t1._checkpoint_can_skip({"summary": "拟态特训活动已结束，已核验任务奖励并安全退出"}))
+
+    def test_region_matching_and_cap_for_mimic_training(self):
+        rcfg = {
+            "seasonal_events": {"拟态特训": True},
+            "seasonal_configs": {"拟态特训": {"enabled": True, "difficulty": "精英"}},
+        }
+        self.assertEqual(
+            match_region_card("拟态特训-精英 忍阶限制 上忍 队伍人数：2/5 加入队伍", rcfg),
+            ("event:拟态特训", "拟态特训(精英)"),
+        )
+        # Challenge mode cards must NOT match Normal mode config!
+        self.assertIsNone(match_region_card("挑战模式-困难 忍阶限制 上忍 队伍人数：1/5 加入队伍", rcfg))
+        self.assertIsNone(match_region_card("拟态特训-标准 忍阶限制 上忍 队伍人数：2/5 加入队伍", rcfg))
+        self.assertTrue(RegionHangupTask._authoritative_cap("当前特训点不足，无法加入"))
+
+    def test_daily_targets_claims_stacked_rows_sliding_up(self):
+        """When 2 rows are simultaneously claimable, claiming row 1 causes row 2 to slide
+        into row 1's exact Y slot (y=228). Modal-level progress verification must claim BOTH!
+        """
+        state = {"step": 0}
+        frames = [
+            # Step 0: 2 claimable rows (y=228, y=326) + 1 done (y=424)
+            [
+                TextBox("成功挑战一次普通模式", 0.99, 260, 210, 560, 246),
+                TextBox("领取", 0.99, 945, 212, 1015, 244),
+                TextBox("在云游商人处出售一个道具", 0.99, 260, 308, 590, 344),
+                TextBox("领取", 0.99, 945, 310, 1015, 342),
+                TextBox("分享自己小屋的云游商人一次", 0.99, 260, 406, 610, 442),
+                TextBox("已领取", 0.99, 940, 408, 1020, 440),
+            ],
+            # Step 1: Row 1 moved to bottom '已领取', Row 2 slid UP to exact y=228 with '领取'!
+            [
+                TextBox("在云游商人处出售一个道具", 0.99, 260, 210, 590, 246),
+                TextBox("领取", 0.99, 945, 212, 1015, 244),
+                TextBox("成功挑战一次普通模式", 0.99, 260, 308, 560, 344),
+                TextBox("已领取", 0.99, 940, 310, 1020, 342),
+                TextBox("分享自己小屋的云游商人一次", 0.99, 260, 406, 610, 442),
+                TextBox("已领取", 0.99, 940, 408, 1020, 440),
+            ],
+            # Step 2: All 3 rows '已领取'
+            [
+                TextBox("成功挑战一次普通模式", 0.99, 260, 210, 560, 246),
+                TextBox("已领取", 0.99, 940, 212, 1020, 244),
+                TextBox("在云游商人处出售一个道具", 0.99, 260, 308, 590, 344),
+                TextBox("已领取", 0.99, 940, 310, 1020, 342),
+                TextBox("分享自己小屋的云游商人一次", 0.99, 260, 406, 610, 442),
+                TextBox("已领取", 0.99, 940, 408, 1020, 440),
+            ],
+        ]
+        taps = []
+
+        def fake_tap(x, y, **kw):
+            taps.append((x, y))
+            if 900 <= x <= 1040 and 190 <= y <= 270 and state["step"] < 2:
+                state["step"] += 1
+
+        vis = SimpleNamespace(
+            find_text=lambda f, kws, roi=None: TextBox("任务", 0.99, 1075, 50, 1118, 80) if "任务" in kws else None,
+            read_text_concat=lambda f, roi=None: "每日目标",
+            ocr=lambda f, roi=None: frames[state["step"]],
+            is_safe_non_jade_roi=lambda f, r, **kw: True,
+            find_close_x_button=lambda f, roi=None: (1128, 98),
+        )
+        nav = SimpleNamespace(
+            vision=vis,
+            capture=lambda **kw: f"frame_{state['step']}",
+            tap=fake_tap,
+            dismiss_reward_popups=lambda n=2: None,
+        )
+        task = MimicTrainingTask(nav, {})
+        with patch.object(task, "_ensure_on_mimic_main", return_value="main"):
+            claimed, states, ok = task._open_and_claim_daily_targets()
+        self.assertTrue(ok)
+        self.assertEqual(claimed, 2)
+        self.assertEqual(states, {"challenge": "done", "sell": "done", "share": "done"})
+        # Verify stuck button (no state change) still aborts cleanly instead of looping forever
+        stuck_taps = []
+        nav_stuck = SimpleNamespace(
+            vision=SimpleNamespace(
+                find_text=vis.find_text,
+                read_text_concat=vis.read_text_concat,
+                ocr=lambda f, roi=None: frames[1],
+                is_safe_non_jade_roi=vis.is_safe_non_jade_roi,
+                find_close_x_button=vis.find_close_x_button,
+            ),
+            capture=lambda **kw: "stuck",
+            tap=lambda x, y, **kw: stuck_taps.append((x, y)),
+            dismiss_reward_popups=lambda n=2: None,
+        )
+        task_stuck = MimicTrainingTask(nav_stuck, {})
+        with patch.object(task_stuck, "_ensure_on_mimic_main", return_value="main"):
+            c_s, s_s, ok_s = task_stuck._open_and_claim_daily_targets()
+        self.assertTrue(ok_s)
+        self.assertEqual(c_s, 0)
+        self.assertEqual(s_s.get("sell"), "claimable")
+        self.assertEqual(len([p for p in stuck_taps if 900 <= p[0] <= 1040]), 1)
+
+    def test_absent_event_returns_skipped_cleanly(self):
+        nav = SimpleNamespace(
+            enter_or_reuse_hub=Mock(return_value=True),
+            capture=Mock(return_value="asm"),
+            detect_page=Mock(return_value="assembly"),
+            exit_to_hub_or_home=Mock(),
+        )
+        task = MimicTrainingTask(nav, {"region": {"seasonal_configs": {"拟态特训": {"enabled": True}}}})
+        with patch("nmd3.tasks.mimic_training.find_and_tap_assembly_card", return_value=None):
+            res = task.run()
+        self.assertEqual(res.status, "skipped")
+        self.assertIn("未开放", res.summary)
+
+
+if __name__ == "__main__":
+    unittest.main()

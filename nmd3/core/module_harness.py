@@ -284,6 +284,7 @@ MODULE_FRONT_PAGE: Dict[str, tuple] = {
     "bounty_daily": ("combat_hubs", "悬赏竞技"),
     "village_trial": ("daily", "常规日常"),
     "workshop_daily": ("combat_hubs", "悬赏竞技"),
+    "mimic_training": ("region", "地区活动"),
     "snow_realm_event": ("combat_hubs", "悬赏竞技"),
     "weekend_event": ("combat_hubs", "悬赏竞技"),
     "snow_realm_daily": ("combat_hubs", "悬赏竞技"),
@@ -419,6 +420,12 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
     ],
     "snow_realm_event": [
         ("assembly.snow_realm_event.combat_mode", "战斗策略"),
+    ],
+    "mimic_training": [
+        ("region.seasonal_configs.拟态特训.difficulty", "普通模式难度"),
+        ("region.seasonal_configs.拟态特训.do_daily_tasks", "做每日任务并领奖"),
+        ("parrot.relay_extra.拟态特训接力.enabled", "启用拟态特训接力"),
+        ("parrot.relay_extra.拟态特训接力.slot1", "接力槽位"),
     ],
     "weekend_event": [
         ("assembly.weekend_events.auto_play_matches", "开放时自动打局"),
@@ -599,6 +606,16 @@ MODULE_OPTION_WIDGETS: Dict[str, Dict[str, Any]] = {
     "assembly.workshop_daily.max_run_seconds": {"kind": "int", "lo": 30, "hi": 600, "step": 15},
     "assembly.workshop_daily.combat_mode": {"kind": "choice", "choices": _COMBAT_CHOICES, "width": 13},
     "assembly.snow_realm_event.combat_mode": {"kind": "choice", "choices": _COMBAT_CHOICES, "width": 13},
+    "region.seasonal_configs.拟态特训.difficulty": {
+        "kind": "choice",
+        "choices": [("入门", "入门"), ("标准", "标准"), ("精英", "精英")],
+        "width": 8,
+    },
+    "parrot.relay_extra.拟态特训接力.slot1": {
+        "kind": "choice",
+        "choices": [("位置1", "位置1"), ("位置2", "位置2")],
+        "width": 8,
+    },
     "assembly.weekend_events.max_matches": {"kind": "int", "lo": 1, "hi": 20, "step": 1},
     "assembly.weekend_events.combat_mode": {"kind": "choice", "choices": _COMBAT_CHOICES, "width": 13},
     "parity.juesheng_xialu.max_matches": {"kind": "int", "lo": 1, "hi": 10, "step": 1},

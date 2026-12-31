@@ -1749,21 +1749,21 @@ class Nmd3AssistantGUI(tk.Tk):
 
         # ----- 3.3 拟态特训 -----
         nt = s_cfgs.get("拟态特训", {})
-        p_nt, t_nt = _make_ev_pane("拟态特训", "挑战失败不扣能量 · 难度单选")
+        p_nt, t_nt = _make_ev_pane("拟态特训", "挑战失败不扣能量 · 难度单选 · 已实机接入")
         _add_single_radio_row(p_nt, t_nt, ev_vars["拟态特训"], "难度:", "region.seasonal_configs.拟态特训.difficulty", ["入门", "标准", "精英"], str(nt.get("difficulty", "精英")))
         _reg(
             t_nt,
             ev_vars["拟态特训"],
             CircleToggle(
                 p_nt,
-                "做每日任务并领奖（出售1个β核心 / 看3位好友商人 / 分享1次）[收益低，建议手动]",
+                "做每日任务并领奖（分享小屋云游商人 + 仅出售1个β核心 + 领每日目标奖励）",
                 self._get_bool_var("region.seasonal_configs.拟态特训.do_daily_tasks", bool(nt.get("do_daily_tasks", False))),
                 self.icons,
                 t,
             ),
         ).pack(anchor="w", padx=2, pady=(0, 4))
-        _add_tip(p_nt, "① 挑战失败【不会】消耗能量；精英难度请配好主力，低配可先手动选体验忍者。", "blue")
-        _add_tip(p_nt, "• 出售道具仅耗0~1个β核心，若未手动卖完剩余核心将按自己商人价格回收【血亏】，建议手动卖。", "red")
+        _add_tip(p_nt, "① 一键日常自动进集会所打空特训点（选定难度，优先进公开房/兜底建房），地区挂机同步支持招募卡片；绝不点30勾玉重抽或买能量。", "blue")
+        _add_tip(p_nt, "• 开启每日任务时仅点「出售一个」消耗1个β核心完成目标，绝不点「全部出售」；剩余核心留给你去高价好友摊位出售。", "red")
 
         # ----- 3.4 天权演武 -----
         tq = s_cfgs.get("天权演武", {})
