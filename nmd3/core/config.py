@@ -513,6 +513,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
                 "enabled": False,
                 "difficulty": "精英",
                 "do_daily_tasks": False,
+                "auto_sell_highest": False,
+                "min_sell_price": 400,
             },
             "天权演武": {
                 "enabled": False,

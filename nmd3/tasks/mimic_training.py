@@ -17,6 +17,7 @@ Live-verified 2026-12-31 on LDPlayer (1280x720):
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 from typing import Dict, List, Optional, Tuple
@@ -53,6 +54,9 @@ class MimicTrainingTask(BaseTask):
     TASK_ICON_XY = (1096, 60)
     NORMAL_MODE_XY = (833, 471)
     MERCHANT_ICON_XY = (1200, 560)
+    MERCHANT_CLOSE_FALLBACK_XY = (1082, 120)
+    CABIN_CHAT_XY = (48, 660)
+    CABIN_MY_HOME_XY = (325, 660)  # Fixed icon center (OCR often merges '好友随机访问我的小屋' into one box!)
     MERCHANT_SHARE_XY = (234, 316)
     MERCHANT_SHARE_INGAME_XY = (865, 567)  # Dark-blue in-game player/clan share icon (NOT QQ/WeChat/Douyin)
     MERCHANT_SHARE_CLAN_TAB_XY = (589, 203)
@@ -80,7 +84,10 @@ class MimicTrainingTask(BaseTask):
             return True
         if "特训点已清零" not in summary:
             return False
-        if bool(self._nt_cfg().get("do_daily_tasks", False)) and "每日目标已全领" not in summary:
+        nt_cfg = self._nt_cfg()
+        if bool(nt_cfg.get("do_daily_tasks", False)) and "每日目标已全领" not in summary:
+            return False
+        if bool(nt_cfg.get("auto_sell_highest", False)) and "核心已售空" not in summary:
             return False
         return True
 
@@ -129,6 +136,109 @@ class MimicTrainingTask(BaseTask):
         t = re.sub(r"\s+", "", text or "")
         m = re.search(r"拥有[:：]?(\d{1,4})", t)
         return int(m.group(1)) if m else None
+
+    @staticmethod
+    def clan_effective_price(base_price: int) -> int:
+        """Live-verified +5% clan-friend bonus rounds up (485->510, 497->522)."""
+        return int(math.ceil(base_price * 1.05))
+
+    @staticmethod
+    def parse_merchant_price(text: str) -> Tuple[Optional[int], Optional[int]]:
+        """Parse '今日回收价格：372' -> (372, 372) or '今日回收价格：485(510) 家族加成5%' -> (485, 510)."""
+        t = re.sub(r"\s+", "", text or "")
+        m = re.search(r"今日回收价格[:：]?(\d{2,4})(?:[（(](\d{2,4})[）)])?", t)
+        if not m:
+            return None, None
+        base = int(m.group(1))
+        eff = int(m.group(2)) if m.group(2) else base
+        if not (100 <= base <= 999 and 100 <= eff <= 999):
+            return None, None
+        return base, eff
+
+    @staticmethod
+    def parse_merchant_quota(text: str) -> Optional[Tuple[int, int]]:
+        """Parse '可回收次数：50/70' -> (remaining=50, cap=70) on a friend's 云游商人 modal."""
+        t = re.sub(r"\s+", "", text or "")
+        m = re.search(r"可回收次数[:：]?(\d{1,3})/(\d{1,3})", t)
+        if not m:
+            return None
+        rem, cap = int(m.group(1)), int(m.group(2))
+        return (rem, cap) if (0 <= rem <= cap and cap > 0) else None
+
+    @staticmethod
+    def has_previous_day_timestamp(boxes) -> bool:
+        """Return True if chat viewport shows a previous-day 'MM-DD' date stamp (e.g. '12-30')."""
+        for b in boxes or ():
+            txt = re.sub(r"\s+", "", str(b.text or ""))
+            if re.fullmatch(r"\d{1,2}-\d{1,2}", txt) and (b.cx <= 140 or b.cx >= 580):
+                return True
+        return False
+
+    @classmethod
+    def parse_clan_merchant_cards(cls, boxes) -> List[Dict[str, object]]:
+        """Parse shared 云游商人 cards from Clan Chat boxes (ROI x=0..720, y=78..650).
+        Only cards with an intact tappable yellow '前往' button below the price are returned
+        (automatically excluding our own shared card and bottom-clipped cards).
+        """
+        cards: List[Dict[str, object]] = []
+        all_boxes = list(boxes or ())
+        go_boxes = [
+            b for b in all_boxes
+            if re.sub(r"\s+", "", str(b.text or "")) == "前往"
+            and 140 <= b.cx <= 430
+            and 115 <= b.cy <= 628
+        ]
+        for pb in all_boxes:
+            pt = re.sub(r"\s+", "", str(pb.text or ""))
+            m = re.search(r"今日回收价格[:：]?(\d{2,4})", pt)
+            if not m:
+                continue
+            price = int(m.group(1))
+            if not (100 <= price <= 999):
+                continue
+            # Match the yellow '前往' button directly below this card's price line
+            matched_go = None
+            best_dy = 999
+            for gb in go_boxes:
+                dy = gb.cy - pb.cy
+                if 15 <= dy <= 95 and abs(gb.cx - pb.cx) <= 130 and dy < best_dy:
+                    best_dy = dy
+                    matched_go = gb
+            if matched_go is None:
+                continue
+            # Locate sender name & timestamp just above the card
+            sender = ""
+            ts_str = ""
+            is_prev_day = False
+            for hb in all_boxes:
+                dy = pb.cy - hb.cy
+                if not (45 <= dy <= 125):
+                    continue
+                ht = re.sub(r"\s+", "", str(hb.text or ""))
+                if not ht:
+                    continue
+                if re.fullmatch(r"\d{1,2}-\d{1,2}", ht):
+                    is_prev_day = True
+                    ts_str = ht
+                    continue
+                if re.fullmatch(r"\d{1,2}:\d{2}", ht):
+                    ts_str = ht
+                    continue
+                if any(k in ht for k in ("快来我的小屋", "β核心", "今日回收", "在线", "悬赏", "超时失效")):
+                    continue
+                if hb.cx < 500 and not sender:
+                    cleaned = re.sub(r"[\[【](?:族长|副族长|长老|精英|豪杰|成员|实习)[\]】]?", "", ht).strip()
+                    sender = cleaned or ht
+            if is_prev_day:
+                continue
+            cards.append({
+                "sender": sender,
+                "price": price,
+                "effective_price": cls.clan_effective_price(price),
+                "go_xy": (matched_go.cx, matched_go.cy),
+                "ts": ts_str,
+            })
+        return cards
 
     @classmethod
     def parse_daily_targets(cls, boxes) -> Dict[str, str]:
@@ -543,26 +653,305 @@ class MimicTrainingTask(BaseTask):
 
         return clears, remaining, notes
 
-    # ---------- Ninja Cabin 云游商人 daily tasks (share + sell 1) ----------
+    # ---------- Ninja Cabin 云游商人 daily tasks & highest-price clan-friend selling ----------
 
-    def _open_cabin_merchant(self) -> Optional[object]:
-        """Go Home -> 忍者小屋 -> 云游商人 and verify the merchant modal opened."""
+    def _is_own_cabin(self, img) -> bool:
+        txt = read_zones_safe(self.nav.vision, img, ((960, 0, 1280, 150), (1040, 560, 1280, 720)))
+        return any(k in txt for k in ("小屋图鉴", "小屋商店", "管理家具"))
+
+    def _is_visited_cabin(self, img) -> bool:
+        bot = self.nav.vision.read_text_concat(img, roi=(0, 620, 520, 720)) or ""
+        return "我的小屋" in bot
+
+    def _is_non_friend_cabin(self, img) -> bool:
+        bot = self.nav.vision.read_text_concat(img, roi=(160, 620, 540, 720)) or ""
+        return "添加好友" in bot
+
+    def _close_merchant_modal(self) -> None:
+        cur = self.nav.capture(check_drift=False)
+        txt = self.nav.vision.read_text_concat(cur, roi=(220, 70, 960, 640)) or ""
+        if any(k in txt for k in ("今日回收价格", "云游商人", "请先添加好友", "分享摊位", "选择玩家")):
+            xb = self.nav.vision.find_close_x_button(cur, roi=(800, 40, 1260, 240)) or self.MERCHANT_CLOSE_FALLBACK_XY
+            self.nav.tap(xb[0], xb[1], wait=1.0, check_drift=False)
+
+    def _open_merchant_in_current_cabin(self) -> Optional[object]:
+        cur = self.nav.capture(check_drift=False)
+        txt0 = self.nav.vision.read_text_concat(cur, roi=(200, 70, 960, 640)) or ""
+        if "云游商人" in txt0 and any(k in txt0 for k in ("今日回收价格", "出售一个", "全部出售", "请先添加好友")):
+            return cur
+        m_btn = self.nav.vision.find_text(cur, ["云游商人"], roi=(1080, 480, 1275, 650))
+        mx, my = (m_btn.cx, max(500, m_btn.cy - 24)) if m_btn else self.MERCHANT_ICON_XY
+        self.nav.tap(mx, my, wait=1.5, check_drift=False)
+        modal = self.nav.capture(check_drift=False)
+        txt = self.nav.vision.read_text_concat(modal, roi=(200, 70, 960, 640)) or ""
+        if "云游商人" in txt and any(k in txt for k in ("今日回收价格", "出售一个", "全部出售", "拥有", "请先添加好友")):
+            return modal
+        return None
+
+    def _return_to_own_cabin(self) -> Optional[object]:
+        self._close_merchant_modal()
+        cur = self.nav.capture(check_drift=False)
+        if self._is_own_cabin(cur):
+            return cur
+        if self._is_visited_cabin(cur):
+            # Fixed icon center for '我的小屋' (325, 660) — OCR merges '好友随机访问我的小屋' into one box!
+            self.nav.tap(*self.CABIN_MY_HOME_XY, wait=2.2, check_drift=False)
+            cur = self.nav.capture(check_drift=False)
+            if self._is_own_cabin(cur):
+                return cur
         self.nav.clear_expected_pages()
         if not self.nav.return_home(max_steps=10):
             return None
         if not self.nav.goto_home_entry("cabin", wait=1.8, expected_pages={"cabin"}):
             return None
         self.nav.sleep(0.8)
-        cab = self.nav.capture(check_drift=False)
-        m_btn = self.nav.vision.find_text(cab, ["云游商人"], roi=(1080, 480, 1275, 650))
-        mx, my = (m_btn.cx, max(500, m_btn.cy - 20)) if m_btn else self.MERCHANT_ICON_XY
-        self.nav.tap(mx, my, wait=1.5, check_drift=False)
-        modal = self.nav.capture(check_drift=False)
-        txt = self.nav.vision.read_text_concat(modal, roi=(200, 70, 960, 640)) or ""
-        if "云游商人" in txt and any(k in txt for k in ("今日回收价格", "出售一个", "拥有")):
-            return modal
-        logger.warning("[拟态特训·云游商人] 点击云游商人后未核验打开弹窗。")
-        return None
+        cur = self.nav.capture(check_drift=False)
+        return cur if (self._is_own_cabin(cur) or self.nav.detect_page(cur) == "cabin") else None
+
+    def _open_cabin_merchant(self) -> Optional[object]:
+        """Go Home -> 忍者小屋 -> 云游商人 and verify our own merchant modal opened."""
+        cab = self._return_to_own_cabin()
+        if cab is None:
+            return None
+        modal = self._open_merchant_in_current_cabin()
+        if modal is None:
+            logger.warning("[拟态特训·云游商人] 点击云游商人后未核验打开弹窗。")
+        return modal
+
+    def _open_clan_chat_from_cabin(self) -> Optional[object]:
+        """Open Chat -> 家族 tab directly from inside any Cabin (or fallback via Home)."""
+        self._close_merchant_modal()
+        cur = self.nav.capture(check_drift=False)
+        hdr = self.nav.vision.read_text_concat(cur, roi=(0, 0, 720, 120)) or ""
+        if "私聊" not in hdr or "家族" not in hdr:
+            if self._is_own_cabin(cur) or self._is_visited_cabin(cur) or self.nav.detect_page(cur) == "cabin":
+                self.nav.tap(*self.CABIN_CHAT_XY, wait=1.3, check_drift=False)
+            else:
+                self.nav.return_home(max_steps=8)
+                self.nav.goto_home_entry("chat", wait=1.4)
+            cur = self.nav.capture(check_drift=False)
+        clan_tab = self.nav.vision.find_text(cur, ["家族"], roi=(140, 15, 420, 115))
+        tx, ty = (clan_tab.cx, clan_tab.cy) if clan_tab else (245, 70)
+        self.nav.tap(tx, ty, wait=1.1, check_drift=False)
+        c_img = self.nav.capture(check_drift=False)
+        c_bot = self.nav.vision.read_text_concat(c_img, roi=(0, 620, 720, 720)) or ""
+        return c_img if ("发送" in c_bot or "字符" in c_bot) else None
+
+    def _close_chat_overlay(self) -> None:
+        cur = self.nav.capture(check_drift=False)
+        c_bot = self.nav.vision.read_text_concat(cur, roi=(0, 620, 720, 720)) or ""
+        if "发送" in c_bot or "最多输入" in c_bot:
+            self.nav.tap(1020, 360, wait=0.9, check_drift=False)
+
+    def _scan_clan_chat_candidates(
+        self, min_price: int, own_price: int, max_scrolls: int = 5
+    ) -> List[Dict[str, object]]:
+        """Scan 家族 chat (newest -> older) and return qualifying merchant cards sorted by effective_price DESC."""
+        first = self._open_clan_chat_from_cabin()
+        if first is None:
+            logger.warning("[拟态特训·高价出售] 未能打开家族频道，跳过扫描。")
+            return []
+        best_by_key: Dict[Tuple[str, int], Dict[str, object]] = {}
+        prev_sig = ""
+        cur = first
+        for depth in range(max_scrolls + 1):
+            self.nav.check_control()
+            boxes = self.nav.vision.ocr(cur, roi=(0, 78, 720, 650))
+            sig = "|".join(re.sub(r"\s+", "", b.text or "") for b in boxes[:12])
+            for card in self.parse_clan_merchant_cards(boxes):
+                eff = int(card["effective_price"])
+                if eff < min_price or eff <= own_price:
+                    continue
+                key = (str(card["sender"]) or f"ts:{card['ts']}", int(card["price"]))
+                if key not in best_by_key:
+                    entry = dict(card)
+                    entry["depth"] = depth
+                    best_by_key[key] = entry
+            if self.has_previous_day_timestamp(boxes):
+                break
+            if depth > 0 and sig and sig == prev_sig:
+                break
+            prev_sig = sig
+            if depth < max_scrolls:
+                self.nav.adb.swipe(340, 230, 340, 550, duration_ms=420, delay_after=0.9)
+                cur = self.nav.capture(check_drift=False)
+
+        self._close_chat_overlay()
+        ranked = sorted(
+            best_by_key.values(),
+            key=lambda c: (-int(c["effective_price"]), -int(c["price"]), int(c.get("depth", 0))),
+        )
+        logger.info(
+            "[拟态特训·高价出售] 家族频道扫描完成：找到 %d 个高于自己(%d)且≥%d的候选摊位: %s",
+            len(ranked), own_price, min_price,
+            [(c["sender"] or "匿名", c["price"], c["effective_price"]) for c in ranked[:5]],
+        )
+        return ranked
+
+    def _visit_clan_candidate(self, target: Dict[str, object], max_scrolls: int = 6) -> bool:
+        """Open 家族 chat, scroll to the target merchant share card, and tap its '前往' button."""
+        cur = self._open_clan_chat_from_cabin()
+        if cur is None:
+            return False
+        want_price = int(target["price"])
+        want_sender = str(target.get("sender") or "")
+        prev_sig = ""
+        for depth in range(max_scrolls + 1):
+            self.nav.check_control()
+            boxes = self.nav.vision.ocr(cur, roi=(0, 78, 720, 650))
+            sig = "|".join(re.sub(r"\s+", "", b.text or "") for b in boxes[:12])
+            for card in self.parse_clan_merchant_cards(boxes):
+                if int(card["price"]) != want_price:
+                    continue
+                if want_sender and card["sender"] and str(card["sender"]) != want_sender:
+                    continue
+                gx, gy = card["go_xy"]
+                logger.info(
+                    "[拟态特训·高价出售] 点击「前往」(%d, %d) 拜访族员「%s」(标价%d/加成后%d)...",
+                    gx, gy, want_sender or "族员", want_price, int(card["effective_price"]),
+                )
+                self.nav.tap(gx, gy, wait=2.4, check_drift=False)
+                arrived = self.nav.capture(check_drift=False)
+                if self._is_visited_cabin(arrived) or self.nav.vision.find_text(arrived, ["云游商人"], roi=(1080, 480, 1275, 650)):
+                    return True
+                self.nav.sleep(1.2)
+                arrived = self.nav.capture(check_drift=False)
+                return bool(self._is_visited_cabin(arrived) or self.nav.vision.find_text(arrived, ["云游商人"], roi=(1080, 480, 1275, 650)))
+            if self.has_previous_day_timestamp(boxes) or (depth > 0 and sig and sig == prev_sig):
+                break
+            prev_sig = sig
+            if depth < max_scrolls:
+                self.nav.adb.swipe(340, 230, 340, 550, duration_ms=420, delay_after=0.9)
+                cur = self.nav.capture(check_drift=False)
+        self._close_chat_overlay()
+        return False
+
+    def _sell_all_in_open_merchant(self, modal, *, dry_run: bool = False) -> Tuple[int, int, str]:
+        """Inside an already-verified high-price 云游商人 modal, safely tap '全部出售' and verify owned decreased."""
+        owned_before = self.parse_merchant_owned(self.nav.vision.read_text_concat(modal, roi=(460, 340, 740, 430)) or "")
+        if owned_before is None:
+            return 0, 0, "未识别β核心持有量"
+        if owned_before <= 0:
+            return 0, 0, "持有0个β核心"
+        sell_all_btn = self.nav.vision.find_text(modal, ["全部出售"], roi=(640, 560, 900, 660))
+        if sell_all_btn is None or "全部出售" not in re.sub(r"\s+", "", sell_all_btn.text or ""):
+            return 0, owned_before, "未精确定位到「全部出售」按钮"
+        local_roi = (
+            max(0, sell_all_btn.x1 - 40), max(0, sell_all_btn.y1 - 25),
+            min(1280, sell_all_btn.x2 + 40), min(720, sell_all_btn.y2 + 25),
+        )
+        if not self.nav.vision.is_safe_non_jade_roi(modal, local_roi, strict_no_jade=True):
+            return 0, owned_before, "全部出售按钮安全校验未通过"
+        if dry_run:
+            return 0, owned_before, f"演练核验「全部出售」({sell_all_btn.cx},{sell_all_btn.cy})就绪(未实际出售)"
+        logger.info("[拟态特训·高价出售] 点击「全部出售」(%d, %d)，当前持有=%d...", sell_all_btn.cx, sell_all_btn.cy, owned_before)
+        self.nav.tap(sell_all_btn.cx, sell_all_btn.cy, wait=1.2, check_drift=False)
+        self.nav.dismiss_reward_popups(2)
+        after = self.nav.capture(check_drift=False)
+        owned_after = self.parse_merchant_owned(self.nav.vision.read_text_concat(after, roi=(460, 340, 740, 430)) or "")
+        if owned_after is not None and owned_after < owned_before:
+            sold = owned_before - owned_after
+            logger.info("[拟态特训·高价出售] ✓ 已核验售出 %d 个β核心 (%d -> %d)！", sold, owned_before, owned_after)
+            return sold, owned_after, f"售出{sold}个({owned_before}->{owned_after})"
+        return 0, owned_before, f"出售后β核心数量未核验减少({owned_before}->{owned_after})"
+
+    def _sell_cores_at_highest_price(self, min_price: int, *, dry_run: bool = False) -> Tuple[int, int, List[str]]:
+        """Compare own merchant price vs Clan Chat friend stalls (+5% bonus), visit highest-price
+        friends first (skipping non-friends & 0-quota stalls), and sell all cores if >= min_price.
+        Falls back to own merchant if own_price >= min_price; retains cores if no stall meets min_price.
+        Returns (total_sold, remaining_owned, notes).
+        """
+        notes: List[str] = []
+        own_modal = self._open_cabin_merchant()
+        if own_modal is None:
+            return 0, -1, ["未能打开自己小屋云游商人"]
+
+        own_txt = self.nav.vision.read_text_concat(own_modal, roi=(280, 330, 860, 560)) or ""
+        owned = self.parse_merchant_owned(own_txt)
+        _, own_price = self.parse_merchant_price(own_txt)
+        if owned is None:
+            self._close_merchant_modal()
+            return 0, -1, ["未识别当前β核心数量"]
+        if owned <= 0:
+            self._close_merchant_modal()
+            return 0, 0, ["核心已售空(拥有0)"]
+        own_p = own_price or 0
+        logger.info("[拟态特训·高价出售] 自己小屋云游商人：持有=%d，今日回收价=%s，最低出售阈值=%d", owned, own_price, min_price)
+        self._close_merchant_modal()
+
+        # Scan Clan Chat for any stall strictly beating own_price and meeting min_price
+        max_sc = 3 if own_p >= 480 else 5
+        candidates = self._scan_clan_chat_candidates(min_price=min_price, own_price=own_p, max_scrolls=max_sc)
+        total_sold = 0
+
+        for cand in candidates:
+            if owned <= 0:
+                break
+            sender_lbl = str(cand.get("sender") or f"价{cand['price']}")
+            if not self._visit_clan_candidate(cand):
+                logger.info("[拟态特训·高价出售] 未能通过「前往」进入「%s」小屋，换下一位。", sender_lbl)
+                continue
+            cab_img = self.nav.capture(check_drift=False)
+            if self._is_non_friend_cabin(cab_img):
+                logger.info(
+                    "[拟态特训·高价出售] 族员「%s」(标价%d/加成后%d) 尚非好友(底部有添加好友)，跳过寻找下一位高价好友...",
+                    sender_lbl, int(cand["price"]), int(cand["effective_price"]),
+                )
+                continue
+            f_modal = self._open_merchant_in_current_cabin()
+            if f_modal is None:
+                continue
+            f_txt = self.nav.vision.read_text_concat(f_modal, roi=(240, 330, 880, 620)) or ""
+            if "请先添加好友" in f_txt or "添加好友" in f_txt:
+                logger.info("[拟态特训·高价出售] 族员「%s」弹窗提示需先添加好友，跳过。", sender_lbl)
+                self._close_merchant_modal()
+                continue
+            _, real_eff = self.parse_merchant_price(f_txt)
+            quota = self.parse_merchant_quota(f_txt)
+            owned_now = self.parse_merchant_owned(f_txt)
+            if owned_now is not None:
+                owned = owned_now
+            if real_eff is None or real_eff < min_price or real_eff <= own_p:
+                logger.info(
+                    "[拟态特训·高价出售] 「%s」实际价格(%s)低于阈值(%d)或不如自价(%d)，跳过。",
+                    sender_lbl, real_eff, min_price, own_p,
+                )
+                self._close_merchant_modal()
+                continue
+            if quota is not None and quota[0] <= 0:
+                logger.info("[拟态特训·高价出售] 好友「%s」(%dβ币) 可回收次数已满(0/%d)，换下一位。", sender_lbl, real_eff, quota[1])
+                self._close_merchant_modal()
+                continue
+            sold, rem, s_note = self._sell_all_in_open_merchant(f_modal, dry_run=dry_run)
+            self._close_merchant_modal()
+            if dry_run:
+                q_str = f"{quota[0]}/{quota[1]}" if quota else "?"
+                notes.append(f"锁定最高价家族好友「{sender_lbl}」({real_eff}β币,可回收{q_str})：{s_note}")
+                return 0, owned, notes
+            if sold > 0:
+                total_sold += sold
+                owned = rem
+                notes.append(f"家族好友「{sender_lbl}」高价({real_eff}β币)售出{sold}个")
+
+        # Fallback: sell remaining cores at our own merchant if own_price >= min_price!
+        if owned > 0 and own_p >= min_price:
+            own_modal2 = self._open_cabin_merchant()
+            if own_modal2 is not None:
+                sold, rem, s_note = self._sell_all_in_open_merchant(own_modal2, dry_run=dry_run)
+                self._close_merchant_modal()
+                if dry_run:
+                    notes.append(f"锁定自己高价小屋({own_p}β币)：{s_note}")
+                    return 0, owned, notes
+                if sold > 0:
+                    total_sold += sold
+                    owned = rem
+                    notes.append(f"自己高价小屋({own_p}β币)售出{sold}个")
+        elif owned > 0:
+            notes.append(f"保留{owned}个β核心待高价(自价{own_p}<{min_price}且家族暂无更高价好友)")
+
+        if owned == 0:
+            notes.append("核心已售空")
+        return total_sold, owned, notes
 
     def _share_own_merchant(self) -> bool:
         """Inside 云游商人 modal: tap 分享 -> in-game share icon -> 家族 tab -> 1st player -> 分享 -> verify."""
@@ -646,6 +1035,11 @@ class MimicTrainingTask(BaseTask):
         if difficulty not in self.DIFFICULTIES:
             difficulty = "精英"
         do_daily_tasks = bool(nt_cfg.get("do_daily_tasks", False))
+        auto_sell_highest = bool(nt_cfg.get("auto_sell_highest", False))
+        try:
+            min_sell_price = max(300, min(525, int(nt_cfg.get("min_sell_price", 400))))
+        except (TypeError, ValueError):
+            min_sell_price = 400
         combat_mode = str((self.cfg.get("region", {}) or {}).get("combat_mode", "auto"))
         relay_on, relay_slot = self._relay_settings()
 
@@ -693,33 +1087,50 @@ class MimicTrainingTask(BaseTask):
         elif rem_pts is not None:
             details.append(f"剩余特训点{rem_pts}")
 
-        # 3. Optional 云游商人 daily tasks (share + sell 1 β核心) when do_daily_tasks is checked!
+        # 3. Optional Ninja Cabin 云游商人 tasks: share, highest-price auto-sell, and/or daily 1-core sell!
         reclaimed_after_clears = False
+        sold_at_high_price = 0
+        cores_cleared = True
+        need_share = False
+        need_sell = False
         if do_daily_tasks:
-            need_share = target_states.get("share") == "todo"
-            need_sell = target_states.get("sell") == "todo"
             if not modal_ok:
                 c0, target_states, modal_ok = self._open_and_claim_daily_targets()
                 total_claimed += c0
-                need_share = target_states.get("share") == "todo"
-                need_sell = target_states.get("sell") == "todo"
-            if need_share or need_sell:
-                # Leaving Assembly Hub to visit Ninja Cabin -> cannot stay_in_hub for Assembly!
-                self.stay_in_hub = False
+            need_share = target_states.get("share") == "todo"
+            need_sell = target_states.get("sell") == "todo"
+
+        if need_share or need_sell or auto_sell_highest:
+            # Leaving Assembly Hub to visit Ninja Cabin -> cannot stay_in_hub for Assembly!
+            self.stay_in_hub = False
+            if need_share:
                 m_img = self._open_cabin_merchant()
                 if m_img is not None:
-                    if need_share:
-                        if self._share_own_merchant():
-                            details.append("已分享小屋云游商人")
-                        else:
-                            details.append("分享云游商人未核验")
-                    if need_sell:
-                        sold_ok, sold_note = self._sell_one_core()
-                        details.append(sold_note)
+                    if self._share_own_merchant():
+                        details.append("已分享小屋云游商人")
+                    else:
+                        details.append("分享云游商人未核验")
                 else:
                     details.append("未能打开忍者小屋云游商人弹窗")
 
-                # Return to 集会所 -> 拟态特训 to claim the newly completed 每日目标 rewards!
+            if auto_sell_highest:
+                sold_cnt, rem_cores, sell_notes = self._sell_cores_at_highest_price(min_sell_price)
+                sold_at_high_price = sold_cnt
+                cores_cleared = (rem_cores == 0)
+                details.extend(sell_notes)
+
+            # Only fall back to selling 1 core at own merchant if daily sell task is STILL needed
+            # and high-price selling didn't already sell a core (e.g. no 400+ stall available yet)!
+            if need_sell and sold_at_high_price <= 0:
+                m_img = self._open_cabin_merchant()
+                if m_img is not None:
+                    sold_ok, sold_note = self._sell_one_core()
+                    details.append(sold_note)
+                else:
+                    details.append("未能打开自己小屋云游商人完成每日出售")
+
+            # Return to 集会所 -> 拟态特训 to claim any newly completed 每日目标 rewards!
+            if do_daily_tasks or clears > 0 or sold_at_high_price > 0:
                 self.nav.return_home(max_steps=10)
                 if self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "mimic_training"}):
                     re_img = find_and_tap_assembly_card(
@@ -732,6 +1143,7 @@ class MimicTrainingTask(BaseTask):
                         if c2 > 0:
                             total_claimed += c2
                             details.append(f"战后领每日目标奖{c2}项")
+
         if (clears > 0 or target_states.get("challenge") == "claimable") and not reclaimed_after_clears:
             # Always claim the 「成功挑战一次普通模式」 x500 reward we just earned!
             c2, target_states, modal_ok = self._open_and_claim_daily_targets()
@@ -747,12 +1159,14 @@ class MimicTrainingTask(BaseTask):
             if rem_t:
                 details.append(f"每日目标待完成:{','.join(rem_t)}")
 
-        self._ensure_on_mimic_main()
+        if self.stay_in_hub:
+            self._ensure_on_mimic_main()
         self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
 
         ok_points = (rem_pts == 0)
         ok_dailies = (not do_daily_tasks) or all_targets_done
-        status = "ok" if (ok_points and ok_dailies) else "partial"
+        ok_sell = (not auto_sell_highest) or cores_cleared
+        status = "ok" if (ok_points and ok_dailies and ok_sell) else "partial"
         if not details:
             details.append(f"拟态特训·{difficulty}检查完成")
         return TaskResult(self.display_name, status, "；".join(details), details=details)

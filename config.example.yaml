@@ -291,6 +291,8 @@ region:
       enabled: false
       difficulty: 精英
       do_daily_tasks: false
+      auto_sell_highest: false
+      min_sell_price: 400
     天权演武:
       enabled: false
       difficulties:

@@ -105,12 +105,144 @@ class TestMimicTraining(unittest.TestCase):
     def test_checkpoint_skip_requires_zero_points_and_dailies_if_enabled(self):
         cfg_no_daily = {"region": {"seasonal_configs": {"拟态特训": {"enabled": True, "do_daily_tasks": False}}}}
         cfg_daily = {"region": {"seasonal_configs": {"拟态特训": {"enabled": True, "do_daily_tasks": True}}}}
+        cfg_sell = {"region": {"seasonal_configs": {"拟态特训": {"enabled": True, "auto_sell_highest": True}}}}
         t0 = MimicTrainingTask(SimpleNamespace(), cfg_no_daily)
         t1 = MimicTrainingTask(SimpleNamespace(), cfg_daily)
+        t2 = MimicTrainingTask(SimpleNamespace(), cfg_sell)
         self.assertTrue(t0._checkpoint_can_skip({"summary": "普通模式·精英通关3场；特训点已清零(0/3)"}))
         self.assertFalse(t1._checkpoint_can_skip({"summary": "普通模式·精英通关3场；特训点已清零(0/3)"}))
         self.assertTrue(t1._checkpoint_can_skip({"summary": "特训点已清零(0/3)；每日目标已全领(已核验)"}))
         self.assertTrue(t1._checkpoint_can_skip({"summary": "拟态特训活动已结束，已核验任务奖励并安全退出"}))
+        # When auto_sell_highest is enabled, retaining unsold cores must NOT skip later 24h runs!
+        self.assertFalse(t2._checkpoint_can_skip({"summary": "特训点已清零(0/3)；保留4个β核心待高价"}))
+        self.assertTrue(t2._checkpoint_can_skip({"summary": "特训点已清零(0/3)；家族好友高价(510β币)售出4个；核心已售空"}))
+
+    def test_live_clan_chat_and_friend_vs_nonfriend_merchant_fixtures(self):
+        c0 = cv2.imread(str(FIXTURES / "nt_chat_clan_0_live.png"))
+        c1 = cv2.imread(str(FIXTURES / "nt_chat_clan_1_live.png"))
+        m497 = cv2.imread(str(FIXTURES / "nt_merchant_497_live.png"))
+        m485 = cv2.imread(str(FIXTURES / "nt_merchant_485_live.png"))
+        m_own = cv2.imread(str(FIXTURES / "nt_merchant_live.png"))
+        for im in (c0, c1, m497, m485, m_own):
+            self.assertIsNotNone(im)
+
+        probe = MimicTrainingTask(self.nav, {})
+        # Clan chat page 0: excludes own 372 card (no 前往), parses 485 -> 510
+        cards0 = MimicTrainingTask.parse_clan_merchant_cards(self.vision.ocr(c0, roi=(0, 78, 720, 650)))
+        self.assertEqual(len(cards0), 1)
+        self.assertEqual(cards0[0]["price"], 485)
+        self.assertEqual(cards0[0]["effective_price"], 510)
+        self.assertIn("忘忧", str(cards0[0]["sender"]))
+        self.assertFalse(MimicTrainingTask.has_previous_day_timestamp(self.vision.ocr(c0, roi=(0, 78, 720, 650))))
+
+        # Clan chat page 1: parses 497 -> 522
+        cards1 = MimicTrainingTask.parse_clan_merchant_cards(self.vision.ocr(c1, roi=(0, 78, 720, 650)))
+        self.assertEqual(len(cards1), 1)
+        self.assertEqual(cards1[0]["price"], 497)
+        self.assertEqual(cards1[0]["effective_price"], 522)
+        self.assertIn("灰灰", str(cards1[0]["sender"]))
+
+        # Own merchant (372): own cabin cues present, not non-friend
+        self.assertTrue(probe._is_own_cabin(m_own))
+        self.assertEqual(
+            MimicTrainingTask.parse_merchant_price(self.vision.read_text_concat(m_own, roi=(280, 330, 860, 560))),
+            (372, 372),
+        )
+
+        # Non-friend clanmate 497: detected via bottom '添加好友' AND modal '请先添加好友'
+        self.assertTrue(probe._is_visited_cabin(m497))
+        self.assertTrue(probe._is_non_friend_cabin(m497))
+        t497 = self.vision.read_text_concat(m497, roi=(240, 330, 880, 620))
+        self.assertEqual(MimicTrainingTask.parse_merchant_price(t497), (497, 522))
+        self.assertEqual(MimicTrainingTask.parse_merchant_quota(t497), (30, 70))
+        self.assertIn("请先添加好友", t497)
+
+        # Clan friend 485: NOT non-friend, effective 510, quota 50/70, owned 4, '全部出售' safe
+        self.assertTrue(probe._is_visited_cabin(m485))
+        self.assertFalse(probe._is_non_friend_cabin(m485))
+        t485 = self.vision.read_text_concat(m485, roi=(240, 330, 880, 620))
+        self.assertEqual(MimicTrainingTask.parse_merchant_price(t485), (485, 510))
+        self.assertEqual(MimicTrainingTask.parse_merchant_quota(t485), (50, 70))
+        self.assertEqual(MimicTrainingTask.parse_merchant_owned(t485), 4)
+        sell_all_btn = self.vision.find_text(m485, ["全部出售"], roi=(640, 560, 900, 660))
+        self.assertIsNotNone(sell_all_btn)
+        local = (max(0, sell_all_btn.x1 - 40), max(0, sell_all_btn.y1 - 25), min(1280, sell_all_btn.x2 + 40), min(720, sell_all_btn.y2 + 25))
+        self.assertTrue(self.vision.is_safe_non_jade_roi(m485, local, strict_no_jade=True))
+
+    def test_previous_day_clan_cards_ignored(self):
+        old_boxes = [
+            TextBox("旧族员[精英]", 0.99, 110, 120, 260, 148),
+            TextBox("12-30", 0.99, 640, 120, 700, 148),
+            TextBox("快来我的小屋出售β核心吧", 0.99, 160, 160, 410, 190),
+            TextBox("今日回收价格：499", 0.99, 160, 200, 360, 228),
+            TextBox("前往", 0.99, 250, 240, 320, 268),
+        ]
+        self.assertTrue(MimicTrainingTask.has_previous_day_timestamp(old_boxes))
+        self.assertEqual(MimicTrainingTask.parse_clan_merchant_cards(old_boxes), [])
+
+    def test_highest_price_sell_decision_tree(self):
+        # 1) Own 372 < 400; Clan has non-friend 497(522), quota-full 490(515), valid friend 485(510)
+        visited = []
+        vis = SimpleNamespace(
+            read_text_concat=lambda f, roi=None: {
+                "own_372": "拥有：4 今日回收价格：372",
+                "m_490": "拥有：4 今日回收价格：490(515) 家族加成5% 可回收次数：0/70",
+                "m_485": "拥有：4 今日回收价格：485(510) 家族加成5% 可回收次数：50/70",
+            }.get(f, ""),
+        )
+        nav = SimpleNamespace(vision=vis, capture=lambda **kw: visited[-1] if visited else "own_372")
+        task = MimicTrainingTask(nav, {})
+        cands = [
+            {"sender": "灰灰", "price": 497, "effective_price": 522, "depth": 1},
+            {"sender": "满额族员", "price": 490, "effective_price": 515, "depth": 1},
+            {"sender": "忘忧", "price": 485, "effective_price": 510, "depth": 0},
+        ]
+        sold_calls = []
+
+        def fake_visit(c):
+            visited.append(c["sender"])
+            return True
+
+        with patch.object(task, "_open_cabin_merchant", return_value="own_372"), \
+             patch.object(task, "_close_merchant_modal"), \
+             patch.object(task, "_scan_clan_chat_candidates", return_value=cands), \
+             patch.object(task, "_visit_clan_candidate", side_effect=fake_visit), \
+             patch.object(task, "_is_non_friend_cabin", side_effect=lambda f: f == "灰灰"), \
+             patch.object(task, "_open_merchant_in_current_cabin", side_effect=lambda: "m_490" if visited[-1] == "满额族员" else "m_485"), \
+             patch.object(task, "_sell_all_in_open_merchant", side_effect=lambda m, **kw: (sold_calls.append(m) or (4, 0, "售出4个(4->0)"))):
+            sold, rem, notes = task._sell_cores_at_highest_price(400)
+        self.assertEqual(visited, ["灰灰", "满额族员", "忘忧"])
+        self.assertEqual(sold_calls, ["m_485"])
+        self.assertEqual((sold, rem), (4, 0))
+        self.assertTrue(any("510" in n for n in notes))
+        self.assertIn("核心已售空", notes)
+
+        # 2) Own 445 >= 400 and no clanmate strictly beats 445 -> sells directly at own merchant!
+        vis2 = SimpleNamespace(read_text_concat=lambda f, roi=None: "拥有：5 今日回收价格：445")
+        nav2 = SimpleNamespace(vision=vis2, capture=lambda **kw: "own_445")
+        task2 = MimicTrainingTask(nav2, {})
+        own_sold = []
+        with patch.object(task2, "_open_cabin_merchant", return_value="own_445"), \
+             patch.object(task2, "_close_merchant_modal"), \
+             patch.object(task2, "_scan_clan_chat_candidates", return_value=[]), \
+             patch.object(task2, "_sell_all_in_open_merchant", side_effect=lambda m, **kw: (own_sold.append(m) or (5, 0, "售出5个"))):
+            sold2, rem2, notes2 = task2._sell_cores_at_highest_price(400)
+        self.assertEqual(own_sold, ["own_445"])
+        self.assertEqual((sold2, rem2), (5, 0))
+        self.assertTrue(any("自己高价小屋(445" in n for n in notes2))
+
+        # 3) Own 350 < 400 and no clan friend >= 400 -> retains all cores (ZERO sold)!
+        vis3 = SimpleNamespace(read_text_concat=lambda f, roi=None: "拥有：5 今日回收价格：350")
+        nav3 = SimpleNamespace(vision=vis3, capture=lambda **kw: "own_350")
+        task3 = MimicTrainingTask(nav3, {})
+        with patch.object(task3, "_open_cabin_merchant", return_value="own_350"), \
+             patch.object(task3, "_close_merchant_modal"), \
+             patch.object(task3, "_scan_clan_chat_candidates", return_value=[]), \
+             patch.object(task3, "_sell_all_in_open_merchant", side_effect=AssertionError("Must NOT sell below min_price!")):
+            sold3, rem3, notes3 = task3._sell_cores_at_highest_price(400)
+        self.assertEqual((sold3, rem3), (0, 5))
+        self.assertNotIn("核心已售空", notes3)
+        self.assertTrue(any("保留5个β核心待高价" in n for n in notes3))
 
     def test_region_matching_and_cap_for_mimic_training(self):
         rcfg = {

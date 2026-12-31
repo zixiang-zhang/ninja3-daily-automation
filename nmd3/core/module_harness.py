@@ -424,6 +424,8 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
     "mimic_training": [
         ("region.seasonal_configs.拟态特训.difficulty", "普通模式难度"),
         ("region.seasonal_configs.拟态特训.do_daily_tasks", "做每日任务并领奖"),
+        ("region.seasonal_configs.拟态特训.auto_sell_highest", "找最高价出售β核心"),
+        ("region.seasonal_configs.拟态特训.min_sell_price", "最低出售价(β币)"),
         ("parrot.relay_extra.拟态特训接力.enabled", "启用拟态特训接力"),
         ("parrot.relay_extra.拟态特训接力.slot1", "接力槽位"),
     ],
@@ -611,6 +613,7 @@ MODULE_OPTION_WIDGETS: Dict[str, Dict[str, Any]] = {
         "choices": [("入门", "入门"), ("标准", "标准"), ("精英", "精英")],
         "width": 8,
     },
+    "region.seasonal_configs.拟态特训.min_sell_price": {"kind": "int", "lo": 300, "hi": 525, "step": 10},
     "parrot.relay_extra.拟态特训接力.slot1": {
         "kind": "choice",
         "choices": [("位置1", "位置1"), ("位置2", "位置2")],

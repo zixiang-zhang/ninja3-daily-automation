@@ -1749,21 +1749,45 @@ class Nmd3AssistantGUI(tk.Tk):
 
         # ----- 3.3 拟态特训 -----
         nt = s_cfgs.get("拟态特训", {})
-        p_nt, t_nt = _make_ev_pane("拟态特训", "挑战失败不扣能量 · 难度单选 · 已实机接入")
+        p_nt, t_nt = _make_ev_pane("拟态特训", "挑战失败不扣能量 · 难度单选 · 家族高价找商人")
         _add_single_radio_row(p_nt, t_nt, ev_vars["拟态特训"], "难度:", "region.seasonal_configs.拟态特训.difficulty", ["入门", "标准", "精英"], str(nt.get("difficulty", "精英")))
         _reg(
             t_nt,
             ev_vars["拟态特训"],
             CircleToggle(
                 p_nt,
-                "做每日任务并领奖（分享小屋云游商人 + 仅出售1个β核心 + 领每日目标奖励）",
+                "做每日任务并领奖（分享小屋云游商人 + 出售1个β核心 + 领每日目标奖励）",
                 self._get_bool_var("region.seasonal_configs.拟态特训.do_daily_tasks", bool(nt.get("do_daily_tasks", False))),
                 self.icons,
                 t,
             ),
         ).pack(anchor="w", padx=2, pady=(0, 4))
+        nt_sell_row = tk.Frame(p_nt, bg=t["surface"])
+        nt_sell_row.pack(fill="x", pady=(0, 4))
+        _reg(
+            t_nt,
+            ev_vars["拟态特训"],
+            CircleToggle(
+                nt_sell_row,
+                "找最高价出售β核心（优先家族好友+5%加成，自己高价则直接自售）",
+                self._get_bool_var("region.seasonal_configs.拟态特训.auto_sell_highest", bool(nt.get("auto_sell_highest", False))),
+                self.icons,
+                t,
+            ),
+        ).pack(side="left", padx=(2, 12))
+        tk.Label(nt_sell_row, text="最低出售价:", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
+        self._make_spin(
+            nt_sell_row,
+            self._get_int_var("region.seasonal_configs.拟态特训.min_sell_price", int(nt.get("min_sell_price", 400))),
+            300,
+            525,
+            inc=10,
+            width=5,
+        ).pack(side="left")
+        tk.Label(nt_sell_row, text="β币", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(3, 0))
         _add_tip(p_nt, "① 一键日常自动进集会所打空特训点（选定难度，优先进公开房/兜底建房），地区挂机同步支持招募卡片；绝不点30勾玉重抽或买能量。", "blue")
-        _add_tip(p_nt, "• 开启每日任务时仅点「出售一个」消耗1个β核心完成目标，绝不点「全部出售」；剩余核心留给你去高价好友摊位出售。", "red")
+        _add_tip(p_nt, "② 勾选「找最高价出售」后：对比自己小屋价格与家族频道分享卡片（同家族好友+5%实际到手价），按从高到低依次拜访跳过非好友/已满摊位，找到最高价且≥最低价直接全部出售；均低于阈值则保留核心，24h托管下轮继续蹲高价。", "blue")
+        _add_tip(p_nt, "• 未勾选「找最高价出售」而仅勾每日任务时，只在自己小屋点「出售一个」绝不点全部出售；两项同勾时会先高价出售并自动顺带完成每日出售目标。", "red")
 
         # ----- 3.4 天权演武 -----
         tq = s_cfgs.get("天权演武", {})
