@@ -853,20 +853,25 @@ class GameNavigator:
         ):
             return "snow_realm"
 
-        # 拟态特训 (BEFORE bounty & village_trial because lobby has '创建队伍/组队中' and room/preview has '战斗部署'!):
+        # 拟态特训 (BEFORE bounty & village_trial because lobby has '创建队伍/组队中' and room/preview has '战斗部署'!
+        # Exclude 5-player post-death spectate board 'Lv.100 拟态特训-精英' + yellow '返回' so combat waits for teammates!):
         if (
-            (
-                "拟态特训" in txt
-                and "集会所" not in txt
-                and any(
-                    k in txt
-                    for k in (
-                        "普通模式", "挑战模式", "特训点", "环境生成中", "环境已生成",
-                        "每日目标", "入门", "标准", "精英", "使用体验忍者", "组队中",
+            not snow_spectate_scoreboard_layout(img)
+            and (
+                (
+                    "拟态特训" in txt
+                    and "集会所" not in txt
+                    and "Lv." not in txt
+                    and any(
+                        k in txt
+                        for k in (
+                            "普通模式", "挑战模式", "特训点", "环境生成中", "环境已生成",
+                            "每日目标", "入门", "标准", "精英", "使用体验忍者", "组队中",
+                        )
                     )
                 )
+                or ("战斗将在" in txt and "特性" in txt and any(k in txt for k in ("准备", "已准备", "战斗部署")))
             )
-            or ("战斗将在" in txt and "特性" in txt and any(k in txt for k in ("准备", "已准备", "战斗部署")))
         ):
             return "mimic_training"
 

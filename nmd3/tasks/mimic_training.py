@@ -307,8 +307,7 @@ class MimicTrainingTask(BaseTask):
 
     def _read_lobby_points(self, img) -> Optional[int]:
         """Read top-right 特训点 digit next to purple triangle on difficulty lobby.
-        Upscaling 3x with black padding makes the tiny ~11x12 white digit (0/1/2/3)
-        read reliably where native 1x RapidOCR sometimes drops '2' or '0'.
+        Tries both cubic 3x and high-contrast binary 3x (needed for skinny digit '1'!).
         """
         if img is not None and hasattr(img, "shape") and len(getattr(img, "shape", ())) >= 2:
             h, w = img.shape[:2]
@@ -316,10 +315,16 @@ class MimicTrainingTask(BaseTask):
                 crop = img[6:46, 902:970]
                 big = cv2.resize(crop, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
                 big = cv2.copyMakeBorder(big, 16, 16, 24, 24, cv2.BORDER_CONSTANT, value=(0, 0, 0))
-                txt_hi = self.nav.vision.read_text_concat(big) or ""
-                val = self.parse_lobby_training_points(txt_hi)
+                val = self.parse_lobby_training_points(self.nav.vision.read_text_concat(big) or "")
                 if val is not None:
                     return val
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                _, bw = cv2.threshold(gray, 160, 255, cv2.THRESH_BINARY)
+                big_bw = cv2.resize(cv2.cvtColor(bw, cv2.COLOR_GRAY2BGR), (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_NEAREST)
+                big_bw = cv2.copyMakeBorder(big_bw, 20, 20, 30, 30, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+                val_bw = self.parse_lobby_training_points(self.nav.vision.read_text_concat(big_bw) or "")
+                if val_bw is not None:
+                    return val_bw
         txt = self.nav.vision.read_text_concat(img, roi=(870, 8, 975, 52)) or ""
         return self.parse_lobby_training_points(txt)
 
@@ -527,6 +532,7 @@ class MimicTrainingTask(BaseTask):
                     relay_slot=relay_slot,
                     label=label,
                     save_settlement=False,
+                    mimic_training_combat=True,
                 )
                 BossRoomHelper.clear_post_battle_and_exit(self.nav, label, save_settlement=False, return_home=False)
                 return ("settled" if settled else "aborted"), ("战斗正常结算" if settled else "战斗未核验结算")
@@ -1064,8 +1070,16 @@ class MimicTrainingTask(BaseTask):
         details: List[str] = []
 
         # 1. Check ended state & pre-claim any already completed 每日目标 rewards
+        #    (Dismiss any delayed reward toast from an earlier match before reading 特训点!)
         ended = self._is_event_ended(main_img)
         pts_info = self._read_main_points(main_img)
+        if pts_info is None and not ended:
+            self.nav.dismiss_reward_popups(2)
+            refreshed = self._ensure_on_mimic_main()
+            if refreshed is not None:
+                main_img = refreshed
+                ended = self._is_event_ended(main_img)
+                pts_info = self._read_main_points(main_img)
         total_claimed, target_states, modal_ok = self._open_and_claim_daily_targets()
         if total_claimed > 0:
             details.append(f"领每日目标奖{total_claimed}项")

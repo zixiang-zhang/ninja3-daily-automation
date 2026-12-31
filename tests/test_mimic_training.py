@@ -9,6 +9,7 @@ import cv2
 
 from nmd3.core.navigator import GameNavigator
 from nmd3.core.vision import TextBox, VisionEngine
+from nmd3.tasks.base import BossRoomHelper, CombatAdapter
 from nmd3.tasks.mimic_training import MimicTrainingTask
 from nmd3.tasks.region_hangup import RegionHangupTask, match_region_card
 
@@ -339,6 +340,98 @@ class TestMimicTraining(unittest.TestCase):
         self.assertEqual(c_s, 0)
         self.assertEqual(s_s.get("sell"), "claimable")
         self.assertEqual(len([p for p in stuck_taps if 900 <= p[0] <= 1040]), 1)
+
+    def test_mimic_combat_detectors_coin_runway_card_pickup_spectate_and_victory_exit(self):
+        f_sil = cv2.imread(str(FIXTURES / "nt_f001_silenced_live.png"))
+        f_card = cv2.imread(str(FIXTURES / "nt_f013_card_live.png"))
+        f_coins = cv2.imread(str(FIXTURES / "nt_f028_coins_live.png"))
+        f_full = cv2.imread(str(FIXTURES / "nt_f031_ultfull_live.png"))
+        f_boss2 = cv2.imread(str(FIXTURES / "nt_f036_boss2_live.png"))
+        f_flash = cv2.imread(str(FIXTURES / "nt_f049_flash_live.png"))
+        f_spec = cv2.imread(str(FIXTURES / "nt_f056_spectate_live.png"))
+        f_win = cv2.imread(str(FIXTURES / "nt_win_settle_live.png"))
+        f_pts1 = cv2.imread(str(FIXTURES / "nt_lobby_pts1_live.png"))
+        for im in (f_sil, f_card, f_coins, f_full, f_boss2, f_flash, f_spec, f_win, f_pts1):
+            self.assertIsNotNone(im)
+
+        # 1. Lobby points digit '1' reads cleanly via binary-thresholded 3x fallback
+        self.assertEqual(MimicTrainingTask(self.nav, {})._read_lobby_points(f_pts1), 1)
+
+        # 2. Strict Boss HP bar & strict 100%-white Ult ring calibration
+        self.assertFalse(CombatAdapter.has_mimic_boss_hp_bar(f_coins))
+        self.assertFalse(CombatAdapter.has_mimic_boss_hp_bar(f_full))
+        self.assertTrue(CombatAdapter.has_mimic_boss_hp_bar(f_boss2))
+        self.assertTrue(CombatAdapter.has_mimic_boss_hp_bar(f_flash))
+
+        self.assertIsNone(CombatAdapter.mimic_ult_ready_xy(f_coins))   # 95% partial ring rejected!
+        self.assertEqual(CombatAdapter.mimic_ult_ready_xy(f_full), (74, 376))
+        self.assertEqual(CombatAdapter.mimic_ult_ready_xy(f_boss2), (74, 376))
+
+        # 3. Silenced 🚫 slots rejected while genuine ready 主武器/连携技 pass
+        self.assertTrue(CombatAdapter.is_skill_slot_silenced(f_sil, 380, 622))
+        self.assertTrue(CombatAdapter.is_skill_slot_silenced(f_sil, 900, 622))
+        self.assertFalse(CombatAdapter.is_skill_slot_silenced(f_flash, 380, 622))
+        self.assertFalse(CombatAdapter.is_skill_slot_silenced(f_full, 636, 622))
+
+        # 4. Floating parchment weapon card detected in catch zone
+        card_xy = CombatAdapter.detect_mimic_floating_card(f_card)
+        self.assertIsNotNone(card_xy)
+        self.assertTrue(660 <= card_xy[0] <= 760 and 170 <= card_xy[1] <= 260)
+        self.assertIsNone(CombatAdapter.detect_mimic_floating_card(f_coins))
+        self.assertIsNone(CombatAdapter.detect_mimic_floating_card(f_boss2))
+
+        # 5. Coin runway (f_coins & f_full): ZERO skills, ZERO Ult, ZERO 连携, ZERO jumping!
+        taps = []
+        fake_nav = SimpleNamespace(
+            adb=SimpleNamespace(tap=lambda x, y, **kw: taps.append((x, y))),
+            vision=self.vision,
+            detect_page=self.nav.detect_page,
+            check_control=lambda: None,
+            sleep=lambda s: None,
+        )
+        combat = CombatAdapter(fake_nav)
+        ms = {}
+        last_tap = {}
+        u_until, _, _ = combat._perform_mimic_combat_tick(f_coins, 0, "拟态特训-精英", False, 32.0, 0.0, last_tap, 0.0, 0.0, ms)
+        self.assertEqual(taps, [])
+        self.assertEqual(u_until, 0.0)
+        # Even when Ult is 100% full AND 连携技(636,622) is glowing ready on f_full, hold ALL until Boss appears!
+        combat._perform_mimic_combat_tick(f_full, 1, "拟态特训-精英", False, 35.8, 0.0, last_tap, 0.0, 0.0, ms)
+        self.assertEqual(taps, [])
+
+        # 6. Boss 2 arrives (f_boss2): IMMEDIATELY fires Ult (74,376) AND 连携技 (636,622)!
+        combat._perform_mimic_combat_tick(f_boss2, 2, "拟态特训-精英", True, 41.2, 0.0, last_tap, 0.0, 0.0, ms)
+        self.assertIn((74, 376), taps)
+        self.assertIn((636, 622), taps)
+
+        # 7. Floating weapon card during Boss fight (f_card): double-jumps to snatch the card!
+        taps.clear()
+        combat._perform_mimic_combat_tick(f_card, 3, "拟态特训-精英", True, 13.9, 0.0, {}, 0.0, 0.0, {"mimic_boss_was_alive": True})
+        self.assertEqual(taps, [CombatAdapter.JUMP_XY, CombatAdapter.JUMP_XY])
+
+        # 8. Post-death spectate board (f_spec) is NOT misclassified as lobby, waits without tapping 返回,
+        #    and victory screen (f_win) IMMEDIATELY triggers _clear_settlement_screens!
+        self.assertNotEqual(self.nav.detect_page(f_spec), "mimic_training")
+        seq = iter([f_boss2, f_spec, f_win])
+        spec_nav = SimpleNamespace(
+            adb=SimpleNamespace(screencap_fast=lambda: next(seq), tap=lambda *a, **kw: None),
+            vision=self.vision,
+            detect_page=self.nav.detect_page,
+            check_control=lambda: None,
+            sleep=lambda s: None,
+            tap=Mock(),
+        )
+        c2 = CombatAdapter(spec_nav)
+        with patch.object(c2, "_clear_settlement_screens", return_value=True) as mock_clear:
+            res = c2.run_until_settled(
+                mode="auto", max_seconds=60, label="拟态特训-精英", save_settlement=False, mimic_training_combat=True,
+            )
+        self.assertTrue(res)
+        mock_clear.assert_called_once()
+        spec_nav.tap.assert_not_called()  # NEVER tapped '返回' on spectate board!
+
+        # 9. Tightened 5-player READY_BTN_ROI sits strictly below Player #5 badge (y=560..595)
+        self.assertGreaterEqual(BossRoomHelper.READY_BTN_ROI[1], 605)
 
     def test_absent_event_returns_skipped_cleanly(self):
         nav = SimpleNamespace(

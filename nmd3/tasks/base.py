@@ -1905,6 +1905,235 @@ class CombatAdapter:
 
         return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
+    @classmethod
+    def has_mimic_boss_hp_bar(cls, img: np.ndarray) -> bool:
+        """Boss HP bar detector for 拟态特训: accepts standard colored Boss HP bar PLUS
+        bright yellow-white hit-flash Boss HP bars (f_049: dark=3420, bright_yw=5010)
+        while staying 0% false-positive on coin runways (dark=0) and WARNING!! (bright_yw=0).
+        """
+        if cls.has_boss_hp_bar(img):
+            return True
+        if img is None or img.size == 0 or img.shape[0] < 95 or img.shape[1] < 840:
+            return False
+        roi = img[58:86, 440:830]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        dark = int(np.count_nonzero(hsv[:, :, 2] <= 55))
+        bright_yw = int(
+            np.count_nonzero(
+                (hsv[:, :, 2] >= 210)
+                & ((hsv[:, :, 1] <= 80) | ((hsv[:, :, 0] >= 16) & (hsv[:, :, 0] <= 42)))
+            )
+        )
+        return 2200 <= dark <= 7000 and bright_yw >= 1800
+
+    @classmethod
+    def mimic_ult_ready_xy(cls, img: np.ndarray) -> Optional[Tuple[int, int]]:
+        """Strict 100%-full Ult ring detector for 拟态特训 (calibrated on live f_001..f_049):
+        Requires ALL 12 ring sectors bright white AND 0 yellow uncharged gap sectors so 75-98%
+        partially charged rings (f_018/f_022/f_025/f_028) NEVER falsely trigger early Ult!
+        """
+        if img is None or img.size == 0 or img.shape[0] < 450 or img.shape[1] < 150:
+            return None
+        for cx, cy in (cls.ULTIMATE_MID_LOW_XY, cls.ULTIMATE_XY):
+            if cy - 62 < 0 or cy + 62 > img.shape[0] or cx - 62 < 0 or cx + 62 > img.shape[1]:
+                continue
+            patch = cv2.cvtColor(img[cy - 62 : cy + 62, cx - 62 : cx + 62], cv2.COLOR_BGR2HSV)
+            w_mask = (patch[:, :, 2] >= 220) & (patch[:, :, 1] <= 65)
+            y_mask = (patch[:, :, 0] <= 34) & (patch[:, :, 1] >= 120) & (patch[:, :, 2] >= 180)
+            w_sec = sum(1 for m in cls._ULT_SECTORS if int(np.count_nonzero(m & w_mask)) >= 5)
+            y_sec = sum(1 for m in cls._ULT_SECTORS if int(np.count_nonzero(m & y_mask)) >= 5)
+            if w_sec >= len(cls._ULT_SECTORS) and y_sec == 0:
+                return (cx, cy)
+        # Top-left Ult orb (63, 67) fallback when strictly 100% white with 0 yellow gap
+        tx, ty = cls.ULTIMATE_TOP_XY
+        if cls._has_top_left_ult_orb(img) and cls._check_ult_ring_at(img, tx, ty, cls._ULT_TOP_SECTORS, allow_full_gold=False):
+            p_top = cv2.cvtColor(img[ty - 52 : ty + 52, tx - 52 : tx + 52], cv2.COLOR_BGR2HSV)
+            y_top = (p_top[:, :, 0] <= 34) & (p_top[:, :, 1] >= 120) & (p_top[:, :, 2] >= 180)
+            if sum(1 for m in cls._ULT_TOP_SECTORS if int(np.count_nonzero(m & y_top)) >= 5) == 0:
+                return (tx, ty)
+        return None
+
+    @classmethod
+    def is_skill_slot_silenced(cls, img: np.ndarray, cx: int, cy: int) -> bool:
+        """Detect red-ring prohibition overlay (🚫) on silenced weapon/summon slots (f_001: 7-8/8 octants)."""
+        if img is None or img.size == 0:
+            return False
+        h, w = img.shape[:2]
+        if cy - 52 < 0 or cy + 52 > h or cx - 52 < 0 or cx + 52 > w:
+            return False
+        patch = cv2.cvtColor(img[cy - 52 : cy + 52, cx - 52 : cx + 52], cv2.COLOR_BGR2HSV)
+        rm = ((patch[:, :, 0] <= 7) | (patch[:, :, 0] >= 172)) & (patch[:, :, 1] >= 150) & (patch[:, :, 2] >= 140)
+        roct = sum(1 for m in cls._OCT_MASKS if int(np.count_nonzero(m & rm)) >= 12)
+        return roct >= 6
+
+    @staticmethod
+    def detect_mimic_floating_card(img: np.ndarray) -> Optional[Tuple[int, int]]:
+        """Detect the floating cream-parchment mid-boss Weapon Card (calibrated 52/52 on live frames:
+        hits f_012=(1035,215) & f_013=(711,211) with 0 false positives on all 50 other frames!).
+        Returns (cx, cy) of the card center in screen coordinates, or None.
+        """
+        if img is None or img.size == 0 or img.shape[0] < 400 or img.shape[1] < 1090:
+            return None
+        roi = img[115:390, 520:1080]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        mask = (
+            (hsv[:, :, 0] >= 14) & (hsv[:, :, 0] <= 34)
+            & (hsv[:, :, 1] >= 25) & (hsv[:, :, 1] <= 130)
+            & (hsv[:, :, 2] >= 210)
+        ).astype(np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+        num, _, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        for i in range(1, num):
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            bw = int(stats[i, cv2.CC_STAT_WIDTH])
+            bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+            if area >= 1800 and 45 <= bw <= 170 and 55 <= bh <= 185 and (area / float(max(1, bw * bh))) >= 0.36:
+                return int(cents[i][0]) + 520, int(cents[i][1]) + 115
+        return None
+
+    def _perform_mimic_combat_tick(
+        self,
+        img: np.ndarray,
+        tick: int,
+        label: str,
+        boss_exposed: bool,
+        hud_elapsed: float,
+        ult_burst_until: float,
+        last_slot_tap: Dict[str, float],
+        ult_ready_since: float,
+        last_any_weapon_ts: float,
+        ms: Dict[str, Any],
+    ) -> Tuple[float, float, float]:
+        """Dedicated 3-Boss combat controller for 拟态特训:
+        1. Strictly Boss-HP-bar gated (only 0.9s flicker grace — NEVER wastes Ult/连携/Weapons before Boss 1
+           or after Boss 1/2 dies!).
+        2. During opening & inter-boss silver-coin runways (boss_alive == False): ZERO skills & ZERO jumping
+           so the ninja runs flat through BOTH rows of silver coins and charges Ult to 100%!
+        3. During active Boss fights (boss_alive == True):
+           - Catches floating mid-air parchment Weapon Cards via timed jump/double-jump;
+           - Fires strict 100%-charged Ult + multi-stage 2式/finisher;
+           - Fires all non-silenced ready 主武器 / 副武器 / 连携技 / 武器卡牌 / 通灵宝珠;
+           - Uses top-of-rope barrage dodge (zero blind downward pit flips).
+        """
+        now = time.time()
+        if boss_exposed:
+            ms["last_boss_seen_ts"] = now
+        # Tight 0.9s flicker tolerance (NOT 4.5s!) so Boss death immediately locks skills & enters coin-vacuum mode!
+        boss_alive = boss_exposed or (
+            float(ms.get("last_boss_seen_ts", 0.0)) > 0.0
+            and (now - float(ms.get("last_boss_seen_ts", 0.0))) <= 0.9
+        )
+        is_upside_down = self.is_upside_down_hud(img)
+
+        if not boss_alive:
+            if ms.get("mimic_boss_was_alive"):
+                logger.info("[%s] Boss已退场/换场跑道：停止释放技能与跳跃，贴地吃满两排银币攒能量...", label)
+                ms["mimic_boss_was_alive"] = False
+            elif not ms.get("mimic_opening_logged"):
+                logger.info("[%s] 开局跑道等待Boss出场：保留大招与连携，贴地吃银币攒能量...", label)
+                ms["mimic_opening_logged"] = True
+            # Immediately drop any stale Ult burst timer so sub-orbs/finishers never fire into empty air!
+            ult_burst_until = 0.0
+            ult_ready_since = 0.0
+            # Only recover if somehow upside-down under the rope so we run on top of both coin rows!
+            if is_upside_down and (now - last_slot_tap.get("__mimic_flip_up__", 0.0)) >= 0.45:
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.02)
+                last_slot_tap["__mimic_flip_up__"] = time.time()
+            return ult_burst_until, ult_ready_since, last_any_weapon_ts
+
+        if not ms.get("mimic_boss_was_alive"):
+            logger.info("[%s] Boss血条已出现(t=%.1fs)，启动全技能/大招/卡牌爆发输出！", label, hud_elapsed)
+            ms["mimic_boss_was_alive"] = True
+
+        # 1. Floating Weapon Card pickup (catch drifting cream-gold parchment card right ahead of ninja!)
+        card_xy = self.detect_mimic_floating_card(img)
+        if card_xy is not None:
+            cx_c, cy_c = card_xy
+            if 540 <= cx_c <= 860 and (now - last_slot_tap.get("__mimic_card_jump__", 0.0)) >= 1.1:
+                logger.info("[%s] 发现浮空武器卡牌(%d,%d)，起跳拾取武器卡牌！", label, cx_c, cy_c)
+                if is_upside_down:
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.06)
+                if cy_c < 320:
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.12)
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.02)
+                else:
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.02)
+                last_slot_tap["__mimic_card_jump__"] = time.time()
+                return ult_burst_until, ult_ready_since, last_any_weapon_ts
+
+        # 2. Strict 100%-full Ult firing & multi-stage sub-orb/finisher execution (ONLY while Boss is alive!)
+        ult_xy = self.mimic_ult_ready_xy(img)
+        mono_now = self.is_ult_monochrome_active(img)
+        if now < ult_burst_until or mono_now:
+            if mono_now and now >= ult_burst_until:
+                ult_burst_until = now + 11.5
+                ms["ult_opened_ts"] = now
+            if self.is_fire_fork_sub_orb1_ready(img) and (now - last_slot_tap.get("__mimic_sub__", 0.0)) >= 0.45:
+                sx_u, sy_u = self.ULT_SUB_ORBS[1]  # 2式高总伤
+                self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.02)
+                last_slot_tap["__mimic_sub__"] = time.time()
+            else:
+                sub_hits = self.detect_ult_sub_orbs(img)
+                if sub_hits and (now - last_slot_tap.get("__mimic_sub__", 0.0)) >= 0.55:
+                    sx_u, sy_u = sub_hits[-1]
+                    self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.02)
+                    last_slot_tap["__mimic_sub__"] = time.time()
+                elif (self.is_3rd_ult_finisher_ready(img) or (mono_now and (now - float(ms.get("ult_opened_ts", now))) >= 1.4)) and (now - last_slot_tap.get("__mimic_fin__", 0.0)) >= 0.8:
+                    fin_xy = ms.get("ult_xy") or self.ULTIMATE_XY
+                    self.nav.adb.tap(fin_xy[0], fin_xy[1], jitter=4, delay_after=0.02)
+                    last_slot_tap["__mimic_fin__"] = time.time()
+        elif ult_xy is not None and (now - last_slot_tap.get("__mimic_ult__", 0.0)) >= 1.2:
+            logger.info("[%s] Boss血条在场且忍术100%%满能(%d,%d)，立即开大爆发！t=%.2fs", label, ult_xy[0], ult_xy[1], hud_elapsed)
+            ms["ult_xy"] = ult_xy
+            ms["ult_opened_ts"] = now
+            ult_burst_until = now + 12.5
+            self.nav.adb.tap(ult_xy[0], ult_xy[1], jitter=4, delay_after=0.02)
+            last_slot_tap["__mimic_ult__"] = time.time()
+
+        # 3. Weapons + 连携技 + Picked-up Weapon Card slot (755,622) + 通灵宝珠 (skip silenced 🚫 slots!)
+        mimic_slots = (
+            ("主武器", self.PRIMARY_WEAPON_XY),
+            ("副武器", self.SECONDARY_WEAPON_XY),
+            ("连携技", self.ACTIVE_SKILL_XY),       # Live-verified on f_004/f_031/f_036: (636, 622) is 连携技(唤潮)!
+            ("武器卡牌", (755, 622)),              # Dedicated open card slot between 连携(636) and 通灵(900)!
+            ("通灵宝珠", self.LINK_SKILL_XY),      # Live-verified on f_001..f_049: (900, 622) is 通灵!
+        )
+        recent_card_catch = (now - float(last_slot_tap.get("__mimic_card_jump__", 0.0))) <= 12.0
+        for name, (sx, sy) in mimic_slots:
+            if (now - last_slot_tap.get(name, 0.0)) < 1.35:
+                continue
+            if self.is_skill_slot_silenced(img, sx, sy):
+                continue
+            is_ready = self.is_skill_slot_ready(img, sx, sy) or self.is_skill_slot_ready(img, sx - 8, sy - 6)
+            if (not is_ready) and (name == "武器卡牌" or (recent_card_catch and name == "连携技")):
+                # Picked-up Weapon Cards may display a vivid card icon inside a dark circle without a white halo
+                is_ready = self.is_3v3_slot_ready(img, sx, sy) or (name == "武器卡牌" and self.is_3v3_slot_ready(img, 768, 622))
+            if is_ready:
+                logger.info("[%s] Boss在场，释放就绪「%s」(%d,%d)！", label, name, sx, sy)
+                self.nav.adb.tap(sx, sy, jitter=4, delay_after=0.03)
+                ts_w = time.time()
+                last_slot_tap[name] = ts_w
+                last_any_weapon_ts = ts_w
+
+        # 4. Top-of-rope survival dodge (ZERO blind downward flips; dodge front barrages cleanly!)
+        band_u, band_l = self.seasonal_barrage_bands(img)
+        direct_hit = self.seasonal_direct_hit_px(img)
+        if is_upside_down:
+            self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.02)
+        elif direct_hit >= 280 and band_u < 3200:
+            if direct_hit >= 1400 and band_u < 1200:
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.11)
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.02)
+            else:
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.02)
+        elif (band_l >= 1400 and band_u < int(band_l * 0.85)) or (self.has_danger_ahead(img) and band_u < 2200):
+            self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.11)
+            self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.02)
+        elif band_u < 1400 and tick % 5 == 0:
+            self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.02)
+
+        return ult_burst_until, ult_ready_since, last_any_weapon_ts
+
     # Tight settlement/relay OCR strips (1280x720) — covers 选择忍者接力(y=140..235), 分享和收藏(x=50), Workshop 返回/再来一局(y=574)!
     SETTLE_TOP_ROI = (240, 20, 1140, 245)
     SETTLE_BOT_ROI = (0, 520, 1275, 718)
@@ -1912,6 +2141,7 @@ class CombatAdapter:
     # Settlement overlays that can coexist with LOBBY_PAGES keywords (e.g. 每日悬赏/召令悬赏/家族首领 settlement):
     SETTLE_OVERLAY_BLOCKERS = (
         "恭喜获得",
+        "获得奖励",
         "点击空白处",
         "点击屏幕继续",
         "点击任意",
@@ -2115,27 +2345,33 @@ class CombatAdapter:
         priority_ult: bool = False,
         bounty_mvp_burst: Optional[bool] = None,
         seasonal_event_combat: Optional[bool] = None,
+        mimic_training_combat: Optional[bool] = None,
     ) -> bool:
         """Run active auto-combat (or idle) until settlement/result screen appears, then exit cleanly.
         When max_seconds <= 0 (e.g. Arena endless runner), NEVER timeout or pause-forfeit mid-run —
         keeps running until the character naturally dies and reaches Relay/Settlement (or Stop is pressed)!
         """
         effective_mode = mode if mode in ("auto", "idle") else "auto"
+        use_mimic_combat = (
+            bool(mimic_training_combat)
+            if mimic_training_combat is not None
+            else ((not is_arena) and ("拟态特训" in (label or "")))
+        )
         use_seasonal_combat = (
             bool(seasonal_event_combat)
             if seasonal_event_combat is not None
-            else ((not is_arena) and any(k in (label or "") for k in ("雪落", "暖雪")))
+            else ((not is_arena) and (not use_mimic_combat) and any(k in (label or "") for k in ("雪落", "暖雪")))
         )
-        ss_battle = not is_arena and not use_seasonal_combat and ssplus.is_ssplus(label)
+        ss_battle = not is_arena and not use_seasonal_combat and not use_mimic_combat and ssplus.is_ssplus(label)
         use_mvp_burst = not ss_battle and (
             bool(bounty_mvp_burst)
             if bounty_mvp_burst is not None
-            else ((not is_arena) and (not use_seasonal_combat)
+            else ((not is_arena) and (not use_seasonal_combat) and (not use_mimic_combat)
                   and ("悬赏" in (label or "") or "帮打召令" in (label or "")))
         )
         # Only hold the 18s opening Boss runway on real Boss/Bounty/Abyss runs — NOT on Clan Prep minigames,
         # Workshop maps, Seasonal events (which handle transitions via boss_exposed), or Clan War team battles!
-        use_opening_runway = (not is_arena) and (not use_seasonal_combat) and (
+        use_opening_runway = (not is_arena) and (not use_seasonal_combat) and (not use_mimic_combat) and (
             use_mvp_burst
             or any(k in (label or "") for k in ("悬赏", "首领", "BOSS", "Boss", "boss", "深渊"))
         )
@@ -2175,7 +2411,7 @@ class CombatAdapter:
         # In seasonal_event_combat (雪落忍界), ALL buff pickers / relay / spectate / settlement screens hide
         # bottom Flip/Jump controls (`hud_active == False`). Running 2-second CPU OCR every 1.6s WHILE hud_active
         # froze combat for 60% of the fight! Only OCR while hud_active once every 8.0s (immediate OCR when HUD vanishes)!
-        ocr_interval = 1.1 if is_arena else (8.0 if use_seasonal_combat else (2.8 if use_mvp_burst else 1.6))
+        ocr_interval = 1.1 if is_arena else (8.0 if use_seasonal_combat else (4.5 if use_mimic_combat else (2.8 if use_mvp_burst else 1.6)))
 
         while max_seconds <= 0 or (time.time() - (last_multi_progress if snow_timed else start) < max_seconds):
             self.nav.check_control()
@@ -2223,11 +2459,15 @@ class CombatAdapter:
                 if hud_active:
                     waiting_relay_until = 0.0
                     free_frames = 0
-            elif use_seasonal_combat:
+            elif use_seasonal_combat or use_mimic_combat:
                 hud_active = self._has_bottom_run_controls(img) or mono_ult_active or blood_controls
             else:
                 hud_active = dragon_active or self._looks_like_active_combat_hud(img) or mono_ult_active
-            boss_exposed = False if (ss_battle or dragon_active or not hud_active) else self.has_boss_hp_bar(img)
+            boss_exposed = (
+                False
+                if (ss_battle or dragon_active or not hud_active)
+                else (self.has_mimic_boss_hp_bar(img) if use_mimic_combat else self.has_boss_hp_bar(img))
+            )
             if snow_multi and hud_active and not boss_exposed:
                 # The last HP layer can be almost white/empty; a verified boss
                 # level AND health counter still permit weapon charging.
@@ -2423,6 +2663,17 @@ class CombatAdapter:
                         ult_burst_until=0.0
                         continue
 
+                # 2.6 拟态特训 post-death spectate: teammates are still fighting Boss 2/3 —
+                #     NEVER click 返回 (forfeits all 5 β核心 + 5 β数据 rewards)! Wait for automatic 胜利/失败!
+                if use_mimic_combat and saw_combat_or_settle and (not hud_active):
+                    if snow_spectate_scoreboard_layout(img) or "正在获取战场数据" in txt:
+                        if not saw_spectate:
+                            saw_spectate = True
+                            logger.info("[%s] 已阵亡进入观战，耐心等待队友击杀剩余Boss自动结算奖励（绝不点返回退队）...", label)
+                        ult_burst_until = 0.0
+                        self.nav.sleep(1.0)
+                        continue
+
                 # 3. Settlement / end-of-run detection:
                 #    CRITICAL (verified on live Arena mid-run screenshot 20261225_104531_settle_竞技场首次进组.png):
                 #    Arena mid-run bonus mini-challenges (cutting bananas/coins) pop a yellow top banner '挑战成功'
@@ -2461,8 +2712,13 @@ class CombatAdapter:
                     self.nav.vision.read_text_concat(img,roi=(455,25,825,112)))
                 is_strong_settle = any(k in txt for k in strong_settle_kws) or arena_rank_rise_text(txt) or rank_popup
                 is_hud_gated_settle = (not hud_active) and (
-                    any(k in txt for k in hud_gated_settle_kws)
-                    and not (is_arena and any(k in txt for k in ("挑战成功", "挑战失败")))
+                    cur_page in ("combat_settle", "combat_result")
+                    or "获得奖励" in txt
+                    or (("胜利" in txt or "失败" in txt) and "确定" in txt)
+                    or (
+                        any(k in txt for k in hud_gated_settle_kws)
+                        and not (is_arena and any(k in txt for k in ("挑战成功", "挑战失败")))
+                    )
                 )
                 if is_strong_settle or is_hud_gated_settle:
                     return self._clear_settlement_screens(label, img, save_settlement=save_settlement)
@@ -2481,29 +2737,46 @@ class CombatAdapter:
                     continue
 
                 hud_elapsed = (now - hud_first_seen_ts) if hud_first_seen_ts > 0 else 0.0
-                ult_burst_until, ult_ready_since, last_any_weapon_ts = self._perform_auto_combat_tick(
-                    img,
-                    tick,
-                    label,
-                    boss_exposed,
-                    hud_elapsed,
-                    ult_burst_until,
-                    last_slot_tap,
-                    is_arena=is_arena,
-                    priority_ult=priority_ult,
-                    ult_ready_since=ult_ready_since,
-                    last_any_weapon_ts=last_any_weapon_ts,
-                    bounty_mvp_burst=use_mvp_burst,
-                    mvp_state=mvp_state,
-                    hold_opening_runway=use_opening_runway,
-                    seasonal_event_combat=use_seasonal_combat,
-                )
+                if use_mimic_combat:
+                    ult_burst_until, ult_ready_since, last_any_weapon_ts = self._perform_mimic_combat_tick(
+                        img,
+                        tick,
+                        label,
+                        boss_exposed,
+                        hud_elapsed,
+                        ult_burst_until,
+                        last_slot_tap,
+                        ult_ready_since=ult_ready_since,
+                        last_any_weapon_ts=last_any_weapon_ts,
+                        ms=mvp_state,
+                    )
+                else:
+                    ult_burst_until, ult_ready_since, last_any_weapon_ts = self._perform_auto_combat_tick(
+                        img,
+                        tick,
+                        label,
+                        boss_exposed,
+                        hud_elapsed,
+                        ult_burst_until,
+                        last_slot_tap,
+                        is_arena=is_arena,
+                        priority_ult=priority_ult,
+                        ult_ready_since=ult_ready_since,
+                        last_any_weapon_ts=last_any_weapon_ts,
+                        bounty_mvp_burst=use_mvp_burst,
+                        mvp_state=mvp_state,
+                        hold_opening_runway=use_opening_runway,
+                        seasonal_event_combat=use_seasonal_combat,
+                    )
                 tick += 1
                 self.nav.sleep(
                     0.04 if use_seasonal_combat or ss_battle
                     else (
-                        0.02 if (now < ult_burst_until and use_mvp_burst)
-                        else (0.12 if now < ult_burst_until else (0.15 if use_mvp_burst else (0.18 if is_arena else 0.25)))
+                        0.08 if use_mimic_combat
+                        else (
+                            0.02 if (now < ult_burst_until and use_mvp_burst)
+                            else (0.12 if now < ult_burst_until else (0.15 if use_mvp_burst else (0.18 if is_arena else 0.25)))
+                        )
                     )
                 )
             else:
@@ -3811,7 +4084,7 @@ class BossRoomHelper:
         "邀请已过期",
         "忍阶不足",
     )
-    READY_BTN_ROI = (920, 560, 1265, 705)
+    READY_BTN_ROI = (930, 608, 1265, 710)
 
     @classmethod
     def is_team_room(cls, mid_txt: str, bot_txt: str = "") -> bool:
