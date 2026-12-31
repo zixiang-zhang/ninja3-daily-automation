@@ -87,6 +87,10 @@ class LicenseStatus:
     @property
     def expiry_text(self) -> str:
         if not self.valid:
+            if self.error_code == "code_expired":
+                return "试用已结束" if self.is_trial else "已到期"
+            if self.error_code == "clock_rollback":
+                return "系统时间异常"
             return "未激活"
         if not self.enforced and not self.code:
             return "开发源码模式"
@@ -94,17 +98,20 @@ class LicenseStatus:
             return "永久有效"
         rem = int(self.expires_at - time.time())
         if rem <= 0:
-            return "已到期"
+            return "试用已结束" if self.is_trial else "已到期"
         prefix = "试用中 · " if self.is_trial else ""
         if rem < 3600:
-            mins = max(1, rem // 60)
-            return f"{prefix}剩余 {mins} 分钟"
+            mins, secs = divmod(rem, 60)
+            if mins > 0:
+                return f"{prefix}剩余 {mins} 分 {secs:02d} 秒"
+            return f"{prefix}剩余 {secs} 秒"
         days = rem // 86400
         end_s = dt.datetime.fromtimestamp(self.expires_at).strftime("%Y-%m-%d %H:%M")
         if days >= 1:
             return f"{prefix}剩余 {days} 天（至 {end_s[:10]}）"
-        hrs = max(1, rem // 3600)
-        return f"{prefix}剩余 {hrs} 小时（至 {end_s}）"
+        hrs, rem_m = divmod(rem, 3600)
+        mins = rem_m // 60
+        return f"{prefix}剩余 {hrs} 小时 {mins} 分（至 {end_s}）"
 
 
 def is_compiled_release() -> bool:
@@ -284,6 +291,15 @@ class LicenseManager:
             self._require_license = bool(getattr(app_version, "REQUIRE_LICENSE", False))
         self._http_post = http_post or requests.post
         self._last_release = ReleaseManifest()
+        self._cached_file_sig: Optional[Tuple[int, int]] = None
+        self._cached_store: Optional[dict] = None
+        self._cached_verified: Optional[Tuple[str, bool, Optional[Dict[str, Any]], str]] = None
+        self._max_seen_ts: int = 0
+
+    def _invalidate_cache(self) -> None:
+        self._cached_file_sig = None
+        self._cached_store = None
+        self._cached_verified = None
 
     @property
     def enforced(self) -> bool:
@@ -293,12 +309,22 @@ class LicenseManager:
         return self._machine_id_fn()
 
     def _read_store(self) -> dict:
-        if not self.license_path.is_file():
+        try:
+            st = self.license_path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._invalidate_cache()
             return {}
+        if self._cached_file_sig == sig and self._cached_store is not None:
+            return dict(self._cached_store)
         try:
             data = json.loads(self.license_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
+            store = data if isinstance(data, dict) else {}
+            self._cached_file_sig = sig
+            self._cached_store = dict(store)
+            return store
         except Exception:
+            self._invalidate_cache()
             return {}
 
     def _write_store(self, data: dict) -> None:
@@ -306,8 +332,12 @@ class LicenseManager:
         tmp = self.license_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self.license_path)
+        self._invalidate_cache()
+        self._max_seen_ts = int(data.get("last_seen_ts") or 0)
 
     def clear_local(self) -> None:
+        self._invalidate_cache()
+        self._max_seen_ts = 0
         try:
             if self.license_path.exists():
                 self.license_path.unlink()
@@ -342,7 +372,11 @@ class LicenseManager:
                 machine_id=mid,
             )
 
-        ok, payload, err = verify_ed25519_token(token, self.public_key_b64)
+        if self._cached_verified is not None and self._cached_verified[0] == token:
+            _, ok, payload, err = self._cached_verified
+        else:
+            ok, payload, err = verify_ed25519_token(token, self.public_key_b64)
+            self._cached_verified = (token, ok, payload, err)
         if not ok or payload is None:
             return LicenseStatus(
                 valid=False,
@@ -366,7 +400,7 @@ class LicenseManager:
         # Clock rollback defense: reject if local clock moved noticeably earlier than last verified time
         last_ts = int(store.get("last_seen_ts") or 0)
         iat = int(payload.get("iat") or 0)
-        ref_ts = max(last_ts, iat)
+        ref_ts = max(last_ts, iat, self._max_seen_ts)
         if ref_ts > 0 and now_sec + _OFFLINE_MAX_CLOCK_BACKTRACK_SEC < ref_ts:
             return LicenseStatus(
                 valid=False,
@@ -375,19 +409,30 @@ class LicenseManager:
                 error_code="clock_rollback",
                 code=str(payload.get("code") or ""),
                 machine_id=mid,
+                is_trial=bool(payload.get("is_trial", False)),
+                card_type=str(payload.get("card_type") or ""),
             )
 
         exp_raw = payload.get("exp")
         expires_at = int(exp_raw) if exp_raw is not None else None
+        is_trial = bool(payload.get("is_trial", False))
+        card_type = str(payload.get("card_type") or "")
         if expires_at is not None and now_sec >= expires_at:
+            exp_reason = (
+                "免费试用已结束，请输入正式邀请码激活后继续使用"
+                if is_trial
+                else "当前邀请码已到期，请联系作者续期或更换新邀请码"
+            )
             return LicenseStatus(
                 valid=False,
                 enforced=self.enforced,
-                reason="当前邀请码已到期，请联系作者续期或更换新邀请码",
+                reason=exp_reason,
                 error_code="code_expired",
                 code=str(payload.get("code") or ""),
                 machine_id=mid,
                 expires_at=expires_at,
+                is_trial=is_trial,
+                card_type=card_type,
             )
 
         verify_before = int(payload.get("verify_before") or 0)
@@ -399,8 +444,17 @@ class LicenseManager:
             rel.min_version = str(payload["min_version"])
         self._last_release = rel
 
-        # Persist forward progress of local clock
-        if now_sec > last_ts:
+        # Persist forward progress of local clock (throttled to every 60s so 1s UI ticks don't thrash disk)
+        if now is None:
+            if now_sec > self._max_seen_ts:
+                self._max_seen_ts = now_sec
+            if now_sec >= last_ts + 60:
+                store["last_seen_ts"] = now_sec
+                try:
+                    self._write_store(store)
+                except OSError:
+                    pass
+        elif now_sec > last_ts:
             store["last_seen_ts"] = now_sec
             try:
                 self._write_store(store)
@@ -415,8 +469,8 @@ class LicenseManager:
             expires_at=expires_at,
             verify_before=verify_before,
             needs_online_verify=needs_online,
-            is_trial=bool(payload.get("is_trial", False)),
-            card_type=str(payload.get("card_type") or ""),
+            is_trial=is_trial,
+            card_type=card_type,
             release=rel,
         )
 
@@ -469,14 +523,14 @@ class LicenseManager:
         return self.check_local()
 
     def recharge(self, primary_code: str, recharge_code: str) -> Tuple[LicenseStatus, str]:
-        """以卡充卡：consume an unused recharge card to stack duration onto the bound primary card."""
+        """邀请码续费：consume an unused invite code to stack duration onto the bound primary invite code."""
         p_clean = str(primary_code or "").strip().upper()
         r_clean = str(recharge_code or "").strip().upper()
         mid = self.machine_id()
         if not p_clean or p_clean == "TRIAL":
-            return LicenseStatus(valid=False, enforced=self.enforced, reason="请先激活一张正式主卡号", error_code="invalid_primary_code", machine_id=mid), ""
+            return LicenseStatus(valid=False, enforced=self.enforced, reason="请先激活一个正式邀请码", error_code="invalid_primary_code", machine_id=mid), ""
         if len(r_clean) < 6:
-            return LicenseStatus(valid=False, enforced=self.enforced, reason="请输入完整的充值卡密", error_code="invalid_recharge_code", machine_id=mid), ""
+            return LicenseStatus(valid=False, enforced=self.enforced, reason="请输入完整的续费邀请码", error_code="invalid_recharge_code", machine_id=mid), ""
         if not self.server_url:
             return LicenseStatus(valid=False, enforced=self.enforced, reason="未配置授权服务器地址", error_code="no_server", machine_id=mid), ""
         try:
@@ -498,8 +552,8 @@ class LicenseManager:
                 st = self._save_verified_token(data, p_clean)
                 rc = data.get("recharged") or {}
                 added = "升级为永久有效" if rc.get("added_days") is None else f"+{rc.get('added_days')} 天"
-                return st, f"充卡成功（{added}），当前有效期：{st.expiry_text}"
-            msg = str(data.get("message") or f"充卡失败 (HTTP {resp.status_code})")
+                return st, f"邀请码续费成功（{added}），当前有效期：{st.expiry_text}"
+            msg = str(data.get("message") or f"邀请码续费失败 (HTTP {resp.status_code})")
             return LicenseStatus(valid=False, enforced=self.enforced, reason=msg, error_code=str(data.get("error") or "recharge_failed"), code=p_clean, machine_id=mid), ""
         except Exception as exc:
             return LicenseStatus(valid=False, enforced=self.enforced, reason=f"无法连接服务器：{exc}", error_code="network_error", code=p_clean, machine_id=mid), ""

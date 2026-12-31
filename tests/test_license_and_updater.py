@@ -208,6 +208,21 @@ class TestLicenseSecurity(unittest.TestCase):
             self.assertTrue(st_tr.valid and st_tr.is_trial)
             self.assertEqual(st_tr.masked_code, "免费试用")
             self.assertIn("试用中", st_tr.expiry_text)
+            self.assertIn("分", st_tr.expiry_text)
+            self.assertIn("秒", st_tr.expiry_text)
+
+            # Verify live countdown formatting at < 1 min and upon expiry
+            st_short = lm.check_local(now=now + 870)
+            self.assertTrue(st_short.valid)
+            st_short.expires_at = int(time.time()) + 42
+            self.assertIn("秒", st_short.expiry_text)
+            self.assertNotIn("分", st_short.expiry_text)
+
+            st_tr_exp = lm.check_local(now=now + 905)
+            self.assertFalse(st_tr_exp.valid)
+            self.assertTrue(st_tr_exp.is_trial)
+            self.assertEqual(st_tr_exp.error_code, "code_expired")
+            self.assertEqual(st_tr_exp.expiry_text, "试用已结束")
 
             st_rb = lm.self_rebind("NMD3-MAIN-0001")
             self.assertTrue(st_rb.valid and not st_rb.is_trial)
@@ -215,6 +230,7 @@ class TestLicenseSecurity(unittest.TestCase):
             st_rc, msg = lm.recharge("NMD3-MAIN-0001", "NMD3-TOPUP-0002")
             self.assertTrue(st_rc.valid)
             self.assertIn("+30 天", msg)
+            self.assertIn("邀请码续费成功", msg)
 
 
 class TestUpdaterAndReleaseAudit(unittest.TestCase):

@@ -195,8 +195,11 @@ class Nmd3AssistantGUI(tk.Tk):
                 except Exception:
                     pass
         self.bind_all("<MouseWheel>", self._dispatch_mousewheel)
+        self._license_expired_prompt_open: bool = False
+        self._license_poll_after_id: Optional[str] = None
         self._build_ui()
         self._poll_logs()
+        self._poll_license_status()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(1200, self._startup_license_and_update_check)
 
@@ -1393,6 +1396,8 @@ class Nmd3AssistantGUI(tk.Tk):
                 frame.pack_forget()
         if key == "history":
             self._refresh_history_view()
+        if key == "settings":
+            self._refresh_license_status_banner()
         if key == "module_test":
             self._test_options_rendered_for = ""
             self._refresh_module_test_list()
@@ -2881,12 +2886,12 @@ class Nmd3AssistantGUI(tk.Tk):
             self.icons, t, style="ghost", width=98, height=26,
         ).pack(side="left", padx=(0, 6))
         RoundedButton(
-            dev_row, "🔑 激活/换卡", self._open_activation_dialog_from_settings,
-            self.icons, t, style="chip", width=96, height=26,
+            dev_row, "🔑 激活/更换", self._open_activation_dialog_from_settings,
+            self.icons, t, style="chip", width=98, height=26,
         ).pack(side="left", padx=(0, 6))
         RoundedButton(
-            dev_row, "💳 以卡充卡", self._open_recharge_dialog_from_settings,
-            self.icons, t, style="success", width=92, height=26,
+            dev_row, "⏱ 邀请码续费", self._open_recharge_dialog_from_settings,
+            self.icons, t, style="success", width=102, height=26,
         ).pack(side="left", padx=(0, 6))
         self._btn_check_update = RoundedButton(
             dev_row, "🔄 检查更新", self._check_update_interactive,
@@ -3168,8 +3173,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         if "verify" in sections:
             v = sub("verify")
-            c = card("渠道维护与扩展工具", "渠道登录组件清理、云手机存储清理等辅助工具（本项目免费开源，无需卡密）。", unimplemented=True)
-            entry_row(c, "扩展预留码(免费开源无需填写):", "parrot.verify.card_key", v.get("card_key", ""))
+            c = card("渠道维护与扩展工具", "渠道登录组件清理、云手机存储清理等辅助工具（预留）。", unimplemented=True)
             checks(c, [
                 ("parrot.verify.uninstall_hms", "卸载华为登录插件 (HMS)", v.get("uninstall_hms", False)),
                 ("parrot.verify.uninstall_oppo", "卸载OPPO登录插件 (移动服务)", v.get("uninstall_oppo", False)),
@@ -3178,7 +3182,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 ("parrot.verify.authorize_channel_install", "渠道服游戏中心授权安装未知应用", v.get("authorize_channel_install", False)),
                 ("parrot.verify.clear_screenshots", "清理全部功能截图 (请在作战台使用)", v.get("clear_screenshots", False)),
             ], cols=2)
-            note(c, "说明：本项目完全免费开源，无需激活卡密；配置模板切换请在上方「多方案模板管理」使用，清理截图请在「作战台」点击对应按钮。")
+            note(c, "说明：配置模板切换请在上方「多方案模板管理」使用，清理截图请在「作战台」点击对应按钮。")
 
         if "weekend" in sections:
             wk = sub("weekend_detail")
@@ -5636,6 +5640,10 @@ class Nmd3AssistantGUI(tk.Tk):
             except StopRequested:
                 run_cancelled = True
                 logging.getLogger("nmd3.gui").info("任务已按用户请求停止。")
+            except LicenseError as le:
+                run_error = str(le)
+                logging.getLogger("nmd3.gui").warning("[授权] 任务已中止：%s", le)
+                self.after(0, lambda: self._handle_license_expired(get_license_manager().check_local()))
             except Exception as e:
                 run_error = str(e)
                 logging.getLogger("nmd3.gui").exception("执行异常: %s", e)
@@ -5839,16 +5847,77 @@ class Nmd3AssistantGUI(tk.Tk):
 
     # ==================== LICENSE & ONE-CLICK ONLINE AUTO-UPDATE ====================
 
-    def _refresh_license_status_banner(self) -> None:
+    def _refresh_license_status_banner(self, st=None):
+        st = st if st is not None else get_license_manager().check_local()
         lbl = self.__dict__.get("_lic_status_label")
-        if lbl is None:
+        if lbl is not None:
+            try:
+                if lbl.winfo_exists():
+                    lic_line = (
+                        f"当前版本：v{app_version.APP_VERSION}   |   授权状态：{st.expiry_text}"
+                        + (f"   |   邀请码：{st.masked_code}" if st.code else "")
+                    )
+                    fg = self.theme["text"]
+                    if not st.valid:
+                        fg = self.theme["danger"]
+                    elif st.expires_at is not None and (st.expires_at - time.time()) < 180:
+                        fg = self.theme["warn"]
+                    lbl.configure(text=lic_line, fg=fg)
+            except Exception:
+                pass
+        return st
+
+    def _poll_license_status(self) -> None:
+        """Keep the settings license countdown ticking live and enforce mid-session expiry."""
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:
             return
-        st = get_license_manager().check_local()
-        lic_line = (
-            f"当前版本：v{app_version.APP_VERSION}   |   授权状态：{st.expiry_text}"
-            + (f"   |   邀请码：{st.masked_code}" if st.code else "")
+        lm = get_license_manager()
+        st = self._refresh_license_status_banner()
+        if lm.enforced and not st.valid and not self._license_expired_prompt_open:
+            self._handle_license_expired(st)
+            return
+
+        # Poll every 1s when < 1 hour remains (e.g. 15-min free trial or expiring card) so
+        # the countdown visibly ticks second-by-second and enforces expiry immediately.
+        interval_ms = 15000
+        if st.valid and st.expires_at is not None:
+            rem = st.expires_at - time.time()
+            if rem < 3600:
+                interval_ms = 1000
+            elif rem < 86400:
+                interval_ms = 10000
+        elif self._active_tab_key == "settings":
+            interval_ms = 5000
+        self._license_poll_after_id = self.after(interval_ms, self._poll_license_status)
+
+    def _handle_license_expired(self, st) -> None:
+        if self._license_expired_prompt_open:
+            return
+        lm = get_license_manager()
+        if not lm.enforced:
+            return
+        self._license_expired_prompt_open = True
+        self.stop_event.set()
+        self.pause_event.clear()
+        logging.getLogger("nmd3.gui").warning("[授权] %s，已自动停止当前任务。", st.reason or "授权已到期")
+        title = "免费试用已结束" if st.is_trial else "授权已到期"
+        msg = (
+            st.reason
+            or ("本机免费试用时长已用完，请输入正式邀请码继续使用。" if st.is_trial else "当前邀请码已到期，请续费或更换新邀请码。")
         )
-        lbl.configure(text=lic_line)
+        messagebox.showwarning(title, msg)
+        ok = show_activation_dialog(lm, parent=self, theme=self.theme, initial_reason=msg, allow_cancel=False)
+        if ok:
+            self._license_expired_prompt_open = False
+            self._refresh_license_status_banner()
+            self._show_completion_toast("ok", "授权已恢复", "激活/续费成功，可继续使用全部功能。")
+            self._license_poll_after_id = self.after(1000, self._poll_license_status)
+        else:
+            self._save_ui_to_config(silent=True)
+            self.destroy()
 
     def _copy_device_code(self) -> None:
         code = format_device_code()
@@ -5861,24 +5930,24 @@ class Nmd3AssistantGUI(tk.Tk):
         lm = get_license_manager()
         if not lm.server_url or not lm.public_key_b64:
             messagebox.showinfo(
-                "卡密激活",
-                "当前为开发源码模式（尚未绑定线上授权服务器）。\n通过 build_release.py 编译发布后会自动启用卡密激活与以卡充卡。",
+                "邀请码激活",
+                "当前为开发源码模式（尚未绑定线上授权服务器）。\n通过 build_release.py 编译发布后会自动启用邀请码激活与续费叠加。",
             )
             return
         ok = show_activation_dialog(lm, parent=self, theme=self.theme, allow_cancel=True)
         if ok:
             self._refresh_license_status_banner()
-            self._show_completion_toast("ok", "授权已更新", "当前设备卡密激活/续费已生效。")
+            self._show_completion_toast("ok", "授权已更新", "当前设备邀请码激活/续费已生效。")
 
     def _open_recharge_dialog_from_settings(self) -> None:
         lm = get_license_manager()
         if not lm.server_url or not lm.public_key_b64:
-            messagebox.showinfo("以卡充卡", "当前为开发源码模式，请使用编译发布版进行以卡充卡续费。")
+            messagebox.showinfo("邀请码续费", "当前为开发源码模式，请使用编译发布版进行邀请码续费叠加。")
             return
         ok, msg = show_recharge_dialog(lm, parent=self, theme=self.theme)
         if ok:
             self._refresh_license_status_banner()
-            self._show_completion_toast("ok", "以卡充卡成功", msg or "卡号有效期已成功叠加延长！")
+            self._show_completion_toast("ok", "邀请码续费成功", msg or "邀请码有效期已成功叠加延长！")
 
     def _startup_license_and_update_check(self) -> None:
         lm = get_license_manager()
@@ -5890,6 +5959,7 @@ class Nmd3AssistantGUI(tk.Tk):
             if lm.enforced and not st.valid:
                 self.after(0, lambda: self._handle_remote_revocation(st.reason))
                 return
+            self.after(0, self._refresh_license_status_banner)
             upd = check_for_update(lm)
             if upd.force_required:
                 self.after(0, lambda: self._prompt_update(upd, forced=True))
@@ -6010,11 +6080,11 @@ def show_recharge_dialog(
     theme: Optional[dict] = None,
     default_primary: str = "",
 ) -> Tuple[bool, str]:
-    """以卡充卡 dialog: top up remaining duration onto an existing bound primary card."""
+    """邀请码续费 dialog: top up remaining duration onto an existing bound invite code."""
     t = theme or THEMES["雪月青岚"]
     own_root = parent is None
     win = tk.Tk() if own_root else tk.Toplevel(parent)
-    win.title("以卡充卡 · 续费叠加时长")
+    win.title("邀请码续费 · 时长叠加")
     win.geometry("460x300")
     win.resizable(False, False)
     win.configure(bg=t["bg"])
@@ -6029,17 +6099,17 @@ def show_recharge_dialog(
     card = tk.Frame(win, bg=t["surface"], highlightbackground=t["border"], highlightthickness=1, padx=22, pady=18)
     card.pack(fill="both", expand=True, padx=14, pady=14)
 
-    tk.Label(card, text="💳 以卡充卡（时间无缝叠加）", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 12, "bold"), anchor="w").pack(fill="x")
-    tk.Label(card, text="用一张全新的未激活卡密，给本机当前主卡号叠加时长（到期后也可续费）。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8), anchor="w", wraplength=390, justify="left").pack(fill="x", pady=(2, 12))
+    tk.Label(card, text="⏱ 邀请码续费（时长无缝叠加）", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 12, "bold"), anchor="w").pack(fill="x")
+    tk.Label(card, text="用一个新的未使用邀请码，给本机当前邀请码叠加时长（到期后也可续费）。", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8), anchor="w", wraplength=390, justify="left").pack(fill="x", pady=(2, 12))
 
     saved_primary = default_primary or license_mgr.get_saved_code()
     if saved_primary == "TRIAL":
         saved_primary = ""
-    tk.Label(card, text="本机主卡号：", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x")
+    tk.Label(card, text="本机当前邀请码：", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x")
     p_var = tk.StringVar(value=saved_primary)
     tk.Entry(card, textvariable=p_var, font=(FONT_FAMILY, 10), relief="flat", bg=t["surface_alt"], fg=t["text"], highlightbackground=t["border"], highlightthickness=1).pack(fill="x", ipady=4, pady=(2, 8))
 
-    tk.Label(card, text="新充值卡密（未使用过）：", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x")
+    tk.Label(card, text="新续费邀请码（未使用过）：", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x")
     r_var = tk.StringVar()
     r_ent = tk.Entry(card, textvariable=r_var, font=(FONT_FAMILY, 10), relief="flat", bg=t["surface_alt"], fg=t["text"], highlightbackground=t["accent"], highlightthickness=1)
     r_ent.pack(fill="x", ipady=4, pady=(2, 8))
@@ -6055,11 +6125,11 @@ def show_recharge_dialog(
     def do_recharge(_evt=None) -> None:
         pc, rc = p_var.get().strip(), r_var.get().strip()
         if not pc or not rc:
-            st_var.set("请同时填写本机主卡号和新的充值卡密")
+            st_var.set("请同时填写本机当前邀请码和新的续费邀请码")
             st_lbl.configure(fg="#c93b3b")
             return
-        btn_go.configure(state="disabled", text="正在充卡...")
-        st_var.set("正在核验卡密并叠加有效期...")
+        btn_go.configure(state="disabled", text="正在续费...")
+        st_var.set("正在核验邀请码并叠加有效期...")
         st_lbl.configure(fg=t["accent"])
 
         def worker() -> None:
@@ -6073,15 +6143,15 @@ def show_recharge_dialog(
                     st_lbl.configure(fg="#1f8a5b")
                     win.after(600, win.destroy)
                 else:
-                    btn_go.configure(state="normal", text="确认充卡")
-                    st_var.set(st.reason or "充卡失败")
+                    btn_go.configure(state="normal", text="确认续费")
+                    st_var.set(st.reason or "续费失败")
                     st_lbl.configure(fg="#c93b3b")
 
             win.after(0, done)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    btn_go = tk.Button(brow, text="确认充卡", command=do_recharge, relief="flat", bg="#1f8a5b", fg="#ffffff", font=(FONT_FAMILY, 10, "bold"), padx=18, pady=5, cursor="hand2")
+    btn_go = tk.Button(brow, text="确认续费", command=do_recharge, relief="flat", bg="#1f8a5b", fg="#ffffff", font=(FONT_FAMILY, 10, "bold"), padx=18, pady=5, cursor="hand2")
     btn_go.pack(side="left")
     tk.Button(brow, text="取消", command=win.destroy, relief="flat", bg=t["surface_alt"], fg=t["text"], font=(FONT_FAMILY, 10), padx=14, pady=5, cursor="hand2").pack(side="right")
     r_ent.bind("<Return>", do_recharge)
@@ -6101,12 +6171,12 @@ def show_activation_dialog(
     initial_reason: str = "",
     allow_cancel: bool = False,
 ) -> bool:
-    """Clean themed card-key activation dialog supporting 激活卡号 / 以卡充卡 / 免费试用 / 自助换绑 / 云端公告."""
+    """Clean themed invite-code activation dialog supporting 激活邀请码 / 邀请码续费 / 免费试用 / 自助换绑 / 云端公告."""
     t = theme or THEMES["雪月青岚"]
     own_root = parent is None
     win = tk.Tk() if own_root else tk.Toplevel(parent)
-    win.title(f"忍卷 · 卡密激活与续费 (v{app_version.APP_VERSION})")
-    win.geometry("500x400")
+    win.title(f"忍卷 · 邀请码激活与续费 (v{app_version.APP_VERSION})")
+    win.geometry("510x405")
     win.resizable(False, False)
     win.configure(bg=t["bg"])
     if not own_root and parent is not None:
@@ -6115,7 +6185,7 @@ def show_activation_dialog(
 
     win.update_idletasks()
     sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-    win.geometry(f"500x400+{(sw - 500) // 2}+{(sh - 400) // 2}")
+    win.geometry(f"510x405+{(sw - 510) // 2}+{(sh - 405) // 2}")
 
     result = {"ok": False}
 
@@ -6129,7 +6199,7 @@ def show_activation_dialog(
         font=(FONT_FAMILY, 13, "bold"), anchor="w",
     ).pack(fill="x")
     tk.Label(
-        card, text="支持「激活卡号」「以卡充卡续费」与本机硬件绑定（未激活卡密不计时）",
+        card, text="支持「激活邀请码」「邀请码续费叠加」与本机硬件绑定（未激活不计时）",
         bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8), anchor="w",
     ).pack(fill="x", pady=(2, 10))
 
@@ -6154,7 +6224,7 @@ def show_activation_dialog(
     ).pack(side="right")
 
     tk.Label(
-        card, text="卡号 / 邀请码：", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9, "bold"), anchor="w"
+        card, text="邀请码：", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9, "bold"), anchor="w"
     ).pack(fill="x")
     saved = license_mgr.get_saved_code()
     code_var = tk.StringVar(value="" if saved == "TRIAL" else saved)
@@ -6171,7 +6241,7 @@ def show_activation_dialog(
     status_var = tk.StringVar(value=initial_reason)
     status_lbl = tk.Label(
         card, textvariable=status_var, bg=t["surface"], fg="#c93b3b",
-        font=(FONT_FAMILY, 8), anchor="w", wraplength=430, justify="left",
+        font=(FONT_FAMILY, 8), anchor="w", wraplength=440, justify="left",
     )
     status_lbl.pack(fill="x", pady=(0, 8))
 
@@ -6179,7 +6249,7 @@ def show_activation_dialog(
     notice_var = tk.StringVar(value="正在获取云端公告与试用政策...")
     notice_box = tk.Label(
         card, textvariable=notice_var, bg=t["surface_alt"], fg=t["text_sub"],
-        font=(FONT_FAMILY, 8), anchor="nw", justify="left", wraplength=420, padx=10, pady=8,
+        font=(FONT_FAMILY, 8), anchor="nw", justify="left", wraplength=430, padx=10, pady=8,
         highlightbackground=t["border"], highlightthickness=1,
     )
     notice_box.pack(fill="both", expand=True, pady=(2, 0))
@@ -6200,11 +6270,11 @@ def show_activation_dialog(
     def do_activate(_evt=None) -> None:
         code = code_var.get().strip()
         if not code:
-            status_var.set("请先输入卡号 / 邀请码")
+            status_var.set("请先输入邀请码")
             status_lbl.configure(fg="#c93b3b")
             return
         btn_ok.configure(state="disabled", text="验证中...")
-        status_var.set("正在连接云端核验卡号与本机绑定...")
+        status_var.set("正在连接云端核验邀请码与本机绑定...")
         status_lbl.configure(fg=t["accent"])
 
         def run_act() -> None:
@@ -6217,8 +6287,8 @@ def show_activation_dialog(
                     status_lbl.configure(fg="#1f8a5b")
                     win.after(350, win.destroy)
                 else:
-                    btn_ok.configure(state="normal", text="激活卡号")
-                    status_var.set(st.reason or "激活失败，请检查卡号")
+                    btn_ok.configure(state="normal", text="激活邀请码")
+                    status_var.set(st.reason or "激活失败，请检查邀请码")
                     status_lbl.configure(fg="#c93b3b")
                     if st.error_code == "device_limit_reached":
                         _show_rebind_button()
@@ -6231,7 +6301,7 @@ def show_activation_dialog(
         code = code_var.get().strip()
         if not code:
             return
-        if not messagebox.askyesno("确认自助换绑", f"确定将卡号 {code} 从旧电脑解绑并改绑到当前电脑吗？\n（旧电脑将立刻失效，换绑存在冷却限制）", parent=win):
+        if not messagebox.askyesno("确认自助换绑", f"确定将邀请码 {code} 从旧电脑解绑并改绑到当前电脑吗？\n（旧电脑将立刻失效，换绑存在冷却限制）", parent=win):
             return
         status_var.set("正在执行自助换绑...")
         status_lbl.configure(fg=t["accent"])
@@ -6285,14 +6355,14 @@ def show_activation_dialog(
         threading.Thread(target=worker, daemon=True).start()
 
     btn_ok = tk.Button(
-        btn_row, text="激活卡号", command=do_activate, relief="flat",
+        btn_row, text="激活邀请码", command=do_activate, relief="flat",
         bg=t["accent"], fg="#ffffff", font=(FONT_FAMILY, 9, "bold"),
         padx=14, pady=5, cursor="hand2",
     )
     btn_ok.pack(side="left")
 
     tk.Button(
-        btn_row, text="以卡充卡", command=do_open_recharge, relief="flat",
+        btn_row, text="邀请码续费", command=do_open_recharge, relief="flat",
         bg="#1f8a5b", fg="#ffffff", font=(FONT_FAMILY, 9, "bold"),
         padx=12, pady=5, cursor="hand2",
     ).pack(side="left", padx=(6, 0))
@@ -6321,10 +6391,10 @@ def show_activation_dialog(
             if rel.trial_minutes > 0:
                 btn_trial.configure(text=f"免费试用({rel.trial_minutes}分)")
                 btn_trial.pack(side="left", padx=(6, 0))
-                lines.append(f"※ 新人无需卡号也可点击「免费试用」体验 {rel.trial_minutes} 分钟（每台电脑限 1 次）")
+                lines.append(f"※ 新人无需邀请码也可点击「免费试用」体验 {rel.trial_minutes} 分钟（每台电脑限 1 次）")
             if rel.rebind_cooldown_days > 0:
                 lines.append(f"※ 换电脑支持自助换绑（每 {rel.rebind_cooldown_days} 天限 1 次）")
-            notice_var.set("\n".join(lines) if lines else "提示：首次激活后开始计算有效期；续费请点「以卡充卡」叠加天数。")
+            notice_var.set("\n".join(lines) if lines else "提示：首次激活后开始计算有效期；续费请点「邀请码续费」叠加时长。")
 
         try:
             win.after(0, apply_info)

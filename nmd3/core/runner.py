@@ -13,7 +13,7 @@ import numpy as np
 
 from nmd3.core.adb_client import AdbClient
 from nmd3.core.history import HistoryStore
-from nmd3.core.license import require_active_license
+from nmd3.core.license import LicenseError, require_active_license
 from nmd3.core.navigator import (
     ClanWarPreemptError,
     GameNavigator,
@@ -1156,6 +1156,7 @@ class DailyRunner:
                         continue
                     self._clear_skip_signal()
                     self.nav.check_control()
+                    require_active_license()
                     # 5-minute Wudao knockout voting windows cannot wait behind 10+ minutes of other dailies!
                     if not force_single and cls.task_id != WudaoDahuiTask.task_id:
                         self._run_due_scheduled_game_events(only_prefix="wudao_guess_")
@@ -1567,6 +1568,7 @@ class DailyRunner:
         while True:
             try:
                 self.nav.check_control()
+                require_active_license()
                 cn_now = datetime.now(cn_tz)
                 effective_day = (cn_now - timedelta(hours=reset_h, minutes=reset_m)).strftime("%Y-%m-%d")
 
@@ -1853,6 +1855,8 @@ class DailyRunner:
             except StopRequested:
                 logger.info("定时调度已按用户请求停止。")
                 return
+            except LicenseError:
+                raise
             except Exception as e:
                 logger.exception("[定时调度] 本轮巡检出现异常，将在下个周期自动重试: %s", e)
                 try:
