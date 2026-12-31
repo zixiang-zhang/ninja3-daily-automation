@@ -60,6 +60,7 @@ from nmd3.core.config import (
     save_preset,
 )
 from nmd3.core.history import HistoryStore
+from nmd3.core.squad import SQUAD_CHOICES, SUGGESTED_POSITIONS, selected_slot
 from nmd3.core.instance_lock import AlreadyRunningError, InstanceLock
 from nmd3.core.module_harness import (
     MODULE_FRONT_PAGE,
@@ -2974,31 +2975,26 @@ class Nmd3AssistantGUI(tk.Tk):
         self._make_spin(num_row, self._get_int_var("safety.kicked_relogin_minutes", int(saf.get("kicked_relogin_minutes", 60))), 5, 180, 5, 4).pack(side="left")
 
         # 2. Squad Presets
-        v_sq = self._get_bool_var("squad.enabled", sq.get("enabled", False))
         c2 = SectionCard(
-            page,
-            "小队预设切换 (0=不切换, 1~9=对应小队位置)",
-            self.icons,
-            t,
-            master_var=v_sq,
-            tooltip="开启后在进入悬赏、竞技场、深渊、备战或周末活动前自动前往主界面「小队」一键切换指定预设方案。",
+            page, "小队更换", self.icons, t,
+            tooltip="游戏「方案列表」从左到右逐行编号，不含当前装备。未核验使用中会暂停对应战斗。",
         )
         c2.pack(fill="x", pady=(0, 10))
         sq_grid = tk.Frame(c2.body, bg=t["surface"])
         sq_grid.pack(fill="x")
-        sq_items = [
-            ("默认小队位置", "default_slot"),
-            ("新版悬赏位置", "bounty_slot"),
-            ("竞技场位置", "arena_slot"),
-            ("备战副本位置", "clan_prep_slot"),
-            ("深渊挑战位置", "clan_abyss_slot"),
-            ("周末活动位置", "weekend_slot"),
-        ]
-        for idx, (lbl, k) in enumerate(sq_items):
+        for idx, (key, label) in enumerate(SQUAD_CHOICES.items()):
             cell = tk.Frame(sq_grid, bg=t["surface"])
-            cell.grid(row=idx // 2, column=idx % 2, sticky="w", padx=14, pady=4)
-            tk.Label(cell, text=f"{lbl}:", bg=t["surface"], fg=t["text"], font=(FONT_FAMILY, 9), width=13, anchor="w").pack(side="left")
-            self._make_spin(cell, self._get_int_var(f"squad.{k}", int(sq.get(k, 0))), 0, 9, 1, 4).pack(side="left", padx=4)
+            cell.grid(row=idx // 2, column=idx % 2, sticky="w", padx=8, pady=2)
+            cell.grid_columnconfigure(0, minsize=144)
+            self._add_circle(cell, c2, f"squad.active.{key}", label + "位置",
+                             bool(selected_slot(sq, key)), 0, 0)
+            slot = int(sq.get(key, 0)) or SUGGESTED_POSITIONS[key]
+            # Older configs can contain positions 10/11 on accounts with more plans.
+            choices = [str(i) for i in range(1, 12 if slot > 9 else 10)]
+            var = self._get_int_var(f"squad.{key}", slot)
+            self._make_combo(cell, var, choices, width=5).grid(row=0, column=1, padx=(4, 8))
+        self._make_note(c2.body, "各项独立勾选。未勾选的玩法跟随默认小队，默认也未勾选时保持当前小队。"
+                        ).pack(anchor="w", padx=12, pady=5)
 
         # 3. Relay Slots
         c3 = SectionCard(page, "忍者接力槽位", self.icons, t, tooltip="设置各玩法阵亡后自动点击的接力槽位（0=不接力，1=位置1，2=位置2）。")
@@ -3435,15 +3431,6 @@ class Nmd3AssistantGUI(tk.Tk):
             entry_row(c, "执行顺序(逗号分隔):", "parrot.settings.execution_order_text",
                       ",".join(_order_val) if isinstance(_order_val, list) else str(_order_val), width=56)
             note(c, "说明：勾选「启用自定义执行顺序」后按上方列表重排（支持中文模块名或 task_id，逗号分隔），未列出的模块自动排在后面；不勾选则按默认优化顺序执行。")
-
-            sq = sub("squad_extra")
-            c = card("小队预设扩展位置", "常用 6 项小队预设已在上方实现；以下活动专属小队位暂未实现。", unimplemented=True)
-            for name in ("逆袭悬赏位置", "武道会位置", "深渊军团位置", "雪落忍界位置", "藏宝图位置", "决胜狭路位置"):
-                item = sq.get(name, {}) if isinstance(sq.get(name), dict) else {}
-                row = tk.Frame(c.body, bg=c.card_bg)
-                row.pack(fill="x", padx=6, pady=2)
-                self._add_circle(row, c, f"parrot.squad_extra.{name}.enabled", name, bool(item.get("enabled", False)), 0, 0)
-                self._make_spin(row, self._get_int_var(f"parrot.squad_extra.{name}.slot", int(item.get("slot", 1))), 1, 9, width=4).grid(row=0, column=1, padx=(6, 0))
 
             rl = sub("relay_extra")
             c = card("忍者接力扩展位置", "悬赏/竞技场/地区/海音接力已在上方实现；以下玩法独立接力位暂未实现。", unimplemented=True)
@@ -3890,6 +3877,8 @@ class Nmd3AssistantGUI(tk.Tk):
                 s_loc = str(val).strip()
                 target_cfg["daily"]["beast_patrol"]["location"] = s_loc.split(" ", 1)[0] if s_loc else "忍村"
                 continue
+            if k.startswith("squad.") and k[6:] in SQUAD_CHOICES and not 1 <= val <= 11 and strict:
+                raise tk.TclError(f"请重新选择{SQUAD_CHOICES[k[6:]]}位置")
             if k == "assembly.bounty.team_mode_label":
                 s = str(val)
                 target_cfg["assembly"]["bounty"]["team_mode"] = "create_room" if ("创建" in s or "开房" in s) else "quick_join"

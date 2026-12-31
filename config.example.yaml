@@ -24,14 +24,22 @@ safety:
   ocr_backend: auto
   action_delay_ms: 120
 squad:
-  enabled: false
-  # 0=保持当前装备；1=方案列表中第一项（不含当前装备）。挂机开始和武道结束后核验恢复。
+  # 位置 1~9 按方案列表逐行编号，不含当前装备。各行独立勾选，未勾选的玩法跟随默认。
+  # active 未指定的行沿用旧版正数位置。例如 active: {arena_slot: false} 保留数字并取消勾选。
+  active: {}
   default_slot: 0
-  bounty_slot: 0
-  arena_slot: 0
-  clan_prep_slot: 0
   clan_abyss_slot: 0
+  mode_3v3_slot: 0
+  arena_slot: 0
   weekend_slot: 0
+  bounty_slot: 0
+  counter_bounty_slot: 0
+  clan_prep_slot: 0
+  wudao_slot: 0
+  treasure_map_slot: 0
+  abyss_legion_slot: 0
+  xialu_slot: 0
+  snow_slot: 0
 schedule:
   mode: once
   daemon_poll_minutes: 15
@@ -503,25 +511,6 @@ parrot:
     execution_order_enabled: false
     execution_order: []
     region_hangup_duration: 30分钟
-  squad_extra:
-    逆袭悬赏位置:
-      enabled: false
-      slot: 1
-    武道会位置:
-      enabled: false
-      slot: 7
-    深渊军团位置:
-      enabled: false
-      slot: 9
-    雪落忍界位置:
-      enabled: false
-      slot: 2
-    藏宝图位置:
-      enabled: false
-      slot: 1
-    决胜狭路位置:
-      enabled: false
-      slot: 1
   relay_extra:
     深渊挑战接力:
       enabled: false

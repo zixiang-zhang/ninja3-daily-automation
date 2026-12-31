@@ -38,6 +38,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
 from nmd3.core.navigator import ClanWarPreemptError, GameNavigator, KickedOfflineError, StopRequested
+from nmd3.core.squad import squad_slot
 
 logger = logging.getLogger("nmd3.tasks.parrot_parity")
 
@@ -438,6 +439,8 @@ class SafeEventTask(BaseTask):
         return TaskResult(self.display_name, status, "；".join(details), details=details)
 
     def run(self) -> TaskResult:
+        if self.auto_combat and (blocked := self.prepare_squad()):
+            return blocked
         state, details = self._enter_event()
         if state == "absent":
             # 找不到入口可能是活动未开，也可能是入口词/OCR 未命中；入口未经
@@ -503,6 +506,7 @@ class JueshengXialuTask(SafeEventTask):
     当时无决胜狭路卡（时段/版本原因待开放验证），故决斗场优先、其余 hub 兜底。"""
 
     task_id = "juesheng_xialu"
+    squad_key = "xialu_slot"
     checkpoint_exempt = True  # New event/league rewards may unlock later; only verified claims are acted on.
     display_name = "决胜狭路(活动巡检领奖/可选自动战斗)"
     parity_key = "juesheng_xialu"
@@ -638,17 +642,7 @@ class SnowRealmDailyTask(SafeEventTask):
     hub_key = "assembly"
     unverified = False
 
-    def required_squad_slot(self) -> int:
-        sq = self.cfg.get("squad", {}) or {}
-        if not bool(sq.get("enabled", False)):
-            return 0
-        sx = ((self.cfg.get("parrot", {}) or {}).get("squad_extra", {}) or {}).get("雪落忍界位置", {}) or {}
-        if bool(sx.get("enabled", False)):
-            try:
-                return max(0, min(11, int(sx.get("slot", 0))))
-            except (TypeError, ValueError):
-                return 0
-        return 0
+    squad_key = "snow_slot"
 
     # 通用多人/单人BOSS日常活动界面坐标（1280x720，后续同类换皮活动可直接复用）
     MULTI_TASK_BTN = (1096, 72)
@@ -2704,9 +2698,8 @@ class SnowRealmDailyTask(SafeEventTask):
         return False,"多人到达配置时限，累计伤害及档位奖励待核验"
 
     def run(self) -> TaskResult:
-        req_slot = self.required_squad_slot()
-        if req_slot > 0:
-            self.nav.switch_squad_preset(req_slot)
+        if self.auto_combat and (blocked := self.prepare_squad()):
+            return blocked
         state, details = self._enter_event()
         if state == "absent":
             return self._finish("partial", details + ["集会所未找到雪落忍界/限时活动入口（活动未开或入口未核验），未核验完成，下次重试"])
@@ -2935,6 +2928,7 @@ class WudaoDahuiTask(SafeEventTask):
     """
 
     task_id = "wudao_dahui"
+    squad_key = "wudao_slot"
     display_name = "武道大会"
     # The short scheduled voting windows must not start a points match.
     knockout_only = False
@@ -3130,6 +3124,7 @@ class WudaoDahuiTask(SafeEventTask):
         # of another character, currency or other confirmation is permitted.
         self.nav.tap(confirm.cx,confirm.cy,wait=1.2,check_drift=False)
         self._wudao_character_changed=True
+        self.nav._verified_squad_slot = None
         logger.info("[武道大会] %s组游戏指定出战忍者确认（免费，等待详情核验）",group)
         return True
 
@@ -4704,6 +4699,9 @@ class WudaoDahuiTask(SafeEventTask):
     def run(self):
         self._wudao_top_recheck=False
         self._wudao_character_changed=False
+        playing = self.auto_combat and not self.knockout_only
+        if playing and (blocked := self.prepare_squad()):
+            return blocked
         state,details=self._enter_event()
         if state!="entered":
             return super()._finish("error" if state=="hub_error" else "partial",
@@ -4780,9 +4778,8 @@ class WudaoDahuiTask(SafeEventTask):
         else:
             result=super()._finish("partial" if incomplete else "skipped",
                                     details+["待后续赛事阶段或时间窗口复核"])
-        squad=self.cfg.get("squad",{}) or {}
-        default_slot=int(squad.get("default_slot",0)) if squad.get("enabled",False) else 0
-        if (points_entered or self._wudao_character_changed) and default_slot>0:
+        default_slot = squad_slot(self.cfg)
+        if (self._wudao_character_changed or (playing and self.required_squad_slot() != default_slot)) and default_slot > 0:
             # Wudao chooses a temporary required ninja. Restore the user's
             # saved daily squad before handing control to the next module.
             if self.nav.switch_squad_preset(default_slot):

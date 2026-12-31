@@ -11,6 +11,8 @@ from typing import Any, Dict, Optional
 
 import yaml
 
+from nmd3.core.squad import SQUAD_CHOICES, migrate_squad_config
+
 logger = logging.getLogger("nmd3.config")
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -179,15 +181,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "execution_order": [],  # task_id列表，如["clan_daily","mode_3v3","region_hangup"]；未列出的按内置序排在后面
             "region_hangup_duration": "30分钟",
         },
-        "squad_extra": {
-            # 设置页小队更换补齐项(现有 squad 组只覆盖6项)，TODO 未接线
-            "逆袭悬赏位置": {"enabled": False, "slot": 1},
-            "武道会位置": {"enabled": False, "slot": 7},
-            "深渊军团位置": {"enabled": False, "slot": 9},
-            "雪落忍界位置": {"enabled": False, "slot": 2},
-            "藏宝图位置": {"enabled": False, "slot": 1},
-            "决胜狭路位置": {"enabled": False, "slot": 1},
-        },
         "relay_extra": {
             # 设置页忍者接力补齐项，TODO 未接线；slot2="无"表示无第二接力
             "深渊挑战接力": {"enabled": False, "slot1": "位置1", "slot2": "位置1"},
@@ -223,16 +216,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "ocr_backend": "auto",  # "auto"(优先RapidOCR离线高精度，未装回退WinRT) / "rapidocr" / "winrt"
         "action_delay_ms": 120,  # Base delay jitter for human-like pacing
     },
-    "squad": {
-        # Per-mode squad preset slot (0 = 不切换/保持当前小队, 1~9 = 方案列表从左到右逐行编号（不计当前装备）)
-        "enabled": False,
-        "default_slot": 0,
-        "bounty_slot": 0,
-        "arena_slot": 0,
-        "clan_prep_slot": 0,
-        "clan_abyss_slot": 0,
-        "weekend_slot": 0,
-    },
+    "squad": {**dict.fromkeys(SQUAD_CHOICES, 0), "active": {}},
     "schedule": {
         "mode": "once",  # "once" or "daemon"
         "daemon_poll_minutes": 15,  # Re-check patrol/cabin/reset timers in daemon mode
@@ -680,6 +664,7 @@ def load_config(path: str | Path) -> Dict[str, Any]:
                 break
         if isinstance(node, dict):
             node.pop(parts[-1], None)
+    migrate_squad_config(user_cfg)
     merged = deep_merge(DEFAULT_CONFIG, user_cfg)
     return _coerce_like(DEFAULT_CONFIG, merged, "config")
 

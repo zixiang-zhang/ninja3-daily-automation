@@ -7,6 +7,7 @@ from datetime import datetime, timezone, timedelta
 from typing import List, Tuple
 
 from nmd3.core.navigator import GameNavigator
+from nmd3.core.squad import event_slot
 from nmd3.tasks.base import BaseTask, TaskResult
 
 logger = logging.getLogger("nmd3.tasks.weekend")
@@ -49,9 +50,7 @@ class WeekendEventTask(BaseTask):
     def _verify_event_page(self, label: str) -> bool:
         return self._verify_event_frame(label, self.nav.capture(check_drift=False))
 
-    def required_squad_slot(self) -> int:
-        sq = self.cfg.get("squad", {})
-        return int(sq.get("weekend_slot", 0)) if bool(sq.get("enabled", False)) else 0
+    squad_key = "weekend_slot"
 
     def is_enabled(self) -> bool:
         return bool(self.cfg.get("assembly", {}).get("weekend_events", {}).get("enabled", True))
@@ -111,13 +110,7 @@ class WeekendEventTask(BaseTask):
                 break
         return claimed, unverified
 
-    def run(self) -> TaskResult:
-        w_cfg = self.cfg.get("assembly", {}).get("weekend_events", {})
-        self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("weekend_slot", 0)))
-
-        if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly"}):
-            return TaskResult(self.display_name, "error", "无法进入集会所")
-
+    def _find_event_card(self):
         # Dynamically scan Assembly carousel BOTH left and right (hub reuse may start scrolled right!)
         matched_name = ""
         card_box = None
@@ -155,6 +148,13 @@ class WeekendEventTask(BaseTask):
                 if card_box is not None or self.nav.vision.screen_diff(prev_im, img, roi=(150, 100, 1265, 660)) < 1.5:
                     break
 
+        return card_box, matched_name, is_settled, has_dot
+
+    def run(self) -> TaskResult:
+        w_cfg = self.cfg.get("assembly", {}).get("weekend_events", {})
+        if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly"}):
+            return TaskResult(self.display_name, "error", "无法进入集会所")
+        card_box, matched_name, is_settled, has_dot = self._find_event_card()
         if card_box is None:
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             # 工作日无周末活动属预期跳过；周末找不到卡片可能是 OCR/页面
@@ -166,6 +166,15 @@ class WeekendEventTask(BaseTask):
             return TaskResult(self.display_name, "ok", "非周末时段，集会所无周末活动，跳过")
 
         label = matched_name or "周末活动"
+        slot = event_slot(self.cfg, label, "weekend_slot")
+        if slot and not is_settled and w_cfg.get("auto_play_matches", False):
+            if blocked := self.prepare_squad(slot, label):
+                return blocked
+            if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly"}):
+                return TaskResult(self.display_name, "partial", "切队后未能回到集会所")
+            card_box, current, is_settled, has_dot = self._find_event_card()
+            if card_box is None or current != label:
+                return TaskResult(self.display_name, "partial", f"切队后未核验原活动「{label}」")
         tap_x = min(1220, max(200, card_box.cx))
         tap_y = min(500, max(320, card_box.cy + 160)) if card_box.cy < 300 else min(500, max(280, card_box.cy))
         logger.info("[周末活动] 动态定位到活动卡片「%s」(%d, %d, 红点=%s, 已结算=%s)，进入检查领奖...", label, tap_x, tap_y, has_dot, is_settled)

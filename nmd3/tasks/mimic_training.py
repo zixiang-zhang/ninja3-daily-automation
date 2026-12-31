@@ -33,6 +33,7 @@ logger = logging.getLogger("nmd3.tasks.mimic_training")
 
 class MimicTrainingTask(BaseTask):
     task_id = "mimic_training"
+    squad_key = "default_slot"
     display_name = "拟态特训(普通模式/云游商人每日任务)"
     hub_key = "assembly"
     idempotent = False
@@ -1165,6 +1166,8 @@ class MimicTrainingTask(BaseTask):
         combat_mode = str((self.cfg.get("region", {}) or {}).get("combat_mode", "auto"))
         relay_on, relay_slot = self._relay_settings()
 
+        if blocked := self.prepare_squad():
+            return blocked
         if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "mimic_training"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 

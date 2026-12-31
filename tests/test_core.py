@@ -1197,7 +1197,16 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 # 旧预留卡密输入框已由独立的授权面板替代，不将邀请码写入日常配置。
                 assert "parrot.verify.card_key" not in app.vars
                 assert app._lic_status_label.winfo_exists() and app._btn_check_update.winfo_exists()
-                assert len([k for k in app.vars if k.startswith("parrot.")]) == 176, [k for k in app.vars if k.startswith("parrot.")]
+                # 6 个扩展玩法的勾选框、位置下拉都已并入引擎的 13 行小队设置。
+                assert len([k for k in app.vars if k.startswith("parrot.")]) == 164
+                assert "squad.enabled" not in app.vars
+                assert len([k for k in app.vars if k.startswith("squad.active.")]) == 13
+                assert app.vars["squad.mode_3v3_slot"].get() == 3
+                assert not app.vars["squad.active.mode_3v3_slot"].get()
+                app.vars["squad.active.mode_3v3_slot"].set(True)
+                app.vars["squad.mode_3v3_slot"].set(8)
+                assert app._effective_test_cfg()["squad"]["mode_3v3_slot"] == 8
+                assert app._effective_test_cfg()["squad"]["active"]["mode_3v3_slot"] is True
                 # 去重/精简删除的控件不再出现：定时/单次总开关、雪落多人/单人重复开关、
                 # 工坊赏金重复下拉、混团本参战箱子重复开关、老板娘答题策略
                 for _gone in ("parrot.daily.timed_enabled", "parrot.daily.single_enabled",
@@ -7066,13 +7075,12 @@ def test_snow_realm_solo_buddha_hall_and_multi_milestone_claiming():
     )
     assert has_pending == [("怪物", 0, 3)], has_pending
 
-    # 4. required_squad_slot honors squad.enabled AND parrot.squad_extra.雪落忍界位置!
+    # 4. 独立的雪落方案不受旧总开关影响，关闭后跟随默认。
     cfg_sq = copy.deepcopy(DEFAULT_CONFIG)
-    cfg_sq["squad"]["enabled"] = False
-    cfg_sq["parrot"]["squad_extra"]["雪落忍界位置"] = {"enabled": True, "slot": 4}
-    assert SnowRealmDailyTask(cr_nav, cfg_sq).required_squad_slot() == 0
-    cfg_sq["squad"]["enabled"] = True
+    cfg_sq["squad"].update(enabled=False, default_slot=1, snow_slot=4)
     assert SnowRealmDailyTask(cr_nav, cfg_sq).required_squad_slot() == 4
+    cfg_sq["squad"]["active"]["snow_slot"] = False
+    assert SnowRealmDailyTask(cr_nav, cfg_sq).required_squad_slot() == 1
 
     # 5. _inspect_multi_milestone_slot + _claim_multi_milestones:
     #    Claimed (dark) vs Claimable (golden glowing border) -> claims 150万 & 300万 ONE BY ONE, closing 恭喜获得 each time!

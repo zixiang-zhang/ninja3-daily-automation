@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 
 from .adb_client import AdbClient
+from .squad import squad_slot, event_slot
 from .vision import ROI, VisionEngine, imwrite_unicode
 
 logger = logging.getLogger("nmd3.nav")
@@ -270,6 +271,8 @@ class GameNavigator:
         )
         self.auto_reject_invite: bool = bool(self.safety.get("auto_reject_invite", True))
         self._in_invite_battle: bool = False
+        self._verified_squad_slot = None
+        self._switching_squad = False
         self._invite_interrupted_task: bool = False
         prof_name = str(self.safety.get("speed_profile", "normal")).strip().lower()
         self.speed_profile: str = prof_name if prof_name in self.SPEED_PROFILES else "normal"
@@ -924,6 +927,8 @@ class GameNavigator:
             or ("声望" in txt and any(k in txt for k in ("副本", "已刷新", "巳刷新", "公告")))
         ):
             return "clan"
+        if "小队更换" in txt and ("默认小队位置" in txt or "备战副本位置" in txt):
+            return "unknown"  # 外部工具的“备战副本位置”不是游戏家族大厅
         if any(k in txt for k in ("备战副本", "深渊冒险", "全族进度", "个人累计进度")):
             return "clan_prep"
 
@@ -1028,6 +1033,7 @@ class GameNavigator:
         ):
             self._last_fg_check_ts = now
             if not self.adb.is_game_foreground():
+                self._verified_squad_slot = None
                 if not self.auto_launch_game:
                     logger.warning("游戏不在前台且 auto_launch_game=False，不自动启动")
                 else:
@@ -1062,6 +1068,7 @@ class GameNavigator:
                         logger.warning("[卡屏重启] 画面连续 %ds 无变化，但 auto_launch_game=False，不自动重启游戏。", freeze_sec)
                     else:
                         logger.warning("[卡屏重启] 画面连续 %ds 无变化，强制重启游戏恢复...", freeze_sec)
+                        self._verified_squad_slot = None
                         self.adb.force_stop_game()
                         self.sleep(3.0)
                         self.adb.launch_game()
@@ -1751,7 +1758,7 @@ class GameNavigator:
                     in_cw_guard = bool(p_chk())
                 except Exception:
                     pass
-        if force_reject or in_cw_guard:
+        if force_reject or in_cw_guard or getattr(self, "_switching_squad", False):
             logger.info("[防打断] 启动/家族战期间检测到组队邀请(%s)，立即点击「拒绝」(%d,%d)确保不卡死！",
                         mid_txt[:28], rej_xy[0], rej_xy[1])
             prev_inh = bool(getattr(self, "_preempt_inhibited", False))
@@ -1763,12 +1770,20 @@ class GameNavigator:
             return True, (self.adb.screencap() if self.adb is not None else img)
 
         inv_kind = self.classify_team_invite(mid_txt)
+        label = ""
         if self.auto_accept_clan_bounty_invite and inv_kind in ("clan_boss", "bounty"):
             label = "家族首领" if inv_kind == "clan_boss" else "悬赏令"
-            return True, self._accept_and_play_invite(img, label)
-        accept_ev = self._seasonal_accept_invite_event(mid_txt)
-        if accept_ev and inv_kind != "bounty":
-            return True, self._accept_and_play_invite(img, accept_ev)
+        elif inv_kind != "bounty":
+            label = self._seasonal_accept_invite_event(mid_txt)
+        if label:
+            # An invitation covers the home controls. Leaving to switch would dismiss it.
+            cfg = getattr(self, "cfg", {})
+            slot = squad_slot(cfg, "bounty_slot") if inv_kind == "bounty" else event_slot(cfg, label)
+            if slot == 0 or (slot > 0 and getattr(self, "_verified_squad_slot", None) == slot):
+                return True, self._accept_and_play_invite(img, label)
+            logger.warning("[小队切换] %s邀请需要方案%d，当前未核验，跳过本次邀请", label, slot)
+            self.tap(rej_xy[0], rej_xy[1], wait=0.9, check_drift=False)
+            return True, (self.adb.screencap() if self.adb is not None else img)
 
         is_invite_text = ocr_confirmed_invite or any(
             k in mid_txt
@@ -3406,7 +3421,17 @@ class GameNavigator:
         if slot_index==0:return True
         if not isinstance(slot_index,int) or isinstance(slot_index,bool) or not 1<=slot_index<=11:
             logger.warning("[小队切换] 非法预设槽位 %r，跳过切队。",slot_index);return False
-        if not self.cfg.get("squad",{}).get("enabled",False):return True
+        self._verified_squad_slot = None
+        self._switching_squad = True
+        try:
+            if not self._activate_squad_preset(slot_index):
+                return False
+            self._verified_squad_slot = slot_index
+            return True
+        finally:
+            self._switching_squad = False
+
+    def _activate_squad_preset(self, slot_index: int) -> bool:
         if not self.goto_home_entry("squad",wait=1.8,expected_pages={"squad"}):
             logger.warning("[小队切换] 无法进入小队搭配界面");return False
         def raw():return self.capture(handle_interrupts=False,check_drift=False)

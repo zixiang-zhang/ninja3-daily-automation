@@ -13,6 +13,7 @@ import numpy as np
 
 from nmd3.core.adb_client import AdbClient
 from nmd3.core.history import HistoryStore
+from nmd3.core.squad import squad_slot
 from nmd3.core.license import LicenseError, require_active_license
 from nmd3.core.navigator import (
     ClanWarPreemptError,
@@ -1028,15 +1029,16 @@ class DailyRunner:
             # scheduled preemption result that happens to share its display name.
             setattr(self.nav, "_preempt_inhibited", True)
 
-        squad_start_failed=False
+        # Confirm the chosen plan at each actual combat entry. An unavailable default
+        # must not abort unrelated rewards or a mode with its own valid plan.
+        if target_set is None:
+            self.nav._verified_squad_slot = None
         try:
-            sq_cfg = self.cfg.get("squad", {})
-            default_slot = int(sq_cfg.get("default_slot", 0)) if bool(sq_cfg.get("enabled", False)) else 0
-            if target_set is None and default_slot > 0:
+            default_slot = squad_slot(self.cfg)
+            if target_set is None and default_slot > 0 and self.cfg.get("safety", {}).get("auto_accept_clan_bounty_invite", True):
+                # A popup covers the controls needed to switch, so prepare for incoming invites first.
                 if not self.nav.switch_squad_preset(default_slot):
-                    squad_start_failed=True
-                    raise RuntimeError(f"挂机前默认小队方案{default_slot}未核验启用，已暂停，避免用错阵容")
-
+                    logger.warning("[小队切换] 默认方案%d未核验，暂停接战，各战斗模块入场前单独复核", default_slot)
             if target_set is not None:
                 reg = get_task_registry()
                 ordered_classes: List[Type[BaseTask]] = [cls for cls in TASK_CLASSES if cls.task_id in target_set]
@@ -1470,9 +1472,9 @@ class DailyRunner:
                 # After Stop / 顶号, do NOT keep clicking (squad switch /
                 # return-home) on whatever screen is showing.
                 try:
-                    sq_cfg = self.cfg.get("squad", {})
-                    default_slot = int(sq_cfg.get("default_slot", 0)) if bool(sq_cfg.get("enabled", False)) else 0
-                    if target_set is None and default_slot > 0 and not squad_start_failed:
+                    default_slot = squad_slot(self.cfg)
+                    active = getattr(self.nav, "_verified_squad_slot", None)
+                    if target_set is None and default_slot > 0 and active and active != default_slot:
                         if not self.nav.switch_squad_preset(default_slot):
                             logger.warning("[小队切换] 收尾默认方案%d未核验恢复，下轮开始前重新核验",default_slot)
                     self.nav.return_home(max_steps=5)

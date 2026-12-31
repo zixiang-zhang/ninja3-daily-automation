@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 from nmd3.tasks import ssplus
+from nmd3.core.squad import squad_slot
 
 from nmd3.core.navigator import (GameNavigator, arena_rank_rise_text, arena_rank_rise_layout, handle_arena_rank_rise,
     snow_spectate_scoreboard_layout, dismiss_snow_spectate_board,
@@ -3580,9 +3581,26 @@ class BaseTask(ABC):
         # Set True automatically by DailyRunner when the next enabled task shares the same hub_key!
         self.stay_in_hub: bool = False
 
+    # None denotes a non-combat task. A combat task without a dedicated position uses default_slot.
+    squad_key: Optional[str] = None
+
     def required_squad_slot(self) -> int:
-        """Return >0 if this task needs a Home-screen squad preset switch before entering its hub."""
-        return 0
+        """Also used by the runner to decide whether the next task can reuse this hub."""
+        return squad_slot(self.cfg, self.squad_key) if self.squad_key else 0
+
+    def prepare_squad(self, slot: Optional[int] = None, label: str = "") -> Optional[TaskResult]:
+        """Run before entering a combat lobby, including single-module and maintenance paths."""
+        slot = self.required_squad_slot() if slot is None else slot
+        if slot == 0:
+            return None
+        name = label or self.display_name
+        logger.info("[小队切换] %s 开战前核验方案%d", name, slot)
+        if slot > 0 and self.nav.switch_squad_preset(slot):
+            return None
+        reason = f"小队方案{slot}未核验启用" if slot > 0 else "小队位置无效，未核验"
+        note = f"{name}：{reason}，已中止本次战斗"
+        logger.warning("[小队切换] %s", note)
+        return TaskResult(self.display_name, "partial", note, details=[note], write_checkpoint=False)
 
     @abstractmethod
     def is_enabled(self) -> bool:

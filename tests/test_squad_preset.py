@@ -7,10 +7,15 @@ from nmd3.core.navigator import GameNavigator
 from nmd3.core.vision import TextBox
 
 class SquadPresetTests(unittest.TestCase):
-    def test_zero_and_disabled_do_not_open_game(self):
-        nav=object.__new__(GameNavigator);nav.cfg={"squad":{"enabled":False}};nav.goto_home_entry=Mock()
-        self.assertTrue(nav.switch_squad_preset(0));self.assertTrue(nav.switch_squad_preset(1))
-        self.assertFalse(nav.switch_squad_preset(12));nav.goto_home_entry.assert_not_called()
+    def test_zero_skips_but_old_master_cannot_bypass_verification(self):
+        nav = object.__new__(GameNavigator)
+        nav.cfg = {"squad": {"enabled": False}}
+        nav.goto_home_entry = Mock(return_value=False)
+        self.assertTrue(nav.switch_squad_preset(0))
+        self.assertFalse(nav.switch_squad_preset(12))
+        nav.goto_home_entry.assert_not_called()
+        self.assertFalse(nav.switch_squad_preset(1))
+        nav.goto_home_entry.assert_called_once()
 
     def test_using_badge_must_belong_to_selected_name(self):
         nav=object.__new__(GameNavigator)

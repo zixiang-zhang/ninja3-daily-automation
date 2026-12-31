@@ -64,9 +64,13 @@ class ArenaDailyTask(BaseTask):
             return False
         return True
 
+    squad_key = "arena_slot"
+
     def required_squad_slot(self) -> int:
-        sq = self.cfg.get("squad", {})
-        return int(sq.get("arena_slot", 0)) if bool(sq.get("enabled", False)) else 0
+        arena = self.cfg.get("duel", {}).get("arena", {})
+        if arena.get("first_group_entry", True) or arena.get("run_until_weekly_done", True):
+            return super().required_squad_slot()
+        return 0
 
     # Right-side 周常挑战 3 rows on Arena main screen (calibrated on exp_hub2_arena_inner.png)
     WEEKLY_ROW_BANDS = [(170, 260), (265, 355), (360, 450)]
@@ -1497,7 +1501,8 @@ class ArenaDailyTask(BaseTask):
 
     def run(self) -> TaskResult:
         a_cfg = self.cfg.get("duel", {}).get("arena", {})
-        self.nav.switch_squad_preset(self.required_squad_slot())  # 尊重小队总开关
+        if blocked := self.prepare_squad():
+            return blocked
         img, duel_hint_in_group, error = self._enter_arena_lobby()
         if img is None:
             self.nav.exit_to_hub_or_home("duel", self.stay_in_hub)
@@ -1777,6 +1782,7 @@ class Mode3v3Task(BaseTask):
     """
 
     task_id = "mode_3v3"
+    squad_key = "mode_3v3_slot"
     display_name = "3V3奖励领取"
     hub_key = "duel"
     idempotent = False
@@ -3384,6 +3390,9 @@ class Mode3v3Task(BaseTask):
                 "skipped",
                 "3V3匹配赛当前未开放（北京时间：周一至周五11:00-23:00、周六至周日11:00-20:00）；待开放后定时补做",
             )
+        if m3.get("auto_match_enabled", False) and not m3.get("claim_rewards_only", False):
+            if blocked := self.prepare_squad(label="3V3匹配"):
+                return blocked
         if not self.nav.enter_or_reuse_hub("duel", wait=1.5, expected_pages={"duel", "mode_3v3"}):
             return TaskResult(self.display_name, "error", "无法进入决斗场")
         img = self.nav.capture()

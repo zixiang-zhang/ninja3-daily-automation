@@ -474,6 +474,7 @@ class FriendRiceBallTask(BaseTask):
 
 class RankPrestigeTask(BaseTask):
     task_id = "rank_prestige_claim"
+    squad_key = "arena_slot"
     display_name = "忍阶每日任务与声望宝箱"
 
     def is_enabled(self) -> bool:
@@ -873,6 +874,7 @@ class RankPrestigeTask(BaseTask):
 
         auto_do = bool(self.cfg.get("daily", {}).get("rank_auto_do_daily_quests", True))
         arena_runs_done = 0
+        arena_squad_checked = False
         rice_ball_shortage = False
         on_rank_page = True
         logged_initial_quests = False
@@ -924,6 +926,15 @@ class RankPrestigeTask(BaseTask):
                         continue
                     is_arena_quest = any(k in q_txt for k in ("竞技场", "竞技", "跑酷", "场酷", "酷1次", "酷2次", "酷3次", "经典模式", "疾风模式"))
                     if is_arena_quest and not arena_blocked and not rice_ball_shortage:
+                        if not arena_squad_checked and self.required_squad_slot():
+                            if blocked := self.prepare_squad(label="忍阶竞技场"):
+                                return blocked
+                            arena_squad_checked = True
+                            # Switching left the rank page. Re-read the quest before using any coordinates.
+                            if not self._open_next_rank_page():
+                                return TaskResult(self.display_name, "partial", "切队后未核验回到忍阶页面")
+                            claimed_in_place = True
+                            break
                         res_arena = self._do_arena_run_from_rank(tap_xy, q_txt)
                         navigated_away = True
                         if res_arena == "ok":

@@ -119,9 +119,8 @@ class BountyDailyTask(BaseTask):
         "清理自持普通 S 仅在勾选时经「我的召令悬赏」点 S 卡本身，绝不碰 SS/SS+ 卷轴",
     )
 
-    def required_squad_slot(self) -> int:
-        sq = self.cfg.get("squad", {})
-        return int(sq.get("bounty_slot", 0)) if bool(sq.get("enabled", False)) else 0
+    squad_key = "bounty_slot"
+    _resume_blocked: Optional[TaskResult] = None
 
     def _current_game_day(self) -> str:
         """Effective game day rolled over at daily reset (default 05:05) so unlimited camping yields for new day."""
@@ -266,6 +265,9 @@ class BountyDailyTask(BaseTask):
         if not callable(maint_fn):
             return False
         maint_fn(reason)
+        if blocked := self.prepare_squad(label="悬赏巡检后续跑"):
+            self._resume_blocked = blocked
+            return False
         if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "bounty"}):
             return False
         if self._enter_bounty_hall() is None:
@@ -2795,7 +2797,16 @@ class BountyDailyTask(BaseTask):
 
     def run(self) -> TaskResult:
         b_cfg = self.cfg.get("assembly", {}).get("bounty", {})
-        self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("bounty_slot", 0)))
+        self._resume_blocked = None
+        grades = {str(g).upper() for g in b_cfg.get("target_grades", ["A", "S", "SS+"])}
+        will_fight = (
+            (b_cfg.get("auto_join_daily", True) and b_cfg.get("team_mode") != "call_only"
+             and bool(grades & {"A", "B", "C", "D"}))
+            or (b_cfg.get("join_call_bounty", True) and "S" in grades)
+            or b_cfg.get("clear_own_s_bounty", False)
+        )
+        if will_fight and (blocked := self.prepare_squad()):
+            return blocked
         if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "bounty"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
@@ -2830,8 +2841,7 @@ class BountyDailyTask(BaseTask):
         # Step 2: 每日悬赏 — enter to claim daily free +1 & fight ALL remaining until 0!
         #         Fast-skip unrolling 每日悬赏 ONLY when hall already shows 0 AND free count isn't needed.
         want_free = bool(b_cfg.get("claim_free_reward_count", True))
-        raw_grades_all = [str(g).upper() for g in b_cfg.get("target_grades", ["A", "S", "SS+"])]
-        daily_grades_selected = [g for g in raw_grades_all if g in ("D", "C", "B", "A")]
+        daily_grades_selected = grades & {"D", "C", "B", "A"}
         want_fight = bool(b_cfg.get("auto_join_daily", True)) and bool(daily_grades_selected)
         need_enter_daily = (
             want_free
@@ -2854,6 +2864,8 @@ class BountyDailyTask(BaseTask):
                     details.append("普通每日悬赏已按设置跳过")
                 else:
                     won_cnt, final_rem = self._run_daily_bounties(b_cfg)
+                    if self._resume_blocked:
+                        return self._resume_blocked
                     daily_final_rem = final_rem
                     if final_rem is None:
                         # Unread remaining count is NOT 已打完/已为0.
@@ -2892,7 +2904,7 @@ class BountyDailyTask(BaseTask):
         # Step 4: Daily S 召令悬赏 (driven directly by 'S' in target_grades; camps until S==0, 0s fast-exit if already 0!)
         #         Rare weekly SS+ & infinite Helper are handled at tail end (CallBountyCampTask) so easy dailies run first!
         if b_cfg.get("join_call_bounty", True):
-            want_s = "S" in raw_grades_all
+            want_s = "S" in grades
             if want_s:
                 if rem_s_hall == 0:
                     ss_note = f"，SS+剩余:{rem_ss_hall}(留待尾置无限专蹲SS+)" if rem_ss_hall is not None else ""
@@ -2902,11 +2914,13 @@ class BountyDailyTask(BaseTask):
                         details.append(f"S召令已为0(直接跳过{ss_note})")
                 else:
                     ok_call, call_msg = self._try_snatch_call_bounty(b_cfg, override_grades=["S"])
+                    if self._resume_blocked:
+                        return self._resume_blocked
                     if call_msg:
                         details.append(call_msg)
                     if not ok_call:
                         has_unverified = True
-            elif "SS+" in raw_grades_all:
+            elif "SS+" in grades:
                 details.append(f"SS+悬赏(剩余:{rem_ss_hall if rem_ss_hall is not None else '?'})留待「尾置无限专蹲SS+」处理")
 
         # Step 4.5: Optional clear own S bounty scrolls in 我的召令悬赏
@@ -2947,6 +2961,7 @@ class CallBountyCampTask(BaseTask):
     """
 
     task_id = "call_bounty_camp"
+    squad_key = "bounty_slot"
     display_name = "尾置无限专蹲SS+与帮打工具人(含定时穿插)"
 
     @staticmethod
@@ -2985,7 +3000,8 @@ class CallBountyCampTask(BaseTask):
         want_ss = self._wants_ss_camp(b_cfg)
         want_helper = self._wants_helper(b_cfg)
 
-        self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("bounty_slot", 0)))
+        if blocked := self.prepare_squad():
+            return blocked
         if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly", "bounty"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")
 
@@ -3012,6 +3028,8 @@ class CallBountyCampTask(BaseTask):
                     override_grades=["SS+"],
                     timeout_sec_override=camp_minutes * 60,
                 )
+                if helper._resume_blocked:
+                    return helper._resume_blocked
                 if msg_ss:
                     details.append(msg_ss)
                 if not ok_ss:
@@ -3029,6 +3047,8 @@ class CallBountyCampTask(BaseTask):
                         self.nav.return_home()
                         return TaskResult(self.display_name, "partial", "；".join(details), details=details)
             helped = helper._run_helper_bounties(b_cfg)
+            if helper._resume_blocked:
+                return helper._resume_blocked
             mode_tag = "".join(BountyDailyTask.parse_helper_grades(b_cfg))
             details.append(f"悬赏帮打工具人({mode_tag})完成 {helped} 场")
 
@@ -3038,6 +3058,7 @@ class CallBountyCampTask(BaseTask):
 
 class WorkshopDailyTask(BaseTask):
     task_id = "workshop_daily"
+    squad_key = "default_slot"
     display_name = "创意工坊每日地图(+10试炼)"
     hub_key = "assembly"
 
@@ -3102,6 +3123,8 @@ class WorkshopDailyTask(BaseTask):
         return False
 
     def run(self) -> TaskResult:
+        if blocked := self.prepare_squad():
+            return blocked
         w_cfg = self.cfg.get("assembly", {}).get("workshop_daily", {})
         if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "workshop"}):
             return TaskResult(self.display_name, "error", "无法进入集会所")

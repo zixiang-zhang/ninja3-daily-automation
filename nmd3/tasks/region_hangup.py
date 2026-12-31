@@ -24,6 +24,7 @@ import numpy as np
 
 from nmd3.core.navigator import ClanWarPreemptError, GameNavigator, KickedOfflineError, StopRequested
 from nmd3.tasks.base import BaseTask, BossRoomHelper, CombatAdapter, TaskResult, read_zones_safe
+from nmd3.core.squad import squad_slot, event_slot
 
 logger = logging.getLogger("nmd3.tasks.region")
 
@@ -755,6 +756,7 @@ class RegionHangupTask(BaseTask):
     """Province-agnostic Region Chat BOSS & Activity recruitment monitor + optional auto-shout."""
 
     task_id = "region_hangup"
+    squad_key = "default_slot"
     display_name = "地区频道首领/活动玩法挂机"
     hub_key = "chat"
     idempotent = False  # joins fights / shouts; never replay whole task after an error
@@ -1343,6 +1345,41 @@ class RegionHangupTask(BaseTask):
                     cats.add(f"event:{ev_name}")
         return cats
 
+    def _category_slot(self, category: str) -> int:
+        if category.startswith("clan_bounty_"):
+            return squad_slot(self.cfg, "bounty_slot")
+        if category == "weekend_ghost_hunt":
+            return squad_slot(self.cfg, "weekend_slot")
+        return event_slot(self.cfg, category.removeprefix("event:"))
+
+    def _prepare_card(self, card, match, rcfg, *, clan=False, allow_fallback=False):
+        """After leaving chat, re-read the eligible card and its new button coordinates."""
+        category, label = match
+        slot = self._category_slot(category)
+        if not slot or (slot > 0 and getattr(self.nav, "_verified_squad_slot", None) == slot):
+            return card, ""
+        if blocked := self.prepare_squad(slot, label):
+            return None, blocked.summary
+        if not self._open_region_chat()[0] or not self._region_filter_confirmed:
+            return None, "切队后未核验地区频道筛选"
+        frame = self.nav.capture(check_drift=False)
+        if not self._region_selected(frame) or not self._activity_only_banner(frame):
+            return None, "切队后未核验地区频道"
+        if clan:
+            self.nav.tap(*self.TAB_CLAN, wait=1.0, jitter=8)
+            frame = self.nav.capture(check_drift=False)
+            if self.nav.detect_page(frame) != "chat" or self._active_chat_tab(frame) != "clan":
+                return None, "切队后未核验家族频道"
+        for fresh in self._extract_chat_cards(frame):
+            if fresh.signature != card.signature or is_card_visually_expired_gray(frame, fresh.y1, fresh.y2):
+                continue
+            current = (match_clan_opportunistic_card(fresh.text, self.cfg) if clan else
+                       match_region_card(fresh.text, rcfg, allow_fallback=allow_fallback))
+            if current == match:
+                return fresh, ""
+        logger.info("[地区挂机] 切队后原招募已变化，重新扫描")
+        return None, ""
+
     def run(self) -> TaskResult:
         rcfg = self.cfg.get("region", {})
         # duration_minutes acts as idle timeout (resets after each real match!); 0 = unlimited until ALL categories cap!
@@ -1361,6 +1398,10 @@ class RegionHangupTask(BaseTask):
         if not enabled_cats and not (shout_enabled and shout_text):
             return TaskResult(self.display_name, "skipped", "未勾选任何地区BOSS或周期复刻活动目标，无需蹲守")
 
+        slots = {self._category_slot(cat) for cat in enabled_cats}
+        initial_slot = next(iter(slots)) if len(slots) == 1 else self.required_squad_slot()
+        if enabled_cats and (blocked := self.prepare_squad(initial_slot)):
+            return blocked
         ok_open, region_name = self._open_region_chat()
         if not ok_open:
             return TaskResult(self.display_name, "error", "无法打开主界面聊天窗口")
@@ -1463,6 +1504,9 @@ class RegionHangupTask(BaseTask):
                     last_maintenance_ts = time.monotonic()
                     if not _should_continue():
                         break
+                    if enabled_cats and (blocked := self.prepare_squad(initial_slot)):
+                        failed_evidence = blocked.summary
+                        break
                     ok_reopen, _ = self._open_region_chat()
                     if not ok_reopen or not self._region_filter_confirmed:
                         failed_evidence = "定时穿插后未核验回到地区频道/筛选"
@@ -1504,6 +1548,10 @@ class RegionHangupTask(BaseTask):
                     if cat_key in exhausted_cats:
                         continue
                     logger.info("[地区挂机] 发现可加入招募卡片 [%s]: %s", label, card.text[:50])
+                    card, failed_evidence = self._prepare_card(card, match, rcfg, allow_fallback=allow_fb)
+                    if card is None:
+                        joined_any = True  # 旧画面已经失效，从新截图重新扫描
+                        break
                     tried_cards[card.signature] = now + 75.0
                     self.nav.tap(card.tap_x, card.tap_y, wait=0.4, jitter=6)
 
@@ -1568,6 +1616,9 @@ class RegionHangupTask(BaseTask):
                             continue
                         match = match_clan_opportunistic_card(card.text, self.cfg)
                         if match and match[0] not in exhausted_cats:
+                            card, failed_evidence = self._prepare_card(card, match, rcfg, clan=True)
+                            if card is None:
+                                break
                             tried_cards[card.signature] = time.time() + 75.0
                             logger.info("[地区挂机] 顺手在家族频道发现未满[%s]: %s", match[1], card.text[:50])
                             self.nav.tap(card.tap_x, card.tap_y, wait=0.4, jitter=6)

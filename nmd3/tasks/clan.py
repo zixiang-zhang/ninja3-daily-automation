@@ -17,6 +17,7 @@ import numpy as np
 
 from nmd3.tasks.base import BaseTask, BossRoomHelper, TaskResult, read_zones_safe
 from nmd3.core.navigator import GameNavigator
+from nmd3.core.squad import squad_slot
 
 logger = logging.getLogger("nmd3.tasks.clan")
 CN_TZ = timezone(timedelta(hours=8))
@@ -2093,6 +2094,8 @@ class ClanDailyTask(BaseTask):
         prev_in_cw = bool(getattr(self.nav, "_in_clan_war", False))
         setattr(self.nav, "_in_clan_war", True)
         try:
+            if auto_join and (blocked := self.prepare_squad(squad_slot(self.cfg), "家族战")):
+                return blocked.summary
             return self._do_clan_war_body(
                 patrol_minutes=patrol_minutes,
                 interval_sec=interval_sec,
@@ -2443,7 +2446,8 @@ class ClanDailyTask(BaseTask):
         if not self._abyss_schedule_active():
             return "非周五20:00-21:00北京时间深渊时段，跳过"
 
-        self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("clan_abyss_slot", 0)))
+        if blocked := self.prepare_squad(squad_slot(self.cfg, "clan_abyss_slot"), "深渊挑战"):
+            return blocked.summary
         if not self.nav.goto_home_entry("clan", wait=3.0, expected_pages={"clan", "clan_prep", "abyss_home", "profile"}):
             return "深渊无法进入家族"
         if not self._ensure_clan_right_room():
@@ -2564,8 +2568,16 @@ class ClanDailyTask(BaseTask):
         def do_hall_part() -> None:
             if not (want_pray or want_boss or want_prep):
                 return
-            if want_prep or want_boss:
-                self.nav.switch_squad_preset(int(self.cfg.get("squad", {}).get("clan_prep_slot", 0)))
+            boss_slot = squad_slot(self.cfg)
+            prep_slot = squad_slot(self.cfg, "clan_prep_slot")
+            first_slot = boss_slot if want_boss else prep_slot
+            blocked = None
+            if want_boss or want_prep:
+                blocked = self.prepare_squad(first_slot, "家族首领" if want_boss else "备战副本")
+                if blocked:
+                    details.append(blocked.summary)
+                    if not want_pray:
+                        return
             entered_clan = False
             for _attempt in range(2):
                 if not self.nav.goto_home_entry("clan", wait=3.0, expected_pages=CLAN_DAILY_PAGES):
@@ -2604,13 +2616,22 @@ class ClanDailyTask(BaseTask):
                 details.append(msg_p)
 
             # 2 & 3. Switch to Clan Right Room (strictly verified!) -> Clan Boss + Prep Dungeon
-            if want_boss or want_prep:
+            if (want_boss or want_prep) and not blocked:
                 if self._ensure_clan_right_room():
                     if want_boss:
                         msg_b = self._do_clan_boss()
                         logger.info("[家族一站式] ② 家族首领：%s", msg_b)
                         details.append(msg_b)
                     if want_prep:
+                        if want_boss and "挑战结算未核验" in msg_b:
+                            return
+                        if want_boss and prep_slot != boss_slot and prep_slot:
+                            if blocked := self.prepare_squad(prep_slot, "备战副本"):
+                                details.append(blocked.summary)
+                                return
+                            if not self.nav.goto_home_entry("clan", wait=3.0, expected_pages=CLAN_DAILY_PAGES):
+                                details.append("切队后未能回到家族大厅，备战副本未核验")
+                                return
                         msg_pr = self._do_prep_dungeon()
                         logger.info("[家族一站式] ③ 备战副本：%s", msg_pr)
                         details.append(msg_pr)
