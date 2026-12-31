@@ -1277,6 +1277,12 @@ class CombatAdapter:
             ult_xy = (blood_center if blood_full else None) if blood_center is not None else self.seasonal_ult_ready_xy(img, solo=is_solo_seasonal)
         else:
             ult_xy = self.detect_ultimate_ready_xy(img, is_bounty=(not is_arena), allow_top=True)
+        weili = None
+        if bounty_mvp_burst and not is_arena and not seasonal_event_combat:
+            weili = ssplus.weili_offset(img, ms)
+            if weili is not None:
+                orb = ssplus.ready_orb(img)
+                ult_xy = orb[0] if orb else None
         ult_ready = ult_xy is not None
 
         #    Bounty / Boss opening coin runway BEFORE trigger:
@@ -1563,7 +1569,14 @@ class CombatAdapter:
         # 三式也会被满能检测识别。即便超过爆发计时，也不能把它当新一轮大招点掉。
         daily_gold = daily_11 and self.is_3rd_ult_finisher_ready(img)
         fire_daily_third = False
-        if daily_11 and (in_mvp_burst_active or daily_gold):
+        # 卫鲤的火色大招也会亮白环。识别后整轮只等中间飞剑式，
+        # 包括冷却、剑牢和瞬斩期间，避免走小椒的上键或三式兜底。
+        weili_cast = weili is not None and (in_mvp_burst_active or ssplus.weili_active(img, weili))
+        if weili_cast:
+            ssplus.cast_flying_sword(self, img, weili, now, last_slot_tap, label, hud_elapsed)
+        elif weili is not None and not ult_ready:
+            ult_ready_since = 0.0
+        elif daily_11 and (in_mvp_burst_active or (daily_gold and weili is None)):
             fire_daily_third = self._advance_daily_11(
                 img, ms, now, hud_elapsed, label, ult_xy, daily_gold, boss_exposed,
             )
@@ -1819,6 +1832,7 @@ class CombatAdapter:
         in_ult_window = now < ult_burst_until
         in_mvp_11_setup = (
             bounty_mvp_burst
+            and weili is None
             and (not is_arena)
             and in_ult_window
             and not (int(ms.get("sub_stage", 0)) >= 2 and bool(ms.get("sub_2nd_consumed", False)))
@@ -1875,7 +1889,7 @@ class CombatAdapter:
                 self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
             else:
                 self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
-        elif (boss_exposed or not bounty_mvp_burst) and not in_mvp_pre_3rd:
+        elif (boss_exposed or not bounty_mvp_burst) and not in_mvp_pre_3rd and not weili_cast:
             # Boss战主动走位躲弹幕（开局前2秒稳吃忍币，之后高频单跳/二段跳/翻绳交替，绝不站绳发呆）
             if hud_elapsed >= 2.0:
                 if self.has_danger_ahead(img) or tick % 3 == 0:

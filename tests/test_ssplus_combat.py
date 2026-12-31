@@ -74,6 +74,79 @@ def test_ssplus_stays_grounded_until_real_bar_then_11_and_third(dy):
     assert clicks[3:] == [(76, 330 + dy)]
 
 
+def weili_frame(dy, *, middle=None, bar=True):
+    img = frame(bar=bar, orb="active", offset=dy)
+    img[312+dy:364+dy, 54:106] = ssplus._template("weili")[:, :, None]
+    if middle:
+        sword = ssplus._template("flying_sword")
+        if middle == "dark":
+            sword = sword // 2
+        img[324+dy:376+dy, 192:244] = sword[:, :, None]
+    return img
+
+
+@pytest.mark.parametrize("dy", [0, 41])
+def test_weili_uses_only_lit_middle_swords_until_the_fan_closes(dy):
+    tick, clicks = engine()
+    full = weili_frame(dy)
+    lit = weili_frame(dy, middle="lit")
+    dark = weili_frame(dy, middle="dark")
+    tick(0, weili_frame(dy, middle="lit", bar=False))
+    tick(1, full)
+    assert not clicks
+    tick(1.3, full)
+    tick(3, dark)
+    for t in (4, 6, 8, 10):
+        tick(t, lit)
+        tick(t+.2, lit)
+        tick(t+1.4, dark)
+    for t in (12, 14, 16):
+        tick(t, full)
+    assert clicks == [(80, 338+dy)] + [(218, 350+dy)] * 4
+
+
+def test_orange_cast_corrected_on_reveal_before_double_flame_fallback():
+    tick, clicks = engine()
+    for t in (0, .3):
+        tick(t, frame(bar=True, orb="ready"))
+    tick(2, weili_frame(0, middle="lit"))
+    tick(4, frame(bar=True, orb="gold"))
+    assert clicks == [(74, 333), (218, 350)]
+
+
+def test_weili_relay_flash_keeps_first_frame_identification():
+    tick, clicks = engine()
+    tick(0, weili_frame(0))
+    tick(.4, frame(bar=True, orb="ready"))
+    tick(2, frame(bar=True, orb="active"))
+    tick(3, weili_frame(0, middle="lit"))
+    assert clicks == [(74, 333), (218, 350)]
+
+
+@pytest.mark.parametrize("label", ["每日悬赏", "召令悬赏(S)"])
+def test_weili_in_regular_bounty_does_not_switch_to_daily_11(label):
+    ca = CombatAdapter(SimpleNamespace(adb=Mock()))
+    ms, taps = {"ult_opened_ts": 1000.}, {}
+    for t, icon in [(2, "lit"), (3.5, "dark"), (4, "lit"), (7, None)]:
+        with patch("nmd3.tasks.base.time.time", return_value=1000+t):
+            ca._perform_auto_combat_tick(weili_frame(0, middle=icon), 0, label, True,
+                                         t, 1014.5, taps, bounty_mvp_burst=True, mvp_state=ms)
+    assert [call.args for call in ca.nav.adb.tap.call_args_list] == [(218, 350)] * 2
+
+
+def test_regular_bounty_weili_opens_from_full_meter_then_only_middle():
+    ca = CombatAdapter(SimpleNamespace(adb=Mock()))
+    ms, taps = {}, {}
+    full = weili_frame(0)
+    cv2.circle(full, (80, 338), 54, (0, 197, 255), 9)
+    until = 0.
+    for t, img in [(0, full), (4, weili_frame(0, middle="lit")), (16, weili_frame(0))]:
+        with patch("nmd3.tasks.base.time.time", return_value=1000+t):
+            until, _, _ = ca._perform_auto_combat_tick(img, 0, "每日悬赏", True, t,
+                                                        until, taps, bounty_mvp_burst=True, mvp_state=ms)
+    assert [call.args for call in ca.nav.adb.tap.call_args_list] == [(80, 338), (218, 350)]
+
+
 def test_bar_without_energy_is_not_a_cast_and_top_meter_is_not_a_button():
     tick, clicks = engine()
     img = frame(bar=True)

@@ -64,10 +64,48 @@ def ready_orb(img):
     return None
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=None)
 def _template(name):
     path = Path(__file__).resolve().parents[2] / "assets" / "templates" / f"ssplus_{name}.png"
     return cv2.imread(str(path), cv2.IMREAD_GRAYSCALE) if path.exists() else None
+
+
+def _icon_at(img, name, x, y):
+    icon = _template(name)
+    if icon is None:
+        return False
+    patch = cv2.cvtColor(img[y-38:y+38, x-38:x+38], cv2.COLOR_BGR2GRAY)
+    return cv2.matchTemplate(patch, icon, cv2.TM_CCOEFF_NORMED).max() >= .84
+
+
+def weili_offset(img, ms):
+    """剑心的鲤鱼和双焰的火焰都能通过火色检测，按图案区分。"""
+    if "weili_offset" not in ms:
+        for dy in _OFFSETS:
+            if _icon_at(img, "weili", 80, 338 + dy):
+                ms["weili_offset"] = dy
+                break
+    return ms.get("weili_offset")
+
+
+def weili_active(img, offset):
+    return _ring(img, 80, 338 + offset)[1] >= 60
+
+
+def cast_flying_sword(ca, img, offset, now, taps, label, elapsed):
+    """Only the middle fan of swords. The same icon stays visible while dimmed."""
+    x, y = 218, 350 + offset
+    if now - taps.get("flying_sword", -100) < 1.1:
+        return False
+    if not _icon_at(img, "flying_sword", x, y):
+        return False
+    center = img[y-26:y+26, x-26:x+26]
+    if np.count_nonzero(center.min(axis=2) > 200) < 450:
+        return False
+    ca.nav.adb.tap(x, y, jitter=2, delay_after=.02)
+    taps["flying_sword"] = now
+    logger.info("[%s] 卫鲤飞剑式 (%d,%d) t=%.2fs", label, x, y, elapsed)
+    return True
 
 
 def card_label(label, img, px, py):
@@ -182,6 +220,9 @@ def combat_tick(ca: CombatAdapter, img, label, now, elapsed, ms, taps, last_weap
         return last_weapon
     if collecting:
         return last_weapon
+    # 接力满能图标会闪白。首帧就保存识别结果，仍等两帧血条再开大。
+    if (bar or "ult_opened_ts" in ms) and not ms.get("purple"):
+        weili_offset(img, ms)
     boss = ms["bar_frames"] >= 2
     if boss and not ms.get("boss_seen"):
         logger.info("[%s] 确认 Boss 血条 t=%.2fs", label, elapsed)
@@ -262,9 +303,19 @@ def combat_tick(ca: CombatAdapter, img, label, now, elapsed, ms, taps, last_weap
         orb = ready_orb(img)
         if orb:
             xy, offset, fire = orb
-            kind = "紫原" if ms.get("purple") else ("双焰" if fire else "忍术")
+            if ms.get("purple"):
+                kind = "紫原"
+            elif "weili_offset" in ms:
+                kind = "卫鲤"
+            else:
+                kind = "双焰" if fire else "忍术"
             press(xy, f"{kind}血条已出现且满能，开大")
             ms.update(ult_opened_ts=now, offset=offset, kind=kind)
+            return last_weapon
+    if opened is not None and "weili_offset" in ms and ms["kind"] != "紫原":
+        ms.update(kind="卫鲤", offset=ms["weili_offset"])
+    if opened is not None and ms["kind"] == "卫鲤":
+        if cast_flying_sword(ca, img, ms["offset"], now, taps, label, elapsed):
             return last_weapon
     elif opened is not None and ms["kind"] == "双焰" and not ms.get("burst_3rd_logged"):
         offset = ms["offset"]
