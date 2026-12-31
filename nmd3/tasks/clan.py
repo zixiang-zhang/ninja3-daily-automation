@@ -331,9 +331,7 @@ class ClanDailyTask(BaseTask):
 
             n, firstclear_ok, img = self._claim_boss_firstclear_rewards(img)
             firstclear_cnt += n
-            firstclear_unverified = False
             if not firstclear_ok:
-                firstclear_unverified = True
                 logger.warning("[家族首领] 右上首通奖励未核验，继续检查个人首领奖励与挑战。")
 
             mid_txt = self.nav.vision.read_text_concat(img, roi=(150, 480, 860, 680))
@@ -371,7 +369,8 @@ class ClanDailyTask(BaseTask):
                 break
 
             if "本周已完成首领击杀" in mid_txt:
-                stop_note = "本周首领全部击杀并核验领奖"
+                stop_note = ("本周首领全部击杀并核验领奖" if firstclear_ok
+                             else "本周首领全部击杀，首通宝箱未核验")
                 break
             if any(k in mid_txt for k in ("今日已挑战","剩余挑战次数:0","剩余挑战次数：0","未召唤","暂无首领")):
                 stop_note = "当前无剩余挑战/召唤次数（未核验全部难度）"

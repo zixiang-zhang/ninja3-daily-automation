@@ -1194,8 +1194,10 @@ def test_subcontrols_daemon_and_gui_roundtrip_ablation():
                 assert len(app._pages) == 8, f"Expected 8 Desktop Studio GUI pages, got {list(app._pages.keys())}"
                 assert set(app._pages.keys()) == {"dashboard", "daily", "shop_summon", "combat_hubs", "region", "history", "settings", "module_test"}
                 # 鹦鹉控件已按功能域分发进各页(无独立鹦鹉页): TODO 项默认关/下拉默认值一致, 保存往返不丢
-                # 177 = 178 - 1 (删除冗余的「老板娘答题策略」，已内置自学习题库答题)
-                assert len([k for k in app.vars if k.startswith("parrot.")]) == 177, [k for k in app.vars if k.startswith("parrot.")]
+                # 旧预留卡密输入框已由独立的授权面板替代，不将邀请码写入日常配置。
+                assert "parrot.verify.card_key" not in app.vars
+                assert app._lic_status_label.winfo_exists() and app._btn_check_update.winfo_exists()
+                assert len([k for k in app.vars if k.startswith("parrot.")]) == 176, [k for k in app.vars if k.startswith("parrot.")]
                 # 去重/精简删除的控件不再出现：定时/单次总开关、雪落多人/单人重复开关、
                 # 工坊赏金重复下拉、混团本参战箱子重复开关、老板娘答题策略
                 for _gone in ("parrot.daily.timed_enabled", "parrot.daily.single_enabled",
@@ -5332,6 +5334,8 @@ def test_pure_jade_reward_modal_and_arena_goal_logic(tmp_path):
     from nmd3.core.navigator import GameNavigator
     from nmd3.tasks.duel_arena import ArenaDailyTask
 
+    from nmd3.tasks.cabin_patrol import BeastPatrolTask
+
     # 1. Pure reward popup granting free jade must be accepted; purchase/cancel dialogs MUST remain blocked!
     assert GameNavigator.is_pure_reward_modal("恭喜获得", "恭喜获得 ×10 勾玉 确定") is True
     assert GameNavigator.is_pure_reward_modal("获得奖励", "×50 勾玉 ×10000 忍币 确定") is True
@@ -8425,6 +8429,9 @@ def test_clan_firstclear_two_chests_and_all_four_tiers():
     task._handle_clan_boss_room=fight
     msg=task._do_clan_boss()
     assert st["fight_count"]==4 and st["claims"]==4 and "全部击杀" in msg,msg
+    task._claim_boss_firstclear_rewards = lambda img: (0, False, img)
+    msg = task._do_clan_boss()
+    assert "首通宝箱未核验" in msg and "并核验领奖" not in msg
 
 
 def test_progress_watchdog_allows_long_valid_work_but_not_oscillation():

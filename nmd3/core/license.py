@@ -20,6 +20,8 @@ import os
 import platform
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -240,6 +242,13 @@ def verify_ed25519_token(token: str, public_key_b64: str) -> Tuple[bool, Optiona
         return False, None, "授权签名无效或已被篡改"
 
 
+def _nonnegative_int(value) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _parse_release(data: Optional[dict]) -> ReleaseManifest:
     if not isinstance(data, dict):
         return ReleaseManifest()
@@ -249,10 +258,10 @@ def _parse_release(data: Optional[dict]) -> ReleaseManifest:
         sha256=str(data.get("sha256") or ""),
         release_notes=str(data.get("release_notes") or ""),
         has_package=bool(data.get("has_package", False)),
-        trial_minutes=int(data.get("trial_minutes") or 0),
-        rebind_cooldown_days=int(data.get("rebind_cooldown_days") or 0),
+        trial_minutes=_nonnegative_int(data.get("trial_minutes")),
+        rebind_cooldown_days=_nonnegative_int(data.get("rebind_cooldown_days")),
         notice_text=str(data.get("notice_text") or ""),
-        updated_at=int(data.get("updated_at") or 0),
+        updated_at=_nonnegative_int(data.get("updated_at")),
     )
 
 
@@ -289,6 +298,7 @@ class LicenseManager:
             self._require_license = bool(require_license)
         else:
             self._require_license = bool(getattr(app_version, "REQUIRE_LICENSE", False))
+        self._store_lock = threading.RLock()
         self._http_post = http_post or requests.post
         self._last_release = ReleaseManifest()
         self._cached_file_sig: Optional[Tuple[int, int]] = None
@@ -328,28 +338,44 @@ class LicenseManager:
             return {}
 
     def _write_store(self, data: dict) -> None:
-        self.license_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.license_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.license_path)
-        self._invalidate_cache()
-        self._max_seen_ts = int(data.get("last_seen_ts") or 0)
+        with self._store_lock:
+            self.license_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.license_path.parent,
+                                                 suffix=".tmp", delete=False) as fh:
+                    tmp = Path(fh.name)
+                    json.dump(data, fh, ensure_ascii=False, indent=2)
+                tmp.replace(self.license_path)
+            finally:
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
+            self._invalidate_cache()
+            self._max_seen_ts = int(data.get("last_seen_ts") or 0)
 
     def clear_local(self) -> None:
-        self._invalidate_cache()
-        self._max_seen_ts = 0
-        try:
-            if self.license_path.exists():
-                self.license_path.unlink()
-        except OSError:
-            pass
+        with self._store_lock:
+            self._invalidate_cache()
+            self._max_seen_ts = 0
+            try:
+                self.license_path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("无法清除本地授权文件")
 
     def get_saved_code(self) -> str:
-        store = self._read_store()
-        return str(store.get("code") or "")
+        with self._store_lock:
+            return str(self._read_store().get("code") or "")
 
     def check_local(self, now: Optional[float] = None) -> LicenseStatus:
-        """Offline Ed25519 + machine_id + expiry + clock-rollback validation."""
+        """Serialize the read/refresh/write cycle with activation and renewal."""
+        with self._store_lock:
+            try:
+                return self._check_local_locked(now)
+            except (TypeError, ValueError, OverflowError):
+                return LicenseStatus(valid=False, enforced=self.enforced, reason="本地授权数据异常，请重新验证",
+                                     error_code="invalid_license", machine_id=self.machine_id())
+
+    def _check_local_locked(self, now: Optional[float]) -> LicenseStatus:
         now_sec = int(now if now is not None else time.time())
         mid = self.machine_id()
         store = self._read_store()
@@ -631,65 +657,26 @@ class LicenseManager:
                 machine_id=mid,
             )
 
-        token = str(data["token"])
-        sig_ok, payload, sig_err = verify_ed25519_token(token, self.public_key_b64)
-        if not sig_ok or payload is None:
-            return LicenseStatus(
-                valid=False,
-                enforced=self.enforced,
-                reason=f"服务端返回的授权签名校验失败：{sig_err}",
-                error_code="invalid_signature",
-                code=clean,
-                machine_id=mid,
-            )
-        if str(payload.get("machine_id") or "").lower() != mid.lower():
-            return LicenseStatus(
-                valid=False,
-                enforced=self.enforced,
-                reason="服务端返回的设备指纹不一致，激活已中止",
-                error_code="machine_mismatch",
-                code=clean,
-                machine_id=mid,
-            )
-
-        rel_dict = data.get("release") if isinstance(data.get("release"), dict) else {}
-        self._write_store(
-            {
-                "code": str(payload.get("code") or clean),
-                "token": token,
-                "release": rel_dict,
-                "last_seen_ts": int(time.time()),
-            }
-        )
-        self._last_release = _parse_release(rel_dict)
-        return self.check_local()
+        return self._save_verified_token(data, clean)
 
     def verify_online(self, *, require_network: bool = False) -> LicenseStatus:
         """Refresh token & release info from server; immediately revokes local cache on HTTP 403."""
-        local = self.check_local()
-        if not local.code:
-            return local
-        if not self.server_url:
-            return local
+        with self._store_lock:
+            local = self.check_local()
+            if not local.code or not self.server_url:
+                return local
+            token_before = self._read_store().get("token")
 
         ok, data, err, status_code = self._request_server("/api/verify", local.code)
-        if ok:
-            token = str(data["token"])
-            sig_ok, payload, _ = verify_ed25519_token(token, self.public_key_b64)
-            if sig_ok and payload and str(payload.get("machine_id") or "").lower() == self.machine_id().lower():
-                rel_dict = data.get("release") if isinstance(data.get("release"), dict) else {}
-                self._write_store(
-                    {
-                        "code": str(payload.get("code") or local.code),
-                        "token": token,
-                        "release": rel_dict,
-                        "last_seen_ts": int(time.time()),
-                    }
-                )
-                self._last_release = _parse_release(rel_dict)
+        with self._store_lock:
+            # 旧请求返回前可能已经续费或更换邀请码，不能覆盖或清除新凭证。
+            if self._read_store().get("token") != token_before:
                 return self.check_local()
+            if ok:
+                return self._save_verified_token(data, local.code)
+            return self._verification_failure(local, status_code, data, err, require_network)
 
-        # Definitive server rejection (revoked / expired / unbound) -> wipe local token immediately!
+    def _verification_failure(self, local, status_code, data, err, require_network) -> LicenseStatus:
         if status_code in (401, 403):
             logger.warning("[授权] 服务端拒绝当前授权 (%s): %s", data.get("error"), err)
             self.clear_local()
@@ -703,7 +690,10 @@ class LicenseManager:
             )
 
         # Transient network outage: allow within 72h grace period unless require_network / grace expired
-        if require_network or local.needs_online_verify:
+        current = self.check_local()
+        if not current.valid:
+            return current
+        if require_network or current.needs_online_verify:
             return LicenseStatus(
                 valid=False,
                 enforced=self.enforced,
@@ -713,7 +703,8 @@ class LicenseManager:
                 machine_id=self.machine_id(),
                 expires_at=local.expires_at,
             )
-        return local
+        # 请求等待期间也可能已到期，不能沿用发起请求时的倒计时。
+        return current
 
     def ensure_authorized(self, *, online_if_due: bool = True) -> LicenseStatus:
         """Primary authorization gate for GUI startup and task runner execution."""

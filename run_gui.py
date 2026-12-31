@@ -29,6 +29,7 @@ from PIL import Image, ImageTk
 
 from nmd3.core import version as app_version
 from nmd3.core.license import (
+    LicenseError,
     LicenseManager,
     format_device_code,
     get_license_manager,
@@ -38,6 +39,7 @@ from nmd3.core.updater import (
     check_for_update,
     download_update_zip,
     prepare_and_launch_hot_update,
+    update_from_status,
 )
 
 BASE_DIR = (
@@ -2871,7 +2873,7 @@ class Nmd3AssistantGUI(tk.Tk):
         )
         self._lic_status_label = tk.Label(
             c0.body, text=lic_line, bg=t["surface"], fg=t["text"],
-            font=(FONT_FAMILY, 9, "bold"), anchor="w",
+            font=(FONT_FAMILY, 9, "bold"), anchor="w", wraplength=560, justify="left",
         )
         self._lic_status_label.pack(fill="x", padx=6, pady=(2, 4))
 
@@ -2885,23 +2887,25 @@ class Nmd3AssistantGUI(tk.Tk):
             dev_row, "📋 复制设备码", self._copy_device_code,
             self.icons, t, style="ghost", width=98, height=26,
         ).pack(side="left", padx=(0, 6))
+        action_row = tk.Frame(c0.body, bg=t["surface"])
+        action_row.pack(fill="x", padx=6, pady=(0, 4))
         RoundedButton(
-            dev_row, "🔑 激活/更换", self._open_activation_dialog_from_settings,
+            action_row, "🔑 激活/更换", self._open_activation_dialog_from_settings,
             self.icons, t, style="chip", width=98, height=26,
         ).pack(side="left", padx=(0, 6))
         RoundedButton(
-            dev_row, "⏱ 邀请码续费", self._open_recharge_dialog_from_settings,
+            action_row, "⏱ 邀请码续费", self._open_recharge_dialog_from_settings,
             self.icons, t, style="success", width=102, height=26,
         ).pack(side="left", padx=(0, 6))
         self._btn_check_update = RoundedButton(
-            dev_row, "🔄 检查更新", self._check_update_interactive,
+            action_row, "🔄 检查更新", self._check_update_interactive,
             self.icons, t, style="primary", width=94, height=26,
         )
         self._btn_check_update.pack(side="left")
 
         self._update_progress_label = tk.Label(
             c0.body, text="", bg=t["surface"], fg=t["accent"],
-            font=(FONT_FAMILY, 8), anchor="w",
+            font=(FONT_FAMILY, 8), anchor="w", wraplength=560, justify="left",
         )
         self._update_progress_label.pack(fill="x", padx=6, pady=(0, 2))
 
@@ -5643,7 +5647,10 @@ class Nmd3AssistantGUI(tk.Tk):
             except LicenseError as le:
                 run_error = str(le)
                 logging.getLogger("nmd3.gui").warning("[授权] 任务已中止：%s", le)
-                self.after(0, lambda: self._handle_license_expired(get_license_manager().check_local()))
+                if le.error_code == "update_required":
+                    self.after(0, self._check_update_interactive)
+                else:
+                    self.after(0, lambda reason=run_error: self._handle_remote_revocation(reason))
             except Exception as e:
                 run_error = str(e)
                 logging.getLogger("nmd3.gui").exception("执行异常: %s", e)
@@ -5832,11 +5839,7 @@ class Nmd3AssistantGUI(tk.Tk):
             if _waited_ms == 0:
                 if not messagebox.askyesno("退出确认", "当前仍有任务、录制、验证或连接检查，停止并保存后退出？"):
                     return
-                self.stop_event.set()
-                self.pause_event.clear()
-                self._route_verify_cancel()
-                if getattr(self,"_route_recorder",None) is not None or getattr(self,"_route_connecting",False):
-                    self._route_record_stop()
+                self._stop_background_work()
                 self.title("正在安全停止并保存，请稍候...")
             # Never release a held instance lock or destroy the app while a
             # worker is still issuing ADB actions or writing route media.
@@ -5844,6 +5847,13 @@ class Nmd3AssistantGUI(tk.Tk):
             return
         self._save_ui_to_config(silent=True)
         self.destroy()
+
+    def _stop_background_work(self):
+        self.stop_event.set()
+        self.pause_event.clear()
+        self._route_verify_cancel()
+        if self.__dict__.get("_route_recorder") is not None or self.__dict__.get("_route_connecting"):
+            self._route_record_stop()
 
     # ==================== LICENSE & ONE-CLICK ONLINE AUTO-UPDATE ====================
 
@@ -5874,9 +5884,12 @@ class Nmd3AssistantGUI(tk.Tk):
                 return
         except Exception:
             return
+        self._license_poll_after_id = None
+        if self._license_expired_prompt_open:
+            return
         lm = get_license_manager()
         st = self._refresh_license_status_banner()
-        if lm.enforced and not st.valid and not self._license_expired_prompt_open:
+        if lm.enforced and not st.valid:
             self._handle_license_expired(st)
             return
 
@@ -5900,10 +5913,12 @@ class Nmd3AssistantGUI(tk.Tk):
         if not lm.enforced:
             return
         self._license_expired_prompt_open = True
-        self.stop_event.set()
-        self.pause_event.clear()
+        if self._license_poll_after_id is not None:
+            self.after_cancel(self._license_poll_after_id)
+            self._license_poll_after_id = None
+        self._stop_background_work()
         logging.getLogger("nmd3.gui").warning("[授权] %s，已自动停止当前任务。", st.reason or "授权已到期")
-        title = "免费试用已结束" if st.is_trial else "授权已到期"
+        title = ("免费试用已结束" if st.is_trial else "授权已到期") if st.error_code == "code_expired" else "需要重新验证授权"
         msg = (
             st.reason
             or ("本机免费试用时长已用完，请输入正式邀请码继续使用。" if st.is_trial else "当前邀请码已到期，请续费或更换新邀请码。")
@@ -5916,8 +5931,7 @@ class Nmd3AssistantGUI(tk.Tk):
             self._show_completion_toast("ok", "授权已恢复", "激活/续费成功，可继续使用全部功能。")
             self._license_poll_after_id = self.after(1000, self._poll_license_status)
         else:
-            self._save_ui_to_config(silent=True)
-            self.destroy()
+            self._on_close(_waited_ms=1)
 
     def _copy_device_code(self) -> None:
         code = format_device_code()
@@ -5954,37 +5968,33 @@ class Nmd3AssistantGUI(tk.Tk):
         if not lm.server_url:
             return
 
-        def worker() -> None:
-            st = lm.verify_online(require_network=False)
-            if lm.enforced and not st.valid:
-                self.after(0, lambda: self._handle_remote_revocation(st.reason))
+        def on_checked(upd):
+            if upd.error:
+                if lm.enforced:
+                    self._handle_remote_revocation(upd.error)
                 return
-            self.after(0, self._refresh_license_status_banner)
-            upd = check_for_update(lm)
+            self._refresh_license_status_banner()
             if upd.force_required:
-                self.after(0, lambda: self._prompt_update(upd, forced=True))
+                self._prompt_update(upd, forced=True)
             elif upd.update_available:
-                self.after(
-                    0,
-                    lambda: self._show_completion_toast(
-                        "partial",
-                        f"发现新版本 v{upd.latest_version}",
-                        f"可前往「引擎设置 → 检查更新」一键更新。{upd.release_notes[:60]}",
-                    ),
+                self._show_completion_toast(
+                    "partial", f"发现新版本 v{upd.latest_version}",
+                    f"可前往「引擎设置 → 检查更新」一键更新。{upd.release_notes[:60]}",
                 )
 
-        threading.Thread(target=worker, daemon=True).start()
+        # The release entry point already verified online before constructing the window.
+        if lm.enforced:
+            on_checked(update_from_status(lm.check_local()))
+        else:
+            _dialog_job(self, lambda: check_for_update(lm), on_checked,
+                        lambda msg: logging.getLogger("nmd3.gui").warning("启动检查失败 %s", msg))
 
     def _handle_remote_revocation(self, reason: str) -> None:
-        messagebox.showwarning(
-            "授权已失效",
-            f"{reason or '当前邀请码已被停用或解绑。'}\n请重新输入有效邀请码后继续使用。",
-        )
-        ok = show_activation_dialog(get_license_manager(), parent=self, theme=self.theme, allow_cancel=False)
-        if ok:
-            self._refresh_license_status_banner()
-        else:
-            self.destroy()
+        lm = get_license_manager()
+        st = lm.check_local()
+        if not st.valid or st.needs_online_verify:
+            st.reason = reason or st.reason
+            self._handle_license_expired(st)
 
     def _check_update_interactive(self) -> None:
         lm = get_license_manager()
@@ -5995,29 +6005,30 @@ class Nmd3AssistantGUI(tk.Tk):
         if lbl is not None:
             lbl.configure(text="正在连接云端检查最新版本...")
 
-        def worker() -> None:
-            upd = check_for_update(lm)
-
-            def on_done() -> None:
-                if btn is not None:
-                    btn.set_state("normal")
-                if upd.error:
-                    if lbl is not None:
-                        lbl.configure(text=f"检查失败：{upd.error}")
-                    return
-                if not upd.update_available:
-                    if lbl is not None:
-                        lbl.configure(text=f"✓ 当前 v{upd.current_version} 已是最新版本。")
-                    return
-                if lbl is not None:
+        def finished(upd=None, error=""):
+            if btn is not None and btn.winfo_exists():
+                btn.set_state("normal")
+            if lbl is not None and lbl.winfo_exists():
+                if error or upd.error:
+                    lbl.configure(text=f"检查失败：{error or upd.error}")
+                elif not upd.update_available:
+                    lbl.configure(text=f"✓ 当前 v{upd.current_version} 已是最新版本。")
+                else:
                     lbl.configure(text=f"发现新版本 v{upd.latest_version}（当前 v{upd.current_version}）")
+            if upd and not upd.error and (upd.update_available or upd.force_required):
                 self._prompt_update(upd, forced=upd.force_required)
 
-            self.after(0, on_done)
-
-        threading.Thread(target=worker, daemon=True).start()
+        _dialog_job(self, lambda: check_for_update(lm, require_network=True),
+                    finished, lambda msg: finished(error=msg))
 
     def _prompt_update(self, upd, *, forced: bool = False) -> None:
+        if self._route_busy():
+            if forced:
+                self._stop_background_work()
+                self.after(500, lambda: self._prompt_update(upd, forced=True))
+            else:
+                messagebox.showinfo("检查更新", "请先停止正在运行的任务，再检查更新。", parent=self)
+            return
         started = show_update_download_dialog(
             get_license_manager(),
             upd,
@@ -6030,47 +6041,36 @@ class Nmd3AssistantGUI(tk.Tk):
         elif forced:
             self.destroy()
 
-    def _start_one_click_update(self, upd) -> None:
-        if not is_compiled_release():
-            messagebox.showinfo("开发源码模式", "源码模式不支持自动覆盖更新，请直接使用 git pull 更新代码。")
-            return
-        lbl = self.__dict__.get("_update_progress_label")
-        btn = self.__dict__.get("_btn_check_update")
-        if btn is not None:
-            btn.set_state("disabled")
-
-        def progress_cb(done: int, total: int) -> None:
-            if total > 0:
-                pct = min(100, int(done * 100 / total))
-                txt = f"正在下载 v{upd.latest_version}：{pct}% ({done / (1024*1024):.1f} / {total / (1024*1024):.1f} MB)"
-            else:
-                txt = f"正在下载 v{upd.latest_version}：{done / (1024*1024):.1f} MB..."
-            if lbl is not None:
-                self.after(0, lambda t_s=txt: lbl.configure(text=t_s))
-
-        def worker() -> None:
-            try:
-                lm = get_license_manager()
-                zpath = download_update_zip(lm, expected_sha256=upd.sha256, progress_cb=progress_cb)
-                if lbl is not None:
-                    self.after(0, lambda: lbl.configure(text="校验通过，正在准备重启应用新版本..."))
-                prepare_and_launch_hot_update(zpath, launch=True)
-                self.after(200, self._finish_exit_for_update)
-            except Exception as exc:
-                def on_err() -> None:
-                    if btn is not None:
-                        btn.set_state("normal")
-                    if lbl is not None:
-                        lbl.configure(text=f"更新失败：{exc}")
-                    messagebox.showerror("更新失败", str(exc))
-
-                self.after(0, on_err)
-
-        threading.Thread(target=worker, daemon=True).start()
-
     def _finish_exit_for_update(self) -> None:
         self._save_ui_to_config(silent=True)
         self.destroy()
+
+
+def _dialog_job(win, operation, on_done, on_error):
+    """后台只做 I/O，主线程派发结果，关闭的子窗口不再接收回调。"""
+    results = queue.SimpleQueue()
+    root = win._root()
+
+    def worker():
+        try:
+            value = operation()
+        except Exception as exc:
+            results.put((False, str(exc) or type(exc).__name__))
+        else:
+            results.put((True, value))
+
+    def poll():
+        if not win.winfo_exists():
+            return
+        try:
+            ok, value = results.get_nowait()
+        except queue.Empty:
+            root.after(60, poll)
+            return
+        (on_done if ok else on_error)(value)
+
+    threading.Thread(target=worker, daemon=True).start()
+    root.after(60, poll)
 
 
 def show_recharge_dialog(
@@ -6123,6 +6123,8 @@ def show_recharge_dialog(
     brow.pack(fill="x")
 
     def do_recharge(_evt=None) -> None:
+        if str(btn_go["state"]) == "disabled":
+            return
         pc, rc = p_var.get().strip(), r_var.get().strip()
         if not pc or not rc:
             st_var.set("请同时填写本机当前邀请码和新的续费邀请码")
@@ -6132,24 +6134,22 @@ def show_recharge_dialog(
         st_var.set("正在核验邀请码并叠加有效期...")
         st_lbl.configure(fg=t["accent"])
 
-        def worker() -> None:
-            st, msg = license_mgr.recharge(pc, rc)
+        def failed(message):
+            btn_go.configure(state="normal", text="确认续费")
+            st_var.set(message or "续费失败")
+            st_lbl.configure(fg="#c93b3b")
 
-            def done() -> None:
-                if st.valid:
-                    res["ok"] = True
-                    res["msg"] = msg
-                    st_var.set(f"✓ {msg}")
-                    st_lbl.configure(fg="#1f8a5b")
-                    win.after(600, win.destroy)
-                else:
-                    btn_go.configure(state="normal", text="确认续费")
-                    st_var.set(st.reason or "续费失败")
-                    st_lbl.configure(fg="#c93b3b")
+        def done(response):
+            st, msg = response
+            if not st.valid:
+                failed(st.reason)
+                return
+            res.update(ok=True, msg=msg)
+            st_var.set(f"✓ {msg}")
+            st_lbl.configure(fg="#1f8a5b")
+            win.after(600, win.destroy)
 
-            win.after(0, done)
-
-        threading.Thread(target=worker, daemon=True).start()
+        _dialog_job(win, lambda: license_mgr.recharge(pc, rc), done, failed)
 
     btn_go = tk.Button(brow, text="确认续费", command=do_recharge, relief="flat", bg="#1f8a5b", fg="#ffffff", font=(FONT_FAMILY, 10, "bold"), padx=18, pady=5, cursor="hand2")
     btn_go.pack(side="left")
@@ -6267,92 +6267,61 @@ def show_activation_dialog(
         b.pack(side="left", padx=(6, 0))
         rebind_btn_holder["btn"] = b
 
+    def submit(operation, busy_text, success):
+        if str(btn_ok["state"]) == "disabled":
+            return
+        actions = [btn_ok, btn_trial, btn_recharge, rebind_btn_holder["btn"]]
+        for button in actions:
+            if button is not None:
+                button.configure(state="disabled")
+        status_var.set(busy_text)
+        status_lbl.configure(fg=t["accent"])
+
+        def failed(message):
+            for button in actions:
+                if button is not None:
+                    button.configure(state="normal")
+            status_var.set(message or "操作失败，请重试")
+            status_lbl.configure(fg="#c93b3b")
+
+        def finish(st):
+            if not st.valid:
+                failed(st.reason)
+                if st.error_code == "device_limit_reached":
+                    _show_rebind_button()
+                return
+            result["ok"] = True
+            status_var.set(f"✓ {success}（{st.expiry_text}）")
+            status_lbl.configure(fg="#1f8a5b")
+            win.after(400, win.destroy)
+
+        _dialog_job(win, operation, finish, failed)
+
     def do_activate(_evt=None) -> None:
         code = code_var.get().strip()
         if not code:
             status_var.set("请先输入邀请码")
             status_lbl.configure(fg="#c93b3b")
             return
-        btn_ok.configure(state="disabled", text="验证中...")
-        status_var.set("正在连接云端核验邀请码与本机绑定...")
-        status_lbl.configure(fg=t["accent"])
-
-        def run_act() -> None:
-            st = license_mgr.activate(code)
-
-            def finish() -> None:
-                if st.valid:
-                    result["ok"] = True
-                    status_var.set(f"✓ 激活成功（{st.expiry_text}）！")
-                    status_lbl.configure(fg="#1f8a5b")
-                    win.after(350, win.destroy)
-                else:
-                    btn_ok.configure(state="normal", text="激活邀请码")
-                    status_var.set(st.reason or "激活失败，请检查邀请码")
-                    status_lbl.configure(fg="#c93b3b")
-                    if st.error_code == "device_limit_reached":
-                        _show_rebind_button()
-
-            win.after(0, finish)
-
-        threading.Thread(target=run_act, daemon=True).start()
+        submit(lambda: license_mgr.activate(code), "正在核验邀请码与本机绑定...", "激活成功")
 
     def do_rebind() -> None:
         code = code_var.get().strip()
-        if not code:
-            return
-        if not messagebox.askyesno("确认自助换绑", f"确定将邀请码 {code} 从旧电脑解绑并改绑到当前电脑吗？\n（旧电脑将立刻失效，换绑存在冷却限制）", parent=win):
-            return
-        status_var.set("正在执行自助换绑...")
-        status_lbl.configure(fg=t["accent"])
-
-        def worker() -> None:
-            st = license_mgr.self_rebind(code)
-
-            def finish() -> None:
-                if st.valid:
-                    result["ok"] = True
-                    status_var.set(f"✓ 换绑并激活成功（{st.expiry_text}）！")
-                    status_lbl.configure(fg="#1f8a5b")
-                    win.after(400, win.destroy)
-                else:
-                    status_var.set(st.reason or "自助换绑失败")
-                    status_lbl.configure(fg="#c93b3b")
-
-            win.after(0, finish)
-
-        threading.Thread(target=worker, daemon=True).start()
+        if code and messagebox.askyesno(
+            "确认自助换绑", "将邀请码从旧电脑解绑并改绑到当前电脑吗？旧设备将立即失效，换绑存在冷却限制。", parent=win
+        ):
+            submit(lambda: license_mgr.self_rebind(code), "正在执行自助换绑...", "换绑并激活成功")
 
     def do_open_recharge() -> None:
         ok, msg = show_recharge_dialog(license_mgr, parent=win, theme=t, default_primary=code_var.get().strip())
         if ok:
             result["ok"] = True
-            status_var.set(f"✓ {msg}")
-            status_lbl.configure(fg="#1f8a5b")
-            win.after(450, win.destroy)
+            win.destroy()
+        else:
+            win.grab_set()
 
     def do_trial() -> None:
-        btn_trial.configure(state="disabled", text="申请中...")
-        status_var.set("正在为本机开通一次性免费试用...")
-        status_lbl.configure(fg=t["accent"])
-
-        def worker() -> None:
-            st = license_mgr.start_trial()
-
-            def finish() -> None:
-                if st.valid:
-                    result["ok"] = True
-                    status_var.set(f"✓ 试用已开通（{st.expiry_text}）！")
-                    status_lbl.configure(fg="#1f8a5b")
-                    win.after(400, win.destroy)
-                else:
-                    btn_trial.configure(state="normal", text="免费试用")
-                    status_var.set(st.reason or "免费试用不可用")
-                    status_lbl.configure(fg="#c93b3b")
-
-            win.after(0, finish)
-
-        threading.Thread(target=worker, daemon=True).start()
+        submit(license_mgr.start_trial, "正在为本机开通一次性免费试用...", "试用已开通")
 
     btn_ok = tk.Button(
         btn_row, text="激活邀请码", command=do_activate, relief="flat",
@@ -6361,11 +6330,12 @@ def show_activation_dialog(
     )
     btn_ok.pack(side="left")
 
-    tk.Button(
+    btn_recharge = tk.Button(
         btn_row, text="邀请码续费", command=do_open_recharge, relief="flat",
         bg="#1f8a5b", fg="#ffffff", font=(FONT_FAMILY, 9, "bold"),
         padx=12, pady=5, cursor="hand2",
-    ).pack(side="left", padx=(6, 0))
+    )
+    btn_recharge.pack(side="left", padx=(6, 0))
 
     btn_trial = tk.Button(
         btn_row, text="免费试用", command=do_trial, relief="flat",
@@ -6379,29 +6349,17 @@ def show_activation_dialog(
         padx=12, pady=5, cursor="hand2",
     ).pack(side="right")
 
-    def load_public_info() -> None:
-        rel = license_mgr.fetch_public_info()
+    def apply_info(rel):
+        lines = [rel.notice_text] if rel.notice_text else []
+        if rel.trial_minutes > 0:
+            btn_trial.configure(text=f"免费试用({rel.trial_minutes}分)")
+            btn_trial.pack(side="left", padx=(6, 0))
+            lines.append(f"新人可免费试用 {rel.trial_minutes} 分钟，每台电脑限 1 次。")
+        if rel.rebind_cooldown_days > 0:
+            lines.append(f"换电脑支持自助换绑，每 {rel.rebind_cooldown_days} 天限 1 次。")
+        notice_var.set("\n".join(lines) or "首次激活后开始计算有效期，续费请点「邀请码续费」。")
 
-        def apply_info() -> None:
-            if not win.winfo_exists():
-                return
-            lines = []
-            if rel.notice_text:
-                lines.append(rel.notice_text)
-            if rel.trial_minutes > 0:
-                btn_trial.configure(text=f"免费试用({rel.trial_minutes}分)")
-                btn_trial.pack(side="left", padx=(6, 0))
-                lines.append(f"※ 新人无需邀请码也可点击「免费试用」体验 {rel.trial_minutes} 分钟（每台电脑限 1 次）")
-            if rel.rebind_cooldown_days > 0:
-                lines.append(f"※ 换电脑支持自助换绑（每 {rel.rebind_cooldown_days} 天限 1 次）")
-            notice_var.set("\n".join(lines) if lines else "提示：首次激活后开始计算有效期；续费请点「邀请码续费」叠加时长。")
-
-        try:
-            win.after(0, apply_info)
-        except Exception:
-            pass
-
-    threading.Thread(target=load_public_info, daemon=True).start()
+    _dialog_job(win, license_mgr.fetch_public_info, apply_info, notice_var.set)
 
     entry.bind("<Return>", do_activate)
     win.protocol("WM_DELETE_WINDOW", win.destroy)
@@ -6476,6 +6434,14 @@ def show_update_download_dialog(
     brow = tk.Frame(card, bg=t["surface"])
     brow.pack(fill="x")
 
+    cancelled = threading.Event()
+    applying = False
+
+    def close_dialog():
+        if not applying:
+            cancelled.set()
+            win.destroy()
+
     def do_download() -> None:
         if not upd.has_package:
             st_var.set("服务端尚未配置更新包下载地址，请联系作者")
@@ -6489,41 +6455,50 @@ def show_update_download_dialog(
         st_var.set("正在连接云端安全下载最新版本...")
         st_lbl.configure(fg=t["accent"])
 
-        def progress_cb(done: int, total: int) -> None:
-            def ui_upd() -> None:
-                if not win.winfo_exists():
-                    return
-                if total > 0:
-                    pct = min(100, int(done * 100 / total))
-                    pbar["value"] = pct
-                    st_var.set(f"正在下载 v{upd.latest_version}：{pct}%  ({done/(1024*1024):.1f} / {total/(1024*1024):.1f} MB)")
-                else:
-                    st_var.set(f"正在下载 v{upd.latest_version}：{done/(1024*1024):.1f} MB...")
-            try:
-                win.after(0, ui_upd)
-            except Exception:
-                pass
+        progress = [None]
 
-        def worker() -> None:
-            try:
-                zpath = download_update_zip(license_mgr, expected_sha256=upd.sha256, progress_cb=progress_cb)
-                win.after(0, lambda: (pbar.configure(value=100), st_var.set("✓ SHA-256 校验通过，正在自动覆盖并重启新版...")))
-                prepare_and_launch_hot_update(zpath, launch=True)
-                result["launched"] = True
-                win.after(350, win.destroy)
-            except Exception as exc:
-                def on_err() -> None:
-                    if not win.winfo_exists():
-                        return
-                    btn_dl.configure(state="normal", text="重试下载更新")
-                    st_var.set(f"下载失败：{exc}")
-                    st_lbl.configure(fg="#c93b3b")
-                try:
-                    win.after(0, on_err)
-                except Exception:
-                    pass
+        def progress_cb(done, total):
+            if cancelled.is_set():
+                raise RuntimeError("已取消下载")
+            progress[0] = (done, total)
 
-        threading.Thread(target=worker, daemon=True).start()
+        def refresh_progress():
+            if cancelled.is_set() or applying or str(btn_dl["state"]) != "disabled":
+                return
+            if progress[0] is not None:
+                done, total = progress[0]
+                pct = min(100, int(done * 100 / total)) if total > 0 else 0
+                pbar["value"] = pct
+                percent = f"{pct}%  " if total > 0 else ""
+                st_var.set(f"正在下载 v{upd.latest_version}：{percent}{done / 1048576:.1f} MB")
+            win._root().after(100, refresh_progress)
+
+        def failed(message):
+            nonlocal applying
+            applying = False
+            btn_dl.configure(state="normal", text="重试下载更新")
+            btn_close.configure(state="normal")
+            st_var.set(f"更新失败：{message}")
+            st_lbl.configure(fg="#c93b3b")
+
+        def launched(_):
+            result["launched"] = True
+            win.destroy()
+
+        def downloaded(zpath):
+            nonlocal applying
+            if cancelled.is_set():
+                return
+            applying = True
+            btn_close.configure(state="disabled")
+            pbar.configure(value=100)
+            st_var.set("校验通过，正在准备重启...")
+            _dialog_job(win, lambda: prepare_and_launch_hot_update(zpath), launched, failed)
+
+        win._root().after(100, refresh_progress)
+        _dialog_job(win, lambda: download_update_zip(
+            license_mgr, expected_sha256=upd.sha256, progress_cb=progress_cb
+        ), downloaded, failed)
 
     btn_dl = tk.Button(
         brow, text="立即下载并更新", command=do_download, relief="flat",
@@ -6534,13 +6509,14 @@ def show_update_download_dialog(
     if not upd.has_package:
         btn_dl.configure(state="disabled")
 
-    tk.Button(
-        brow, text="退出程序" if forced else "稍后再说", command=win.destroy, relief="flat",
+    btn_close = tk.Button(
+        brow, text="退出程序" if forced else "稍后再说", command=close_dialog, relief="flat",
         bg=t["surface_alt"], fg=t["text"], font=(FONT_FAMILY, 10),
         padx=14, pady=6, cursor="hand2",
-    ).pack(side="right")
+    )
+    btn_close.pack(side="right")
 
-    win.protocol("WM_DELETE_WINDOW", win.destroy)
+    win.protocol("WM_DELETE_WINDOW", close_dialog)
     if own_root:
         win.mainloop()
     else:
@@ -6550,21 +6526,22 @@ def show_update_download_dialog(
 
 def _ensure_gui_startup_license() -> bool:
     lm = get_license_manager()
-    st = lm.check_local()
     if not lm.enforced:
         return True
-    # 1. Verify license activation first (or activate via dialog)
-    authed = False
-    if st.valid and not st.needs_online_verify:
-        authed = True
-    elif st.valid and st.needs_online_verify:
-        st = lm.verify_online(require_network=True)
-        authed = st.valid
-    if not authed:
+    st = lm.check_local()
+    if st.valid:
+        try:
+            st = lm.verify_online(require_network=st.needs_online_verify)
+        except OSError as exc:
+            messagebox.showerror("授权检查失败", f"无法保存授权信息，请检查本机目录权限。\n{exc}")
+            return False
+    if not st.valid:
         if not show_activation_dialog(lm, initial_reason=st.reason, allow_cancel=False):
             return False
-    # 2. Blocking startup force-update check: if current version < server min_version, MUST update!
-    upd = check_for_update(lm)
+        st = lm.check_local()
+        if not st.valid or st.needs_online_verify:
+            return False
+    upd = update_from_status(st)
     if upd.force_required:
         show_update_download_dialog(lm, upd, forced=True)
         return False  # Either updater launched & replacing exe, or user exited without updating!

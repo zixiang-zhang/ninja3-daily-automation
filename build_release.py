@@ -146,6 +146,7 @@ def main() -> None:
         "--enable-plugin=tk-inter",
         "--include-package=nmd3",
         "--include-package-data=rapidocr_onnxruntime",
+        "--include-data-files=nmd3/core/win_ocr_worker.ps1=nmd3/core/win_ocr_worker.ps1",
         "--include-data-dir=assets=assets",
         "--include-data-files=config.example.yaml=config.example.yaml",
         f"--output-dir={build_out}",
@@ -168,6 +169,9 @@ def main() -> None:
         dist_dir = cands[0]
 
     print("=== [3/4] 执行发布包零源码泄露安全自检 ===", flush=True)
+    for required in (EXE_DISPLAY_NAME, "config.example.yaml", "nmd3/core/win_ocr_worker.ps1"):
+        if not (dist_dir / required).is_file():
+            raise RuntimeError(f"发布目录缺少运行文件 {required}")
     _audit_release_dir(dist_dir)
     print("✓ 安全自检通过：0 个项目 .py/.pyc 源码，0 个个人配置或私钥文件！", flush=True)
 
