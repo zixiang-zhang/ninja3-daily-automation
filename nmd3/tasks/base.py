@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
-from nmd3.tasks import ssplus
+from nmd3.tasks import mimic_combat, ninja_combat, ssplus
 from nmd3.core.squad import selected_slot, squad_slot
 
 from nmd3.core.navigator import (GameNavigator, arena_rank_rise_text, arena_rank_rise_layout, handle_arena_rank_rise,
@@ -122,7 +122,6 @@ class CombatAdapter:
 
     _OCT_MASKS, _RING_ALL, _INNER_DISC = _build_skill_masks.__func__()
     _ULT_SECTORS = _build_ult_sectors.__func__(62, 44.0, 58.0)
-    _MIMIC_LARGE_SECTORS = _build_ult_sectors.__func__(74, 55.0, 69.0)
     _ULT_TOP_SECTORS = _build_ult_sectors.__func__(62, 45.0, 59.0)
     _ULT_3V3_BOSS_SECTORS = _build_ult_sectors.__func__(62, 38.0, 50.0)
 
@@ -1280,19 +1279,29 @@ class CombatAdapter:
             ult_xy = (blood_center if blood_full else None) if blood_center is not None else self.seasonal_ult_ready_xy(img, solo=is_solo_seasonal)
         else:
             ult_xy = self.detect_ultimate_ready_xy(img, is_bounty=(not is_arena), allow_top=True)
-        weili = None
-        if bounty_mvp_burst and not is_arena and not seasonal_event_combat:
-            weili = ssplus.weili_offset(img, ms)
-            if weili is not None:
-                orb = ssplus.ready_orb(img)
+        # 标准 Boss HUD 共用角色操作，保留各玩法自己的开大时机和每日悬赏的武器同步。
+        role = button = orb = None
+        if not is_arena and not seasonal_event_combat and (bounty_mvp_burst or boss_exposed or ms.get("role")):
+            previous = ms.get("role")
+            button = ninja_combat.observe_role(img, ms, last_slot_tap, label)
+            role = ms.get("role")
+            if previous and role != previous:
+                ult_burst_until = ult_ready_since = last_any_weapon_ts = 0.
+                ms.pop("ult_xy", None)
+            if role in ("卫鲤", "紫原"):
+                orb = ninja_combat.ready_orb(img)
                 ult_xy = orb[0] if orb else None
+            elif role and ult_xy:
+                orb = (ult_xy, ms.get("offset", 0), False)
         ult_ready = ult_xy is not None
 
         #    Bounty / Boss opening coin runway BEFORE trigger:
         #    - 每日悬赏满能后，跑图到 12s 或提前看到 WARNING 就开大。
         #    - For non-Boss minigames (家族备战副本 / 工坊 / 家族战团队战), hold_opening_runway=False so they
         #      NEVER freeze for 18s waiting for a non-existent Boss HP bar!
-        daily_11 = bounty_mvp_burst and not is_arena and (label or "").startswith("每日悬赏")
+        daily_11 = bounty_mvp_burst and not is_arena and (
+            (label or "").startswith("每日悬赏") or role == "双焰"
+        )
         early_ult_window = False
         if bounty_mvp_burst and not is_arena:
             if ms.get("warning_ts", 0.0) == 0.0 and self.has_boss_warning_banner(img):
@@ -1572,14 +1581,19 @@ class CombatAdapter:
         # 三式也会被满能检测识别。即便超过爆发计时，也不能把它当新一轮大招点掉。
         daily_gold = daily_11 and self.is_3rd_ult_finisher_ready(img)
         fire_daily_third = False
-        # 卫鲤的火色大招也会亮白环。识别后整轮只等中间飞剑式，
-        # 包括冷却、剑牢和瞬斩期间，避免走小椒的上键或三式兜底。
-        weili_cast = weili is not None and (in_mvp_burst_active or ssplus.weili_active(img, weili))
-        if weili_cast:
-            ssplus.cast_flying_sword(self, img, weili, now, last_slot_tap, label, hud_elapsed)
-        elif weili is not None and not ult_ready:
-            ult_ready_since = 0.0
-        elif daily_11 and (in_mvp_burst_active or (daily_gold and weili is None)):
+        shared_ult = role is not None and not (role == "双焰" and daily_11)
+        if shared_ult:
+            used = ninja_combat.play_ultimate(
+                self, img, label, now, hud_elapsed, ms, last_slot_tap,
+                boss_exposed or early_ult_window, orb, button
+            )
+            ult_burst_until = ms["ult_opened_ts"] + 14.5 if "ult_opened_ts" in ms else 0.
+            if used:
+                return ult_burst_until, 0., last_any_weapon_ts
+            if role == "紫原":
+                ready_slots = [(name, xy) for name, xy in ready_slots if xy != self.SECONDARY_WEAPON_XY
+                               and not (xy == self.ACTIVE_SKILL_XY and now - last_slot_tap.get("link", -100) < 1.35)]
+        elif daily_11 and (in_mvp_burst_active or daily_gold):
             fire_daily_third = self._advance_daily_11(
                 img, ms, now, hud_elapsed, label, ult_xy, daily_gold, boss_exposed,
             )
@@ -1835,7 +1849,7 @@ class CombatAdapter:
         in_ult_window = now < ult_burst_until
         in_mvp_11_setup = (
             bounty_mvp_burst
-            and weili is None
+            and not shared_ult
             and (not is_arena)
             and in_ult_window
             and not (int(ms.get("sub_stage", 0)) >= 2 and bool(ms.get("sub_2nd_consumed", False)))
@@ -1885,14 +1899,16 @@ class CombatAdapter:
         #    - Arena: pure fixed-frequency Jump (alternating double-jump / single-jump, ZERO blind downward pit-flips!)
         #    - Bounty MVP 1-1-3 burst: stay flat on rope with ZERO jump/flip delays until 3式 fires!
         #    - Active Boss fight: active dodge (single-jump / double-jump / flip)
-        in_mvp_pre_3rd = bounty_mvp_burst and (not is_arena) and in_ult_window and (not ms.get("burst_3rd_logged", False))
+        in_mvp_pre_3rd = bounty_mvp_burst and not shared_ult and not is_arena and in_ult_window and (not ms.get("burst_3rd_logged", False))
         if is_arena:
             if tick % 2 == 0:
                 self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.13)
                 self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
             else:
                 self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
-        elif (boss_exposed or not bounty_mvp_burst) and not in_mvp_pre_3rd and not weili_cast:
+        elif (boss_exposed or not bounty_mvp_burst) and not in_mvp_pre_3rd and not (
+            role == "卫鲤" and "ult_opened_ts" in ms and ninja_combat.active_ring(img, ms["offset"])
+        ):
             # Boss战主动走位躲弹幕（开局前2秒稳吃忍币，之后高频单跳/二段跳/翻绳交替，绝不站绳发呆）
             if hud_elapsed >= 2.0:
                 if self.has_danger_ahead(img) or tick % 3 == 0:
@@ -1931,40 +1947,24 @@ class CombatAdapter:
 
     @classmethod
     def mimic_ult_ready_xy(cls, img: np.ndarray) -> Optional[Tuple[int, int]]:
-        """Strict 100%-full Ult ring detector for 拟态特训 (calibrated on live f_001..f_049):
-        Requires ALL 12 ring sectors bright white AND 0 yellow uncharged gap sectors so 75-98%
-        partially charged rings (f_018/f_022/f_025/f_028) NEVER falsely trigger early Ult!
-        """
-        if img is None or img.size == 0 or img.shape[0] < 450 or img.shape[1] < 156:
+        """拟态特训只在满环时开大。有中部按钮时，角落的状态图标不能代替按键。"""
+        meter = mimic_combat.gauge(img)
+        if meter is not None:
+            return meter.xy if meter.ready else None
+        return cls.mimic_top_ult_ready_xy(img)
+
+    @classmethod
+    def mimic_top_ult_ready_xy(cls, img: np.ndarray) -> Optional[Tuple[int, int]]:
+        if img is None or not cls._has_top_left_ult_orb(img):
             return None
-        # 回归号无左侧小技能时忍术球会上移并放大，检查实际外环而非发白的图标。
-        orb = ssplus.ready_orb(img)
-        if orb and orb[1] == 0:
-            hue, sat, val = cv2.split(cv2.cvtColor(img[265:413, 8:156], cv2.COLOR_BGR2HSV))
-            white = (sat <= 65) & (val >= 220)
-            gold = (hue <= 34) & (sat >= 120) & (val >= 180)
-            if all(np.count_nonzero(m & white) >= 5 and np.count_nonzero(m & gold) < 5
-                   for m in cls._MIMIC_LARGE_SECTORS):
-                return cls.ULTIMATE_XY
-            return None
-        for cx, cy in (cls.ULTIMATE_MID_LOW_XY, cls.ULTIMATE_XY):
-            if cy - 62 < 0 or cy + 62 > img.shape[0] or cx - 62 < 0 or cx + 62 > img.shape[1]:
-                continue
-            patch = cv2.cvtColor(img[cy - 62 : cy + 62, cx - 62 : cx + 62], cv2.COLOR_BGR2HSV)
-            w_mask = (patch[:, :, 2] >= 220) & (patch[:, :, 1] <= 65)
-            y_mask = (patch[:, :, 0] <= 34) & (patch[:, :, 1] >= 120) & (patch[:, :, 2] >= 180)
-            w_sec = sum(1 for m in cls._ULT_SECTORS if int(np.count_nonzero(m & w_mask)) >= 5)
-            y_sec = sum(1 for m in cls._ULT_SECTORS if int(np.count_nonzero(m & y_mask)) >= 5)
-            # 雪怪的白色冰刺和全屏白闪也能覆盖所有扇区，真按钮还有深色图标。
-            if w_sec >= len(cls._ULT_SECTORS) and y_sec == 0 and np.count_nonzero(patch[34:90, 34:90, 2] < 140) >= 110:
-                return (cx, cy)
-        # Top-left Ult orb (63, 67) fallback when strictly 100% white with 0 yellow gap
         tx, ty = cls.ULTIMATE_TOP_XY
-        if cls._has_top_left_ult_orb(img) and cls._check_ult_ring_at(img, tx, ty, cls._ULT_TOP_SECTORS, allow_full_gold=False):
-            p_top = cv2.cvtColor(img[ty - 52 : ty + 52, tx - 52 : tx + 52], cv2.COLOR_BGR2HSV)
-            y_top = (p_top[:, :, 0] <= 34) & (p_top[:, :, 1] >= 120) & (p_top[:, :, 2] >= 180)
-            if sum(1 for m in cls._ULT_TOP_SECTORS if int(np.count_nonzero(m & y_top)) >= 5) == 0:
-                return (tx, ty)
+        patch = cv2.cvtColor(img[ty-62:ty+62, tx-62:tx+62], cv2.COLOR_BGR2HSV)
+        h, s, v = cv2.split(patch)
+        white = (v >= 220) & (s <= 55)
+        gold = (h <= 34) & (s >= 120) & (v >= 180)
+        if all(np.count_nonzero(m & white) >= 5 and np.count_nonzero(m & gold) < 5
+               for m in cls._ULT_TOP_SECTORS):
+            return tx, ty
         return None
 
     @classmethod
@@ -2050,18 +2050,22 @@ class CombatAdapter:
             elif not ms.get("mimic_opening_logged"):
                 logger.info("[%s] 开局跑道等待Boss出场：保留大招与连携，贴地吃银币攒能量...", label)
                 ms["mimic_opening_logged"] = True
-            # Immediately drop any stale Ult burst timer so sub-orbs/finishers never fire into empty air!
+            ms.pop("mimic_ult", None)
             ult_burst_until = 0.0
             ult_ready_since = 0.0
             return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
         is_upside_down = self.is_upside_down_hud(img)
         if not ms.get("mimic_boss_was_alive"):
-            logger.info("[%s] Boss血条已出现(t=%.1fs)，启动全技能/大招/卡牌爆发输出！", label, hud_elapsed)
+            logger.info("[%s] Boss血条已出现(t=%.1fs)，开始检查忍术与武器就绪状态。", label, hud_elapsed)
             ms["mimic_boss_was_alive"] = True
 
-        # 1. Floating Weapon Card pickup (catch drifting cream-gold parchment card right ahead of ninja!)
-        card_xy = self.detect_mimic_floating_card(img)
+        # 满能和分段按键优先于跳起拾卡。接力或换场后重新核验角色。
+        ult_state = ms.setdefault("mimic_ult", {})
+        used_ult, ult_burst_until, purple = mimic_combat.play_ultimate(
+            self, img, ult_state, last_slot_tap, now, hud_elapsed, label
+        )
+        card_xy = None if used_ult else self.detect_mimic_floating_card(img)
         if card_xy is not None:
             cx_c, cy_c = card_xy
             if 540 <= cx_c <= 860 and (now - last_slot_tap.get("__mimic_card_jump__", 0.0)) >= 1.1:
@@ -2076,41 +2080,6 @@ class CombatAdapter:
                 last_slot_tap["__mimic_card_jump__"] = time.time()
                 return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
-        # 2. Strict 100%-full Ult firing & multi-stage sub-orb/finisher execution (ONLY while Boss is alive!)
-        weili = ssplus.weili_offset(img, ms)
-        ult_xy = self.mimic_ult_ready_xy(img)
-        if weili is not None and ult_xy is not None:
-            orb = ssplus.ready_orb(img)
-            ult_xy = orb[0] if orb and orb[1] == weili else None
-        mono_now = self.is_ult_monochrome_active(img)
-        if weili is not None and (now < ult_burst_until or ssplus.weili_active(img, weili)):
-            ssplus.cast_flying_sword(self, img, weili, now, last_slot_tap, label, hud_elapsed)
-        elif weili is None and (now < ult_burst_until or mono_now):
-            if mono_now and now >= ult_burst_until:
-                ult_burst_until = now + 11.5
-                ms["ult_opened_ts"] = now
-            if self.is_fire_fork_sub_orb1_ready(img) and (now - last_slot_tap.get("__mimic_sub__", 0.0)) >= 0.45:
-                sx_u, sy_u = self.ULT_SUB_ORBS[1]  # 2式高总伤
-                self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.02)
-                last_slot_tap["__mimic_sub__"] = time.time()
-            else:
-                sub_hits = self.detect_ult_sub_orbs(img)
-                if sub_hits and (now - last_slot_tap.get("__mimic_sub__", 0.0)) >= 0.55:
-                    sx_u, sy_u = sub_hits[-1]
-                    self.nav.adb.tap(sx_u, sy_u, jitter=4, delay_after=0.02)
-                    last_slot_tap["__mimic_sub__"] = time.time()
-                elif (self.is_3rd_ult_finisher_ready(img) or (mono_now and (now - float(ms.get("ult_opened_ts", now))) >= 1.4)) and (now - last_slot_tap.get("__mimic_fin__", 0.0)) >= 0.8:
-                    fin_xy = ms.get("ult_xy") or self.ULTIMATE_XY
-                    self.nav.adb.tap(fin_xy[0], fin_xy[1], jitter=4, delay_after=0.02)
-                    last_slot_tap["__mimic_fin__"] = time.time()
-        elif ult_xy is not None and (now - last_slot_tap.get("__mimic_ult__", 0.0)) >= 1.2:
-            logger.info("[%s] Boss血条在场且忍术100%%满能(%d,%d)，立即开大爆发！t=%.2fs", label, ult_xy[0], ult_xy[1], hud_elapsed)
-            ms["ult_xy"] = ult_xy
-            ms["ult_opened_ts"] = now
-            ult_burst_until = now + 12.5
-            self.nav.adb.tap(ult_xy[0], ult_xy[1], jitter=4, delay_after=0.02)
-            last_slot_tap["__mimic_ult__"] = time.time()
-
         # 3. Weapons + 连携技 + Picked-up Weapon Card slot (755,622) + 通灵宝珠 (skip silenced 🚫 slots!)
         mimic_slots = (
             ("主武器", self.PRIMARY_WEAPON_XY),
@@ -2121,6 +2090,13 @@ class CombatAdapter:
         )
         recent_card_catch = (now - float(last_slot_tap.get("__mimic_card_jump__", 0.0))) <= 12.0
         for name, (sx, sy) in mimic_slots:
+            if purple and name == "副武器":
+                # 紫原的 520 是形态切换，不能再按副武器点回去。
+                continue
+            if purple and name == "连携技" and (
+                not ult_state.get("attack_confirmed") or now - last_slot_tap.get("link", -100.) < 1.35
+            ):
+                continue
             if (now - last_slot_tap.get(name, 0.0)) < 1.35:
                 continue
             if self.is_skill_slot_silenced(img, sx, sy):
@@ -2643,7 +2619,7 @@ class CombatAdapter:
                         mode_tag = "免费接力" if can_free_relay else "勾玉接力"
                         logger.info("[%s] 检测到接力界面(%s)，点击位置%d (%d,365) 接力续跑(第%d次)！", label, mode_tag, cur_idx + 1, relay_x, relay_attempts)
                         self.nav.tap(relay_x, 365, wait=1.5, check_drift=False)
-                        if use_mimic_combat:
+                        if use_mimic_combat or (not ss_battle and mvp_state.get("role")):
                             # 接力会更换忍者并刷新武器，不沿用前一位的飞剑/多段大招状态。
                             mvp_state.clear()
                             last_slot_tap.clear()
