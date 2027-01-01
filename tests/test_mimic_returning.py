@@ -142,6 +142,31 @@ class TestReturningTraining(unittest.TestCase):
         task._sell_cores_at_highest_price = Mock(return_value=(0, 9, ["保留9个β核心待高价"]))
         return task
 
+    def test_event_ended_requires_complete_reward_evidence(self):
+        for modal_ok, states, expected in (
+            (False, {}, "partial"),
+            (True, {}, "partial"),
+            (True, {"challenge": "done", "sell": "done"}, "partial"),
+            (True, {"challenge": "done", "sell": "claimable", "visit": "done"}, "partial"),
+            (True, {"challenge": "done", "sell": "unknown", "visit": "done"}, "partial"),
+            (True, {"challenge": "done", "sell": "todo", "visit": "done"}, "ok"),
+            (True, {"challenge": "done", "share": "done", "visit": "done"}, "ok"),
+        ):
+            with self.subTest(modal_ok=modal_ok, states=states):
+                task = self._merchant_task()
+                task._is_event_ended.return_value = True
+                task._open_and_claim_daily_targets.return_value = (0, states, modal_ok)
+                with patch("nmd3.tasks.mimic_training.find_and_tap_assembly_card", return_value="main"):
+                    result = task.run()
+                self.assertEqual(result.status, expected)
+                self.assertEqual(result.write_checkpoint, expected == "ok")
+                self.assertEqual(task._checkpoint_can_skip({"summary": result.summary}), expected == "ok")
+                self.assertEqual(progress_state(task.task_id, result.status, result.summary),
+                                 "completed" if expected == "ok" else "partial")
+                task._run_normal_clears.assert_not_called()
+                task._open_cabin_merchant.assert_not_called()
+                task._sell_cores_at_highest_price.assert_not_called()
+
     def test_daily_sale_and_claim_precede_high_price_scan(self):
         task = self._merchant_task()
         calls = Mock()

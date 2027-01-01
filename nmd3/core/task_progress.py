@@ -11,7 +11,12 @@ def progress_state(task_id, status, summary):
         return status
     if status == "skipped" and "配置已关闭" in text:
         return "skipped"
-    if task_id == "mimic_training" and "活动已结束" not in text:
+    if task_id == "mimic_training":
+        if "活动已结束" in text:
+            if "任务奖励已核验无待领" in text:
+                return "completed"
+            if status == "ok" or "今日已完成(checkpoint" in text:
+                return "checked"
         if "特训点已清零" in text or "特训点复查倒计时" in text:
             return "waiting"
         if status == "ok" or "今日已完成(checkpoint" in text:

@@ -80,7 +80,7 @@ class MimicTrainingTask(BaseTask):
             return False
         summary = str(record.get("summary", ""))
         if "活动已结束" in summary:
-            return True
+            return "任务奖励已核验无待领" in summary
         if "特训点已清零" not in summary:
             return False
         nt_cfg = self._nt_cfg()
@@ -1291,8 +1291,17 @@ class MimicTrainingTask(BaseTask):
             details.append(f"领每日目标奖{total_claimed}项")
         if ended:
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
-            details.append("拟态特训活动已结束，已核验任务奖励并安全退出")
-            return TaskResult(self.display_name, "ok", "；".join(details), details=details)
+            # 活动结束不代表奖励到账。完整三项目标均为已领或未达成，才无待领奖。
+            # 活动已经结束，无论奖励核验结果如何，都不要进入战斗或执行商人操作。
+            settled = modal_ok and len(target_states) >= 3 and all(
+                state in ("done", "todo") for state in target_states.values()
+            )
+            if settled:
+                details.append("拟态特训活动已结束，任务奖励已核验无待领")
+                return TaskResult(self.display_name, "ok", "；".join(details), details=details)
+            details.append("拟态特训活动已结束，任务奖励未完整核验或仍有待领")
+            return TaskResult(self.display_name, "partial", "；".join(details), details=details,
+                              write_checkpoint=False)
 
         # 2. Spend available 特训点 in 普通模式·<difficulty>
         clears = 0

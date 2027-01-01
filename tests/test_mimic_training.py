@@ -118,7 +118,8 @@ class TestMimicTraining(unittest.TestCase):
         self.assertTrue(t0._checkpoint_can_skip({"summary": "普通模式·精英通关3场；特训点已清零(0/3)"}))
         self.assertFalse(t1._checkpoint_can_skip({"summary": "普通模式·精英通关3场；特训点已清零(0/3)"}))
         self.assertTrue(t1._checkpoint_can_skip({"summary": "特训点已清零(0/3)；每日目标已全领(已核验)"}))
-        self.assertTrue(t1._checkpoint_can_skip({"summary": "拟态特训活动已结束，已核验任务奖励并安全退出"}))
+        self.assertFalse(t1._checkpoint_can_skip({"summary": "拟态特训活动已结束，已核验任务奖励并安全退出"}))
+        self.assertTrue(t1._checkpoint_can_skip({"summary": "拟态特训活动已结束，任务奖励已核验无待领"}))
         # When auto_sell_highest is enabled, retaining unsold cores must NOT skip later 24h runs!
         self.assertFalse(t2._checkpoint_can_skip({"summary": "特训点已清零(0/3)；保留4个β核心待高价"}))
         self.assertTrue(t2._checkpoint_can_skip({"summary": "特训点已清零(0/3)；家族好友高价(510β币)售出4个；核心已售空"}))
