@@ -1787,7 +1787,7 @@ class Nmd3AssistantGUI(tk.Tk):
             ev_vars["拟态特训"],
             CircleToggle(
                 p_nt,
-                "做每日任务并领奖（分享小屋云游商人 + 出售1个β核心 + 领每日目标奖励）",
+                "做每日任务并领奖（按今日目标查看好友、分享或在自家出售1个β核心）",
                 self._get_bool_var("region.seasonal_configs.拟态特训.do_daily_tasks", bool(nt.get("do_daily_tasks", False))),
                 self.icons,
                 t,
@@ -1818,7 +1818,7 @@ class Nmd3AssistantGUI(tk.Tk):
         tk.Label(nt_sell_row, text="β币", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(3, 0))
         _add_tip(p_nt, "① 优先加入公开队伍，找不到队伍时建房。特训点用完后，24h 托管会在恢复倒计时结束后巡检。不会购买能量或重抽环境。", "blue")
         _add_tip(p_nt, "② 高价出售会比较自家和家族好友的实际回收价，跳过非好友及满额摊位。达到底价才全部出售，低于底价时保留核心，托管时再查。", "blue")
-        _add_tip(p_nt, "• 只勾每日任务时在自家出售一个。两项同勾时底价优先，低于底价不会为了每日任务单卖。", "red")
+        _add_tip(p_nt, "• 每日出售任务未完成时，先在自家卖1个并领奖，不受底价限制。剩余核心按高价出售设置处理。", "red")
 
         # ----- 3.4 天权演武 -----
         tq = s_cfgs.get("天权演武", {})

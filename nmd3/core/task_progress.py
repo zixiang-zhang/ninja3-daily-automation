@@ -3,6 +3,10 @@
 
 def progress_state(task_id, status, summary):
     text = summary or ""
+    # 余量未达到底价仍需调度复查。每日奖励已核验时单独显示等待状态。
+    if (task_id == "mimic_training" and status == "partial"
+            and "每日目标已全领(已核验)" in text and "已核验保留核心待复查价格" in text):
+        return "waiting"
     if status not in ("ok", "skipped"):
         return status
     if status == "skipped" and "配置已关闭" in text:

@@ -39,7 +39,7 @@ class MimicTrainingTask(BaseTask):
     idempotent = False
     expectations = (
         "仅打配置的普通模式难度(入门/标准/精英)，绝不碰30勾玉重抽或购买特训点",
-        "只做每日任务时出售1个β核心；开启高价出售时仅按满足底价的报价出售",
+        "每日出售任务未完成时在自家卖1个β核心并领奖，剩余核心按高价出售设置处理",
     )
 
     DIFFICULTIES = ("入门", "标准", "精英")
@@ -1202,7 +1202,7 @@ class MimicTrainingTask(BaseTask):
         if owned_before <= 0:
             return False, "当前拥有0个β核心，无法出售"
         sell_btn = self.nav.vision.find_text(modal, ["出售一个"], roi=(460, 560, 700, 660))
-        if sell_btn is None or "全部" in (sell_btn.text or ""):
+        if sell_btn is None or re.sub(r"\s+", "", sell_btn.text or "") != "出售一个":
             return False, "未精确定位到「出售一个」按钮，拒绝盲点防误触全部出售"
         local_roi = (max(0, sell_btn.x1 - 40), max(0, sell_btn.y1 - 25), min(1280, sell_btn.x2 + 40), min(720, sell_btn.y2 + 25))
         if not self.nav.vision.is_safe_non_jade_roi(modal, local_roi, strict_no_jade=True):
@@ -1212,10 +1212,25 @@ class MimicTrainingTask(BaseTask):
         self.nav.dismiss_reward_popups(2)
         after = self.nav.capture(check_drift=False)
         owned_after = self.parse_merchant_owned(self.nav.vision.read_text_concat(after, roi=(460, 340, 740, 430)) or "")
-        if owned_after is not None and owned_after < owned_before:
+        if owned_after == owned_before - 1:
             logger.info("[拟态特训·云游商人] ✓ 已核验出售1个β核心 (%d -> %d)！", owned_before, owned_after)
             return True, f"出售1个β核心({owned_before}->{owned_after})"
-        return False, f"出售后β核心数量未核验减少({owned_before}->{owned_after})"
+        return False, f"未核验β核心恰好减少1个({owned_before}->{owned_after})，停止本轮出售"
+
+    def _claim_after_cabin(self) -> Tuple[int, Dict[str, str], bool]:
+        """离开小屋后重新读取活动任务，不能把出售成功当成已领奖。"""
+        self._close_merchant_modal()
+        if not self.nav.return_home(max_steps=10):
+            return 0, {}, False
+        if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "mimic_training"}):
+            return 0, {}, False
+        main = find_and_tap_assembly_card(
+            self.nav, ["拟态特训", "拟态"],
+            verify_fn=self._is_mimic_main, card_label="拟态特训", swipe_left_first=True,
+        )
+        if main is None:
+            return 0, {}, False
+        return self._open_and_claim_daily_targets()
 
     # ---------- Main entry ----------
 
@@ -1308,7 +1323,6 @@ class MimicTrainingTask(BaseTask):
             details.append(f"剩余特训点{rem_pts}")
 
         # 3. Optional Ninja Cabin 云游商人 tasks: share, highest-price auto-sell, and/or daily 1-core sell!
-        sold_at_high_price = 0
         retained = False
         cores_cleared = True
         need_share = False
@@ -1332,46 +1346,40 @@ class MimicTrainingTask(BaseTask):
             if need_visit:
                 quotes = self._visit_friend_merchants()
                 details.append(f"查看好友云游商人{len(quotes)}个")
-            if need_share:
-                m_img = self._open_cabin_merchant()
-                if m_img is not None:
-                    if self._share_own_merchant():
-                        details.append("已分享小屋云游商人")
-                    else:
-                        details.append("分享云游商人未核验")
+            # 每日任务只卖一个，不受批量出售底价限制。分享和出售复用自家摊位。
+            daily_sale_ok = not need_sell
+            if need_sell or need_share:
+                if self._open_cabin_merchant() is None:
+                    details.append("未能打开自己小屋云游商人")
                 else:
-                    details.append("未能打开忍者小屋云游商人弹窗")
+                    if need_sell:
+                        daily_sale_ok, note = self._sell_one_core()
+                        details.append(note)
+                    if need_share:
+                        shared = self._share_own_merchant()
+                        details.append("已分享小屋云游商人" if shared else "分享云游商人未核验")
 
-            if auto_sell_highest:
-                sold_cnt, rem_cores, sell_notes = self._sell_cores_at_highest_price(min_sell_price, friend_quotes=quotes)
-                sold_at_high_price = sold_cnt
-                cores_cleared = (rem_cores == 0)
+            # 家族比价可能需要数分钟，先回活动页领取本次完成的任务奖励。
+            if need_sell or need_share or need_visit:
+                claimed, target_states, modal_ok = self._claim_after_cabin()
+                if claimed:
+                    details.append(f"领取小屋每日目标奖{claimed}项")
+
+            if auto_sell_highest and daily_sale_ok:
+                sold, rem_cores, sell_notes = self._sell_cores_at_highest_price(
+                    min_sell_price, friend_quotes=quotes
+                )
+                cores_cleared = rem_cores == 0
                 retained = rem_cores > 0 and any(n.startswith("保留") for n in sell_notes)
                 details.extend(sell_notes)
-
-            # 两项同时勾选时底价优先，不得绕过底价执行每日单卖。
-            if need_sell and not auto_sell_highest:
-                m_img = self._open_cabin_merchant()
-                if m_img is not None:
-                    sold_ok, sold_note = self._sell_one_core()
-                    details.append(sold_note)
-                else:
-                    details.append("未能打开自己小屋云游商人完成每日出售")
-
-            # Return to 集会所 -> 拟态特训 to claim any newly completed 每日目标 rewards!
-            if need_share or need_visit or (need_sell and not auto_sell_highest) or sold_at_high_price > 0:
-                modal_ok = False
-                self.nav.return_home(max_steps=10)
-                if self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "mimic_training"}):
-                    re_img = find_and_tap_assembly_card(
-                        self.nav, ["拟态特训", "拟态"],
-                        verify_fn=self._is_mimic_main, card_label="拟态特训", swipe_left_first=True,
-                    )
-                    if re_img is not None:
-                        c2, target_states, modal_ok = self._open_and_claim_daily_targets()
-                        if c2 > 0:
-                            total_claimed += c2
-                            details.append(f"战后领每日目标奖{c2}项")
+                # 只启用高价出售时，成交也可能顺带完成当天的出售目标。
+                if sold > 0 and target_states.get("sell") != "done":
+                    claimed, target_states, modal_ok = self._claim_after_cabin()
+                    if claimed:
+                        details.append(f"出售后领每日目标奖{claimed}项")
+            elif auto_sell_highest:
+                cores_cleared = False
+                details.append("每日单卖未核验，未执行批量出售")
 
         # 每天轮换三个目标，例：出售、查看三个好友、挑战。缺行绝不判全领。
         required = set(target_states)
@@ -1398,11 +1406,7 @@ class MimicTrainingTask(BaseTask):
         if recovery_due is not None:
             seconds = max(0, math.ceil(recovery_due - time.monotonic()))
             details.append(f"特训点复查倒计时{seconds // 3600}小时{seconds // 60 % 60}分{seconds % 60}秒")
-        if ok_points and retained and (not do_daily_tasks or (
-            modal_ok and len(required) >= 3 and all(
-                v == "done" or (k == "sell" and v == "todo") for k, v in target_states.items()
-            )
-        )):
+        if ok_points and retained and ok_dailies:
             details.append(self.PRICE_RECHECK)
         status = "ok" if (ok_points and ok_dailies and ok_sell) else "partial"
         if not details:

@@ -88,6 +88,11 @@ class TestMimicTraining(unittest.TestCase):
         self.assertIn("5->4", note)
         self.assertEqual(taps, [(578, 607)])
 
+        # An unexplained larger drop must not authorize a follow-up bulk sale.
+        frames = iter(["before", "after"])
+        vis.read_text_concat = lambda f, roi=None: "拥有：5" if f == "before" else "拥有：3"
+        self.assertFalse(task._sell_one_core()[0])
+
         # Zero cores -> refuses to tap anything
         taps.clear()
         nav.capture = lambda **kw: "zero"

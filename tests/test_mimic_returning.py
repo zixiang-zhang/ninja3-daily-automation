@@ -12,6 +12,7 @@ import numpy as np
 from nmd3.core.adb_client import AdbClient
 from nmd3.core.navigator import snow_spectate_scoreboard_layout
 from nmd3.core.runner import DailyRunner
+from nmd3.core.task_progress import progress_state
 from nmd3.core.vision import VisionEngine
 from nmd3.tasks import ssplus
 from nmd3.tasks.base import CombatAdapter, TaskResult
@@ -125,30 +126,73 @@ class TestReturningTraining(unittest.TestCase):
         self.assertEqual(task._sell_cores_at_highest_price(400)[:2], (0, 5))
         task._sell_all_in_open_merchant.assert_not_called()
 
-    def test_joint_daily_and_high_price_respect_floor_and_retry_only_verified_work(self):
-        cfg = config(do_daily_tasks=True, auto_sell_highest=True, min_sell_price=400)
+    def _merchant_task(self, *, daily=True, high=True, sell_state="todo"):
+        cfg = config(do_daily_tasks=daily, auto_sell_highest=high, min_sell_price=480)
         nav = Mock()
         nav.vision.read_text_concat.return_value = "特训点 (0/3) 恢复1点能量还需：06小时13分"
         task = Training(nav, cfg)
         task._dismiss_first_visit_guide = Mock(return_value="main")
         task._is_event_ended = Mock(return_value=False)
         task._run_normal_clears = Mock()
-        task._open_and_claim_daily_targets = Mock(return_value=(
-            0, {"challenge": "done", "sell": "todo", "share": "done"}, True,
-        ))
-        task._sell_cores_at_highest_price = Mock(return_value=(0, 5, ["保留5个β核心待高价"]))
-        task._sell_one_core = Mock()
+        states = {"challenge": "done", "sell": sell_state, "visit": "done"}
+        task._open_and_claim_daily_targets = Mock(return_value=(0, states, True))
+        task._open_cabin_merchant = Mock(return_value="own")
+        task._sell_one_core = Mock(return_value=(True, "出售1个β核心(10->9)"))
+        task._claim_after_cabin = Mock(return_value=(1, dict(states, sell="done"), True))
+        task._sell_cores_at_highest_price = Mock(return_value=(0, 9, ["保留9个β核心待高价"]))
+        return task
+
+    def test_daily_sale_and_claim_precede_high_price_scan(self):
+        task = self._merchant_task()
+        calls = Mock()
+        calls.attach_mock(task._open_cabin_merchant, "own")
+        calls.attach_mock(task._sell_one_core, "one")
+        calls.attach_mock(task._claim_after_cabin, "claim")
+        calls.attach_mock(task._sell_cores_at_highest_price, "bulk")
         with patch("nmd3.tasks.mimic_training.find_and_tap_assembly_card", return_value="main"):
             result = task.run()
-        task._sell_one_core.assert_not_called()
+        self.assertEqual([c[0] for c in calls.mock_calls], ["own", "one", "claim", "bulk"])
+        task._sell_cores_at_highest_price.assert_called_once_with(480, friend_quotes=[])
         task._run_normal_clears.assert_not_called()
         self.assertEqual(result.status, "partial")
+        self.assertIn("每日目标已全领", result.summary)
+        self.assertIn("保留9个", result.summary)
+        self.assertEqual(progress_state(task.task_id, result.status, result.summary), "waiting")
         self.assertIn("6小时13分", result.summary)
         runner = DailyRunner.__new__(DailyRunner)
-        runner.cfg, runner.nav = cfg, nav
+        runner.cfg, runner.nav = task.cfg, task.nav
         self.assertEqual(runner._daily_retry_ids([result], [task.task_id]), [task.task_id])
         uncertain = TaskResult(task.display_name, "partial", "出售后数量未核验减少")
         self.assertFalse(runner._daily_retry_ids([uncertain], [task.task_id]))
+
+    def test_price_recheck_and_disabled_daily_do_not_sell_an_extra_core(self):
+        for daily, state in ((True, "done"), (True, "claimable"), (True, "unknown"), (False, "todo")):
+            with self.subTest(daily=daily, state=state):
+                task = self._merchant_task(daily=daily, sell_state=state)
+                with patch("nmd3.tasks.mimic_training.find_and_tap_assembly_card", return_value="main"):
+                    task.run()
+                task._sell_one_core.assert_not_called()
+                task._sell_cores_at_highest_price.assert_called_once_with(480, friend_quotes=[])
+
+    def test_daily_only_claims_and_leaves_remaining_cores(self):
+        task = self._merchant_task(high=False)
+        with patch("nmd3.tasks.mimic_training.find_and_tap_assembly_card", return_value="main"):
+            result = task.run()
+        task._sell_one_core.assert_called_once()
+        task._claim_after_cabin.assert_called_once()
+        task._sell_cores_at_highest_price.assert_not_called()
+        self.assertEqual(result.status, "ok")
+
+    def test_uncertain_single_sale_blocks_bulk_and_price_retry(self):
+        task = self._merchant_task()
+        task._sell_one_core.return_value = False, "出售结果未知"
+        task._claim_after_cabin.return_value = 0, {}, False
+        with patch("nmd3.tasks.mimic_training.find_and_tap_assembly_card", return_value="main"):
+            result = task.run()
+        task._sell_one_core.assert_called_once()
+        task._sell_cores_at_highest_price.assert_not_called()
+        self.assertNotIn(task.PRICE_RECHECK, result.details)
+        self.assertEqual(result.status, "partial")
 
     def test_timer_resume_and_never_replay_uncertain_results(self):
         self.assertEqual(Training.parse_recovery_seconds("特训点(0/3) 恢复1点能量还需：06小时13分"), 22380)
