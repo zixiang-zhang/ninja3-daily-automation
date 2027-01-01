@@ -365,40 +365,50 @@ class FriendRiceBallTask(BaseTask):
 
         details = []
         receive_verified = not want_receive
+        return_verified = not want_receive
+        send_cap_reached = False
         if want_receive:
-            # Step 1: Open 收取饭团 popup at top-right (1216, 70) and verify opened
-            popup_ok = False
-            header_before = ""
-            img = None
-            for _ in range(2):
-                self.nav.tap(1216, 70, wait=1.2)
-                img = self.nav.capture()
-                header_before = self.nav.vision.read_text_concat(img, roi=(500, 20, 1120, 95))
-                if "收取饭团" in header_before or "今日已领取" in header_before:
-                    popup_ok = True
-                    break
-            if not popup_ok:
+            def read_popup():
+                frame = self.nav.capture(handle_interrupts=False, check_drift=False)
+                header = self.nav.vision.read_text_concat(frame, roi=(500, 20, 1120, 95)) or ""
+                # 好友列表右上角本身也有「收取饭团」，不能作为已打开弹窗的依据。
+                match = re.search(r"今日[已己]领取\s*[:：]?\s*(\d{1,2})\s*[/／]\s*15(?!\d)", header)
+                count = int(match[1]) if match else None
+                return frame, count if count is not None and count <= 15 else None
+
+            def open_popup():
+                frame, count = read_popup()
+                if count is None and self.nav.detect_page(frame) == "friends":
+                    self.nav.tap(1216, 70, wait=1.2)
+                    frame, count = read_popup()
+                    if count is None:
+                        self.nav.sleep(.6)
+                        frame, count = read_popup()
+                return frame, count
+
+            img, before = open_popup()
+            if before is None:
                 self.nav.return_home()
-                return TaskResult(self.display_name, "error", "未能打开「收取饭团」弹窗，拒绝假成功")
-
-            m_before = re.search(r"(\d+\s*/\s*\d+)", header_before)
-            before_str = m_before.group(1).replace(" ", "") if m_before else ""
-
-            # A visible free action is required, never blind-tap an already exhausted popup.
-            if self.nav.tap_text("全部回赠",roi=(280,610,560,695),wait=1.0,img=img):
+                return TaskResult(self.display_name, "partial", "未核验收取饭团弹窗今日领取数")
+            before_str = f"{before}/15"
+            logger.info("[好友饭团] 回赠前今日已收 %s", before_str)
+            returned = self.nav.tap_text("全部回赠", roi=(280, 610, 560, 695), wait=.35, img=img)
+            if returned:
+                toast = self.nav.capture(handle_interrupts=False, check_drift=False)
+                hint = self.nav.vision.read_text_concat(toast, roi=(280, 175, 990, 340)) or ""
                 self.nav.dismiss_reward_popups(2)
-            img=self.nav.capture()
-            before_max=bool(m_before and int(before_str.split('/')[0])>=int(before_str.split('/')[1])>0)
-            if not before_max and self.nav.tap_text("全部收取",roi=(770,610,1060,695),wait=1.2,img=img):
+                send_cap_reached = any(k in hint for k in ("最多赠送", "赠送上限"))
+                return_verified = send_cap_reached or any(k in hint for k in ("赠送成功", "回赠成功", "已回赠"))
+                logger.info("[好友饭团] 已点全部回赠，提示核验=%s", return_verified)
+            img, current = open_popup()
+            if current is not None and current < 15 and self.nav.tap_text(
+                "全部收取", roi=(770, 610, 1060, 695), wait=1.2, img=img
+            ):
                 self.nav.dismiss_reward_popups(2)
 
-            # Re-read header AFTER claiming so history logs real "0/15 → 15/15" proof!
-            after_pop = self.nav.capture()
-            header_after = self.nav.vision.read_text_concat(after_pop, roi=(500, 20, 1120, 95))
-            m_after = re.search(r"(\d+\s*/\s*\d+)", header_after)
-            after_str = m_after.group(1).replace(" ", "") if m_after else ""
-            receive_verified=bool(m_after and int(after_str.split("/")[0])>=int(after_str.split("/")[1])>0)
-
+            _, after = open_popup()
+            after_str = f"{after}/15" if after is not None else ""
+            receive_verified = after == 15
             if before_str and after_str and before_str != after_str:
                 details.append(f"饭团今日已领取: {before_str} → {after_str}")
             elif after_str:
@@ -408,14 +418,19 @@ class FriendRiceBallTask(BaseTask):
 
             # Close popup by tapping outside left margin ONLY if popup is still open
             # (tapping (60, 50) when popup already closed hits Friends back-arrow and crashes want_send!)
-            if "收取饭团" in header_after or "今日已领取" in header_after:
+            if return_verified:
+                details.append("已达每日赠送上限" if send_cap_reached else "回赠成功(已核验)")
+            elif returned:
+                details.append("已点全部回赠，等待核验")
+            else:
+                details.append("全部回赠按钮未核验")
+            if after is not None:
                 self.nav.tap(60, 50, wait=0.8)
 
         # Step 2: Optional extra send to friends in friend list who have bright orange send arrow
         sent_count = 0
         send_unverified = False
-        send_cap_reached = False
-        if want_send:
+        if want_send and not send_cap_reached:
             row_rois = [
                 (1140, 195, 1255, 280),
                 (1140, 295, 1255, 380),
@@ -423,9 +438,16 @@ class FriendRiceBallTask(BaseTask):
                 (1140, 495, 1255, 580),
                 (1140, 595, 1255, 680),
             ]
-            for scroll_round in range(2):
+            previous_page = None
+            for scroll_round in range(5):
                 cur = self.nav.capture()
-                hit_in_page = False
+                if self.nav.detect_page(cur) != "friends":
+                    send_unverified = True
+                    break
+                if previous_page is not None and self.nav.vision.screen_diff(
+                    previous_page, cur, roi=(290, 190, 750, 675)
+                ) < 1.5:
+                    break
                 for r in row_rois:
                     if self.nav.vision.has_orange_send_arrow(cur, r):
                         cx = (r[0] + r[2]) // 2
@@ -457,10 +479,12 @@ class FriendRiceBallTask(BaseTask):
                         else:
                             sent_count += 1
                         cur = after
-                        hit_in_page = True
+                        if sent_count >= 15:
+                            break
                 if send_cap_reached or send_unverified or self.nav.detect_page(cur) != "friends" or sent_count >= 15:
                     break
-                if scroll_round == 0:
+                if scroll_round < 4:
+                    previous_page = cur
                     self.nav.swipe(700, 600, 700, 240, ms=400, wait=0.8)
             details.append(f"列表补送: {sent_count}人" + ("(已达每日赠送上限)" if send_cap_reached else ""))
             if send_unverified:
@@ -469,7 +493,9 @@ class FriendRiceBallTask(BaseTask):
         self.nav.return_home()
         if not receive_verified:
             details.append("今日饭团未达领取上限或未核验，待新饭团")
-        return TaskResult(self.display_name, "ok" if receive_verified and not send_unverified and (not want_send or send_cap_reached or sent_count >= 15) else "partial", "；".join(details) or "已完成饭团互赠", details=details)
+        sent = send_cap_reached or sent_count >= 15
+        verified = receive_verified and not send_unverified and (sent if want_send else return_verified)
+        return TaskResult(self.display_name, "ok" if verified else "partial", "；".join(details), details=details)
 
 
 class RankPrestigeTask(BaseTask):
@@ -1060,7 +1086,8 @@ class BattlePassTask(BaseTask):
             return False
         gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
         dark_ring = int((gray < 50).sum())
-        return dark_ring >= 95
+        # 忍币图标自身的深色底图也可能超过 95 像素。勾选圆环会越过宝箱上沿。
+        return dark_ring >= 95 and int((gray[:9] < 50).sum()) >= 12
 
     def _tap_bp_top_tab(self, tab_name: str, fallback_xy: Tuple[int, int], wait: float = 0.95) -> bool:
         """OCR-locate Battle Pass top tab (试炼奖励 / 月度试炼 / 每日试炼) in top bar before tapping."""
@@ -1200,6 +1227,13 @@ class BattlePassTask(BaseTask):
         # Step 1: 每日试炼 (OCR-located top tab) — verify tab actually opened (season-end may hide 每日试炼;
         # NEVER tap DAILY_CHESTS onto 试炼奖励's 进阶战令/购买等级!).
         daily_state, img, progress_txt = self._open_daily_trial_tab()
+        if daily_state == "unverified":
+            logger.warning("[战令] 未核验到每日试炼，回主界面重新打开一次。")
+            if not self.nav.return_home() or not self.nav.goto_home_entry(
+                "battlepass", wait=2.4, expected_pages={"battlepass"}
+            ):
+                return TaskResult(self.display_name, "partial", "战令重新进入失败，待续做")
+            daily_state, img, progress_txt = self._open_daily_trial_tab()
 
         m_prog = None
         claim_unverified = False
@@ -1245,6 +1279,11 @@ class BattlePassTask(BaseTask):
                     progress_txt = new_prog_txt
 
             # Tap all unlocked & unclaimed daily milestone chests (10, 20, 30, 40, 50)
+            # 新战令点一个可同时领完所有已解锁档位，按前后勾选变化计数。
+            pending_chests = [
+                cx for cx, required in self.DAILY_CHESTS
+                if prog_val >= required and not self._is_bp_chest_claimed(img, cx)
+            ]
             chest_claimed = 0
             for cx, req_pts in self.DAILY_CHESTS:
                 if prog_val < req_pts:
@@ -1258,15 +1297,15 @@ class BattlePassTask(BaseTask):
                     self.nav.dismiss_reward_popups(2)
                     img = self.nav.capture()
                     if self._read_daily_trial_progress(img) and self._is_bp_chest_claimed(img,cx):
-                        chest_claimed += 1
+                        chest_claimed = sum(self._is_bp_chest_claimed(img, x) for x in pending_chests)
                     else:
                         claim_unverified=True
                         details.append("每日试炼宝箱点击后未核验领取")
                         break
             if chest_claimed:
                 logger.info("[战令一站式] ① 每日试炼：%s，已领取活跃宝箱 %d 个！", progress_txt, chest_claimed)
-                details.append(f"领取每日试炼宝箱 {chest_claimed} 次")
-            else:
+                details.append(f"领取每日试炼宝箱 {chest_claimed} 个")
+            elif not claim_unverified and m_prog:
                 logger.info("[战令一站式] ① 每日试炼：%s，已解锁宝箱均已领完。", progress_txt)
         elif daily_state == "unavailable":
             logger.info("[战令一站式] ① 每日试炼：多帧复核未找到页签（可能赛季已结束），继续其他免费项目。")
@@ -1284,7 +1323,7 @@ class BattlePassTask(BaseTask):
         if monthly_claimed:
             logger.info("[战令一站式] ② 月度试炼：已领取 %d 项奖励！", monthly_claimed)
             details.append(f"月度试炼领奖 {monthly_claimed} 项")
-        else:
+        elif not getattr(self, "_monthly_claim_unverified", False) and self.cfg.get("daily", {}).get("battlepass_mode", "all") == "all":
             logger.info("[战令一站式] ② 月度试炼：暂无待领项目，跳过。")
 
         # Step 3: 试炼奖励 (OCR-located top tab) — one-click claim unlocked Battle Pass tier rewards ONLY when red badge + OCR button!
@@ -2023,6 +2062,8 @@ class LimitedEventTask(BaseTask):
                                 break
 
             w_status,w_summary,w_count=self.claim_wudao_top_in_hub(self.nav,self.nav.capture(check_drift=False))
+            if w_status == "ok":
+                self.nav._wudao_top_this_run = (self._game_day(), w_summary)
             details.append(w_summary)
             claimed_limited+=w_count
             if w_status=="partial":limited_unverified+=1

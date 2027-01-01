@@ -383,6 +383,7 @@ class GameNavigator:
                 raise StopRequested("用户请求停止任务")
             if (not getattr(self, "_skip_inhibited", False)) and self._skip_check and self._skip_check():
                 raise SkipTaskRequested("用户手动跳过当前模块")
+            self._verified_squad_slot = None  # 暂停期间可能手动换队
             paused_dur = time.time() - pause_started
             if self._task_deadline is not None:
                 self._task_deadline += paused_dur
@@ -2021,6 +2022,7 @@ class GameNavigator:
                 for k in ("登录", "账号", "服务器", "点击开始", "进入游戏", "点击进入", "开场动画", "适龄提示", "用户协议")
             )
             if is_login_screen and "登录中" in full_txt and not is_in_game_prep:
+                self._verified_squad_slot = None
                 logger.info("[登录恢复] 渠道 SDK 自动登录中，等待 2.5s...")
                 self.sleep(2.5)
                 img = self.adb.screencap()
@@ -2069,6 +2071,7 @@ class GameNavigator:
                     img = self.adb.screencap()
                     handled = True
                     continue
+                self._verified_squad_slot = None
                 logger.info("[登录恢复] 检测到标题登录界面，点击「登录/进入游戏」...")
                 if not self.tap_text(["进入游戏", "开始游戏", "点击进入", "点击开始", "登录"], roi=(440, 440, 840, 640), wait=4.0, img=img):
                     self.tap(641, 515, wait=4.0)
@@ -3421,12 +3424,18 @@ class GameNavigator:
         if slot_index==0:return True
         if not isinstance(slot_index,int) or isinstance(slot_index,bool) or not 1<=slot_index<=11:
             logger.warning("[小队切换] 非法预设槽位 %r，跳过切队。",slot_index);return False
+        verified_at = getattr(self, "_squad_verified_at", 0.0)
+        if (getattr(self, "_verified_squad_slot", None) == slot_index and verified_at
+                and 0 <= time.monotonic() - verified_at < 600):
+            logger.info("[小队切换] 复用本轮已核验使用中的方案%d", slot_index)
+            return True
         self._verified_squad_slot = None
         self._switching_squad = True
         try:
             if not self._activate_squad_preset(slot_index):
                 return False
             self._verified_squad_slot = slot_index
+            self._squad_verified_at = time.monotonic()
             return True
         finally:
             self._switching_squad = False

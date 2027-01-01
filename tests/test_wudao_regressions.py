@@ -807,8 +807,17 @@ class WudaoTests(unittest.TestCase):
         # run() skips settled/countdown/future cleanly without tapping the read-only podium or returning partial!
         task._enter_event = Mock(return_value=("entered", []))
         task._capture_raw = Mock(return_value=ov)
+        # 这张总览是淘汰赛结束后、下一组倒计时，与执行测试的真实日期无关。
+        task.calendar_phase = Mock(return_value="knockout")
         res = task.run()
         self.assertEqual(res.status, "skipped")
+        nav.tap.assert_not_called()
+
+        task.calendar_phase = Mock(return_value="off")
+        nav._wudao_top_this_run = (task._game_day(), "顶部武道大会:天枢已领取")
+        res = task.run()
+        self.assertEqual(res.status, "ok")
+        self.assertIn("复用本轮", res.summary)
         nav.tap.assert_not_called()
 
 if __name__=="__main__":unittest.main()

@@ -3333,6 +3333,12 @@ class SnowRealmEventTask(BaseTask):
                 break
             self.nav.swipe(640, 560, 640, 260, ms=500, wait=0.8, check_drift=False)
 
+        # 同轮战斗模块仅在活动明确结束且本页已核验领奖时才能省略二次进场。
+        if not claim_unverified and not pending_rows and (claimed or verified_claimed_rows):
+            footer = self.nav.vision.read_text_concat(sr_img, roi=(300, 600, 980, 720)) or ""
+            if "活动已结束" in footer:
+                self.nav._snow_finished_this_run = True
+
         # Close task modal only while its actual title/body are still verified.
         if _task_modal_text(self.nav.capture(check_drift=False)) is not None:
             self.nav.tap(1190, 108, wait=0.8)

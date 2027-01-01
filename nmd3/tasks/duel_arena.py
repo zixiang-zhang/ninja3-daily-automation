@@ -39,9 +39,11 @@ class ArenaDailyTask(BaseTask):
         (live-verified 2026-12-30 on Arena lobby: 「当前排名奖励 x 1330 21小时23分」 right after claiming!).
         Daytime countdowns (<16h, e.g. 2小时15分) or 「点击领取」 return False."""
         t = (text or "").replace(" ", "")
+        if "点击领取" in t or "可领取" in t:
+            return False
         if re.search(r"当前排名奖励.{0,32}(?:今日已领取|已领取|己领取)", t):
             return True
-        m = re.search(r"当前排名奖励.{0,32}?(\d{1,2})小时", t)
+        m = re.search(r"当前排名奖励.{0,32}?(?<!\d)(\d{1,2})\s*小时", text or "")
         return bool(m and 16 <= int(m.group(1)) <= 24 and not any(w in t for w in ("可领取", "点击领取")))
 
     def _checkpoint_can_skip(self,record):
@@ -103,9 +105,8 @@ class ArenaDailyTask(BaseTask):
         "明日再来",
         "再来哦",
         "已答完",
-        "本周累计答对",
-        "今日答题已",
-        "今日问答已",
+        "今日答题已完成",
+        "今日问答已完成",
     )
 
     def __init__(self, nav, cfg):
@@ -609,13 +610,10 @@ class ArenaDailyTask(BaseTask):
         return None
 
     def _is_quiz_done_screen(self, img, bubble_txt: str) -> bool:
-        if any(k in bubble_txt for k in self.QUIZ_DONE_KEYWORDS):
-            return True
-        bot_txt = self.nav.vision.read_text_concat(img, roi=(380, 560, 1260, 715))
-        if any(k in bot_txt for k in ("本周累计答对", "累计答对", "每周一")):
-            if self._parse_question_number(bubble_txt) is None and not any(t for t, _ in self._read_option_bands(img)):
-                return True
-        return False
+        # 开始页同样显示本周累计答对，选项暂时为空也不能证明今日完成。
+        if self._parse_question_number(bubble_txt) or any(k in bubble_txt for k in ("准备好了", "开始答题", "进入问答")):
+            return False
+        return any(k in bubble_txt for k in self.QUIZ_DONE_KEYWORDS)
 
     def _do_boss_lady_quiz(self) -> Tuple[str, bool]:
         """Complete ALL daily Boss Lady Quiz questions (typically 10/10), auto-learn from green/red feedback,
@@ -1389,8 +1387,8 @@ class ArenaDailyTask(BaseTask):
 
     def _claim_rank_reward_from_lobby(self, img):
         """Return (fresh frame, specific status, evidence message). Only touches the daily rank reward."""
-        if not self.rank_reward_window():
-            return img, "wait", "未到北京时间21:00排行榜领奖时间，等待晚间调度"
+        evening = self.rank_reward_window()
+        waiting = "等待北京时间21:00排行榜奖励"
         if not self.is_verified_arena_lobby(img, self.nav.vision):
             return img, "partial", "排行榜领奖大厅未核验，拒绝点击"
         if self.is_pre_group_splash(img, self.nav.vision):
@@ -1401,26 +1399,35 @@ class ArenaDailyTask(BaseTask):
         # The arena frame and weekly quests can render before the leaderboard.
         # Re-read once without tapping or relying on the previous frame's controls.
         for scan in range(2):
-            if already_claimed(img):
+            if evening and already_claimed(img):
                 return img, "already", "排行榜奖励今日已领(已核验)"
             rank_xy = self.find_daily_rank_reward_bar(img, self.nav.vision)
             if rank_xy is not None:
                 break
             if scan:
+                if not evening:
+                    return img, "wait", waiting
                 return img, "partial", "北京时间领奖窗口内，排行榜奖励尚未核验已领（待重试）"
             self.nav.sleep(1.0)
             img = self.nav.capture(handle_interrupts=False, check_drift=False)
-            if not self.rank_reward_window():
+            if self.rank_reward_window() != evening:
                 return img, "wait", "游戏日已刷新，等待下一次北京时间21:00排行榜奖励"
             if not self.is_verified_arena_lobby(img, self.nav.vision) or self.is_pre_group_splash(img, self.nav.vision):
                 return img, "partial", "排行榜加载后未能核验竞技场大厅，拒绝点击"
         for _attempt in range(2):
-            if not self.rank_reward_window():
+            if self.rank_reward_window() != evening:
                 return img, "wait", "游戏日已刷新，等待下一次北京时间21:00排行榜奖励"
             # Confirm the exact same lobby on every initial/retry tap, and do not
             # enter ranked play or paid dialogs even if the OCR locator misfires.
             if not self.is_verified_arena_lobby(img, self.nav.vision):
                 break
+            if not evening:
+                y = rank_xy[1]
+                row = self.nav.vision.read_text_concat(img, roi=(145, y-35, 880, y+35)) or ""
+                if "当前排名奖励" not in row or "点击领取" not in row or any(
+                    k in row for k in ("小时", "分钟", "秒", "不可", "已领取", "距离")
+                ):
+                    return img, "wait", waiting
             roi=(max(0,rank_xy[0]-110),max(0,rank_xy[1]-30),min(1280,rank_xy[0]+110),min(720,rank_xy[1]+30))
             if self.nav.vision.has_paid_currency(img, roi, is_price_strip=False) or not self.nav.vision.is_safe_non_jade_roi(img, roi, strict_no_jade=True):
                 return img, "partial", "排行榜奖励按钮付费风险未排除，未点击"
@@ -1448,7 +1455,7 @@ class ArenaDailyTask(BaseTask):
                 and bool(re.fullmatch(r"领取\s*[xX×]\s*\d+", prize_button.strip()))
             )
             if is_rank_prize:
-                if not self.rank_reward_window():
+                if self.rank_reward_window() != evening:
                     return after_rank, "wait", "游戏日期刷新，未提交排行榜奖励"
                 if self.nav.vision.has_paid_currency(after_rank, claim_roi, is_price_strip=False) or not self.nav.vision.is_safe_non_jade_roi(after_rank, claim_roi, strict_no_jade=True):
                     return after_rank, "partial", "排行榜领取按钮付费风险未排除，未点击"
@@ -1467,12 +1474,36 @@ class ArenaDailyTask(BaseTask):
             self.nav.dismiss_reward_popups(3)
             img = self.nav.capture(check_drift=False)
             next_xy = self.find_daily_rank_reward_bar(img, self.nav.vision)
-            if self.is_verified_arena_lobby(img,self.nav.vision) and (already_claimed(img) or (got_reward and next_xy is None)):
+            if not evening and self.is_verified_arena_lobby(img, self.nav.vision) and next_xy is None:
+                row = self.nav.vision.read_text_concat(img, roi=(145, y-35, 880, y+35)) or ""
+                if got_reward or (is_rank_prize and "当前排名奖励" in row and re.search(r"已领取|\d+(?:小时|分|秒)", row)):
+                    return img, "claimed", "昨日排行榜奖励已补领(已核验)"
+            if evening and self.is_verified_arena_lobby(img,self.nav.vision) and (already_claimed(img) or (got_reward and next_xy is None)):
                 return img, "claimed", "已领排行榜奖励"
             if next_xy is None or not self.is_verified_arena_lobby(img,self.nav.vision):
                 break
             rank_xy = next_xy
         return img, "partial", "排行榜奖励点击后未核验领取（待重试）"
+
+    def recheck_daily_rewards(self, *, quiz: bool, rank: bool) -> TaskResult:
+        """仅复核问答和排行榜。不能复跑匹配、猫猫抽奖或消费。"""
+        img, _, error = self._enter_arena_lobby()
+        if img is None:
+            return TaskResult(self.display_name, "partial", error)
+        details = []
+        ok = True
+        if rank:
+            img, status, msg = self._claim_rank_reward_from_lobby(img)
+            details.append(msg)
+            ok = status != "partial"
+        if quiz:
+            if not self.is_verified_arena_lobby(img, self.nav.vision):
+                return TaskResult(self.display_name, "partial", "大厅未核验，问答未复查", details=details)
+            msg, done = self._do_boss_lady_quiz()
+            self.nav._arena_quiz_done_day = self._game_day() if done else None
+            details.append(msg)
+            ok = ok and done
+        return TaskResult(self.display_name, "ok" if ok else "partial", "；".join(details), details=details)
 
     def run_rank_reward_only(self) -> TaskResult:
         """21:00–05:00 Beijing scheduler hook; never runs quiz, lottery, squad changes or matches."""
@@ -1605,6 +1636,7 @@ class ArenaDailyTask(BaseTask):
             today_key = self._game_day()
             if getattr(self.nav, "_arena_quiz_done_day", None) == today_key:
                 logger.info("[竞技场一站式] ③ 老板娘每日问答：今日已核验 10/10，饭团续跑直接跳过。")
+                details.append("今日问答已核验全部答完(本轮已核验)")
             else:
                 logger.info("[竞技场一站式] ③ 老板娘每日问答：进入核验今日答题进度...")
                 quiz_msg, quiz_ok = self._do_boss_lady_quiz()

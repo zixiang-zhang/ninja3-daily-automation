@@ -22,6 +22,9 @@ def progress_state(task_id, status, summary):
         return "checked"
     if task_id == "call_bounty_camp" and status == "ok" and not any(k in text for k in ("SS+ 悬赏次数已满", "SS+专蹲完成")):
         return "checked"
+    if task_id == "arena_daily" and not any(k in text for k in ("已领排行榜奖励", "排行榜奖励今日已领(已核验)")):
+        if "昨日排行榜奖励已补领" in text or "等待北京时间21:00排行榜奖励" in text:
+            return "waiting"
     if task_id == "battlepass_claim":
         import re
         m = re.search(r"今日试炼进度\s*[:：]?\s*(\d+)", text)

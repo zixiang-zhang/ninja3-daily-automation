@@ -160,7 +160,7 @@ class ShenlongContractTask(BaseTask):
 
     def _checkpoint_can_skip(self,record):
         summary=record.get("summary","")
-        return super()._checkpoint_can_skip(record) and ("未开通神龙契约" in summary or "神龙累计奖励进度" in summary or "神龙累计30次额外奖励已领取" in summary)
+        return "续费提示态" not in summary and super()._checkpoint_can_skip(record) and ("未开通神龙契约" in summary or "神龙累计奖励进度" in summary or "神龙累计30次额外奖励已领取" in summary)
 
     def _enter_shop_or_reuse(self) -> bool:
         cur = self.nav.capture(check_drift=False)
@@ -283,16 +283,32 @@ class ShenlongContractTask(BaseTask):
             else:
                 self.nav.return_home()
             return TaskResult(self.display_name, "error", "点击神龙契约卡片后未核验打开契约弹窗，无法确认状态")
+        return self._claim_contract_from_modal(img)
+
+    def claim_home_offer(self, home) -> TaskResult:
+        """动态入口可能换成武道会，只认主界面神龙契约文字和独立弹窗。"""
+        entry = self.nav.vision.find_text(home, ["神龙契约"], roi=(82, 373, 206, 421))
+        if not entry or not self.nav.is_home(home):
+            return TaskResult(self.display_name, "skipped", "主界面无神龙契约入口")
+        self.nav.tap(entry.cx, entry.cy - 22, wait=1.5, check_drift=False)
+        img = self.nav.capture(handle_interrupts=False, check_drift=False)
+        if not self._is_contract_modal_open(img):
+            self.nav.return_home()
+            return TaskResult(self.display_name, "partial", "神龙契约直达弹窗未核验")
+        return self._claim_contract_from_modal(img)
+
+    def _claim_contract_from_modal(self, img) -> TaskResult:
         right_roi = (1020, 250, 1265, 500)
         right_txt = self.nav.vision.read_text_concat(img, roi=right_roi)
         left_txt = self.nav.vision.read_text_concat(img, roi=(30, 450, 280, 560))
         prog_txt = self.nav.vision.read_text_concat(img, roi=(20, 545, 220, 605))
+        count_before = self._contract_milestone_progress(img)
         claimed = False
         already = any(k in right_txt for k in ("今日已领取", "今日已领", "已领取"))
         owned = ("剩余" in left_txt) or ("已领取" in prog_txt)
         is_unowned_buy = (
             "购买" in right_txt
-            or "开通" in right_txt
+            or "开通" in right_txt or "续费" in right_txt
             or self.nav.vision.has_rmb_symbol(img, roi=(1000, 250, 1270, 500))
             or self.nav.vision.has_longyu_icon(img, roi=(1000, 250, 1270, 500), check_gold_pixels=False)
         )
@@ -309,7 +325,7 @@ class ShenlongContractTask(BaseTask):
         )
         if not already and owned_strong and not is_unowned_buy and not is_renewal_prompt:
             claim_box = self.nav.vision.find_text(img, ["领取"], roi=right_roi)
-            if claim_box and "已领" not in claim_box.text:
+            if claim_box and claim_box.text.strip() in ("领取", "点击领取", "立即领取"):
                 self.nav.tap(claim_box.cx, claim_box.cy, wait=1.2)
                 self.nav.dismiss_reward_popups(2)
                 claimed = True
@@ -318,6 +334,8 @@ class ShenlongContractTask(BaseTask):
         # or replaced by the <=3-day RMB renewal card.
         verify_img = self.nav.capture() if claimed else img
         verify_right = self.nav.vision.read_text_concat(verify_img, roi=right_roi) if claimed else right_txt
+        count_after = self._contract_milestone_progress(verify_img) if claimed else None
+        progressed = claimed and count_before is not None and count_after == count_before + 1
         milestone_ok, milestone_msg = True, ""
         if owned_strong and (not is_unowned_buy or is_renewal_prompt):
             milestone_ok, milestone_msg = self._claim_contract_milestone(verify_img)
@@ -327,13 +345,13 @@ class ShenlongContractTask(BaseTask):
             self._close_contract_popup_stay_in_shop()
         else:
             self.nav.return_home()
-        if any(k in verify_right for k in ("今日已领取", "今日已领", "已领取")):
+        if progressed or any(k in verify_right for k in ("今日已领取", "今日已领", "已领取")):
             daily_msg = "已领取神龙契约每日奖励(已核验)" if claimed else "神龙契约今日已领取(已核验)"
             return TaskResult(self.display_name, "ok" if milestone_ok else "partial", "；".join(x for x in (daily_msg,milestone_msg) if x))
         if owned_strong and "续费" in verify_right and not any(k in verify_right for k in ("领取", "可领取")):
             rem_tag = left_txt.strip() if "剩余" in left_txt else "临期"
-            daily_msg = f"神龙契约今日已领且处于到期续费提示态({rem_tag})，已安全跳过续费"
-            return TaskResult(self.display_name, "ok" if milestone_ok else "partial", "；".join(x for x in (daily_msg, milestone_msg) if x))
+            daily_msg = f"神龙契约续费提示态({rem_tag})，未核验今日领取，已跳过续费"
+            return TaskResult(self.display_name, "partial", "；".join(x for x in (daily_msg, milestone_msg) if x))
         if "购买" in verify_right or "开通" in verify_right or (not owned and is_unowned_buy):
             return TaskResult(self.display_name, "ok", "当前未开通神龙契约，安全跳过")
         return TaskResult(self.display_name, "error", f"未能核验神龙契约领取状态 (右侧文字={verify_right})")

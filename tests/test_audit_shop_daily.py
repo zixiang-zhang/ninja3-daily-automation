@@ -412,12 +412,13 @@ class AuditShopDailyTests(unittest.TestCase):
         task._find_shenlong_card = lambda _i: SimpleNamespace(cx=200, cy=250)
         with patch("nmd3.tasks.shop_summon._tap_shop_bottom_tab", return_value=(True, img)):
             res = task.run()
-        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.status, "partial")
+        self.assertNotIn("今日已领", res.summary)
         self.assertIn("续费提示态", res.summary)
         self.assertIn("神龙累计奖励进度", res.summary)
         # Only the initial card tap (200, 290); NEVER tapped the RMB renewal buttons on the right (x >= 1000)!
         self.assertTrue(all(x < 1000 for x, _ in taps), f"unexpected right-panel RMB tap: {taps}")
-        self.assertTrue(task._checkpoint_can_skip({"summary": res.summary}))
+        self.assertFalse(task._checkpoint_can_skip({"summary": res.summary}))
 
 
 if __name__=="__main__":

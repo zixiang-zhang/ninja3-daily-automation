@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 from nmd3.tasks import ssplus
-from nmd3.core.squad import squad_slot
+from nmd3.core.squad import selected_slot, squad_slot
 
 from nmd3.core.navigator import (GameNavigator, arena_rank_rise_text, arena_rank_rise_layout, handle_arena_rank_rise,
     snow_spectate_scoreboard_layout, dismiss_snow_spectate_board,
@@ -3594,7 +3594,11 @@ class BaseTask(ABC):
         if slot == 0:
             return None
         name = label or self.display_name
-        logger.info("[小队切换] %s 开战前核验方案%d", name, slot)
+        source = "活动指定"
+        if not label and self.squad_key:
+            source = ("默认" if self.squad_key == "default_slot" else
+                      "专用" if selected_slot(self.cfg.get("squad") or {}, self.squad_key) else "未启用专用，继承默认")
+        logger.info("[小队切换] %s 开战前核验方案%d（%s）", name, slot, source)
         if slot > 0 and self.nav.switch_squad_preset(slot):
             return None
         reason = f"小队方案{slot}未核验启用" if slot > 0 else "小队位置无效，未核验"

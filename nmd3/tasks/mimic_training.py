@@ -431,7 +431,7 @@ class MimicTrainingTask(BaseTask):
                     if x.cx >= 840 and re.sub(r"\s+", "", x.text or "") in ("领取", "可领取", "领取奖励")
                 )
                 after_done = sum(1 for v in states_after.values() if v == "done")
-                if after_claimable >= before_claimable and after_done <= before_done:
+                if after_done <= before_done and (after_claimable >= before_claimable or len(states_after) < len(states_before)):
                     logger.warning(
                         "[拟态特训] 点击领取后可领项未减少且已领取未增加 (claimable %d->%d, done %d->%d)，停止重复点击。",
                         before_claimable, after_claimable, before_done, after_done,
@@ -449,6 +449,7 @@ class MimicTrainingTask(BaseTask):
             return claimed, {}, False
         boxes = self.nav.vision.ocr(final_modal, roi=(180, 160, 1120, 540))
         states = self.parse_daily_targets(boxes)
+        logger.info("[拟态特训] 当日目标核验 %s", states)
         # Close modal cleanly via X (1128, 98)
         xb = self.nav.vision.find_close_x_button(final_modal, roi=(800, 40, 1260, 240)) or (1128, 98)
         self.nav.tap(xb[0], xb[1], wait=1.0, check_drift=False)
@@ -818,6 +819,63 @@ class MimicTrainingTask(BaseTask):
             logger.warning("[拟态特训·云游商人] 点击云游商人后未核验打开弹窗。")
         return modal
 
+    def _visit_listed_friend(self, seen, target="") -> str:
+        """只从好友列表进小屋。返访报价时按昵称重新定位，不能沿用行号。"""
+        self.nav.check_control()
+        cabin = self.nav.capture(check_drift=False)
+        if not (self._is_own_cabin(cabin) or self._is_visited_cabin(cabin)):
+            return ""
+        self.nav.tap(138, 655, wait=1.3, check_drift=False)
+        listing = self.nav.capture(check_drift=False)
+        if self.nav.detect_page(listing) != "friends" or not self.nav.vision.has_text(
+            listing, ["好友列表"], roi=(0, 110, 280, 234)
+        ):
+            return ""
+        # 小屋图标在饭团左侧，必须有黄箭头且好友名可读，不点击聊天或赠送。
+        for y in (236, 337, 438, 539, 640):
+            patch = listing[y-38:y+38, 1040:1125]
+            if not patch.size:
+                continue
+            hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+            if cv2.countNonZero(cv2.inRange(hsv, (17, 100, 170), (36, 255, 255))) < 300:
+                continue
+            name = (self.nav.vision.read_text_concat(listing, roi=(380, y-41, 680, y+1)) or "").strip()
+            if name and name not in seen and (not target or name == target):
+                seen.add(name)
+                self.nav.tap(1072, y, wait=2.1, check_drift=False)
+                break
+        else:
+            self.nav.tap(54, 48, wait=1.0, check_drift=False)
+            return ""
+        house = self.nav.capture(check_drift=False)
+        if not self._is_visited_cabin(house) or self._is_non_friend_cabin(house):
+            return ""
+        return name
+
+    def _visit_friend_merchants(self) -> List[Dict[str, object]]:
+        """从小屋好友列表查看三个不同摊位。只读报价，是否完成以活动页为准。"""
+        if self._return_to_own_cabin() is None:
+            return []
+        seen = set()
+        quotes = []
+        for _ in range(5):
+            name = self._visit_listed_friend(seen)
+            if not name:
+                break
+            modal = self._open_merchant_in_current_cabin()
+            if modal is None:
+                break
+            body = self.nav.vision.read_text_concat(modal, roi=(280, 330, 860, 560)) or ""
+            _, price = self.parse_merchant_price(body)
+            quota = self.parse_merchant_quota(body)
+            self._close_merchant_modal()
+            if price is not None and quota is not None:
+                quotes.append({"sender": name, "price": price, "effective_price": price, "quota": quota[0], "friend": True})
+                logger.info("[拟态特训] 好友云游商人已查看 %d/3，报价 %d", len(quotes), price)
+            if len(quotes) >= 3:
+                break
+        return quotes
+
     def _open_clan_chat_from_cabin(self) -> Optional[object]:
         """Open Chat -> 家族 tab directly from inside any Cabin (or fallback via Home)."""
         self._close_merchant_modal()
@@ -930,10 +988,10 @@ class MimicTrainingTask(BaseTask):
         """Inside an already-verified high-price 云游商人 modal, safely tap '全部出售' and verify owned decreased."""
         owned_before = self.parse_merchant_owned(self.nav.vision.read_text_concat(modal, roi=(460, 340, 740, 430)) or "")
         if owned_before is None:
-            return 0, 0, "未识别β核心持有量"
+            return 0, -1, "未识别β核心持有量"
         if owned_before <= 0:
             return 0, 0, "持有0个β核心"
-        sell_all_btn = self.nav.vision.find_text(modal, ["全部出售"], roi=(640, 560, 900, 660))
+        sell_all_btn = self.nav.vision.find_text(modal, ["全部出售"], roi=(640, 560, 927, 660))
         if sell_all_btn is None or "全部出售" not in re.sub(r"\s+", "", sell_all_btn.text or ""):
             return 0, owned_before, "未精确定位到「全部出售」按钮"
         local_roi = (
@@ -955,7 +1013,7 @@ class MimicTrainingTask(BaseTask):
             return sold, owned_after, f"售出{sold}个({owned_before}->{owned_after})"
         return 0, owned_before, f"出售后β核心数量未核验减少({owned_before}->{owned_after})"
 
-    def _sell_cores_at_highest_price(self, min_price: int, *, dry_run: bool = False) -> Tuple[int, int, List[str]]:
+    def _sell_cores_at_highest_price(self, min_price: int, *, dry_run: bool = False, friend_quotes=()) -> Tuple[int, int, List[str]]:
         """Compare own merchant price vs Clan Chat friend stalls (+5% bonus), visit highest-price
         friends first (skipping non-friends & 0-quota stalls), and sell all cores if >= min_price.
         Falls back to own merchant if own_price >= min_price; retains cores if no stall meets min_price.
@@ -985,13 +1043,22 @@ class MimicTrainingTask(BaseTask):
         # Scan Clan Chat for any stall strictly beating own_price and meeting min_price
         max_sc = 3 if own_p >= 480 else 5
         candidates = self._scan_clan_chat_candidates(min_price=min_price, own_price=own_p, max_scrolls=max_sc)
+        # 查看任务已读到的好友原价也参与比价，不叠加家族加成，不选回收次数为零的摊位。
+        for quote in friend_quotes:
+            price = int(quote["effective_price"])
+            if quote["quota"] > 0 and price >= min_price and price > own_p:
+                candidates.append(quote)
+        candidates.sort(key=lambda c: -int(c["effective_price"]))
         total_sold = 0
 
         for cand in candidates:
             if owned <= 0:
                 break
             sender_lbl = str(cand.get("sender") or f"价{cand['price']}")
-            if not self._visit_clan_candidate(cand):
+            if cand.get("friend"):
+                if self._return_to_own_cabin() is None or not self._visit_listed_friend(set(), sender_lbl):
+                    continue
+            elif not self._visit_clan_candidate(cand):
                 logger.info("[拟态特训·高价出售] 未能通过「前往」进入「%s」小屋，换下一位。", sender_lbl)
                 continue
             cab_img = self.nav.capture(check_drift=False)
@@ -1041,7 +1108,7 @@ class MimicTrainingTask(BaseTask):
             if sold > 0:
                 total_sold += sold
                 owned = rem
-                notes.append(f"家族好友「{sender_lbl}」高价({real_eff}β币)售出{sold}个")
+                notes.append(f"好友「{sender_lbl}」高价({real_eff}β币)售出{sold}个")
             elif "未核验减少" in s_note:
                 return total_sold, -1, notes + [s_note]
 
@@ -1241,22 +1308,30 @@ class MimicTrainingTask(BaseTask):
             details.append(f"剩余特训点{rem_pts}")
 
         # 3. Optional Ninja Cabin 云游商人 tasks: share, highest-price auto-sell, and/or daily 1-core sell!
-        reclaimed_after_clears = False
         sold_at_high_price = 0
         retained = False
         cores_cleared = True
         need_share = False
         need_sell = False
-        if do_daily_tasks:
-            if not modal_ok:
-                c0, target_states, modal_ok = self._open_and_claim_daily_targets()
-                total_claimed += c0
+        need_visit = False
+        # 无论是否开启小屋每日目标，先在特训主页领完挑战奖励。离开小屋前不再点特训入口。
+        if clears or (do_daily_tasks and not modal_ok) or target_states.get("challenge") == "claimable":
+            c0, target_states, modal_ok = self._open_and_claim_daily_targets()
+            total_claimed += c0
+            if c0:
+                details.append(f"战后领每日目标奖{c0}项")
+        if do_daily_tasks and modal_ok:
             need_share = target_states.get("share") == "todo"
             need_sell = target_states.get("sell") == "todo"
+            need_visit = target_states.get("visit") == "todo"
 
-        if need_share or need_sell or auto_sell_highest:
+        if need_share or need_sell or need_visit or auto_sell_highest:
             # Leaving Assembly Hub to visit Ninja Cabin -> cannot stay_in_hub for Assembly!
             self.stay_in_hub = False
+            quotes = []
+            if need_visit:
+                quotes = self._visit_friend_merchants()
+                details.append(f"查看好友云游商人{len(quotes)}个")
             if need_share:
                 m_img = self._open_cabin_merchant()
                 if m_img is not None:
@@ -1268,7 +1343,7 @@ class MimicTrainingTask(BaseTask):
                     details.append("未能打开忍者小屋云游商人弹窗")
 
             if auto_sell_highest:
-                sold_cnt, rem_cores, sell_notes = self._sell_cores_at_highest_price(min_sell_price)
+                sold_cnt, rem_cores, sell_notes = self._sell_cores_at_highest_price(min_sell_price, friend_quotes=quotes)
                 sold_at_high_price = sold_cnt
                 cores_cleared = (rem_cores == 0)
                 retained = rem_cores > 0 and any(n.startswith("保留") for n in sell_notes)
@@ -1284,7 +1359,8 @@ class MimicTrainingTask(BaseTask):
                     details.append("未能打开自己小屋云游商人完成每日出售")
 
             # Return to 集会所 -> 拟态特训 to claim any newly completed 每日目标 rewards!
-            if do_daily_tasks or clears > 0 or sold_at_high_price > 0:
+            if need_share or need_visit or (need_sell and not auto_sell_highest) or sold_at_high_price > 0:
+                modal_ok = False
                 self.nav.return_home(max_steps=10)
                 if self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly", "mimic_training"}):
                     re_img = find_and_tap_assembly_card(
@@ -1293,26 +1369,22 @@ class MimicTrainingTask(BaseTask):
                     )
                     if re_img is not None:
                         c2, target_states, modal_ok = self._open_and_claim_daily_targets()
-                        reclaimed_after_clears = True
                         if c2 > 0:
                             total_claimed += c2
                             details.append(f"战后领每日目标奖{c2}项")
 
-        if (clears > 0 or target_states.get("challenge") == "claimable") and not reclaimed_after_clears:
-            # Always claim the 「成功挑战一次普通模式」 x500 reward we just earned!
-            c2, target_states, modal_ok = self._open_and_claim_daily_targets()
-            if c2 > 0:
-                total_claimed += c2
-                details.append(f"领普通模式每日奖{c2}项")
-
-        required = {"challenge", "sell", "share"}
-        all_targets_done = modal_ok and required.issubset(target_states) and all(
+        # 每天轮换三个目标，例：出售、查看三个好友、挑战。缺行绝不判全领。
+        required = set(target_states)
+        all_targets_done = modal_ok and len(required) >= 3 and all(
             v == "done" for v in target_states.values()
         )
         if all_targets_done:
             details.append("每日目标已全领(已核验)")
         elif do_daily_tasks:
-            rem_t = sorted(k for k in required.union(target_states) if target_states.get(k) != "done")
+            if not modal_ok or len(required) < 3:
+                details.append("每日目标面板未完整核验")
+            labels = {"challenge": "挑战", "share": "分享", "visit": "查看好友商人", "sell": "出售"}
+            rem_t = sorted(labels.get(k, k) for k in required if target_states[k] != "done")
             if rem_t:
                 details.append(f"每日目标待完成:{','.join(rem_t)}")
 
@@ -1327,8 +1399,9 @@ class MimicTrainingTask(BaseTask):
             seconds = max(0, math.ceil(recovery_due - time.monotonic()))
             details.append(f"特训点复查倒计时{seconds // 3600}小时{seconds // 60 % 60}分{seconds % 60}秒")
         if ok_points and retained and (not do_daily_tasks or (
-            modal_ok and target_states.get("share") == "done" and target_states.get("challenge") == "done"
-            and target_states.get("sell") in ("todo", "done")
+            modal_ok and len(required) >= 3 and all(
+                v == "done" or (k == "sell" and v == "todo") for k, v in target_states.items()
+            )
         )):
             details.append(self.PRICE_RECHECK)
         status = "ok" if (ok_points and ok_dailies and ok_sell) else "partial"

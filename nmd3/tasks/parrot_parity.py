@@ -2698,6 +2698,8 @@ class SnowRealmDailyTask(SafeEventTask):
         return False,"多人到达配置时限，累计伤害及档位奖励待核验"
 
     def run(self) -> TaskResult:
+        if getattr(self.nav, "_snow_finished_this_run", False) is True:
+            return TaskResult(self.display_name, "ok", "雪落忍界活动已结束，本轮任务奖励已核验，不再进场")
         if self.auto_combat and (blocked := self.prepare_squad()):
             return blocked
         state, details = self._enter_event()
@@ -4756,7 +4758,14 @@ class WudaoDahuiTask(SafeEventTask):
             except Exception:
                 pass
         top_status,top_summary="absent",""
-        if allow_claim and (self._wudao_top_recheck or phase=="off" or final_camp_verified):
+        earlier = getattr(self.nav, "_wudao_top_this_run", None)
+        off_check = phase == "off" and not self.knockout_only and not any(
+            state in ("active", "knockout", "unknown") for _, state, _ in states
+        )
+        if allow_claim and off_check and isinstance(earlier, tuple) and earlier[0] == self._game_day(cn_now):
+            top_status, top_summary = "ok", earlier[1]
+            details.append("休赛日复用本轮已核验的顶部武道奖励")
+        elif allow_claim and (self._wudao_top_recheck or off_check or final_camp_verified):
             from nmd3.tasks.basic_daily import LimitedEventTask
             top_status,top_summary,_=LimitedEventTask.claim_wudao_top_from_home(self.nav)
             details.append(top_summary)

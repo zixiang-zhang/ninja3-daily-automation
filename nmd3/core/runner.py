@@ -767,7 +767,7 @@ class DailyRunner:
                     full = store.get_record(ArenaDailyTask.task_id, day=game_day)
                     if full and task._checkpoint_can_skip(dict(full, summary=full.get("summary", "")+"；"+result.summary)):
                         merged = full.get("summary", "").replace("未到北京时间21:00排行榜领奖时间，等待晚间调度", "")
-                        merged = merged.strip("；") + "；" + result.summary
+                        merged = merged.replace("等待北京时间21:00排行榜奖励", "").strip("；") + "；" + result.summary
                         self._notify(task.task_id, "ok", merged)
                         self._merge_interleaved_result(task.task_id, replace(result, summary=merged))
                     else:
@@ -940,7 +940,8 @@ class DailyRunner:
                 if task_id == "arena_daily":
                     rank = task._checkpoint_store().get_record("_scheduled_arena_rank_reward", day=task._game_day())
                     if rank:
-                        previous = previous.replace("未到北京时间21:00排行榜领奖时间，等待晚间调度", "排行榜奖励今日已领(已核验)")
+                        for notice in ("未到北京时间21:00排行榜领奖时间，等待晚间调度", "等待北京时间21:00排行榜奖励"):
+                            previous = previous.replace(notice, "排行榜奖励今日已领(已核验)")
                 if previous:
                     summary += "；" + previous
             except Exception:
@@ -991,6 +992,85 @@ class DailyRunner:
             pass
         return {}
 
+    def _recheck_daily_rewards(self):
+        """主界面跨日刷新可能晚于首轮任务。长时间挂机前只核对有冲突的免费项。"""
+        arena = self.cfg.get("duel", {}).get("arena", {})
+        for cls, roi in (
+            (FriendRiceBallTask, (69, 329, 97, 355)),
+            (ShopAllInOneTask, (158, 329, 184, 356)),
+            (ArenaDailyTask, (1225, 541, 1260, 578)),
+            (BattlePassTask, (70, 164, 98, 192)),
+        ):
+            slot = self._active_result_slots.get(cls.task_id)
+            if not slot:
+                continue
+            results, index = slot
+            prev = results[index]
+            checkpoint = prev.status == "skipped" and "checkpoint" in prev.summary
+            if prev.status == "skipped" and not checkpoint:
+                continue
+            task = cls(self.nav, self.cfg)
+            if not self._safe_is_enabled(task) or self._is_task_preskipped(cls.task_id):
+                continue
+            quiz = rank = False
+            if cls is ShopAllInOneTask:
+                task = ShenlongContractTask(self.nav, self.cfg)
+                if not task.is_enabled() or "已领取神龙契约每日奖励(已核验)" in prev.summary:
+                    continue
+            elif cls is ArenaDailyTask:
+                quiz = arena.get("boss_lady_quiz", True) and (
+                    checkpoint or "今日问答已核验全部答完" in prev.summary or "问答未核验" in prev.summary
+                )
+                rank = arena.get("claim_daily_rank_reward", True) and (
+                    checkpoint or "未到北京时间21:00" in prev.summary or "排行榜奖励尚未核验" in prev.summary
+                    or (quiz and "等待北京时间21:00" in prev.summary)
+                )
+                if not (quiz or rank):
+                    continue
+            elif cls is FriendRiceBallTask and ("→ 15/15" in prev.summary or "→15/15" in prev.summary):
+                continue
+            try:
+                home = self.nav.capture(handle_interrupts=False, check_drift=False)
+                if not self.nav.is_home(home):
+                    return
+                if not self.vision.has_red_dot(home, roi, min_pixels=40):
+                    continue
+                if cls is ShopAllInOneTask and not self.vision.has_text(home, ["神龙契约"], roi=(82, 373, 206, 421)):
+                    continue
+                logger.info("[日常复核] %s 仍有红点，仅复查免费项目", task.display_name)
+                self._notify(cls.task_id, "running", "复核免费奖励")
+                started = time.monotonic()
+                if cls is ShopAllInOneTask:
+                    fresh = task.claim_home_offer(home)
+                elif cls is ArenaDailyTask:
+                    fresh = task.recheck_daily_rewards(quiz=quiz, rank=rank)
+                    self.nav.clear_expected_pages()
+                    if not self.nav.return_home(max_steps=8):
+                        fresh = replace(fresh, status="partial", summary=fresh.summary + "；返回主界面未核验")
+                else:
+                    fresh = task.execute(force=True)
+                if fresh.status == "skipped":
+                    self._notify(cls.task_id, prev.status, prev.summary)
+                    continue
+                if cls in (ArenaDailyTask, ShopAllInOneTask):
+                    # 子项更新不能覆盖其它功能失败，或把补领记为今晚已领。
+                    fresh = replace(prev, status=(prev.status if prev.status in ("error", "partial") else fresh.status),
+                                    summary=prev.summary + "；复核：" + fresh.summary,
+                                    details=prev.details + (fresh.details or [fresh.summary]))
+                results[index] = replace(fresh, duration_sec=round(prev.duration_sec + time.monotonic() - started, 1))
+                self._notify(cls.task_id, fresh.status, fresh.summary)
+                self._remember_safe_daily_retry(cls, fresh)
+            except SkipTaskRequested:
+                self._clear_skip_signal()
+                self._notify(cls.task_id, prev.status, prev.summary)
+                return
+            except (StopRequested, KickedOfflineError, ClanWarPreemptError):
+                raise
+            except Exception:
+                logger.exception("[日常复核] %s 复查失败，停止本轮复查", cls.task_id)
+                self._notify(cls.task_id, prev.status, prev.summary)
+                return
+
     def run_once(
         self,
         only_task_ids: Optional[List[str]] = None,
@@ -1031,8 +1111,9 @@ class DailyRunner:
 
         # Confirm the chosen plan at each actual combat entry. An unavailable default
         # must not abort unrelated rewards or a mode with its own valid plan.
-        if target_set is None:
-            self.nav._verified_squad_slot = None
+        self.nav._verified_squad_slot = None
+        self.nav._snow_finished_this_run = False
+        self.nav._wudao_top_this_run = None
         try:
             default_slot = squad_slot(self.cfg)
             if target_set is None and default_slot > 0 and self.cfg.get("safety", {}).get("auto_accept_clan_bounty_invite", True):
@@ -1141,6 +1222,7 @@ class DailyRunner:
 
             tail_task_ids = {"red_dot_sweep", "region_hangup", "call_bounty_camp"}
             mode_3v3_skipped_before_open = False
+            rewards_rechecked = target_set is not None
 
             idx = 0
             while idx < len(ordered_classes):
@@ -1178,6 +1260,9 @@ class DailyRunner:
                     # completed by Bounty / Village Trial / Workshop / Weekend / Battle Pass!
                     if not rank_return_claimed and cls.task_id in tail_task_ids:
                         _maybe_run_rank_return_claim("悬赏/试炼/战令等日常模块已执行完毕")
+                    if not rewards_rechecked and cls.task_id in tail_task_ids:
+                        rewards_rechecked = True
+                        self._recheck_daily_rewards()
                     # Before entering long tail camping (地区挂机 / 尾置专蹲SS+), check if rice balls already recovered
                     # (e.g. from mail/friends/battlepass/natural regen) to resume paused Arena / Rank tasks right away!
                     if deferred_rice_ball:
@@ -1375,6 +1460,8 @@ class DailyRunner:
             # If Chat/Region/SS+ tail tasks were all disabled (or absent in only_task_ids), still run Rank return-claim!
             if not cascade_aborted and not rank_return_claimed:
                 _maybe_run_rank_return_claim("其余日常模块已执行完毕")
+            if not cascade_aborted and not rewards_rechecked:
+                self._recheck_daily_rewards()
             # If 3V3 was skipped earlier before 11:00 and opened while the last modules finished, run it before exiting!
             if mode_3v3_skipped_before_open and not cascade_aborted and not force_single and Mode3v3Task.daily_open_window():
                 mode_3v3_skipped_before_open = False
