@@ -12,7 +12,7 @@ import numpy as np
 
 from nmd3.core.gift_codes import GiftCodeLedger, classify_redeem_toast, collect_candidate_codes
 from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
-from nmd3.core.navigator import GameNavigator
+from nmd3.core.navigator import ClanWarPreemptError, GameNavigator, KickedOfflineError, StopRequested
 
 logger = logging.getLogger("nmd3.tasks.basic")
 
@@ -516,6 +516,7 @@ class RankPrestigeTask(BaseTask):
         try:
             im=self.nav.capture(handle_interrupts=False,check_drift=False)
             return self.nav.is_home(im) and not self.nav.vision.has_red_dot_badge(im,(0,10,125,112),threshold=.58)
+        except (StopRequested, KickedOfflineError, ClanWarPreemptError):raise
         except Exception:return False
 
     def _rank_week_key(self):

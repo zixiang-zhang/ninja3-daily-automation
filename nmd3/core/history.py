@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,14 +25,25 @@ class HistoryStore:
         self.json_path = self.log_dir / "history.json"
         self.report_path = self.log_dir / "history_report.txt"
 
-    def load_all(self) -> List[Dict[str, Any]]:
+    def load_all(self, raise_on_io: bool = False) -> List[Dict[str, Any]]:
         if not self.json_path.exists():
             return []
-        try:
-            raw = self.json_path.read_text(encoding="utf-8")
-        except OSError as e:
-            # Transient file lock / permission error on Windows must NOT rename a healthy history file to .corrupt!
-            logger.warning("暂时无法读取历史记录文件（不破坏原文件）: %s", e)
+        raw = None
+        last_err: Optional[OSError] = None
+        for attempt in range(3):
+            try:
+                raw = self.json_path.read_text(encoding="utf-8")
+                break
+            except OSError as e:
+                last_err = e
+                if attempt < 2:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+        if raw is None:
+            # Transient file lock / permission error on Windows must NOT rename or wipe a healthy history file!
+            logger.warning("暂时无法读取历史记录文件（不破坏原文件）: %s", last_err)
+            if raise_on_io and last_err is not None:
+                raise last_err
             return []
         try:
             data = json.loads(raw)
@@ -111,15 +123,21 @@ class HistoryStore:
             ],
         }
 
-        records = self.load_all()
-        records.insert(0, record)  # newest first
-        records = records[: self.MAX_RECORDS]
-        tmp_path = self.json_path.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp_path.replace(self.json_path)
+        try:
+            records = self.load_all(raise_on_io=True)
+            records.insert(0, record)  # newest first
+            records = records[: self.MAX_RECORDS]
+            tmp_path = self.json_path.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_path.replace(self.json_path)
+        except OSError as e:
+            logger.warning("历史记录文件暂时被占用，跳过本次 JSON 覆写以保护已有记录: %s", e)
 
         # Also append a clean human-readable block to history_report.txt
-        self._append_text_report(record)
+        try:
+            self._append_text_report(record)
+        except OSError as e:
+            logger.warning("追加文本战果报告失败（不影响任务结果）: %s", e)
         return record
 
     def _append_text_report(self, rec: Dict[str, Any]) -> None:

@@ -15,7 +15,14 @@ import cv2
 import numpy as np
 
 from nmd3.tasks.base import BaseTask, TaskResult, read_zones_safe
-from nmd3.core.navigator import GameNavigator, arena_rank_rise_text, handle_arena_rank_rise
+from nmd3.core.navigator import (
+    ClanWarPreemptError,
+    GameNavigator,
+    KickedOfflineError,
+    StopRequested,
+    arena_rank_rise_text,
+    handle_arena_rank_rise,
+)
 
 logger = logging.getLogger("nmd3.tasks.duel")
 
@@ -781,6 +788,8 @@ class ArenaDailyTask(BaseTask):
                                 self._normalize_quiz_question(bubble_txt)[:30],
                                 self._normalize_quiz_option(wrong_txt),
                             )
+            except (StopRequested, KickedOfflineError, ClanWarPreemptError):
+                raise
             except Exception as e:
                 logger.debug("自学习反馈识别跳过: %s", e)
 

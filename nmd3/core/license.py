@@ -157,29 +157,59 @@ def _read_windows_hw_tokens() -> Tuple[str, str, str]:
         return "", "", ""
     ps = (
         "$b=(Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty SerialNumber);"
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
         "$c=(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty ProcessorId);"
         "$d=(Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | Sort-Object Index | Select-Object -First 1 -ExpandProperty SerialNumber);"
         "Write-Output ($b + '|' + $c + '|' + $d)"
     )
-    try:
-        res = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        if res.returncode == 0:
-            parts = [p.strip() for p in res.stdout.strip().split("|")]
-            while len(parts) < 3:
-                parts.append("")
-            return parts[0], parts[1], parts[2]
-    except Exception:
-        pass
-    return "", "", ""
+    for _attempt in range(2):
+        try:
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=12.0,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            if res.returncode == 0:
+                parts = [p.strip() for p in res.stdout.strip().split("|")]
+                while len(parts) < 3:
+                    parts.append("")
+                return parts[0], parts[1], parts[2], True
+            break
+        except subprocess.TimeoutExpired:
+            continue
+        except Exception:
+            break
+    return "", "", "", False
 
 
 _CACHED_MACHINE_ID: Optional[str] = None
+
+
+def _read_windows_last_seen_ts() -> int:
+    if sys.platform != "win32":
+        return 0
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\nmd3_helper") as k:
+            val, _ = winreg.QueryValueEx(k, "LastTs")
+            return max(0, int(val))
+    except Exception:
+        return 0
+
+
+def _write_windows_last_seen_ts(ts: int) -> None:
+    if sys.platform != "win32" or ts <= 0:
+        return
+    try:
+        import winreg
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\nmd3_helper") as k:
+            winreg.SetValueEx(k, "LastTs", 0, winreg.REG_QWORD, int(ts))
+    except Exception:
+        pass
 
 
 def get_machine_id() -> str:
@@ -188,7 +218,7 @@ def get_machine_id() -> str:
     if _CACHED_MACHINE_ID is not None:
         return _CACHED_MACHINE_ID
     guid = _read_windows_machine_guid()
-    board, cpu, disk = _read_windows_hw_tokens()
+    board, cpu, disk, hw_ok = _read_windows_hw_tokens()
     # Filter placeholder OEM strings so fingerprint stays meaningful
     bad = {"", "none", "to be filled by o.e.m.", "default string", "0", "system serial number"}
     parts = [
@@ -201,8 +231,11 @@ def get_machine_id() -> str:
         # Fallback for non-Windows test environments
         parts = [platform.node(), platform.machine(), str(os.getuid() if hasattr(os, "getuid") else "")]
     raw = "|".join([_MACHINE_SALT, *parts]).encode("utf-8")
-    _CACHED_MACHINE_ID = hashlib.sha256(raw).hexdigest()
-    return _CACHED_MACHINE_ID
+    digest = hashlib.sha256(raw).hexdigest()
+    # 若 Windows CIM 硬件采集因开机负载临时超时，不要永久缓存降级指纹导致后续误报 machine_mismatch
+    if hw_ok or sys.platform != "win32":
+        _CACHED_MACHINE_ID = digest
+    return digest
 
 
 def format_device_code(machine_id: Optional[str] = None) -> str:
@@ -432,10 +465,13 @@ class LicenseManager:
                 machine_id=mid,
             )
 
-        # Clock rollback defense: reject if local clock moved noticeably earlier than last verified time
+        # Clock rollback defense: reject if local clock moved noticeably earlier than last verified time.
+        # Use Windows HKCU secondary high-water mark ONLY on real default license path (keeps temp-dir tests isolated).
+        use_reg_hwm = self.enforced and (now is None) and (self.license_path.resolve() == default_license_path().resolve())
+        reg_ts = _read_windows_last_seen_ts() if use_reg_hwm else 0
         last_ts = int(store.get("last_seen_ts") or 0)
         iat = int(payload.get("iat") or 0)
-        ref_ts = max(last_ts, iat, self._max_seen_ts)
+        ref_ts = max(last_ts, reg_ts, iat, self._max_seen_ts)
         if ref_ts > 0 and now_sec + _OFFLINE_MAX_CLOCK_BACKTRACK_SEC < ref_ts:
             return LicenseStatus(
                 valid=False,
@@ -479,22 +515,27 @@ class LicenseManager:
             rel.min_version = str(payload["min_version"])
         self._last_release = rel
 
-        # Persist forward progress of local clock (throttled to every 60s so 1s UI ticks don't thrash disk)
+        # Persist forward progress of local clock (throttled to every 60s so 1s UI ticks don't thrash disk).
+        # If license.dat is marked read-only in enforced mode, force online verification instead of silently ignoring!
         if now is None:
             if now_sec > self._max_seen_ts:
                 self._max_seen_ts = now_sec
+            if use_reg_hwm and now_sec > reg_ts + 60:
+                _write_windows_last_seen_ts(now_sec)
             if now_sec >= last_ts + 60:
                 store["last_seen_ts"] = now_sec
                 try:
                     self._write_store(store)
                 except OSError:
-                    pass
+                    if self.enforced:
+                        needs_online = True
         elif now_sec > last_ts:
             store["last_seen_ts"] = now_sec
             try:
                 self._write_store(store)
             except OSError:
-                pass
+                if self.enforced:
+                    needs_online = True
 
         return LicenseStatus(
             valid=True,

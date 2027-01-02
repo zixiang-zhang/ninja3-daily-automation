@@ -399,14 +399,10 @@ class GameNavigator:
             raise TaskTimeoutError(self._task_deadline_label, self._task_timeout_sec)
 
     def sleep(self, seconds: float) -> None:
-        t0 = time.time()
-        end = t0 + seconds
+        end = time.time() + seconds
         while time.time() < end:
             self.check_control()
             time.sleep(min(0.25, max(0.0, end - time.time())))
-        slept = max(0.0, time.time() - t0)
-        if slept > 0.0:
-            self._last_change_ts += slept
 
     def _scale_wait(self, wait: float, with_extra: bool = True) -> float:
         """Apply speed_profile scaling + natural light jitter to UI navigation waits."""
@@ -2454,8 +2450,9 @@ class GameNavigator:
                     self.tap(fb_xy[0], fb_xy[1], wait=1.0, check_drift=False)
                 continue
             if page == "recharge_popup":
-                self.tap(1186, 136, wait=1.0, check_drift=False)
-                continue
+                if self.close_verified_recharge_page(img, txt):
+                    continue
+                return False
             if sdk_ad_x is not None and sdk_ad_x[1] <= 230:
                 claimed_u, cur_u = self._claim_free_in_promo_popup(img)
                 if claimed_u > 0 and self._is_home_fast(cur_u):

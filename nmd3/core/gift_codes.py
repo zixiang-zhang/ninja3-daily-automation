@@ -413,11 +413,22 @@ class GiftCodeLedger:
         if not self.path.exists():
             self._data = {"version": 1, "codes": {}}
             return
-        try:
-            raw_text = self.path.read_text(encoding="utf-8")
-        except OSError as e:
-            # Transient Windows file lock must NOT rename a healthy ledger to .bak!
-            logger.warning("暂时无法读取已兑换码记录 (%s)，不破坏原文件: %s", self.path, e)
+        self._io_load_failed = False
+        raw_text = None
+        last_err: Optional[OSError] = None
+        for attempt in range(3):
+            try:
+                raw_text = self.path.read_text(encoding="utf-8")
+                break
+            except OSError as e:
+                last_err = e
+                if attempt < 2:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+        if raw_text is None:
+            # Transient Windows file lock must NOT rename or later overwrite a healthy ledger!
+            logger.warning("暂时无法读取已兑换码记录 (%s)，不破坏原文件: %s", self.path, last_err)
+            self._io_load_failed = True
             self._data = {"version": 1, "codes": {}}
             return
         try:
@@ -435,6 +446,9 @@ class GiftCodeLedger:
             self._data = {"version": 1, "codes": {}}
 
     def save(self) -> None:
+        if getattr(self, "_io_load_failed", False) and self.path.exists():
+            logger.warning("已兑换码记录读取曾被占用，拒绝覆写已有文件 (%s) 以防清空历史台账", self.path)
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -472,6 +486,7 @@ class GiftCodeLedger:
 
     def clear(self) -> int:
         count = len(self._data.get("codes", {}))
+        self._io_load_failed = False
         self._data = {"version": 1, "codes": {}}
         self.save()
         return count

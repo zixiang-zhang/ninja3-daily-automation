@@ -103,6 +103,12 @@ def _zip_directory(src_dir: Path, zip_path: Path, top_folder_name: str) -> str:
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description="Nuitka 原生编译 + 零源码泄露打包脚本")
     ap.add_argument("--version", default="", help="发布版本号（默认读取 nmd3/core/version.py）")
     ap.add_argument("--server-url", default="", help="Cloudflare Worker 授权服务地址")

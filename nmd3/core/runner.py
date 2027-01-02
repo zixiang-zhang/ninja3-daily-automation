@@ -391,7 +391,7 @@ class DailyRunner:
     def _checkpoint_store(self):
         from nmd3.core.resilience import CheckpointStore
         raw = ((self.cfg.get("safety", {}) or {}).get("checkpoint_path") or "").strip() if isinstance(self.cfg, dict) else ""
-        if raw:
+        if raw and raw != "logs/checkpoint.json":
             p = Path(raw)
             if not p.is_absolute():
                 p = self.base_dir / p
@@ -1119,8 +1119,14 @@ class DailyRunner:
             default_slot = squad_slot(self.cfg)
             if target_set is None and default_slot > 0 and self.cfg.get("safety", {}).get("auto_accept_clan_bounty_invite", True):
                 # A popup covers the controls needed to switch, so prepare for incoming invites first.
-                if not self.nav.switch_squad_preset(default_slot):
-                    logger.warning("[小队切换] 默认方案%d未核验，暂停接战，各战斗模块入场前单独复核", default_slot)
+                # 若开局切队前正好触发家族战/武道会抢占，先执行抢占赛事再继续主任务队列，绝不直接跳过全部日常！
+                try:
+                    if not self.nav.switch_squad_preset(default_slot):
+                        logger.warning("[小队切换] 默认方案%d未核验，暂停接战，各战斗模块入场前单独复核", default_slot)
+                except WudaoKnockoutPreemptError as wd_exc:
+                    results.append(self._execute_preempted_wudao_knockout(str(wd_exc), phase=getattr(wd_exc, "phase", "knockout")))
+                except ClanWarPreemptError as cw_exc:
+                    results.append(self._execute_preempted_clan_war(str(cw_exc)))
             if target_set is not None:
                 reg = get_task_registry()
                 ordered_classes: List[Type[BaseTask]] = [cls for cls in TASK_CLASSES if cls.task_id in target_set]
@@ -1422,6 +1428,8 @@ class DailyRunner:
                         task.display_name,
                     )
                     recovered = False
+                    prev_skip_gate = bool(getattr(self.nav, "_skip_inhibited", False))
+                    setattr(self.nav, "_skip_inhibited", True)
                     try:
                         if getattr(self.nav, "adb", None) is not None and hasattr(self.nav.adb, "ensure_connected"):
                             self.nav.adb.ensure_connected()
@@ -1442,6 +1450,8 @@ class DailyRunner:
                         raise
                     except Exception as rec_exc:
                         logger.warning("[主界面门禁] 强制恢复异常: %s", rec_exc)
+                    finally:
+                        setattr(self.nav, "_skip_inhibited", prev_skip_gate)
                     if recovered:
                         setattr(self.nav, "_last_task_ended_home", True)
                         logger.info("[主界面门禁] ✓ 已强制退回主界面，安全继续执行下一模块。")
@@ -1551,15 +1561,21 @@ class DailyRunner:
         except ClanWarPreemptError as cw_exc:
             cw_res = self._execute_preempted_clan_war(str(cw_exc))
             results.append(cw_res)
+        except SkipTaskRequested:
+            # 恰好在任务外层边界收到延迟的手动跳过信号：仅清信号，绝不中断整个日常或24h托管！
+            self._clear_skip_signal()
         except (StopRequested, KickedOfflineError):
             stopped = True
             raise
         finally:
             self._active_result_slots.clear()
+            self._clear_skip_signal()
             setattr(self.nav, "_preempt_inhibited", prev_inh_run)
             if not stopped:
                 # After Stop / 顶号, do NOT keep clicking (squad switch /
                 # return-home) on whatever screen is showing.
+                prev_skip_fin = bool(getattr(self.nav, "_skip_inhibited", False))
+                setattr(self.nav, "_skip_inhibited", True)
                 try:
                     default_slot = squad_slot(self.cfg)
                     active = getattr(self.nav, "_verified_squad_slot", None)
@@ -1571,6 +1587,8 @@ class DailyRunner:
                     pass
                 except Exception:
                     pass
+                finally:
+                    setattr(self.nav, "_skip_inhibited", prev_skip_fin)
             res_after = {} if stopped else self._safe_read_resources()
             self.adb.close_shell()
             if results:
@@ -1678,7 +1696,11 @@ class DailyRunner:
                     pending_daily_ids = self._daily_retry_ids(day_results)
                     was_preempt_only = (
                         len(day_results) == 1
-                        and day_results[0].name in (ClanDailyTask.display_name, WudaoDahuiTask.display_name)
+                        and day_results[0].name in (
+                            ClanDailyTask.display_name,
+                            "家族战(周六/日20:00优先参战领箱)",
+                            WudaoDahuiTask.display_name,
+                        )
                         and bool(pending_daily_ids)
                     )
                     retry_at = 0.0 if was_preempt_only else (time.time() + poll_min * 60)
@@ -1690,6 +1712,9 @@ class DailyRunner:
                     # Marks the initial pass as dispatched, not all tasks done.
                     # Pending work below is revisited on each eligible poll.
                     last_full_day = effective_day
+                    if was_preempt_only:
+                        logger.info("[定时调度] 优先抢占赛事已完成，立即续做其余待执行日常（不白等 %d 分钟）。", poll_min)
+                        continue
                 else:
                     self.prepare()
                     ran_this_poll = set()
@@ -1813,22 +1838,29 @@ class DailyRunner:
                     continue
                 logger.info("[定时调度] 本轮完成，等待 %.1f 分钟后再次巡检...", sleep_sec / 60.0)
                 # Idle wait + invite peek MUST remain inside try/except KickedOfflineError/StopRequested!
-                if bool(self.cfg.get("safety", {}).get("auto_accept_clan_bounty_invite", True)):
-                    sleep_end = time.time() + sleep_sec
-                    while time.time() < sleep_end:
-                        self.nav.sleep(min(4.0, max(0.2, sleep_end - time.time())))
-                        try:
-                            peek = self.adb.screencap_fast()
-                            if peek is not None and peek.size > 0 and self.vision.match_template(
-                                peek, "btn_reject", roi=(340, 470, 610, 590), threshold=0.78
-                            ):
-                                self.nav.handle_global_popups(peek)
-                        except (StopRequested, KickedOfflineError, ClanWarPreemptError):
-                            raise
-                        except Exception:
-                            pass
-                else:
-                    self.nav.sleep(sleep_sec)
+                # 休眠期间抑制手动跳过信号并结束后刷新卡屏锚点，避免长休眠后误触发 freeze_auto_restart！
+                prev_skip_idle = bool(getattr(self.nav, "_skip_inhibited", False))
+                setattr(self.nav, "_skip_inhibited", True)
+                try:
+                    if bool(self.cfg.get("safety", {}).get("auto_accept_clan_bounty_invite", True)):
+                        sleep_end = time.time() + sleep_sec
+                        while time.time() < sleep_end:
+                            self.nav.sleep(min(4.0, max(0.2, sleep_end - time.time())))
+                            try:
+                                peek = self.adb.screencap_fast()
+                                if peek is not None and peek.size > 0 and self.vision.match_template(
+                                    peek, "btn_reject", roi=(340, 470, 610, 590), threshold=0.78
+                                ):
+                                    self.nav.handle_global_popups(peek)
+                            except (StopRequested, KickedOfflineError, ClanWarPreemptError):
+                                raise
+                            except Exception:
+                                pass
+                    else:
+                        self.nav.sleep(sleep_sec)
+                finally:
+                    setattr(self.nav, "_skip_inhibited", prev_skip_idle)
+                    self.nav._last_change_ts = time.time()
             except WudaoKnockoutPreemptError as wd_exc:
                 wd_started = datetime.now()
                 try:
@@ -1852,15 +1884,20 @@ class DailyRunner:
                             self._on_history_saved(rec)
                         except Exception:
                             pass
+                except SkipTaskRequested:
+                    self._clear_skip_signal()
                 except StopRequested:
                     logger.info("定时调度已按用户请求停止。")
                     return
                 except KickedOfflineError:
                     logger.warning("[顶号重登] 武道大会抢占期间检测到顶号，将休眠 %d 分钟后自动重登...", kicked_min)
                     prev_inh_wd = bool(getattr(self.nav, "_preempt_inhibited", False))
+                    prev_skip_wd = bool(getattr(self.nav, "_skip_inhibited", False))
                     setattr(self.nav, "_preempt_inhibited", True)
+                    setattr(self.nav, "_skip_inhibited", True)
                     try:
                         self.nav.sleep(kicked_min * 60)
+                        self.nav._last_change_ts = time.time()
                         self.adb.force_stop_game()
                         self.nav.sleep(3.0)
                         if hasattr(self.nav, "boot_game_to_home"):
@@ -1875,6 +1912,8 @@ class DailyRunner:
                         logger.warning("[顶号重登] 重启游戏过程异常，下轮继续重试: %s", relog_e)
                     finally:
                         setattr(self.nav, "_preempt_inhibited", prev_inh_wd)
+                        setattr(self.nav, "_skip_inhibited", prev_skip_wd)
+                        self.nav._last_change_ts = time.time()
                 except Exception as wd_e:
                     logger.exception("[武道大会抢占] 24h调度执行武道大会淘汰赛蹲守异常: %s", wd_e)
                 continue
@@ -1896,15 +1935,20 @@ class DailyRunner:
                             self._on_history_saved(rec)
                         except Exception:
                             pass
+                except SkipTaskRequested:
+                    self._clear_skip_signal()
                 except StopRequested:
                     logger.info("定时调度已按用户请求停止。")
                     return
                 except KickedOfflineError:
                     logger.warning("[顶号重登] 家族战抢占期间检测到顶号，将休眠 %d 分钟后自动重登...", kicked_min)
                     prev_inh_cw = bool(getattr(self.nav, "_preempt_inhibited", False))
+                    prev_skip_cw = bool(getattr(self.nav, "_skip_inhibited", False))
                     setattr(self.nav, "_preempt_inhibited", True)
+                    setattr(self.nav, "_skip_inhibited", True)
                     try:
                         self.nav.sleep(kicked_min * 60)
+                        self.nav._last_change_ts = time.time()
                         self.adb.force_stop_game()
                         self.nav.sleep(3.0)
                         if hasattr(self.nav, "boot_game_to_home"):
@@ -1919,15 +1963,20 @@ class DailyRunner:
                         logger.warning("[顶号重登] 重启游戏过程异常，下轮继续重试: %s", relog_e)
                     finally:
                         setattr(self.nav, "_preempt_inhibited", prev_inh_cw)
+                        setattr(self.nav, "_skip_inhibited", prev_skip_cw)
+                        self.nav._last_change_ts = time.time()
                 except Exception as cw_e:
                     logger.exception("[家族战抢占] 24h调度执行家族战异常: %s", cw_e)
                 continue
             except KickedOfflineError:
                 logger.warning("[顶号重登] 检测到顶号，将休眠 %d 分钟后自动重登...", kicked_min)
                 prev_inh_kick = bool(getattr(self.nav, "_preempt_inhibited", False))
+                prev_skip_kick = bool(getattr(self.nav, "_skip_inhibited", False))
                 setattr(self.nav, "_preempt_inhibited", True)
+                setattr(self.nav, "_skip_inhibited", True)
                 try:
                     self.nav.sleep(kicked_min * 60)
+                    self.nav._last_change_ts = time.time()
                     self.adb.force_stop_game()
                     self.nav.sleep(3.0)
                     if hasattr(self.nav, "boot_game_to_home"):
@@ -1942,6 +1991,11 @@ class DailyRunner:
                     logger.warning("[顶号重登] 重启游戏过程异常，下轮继续重试: %s", relog_e)
                 finally:
                     setattr(self.nav, "_preempt_inhibited", prev_inh_kick)
+                    setattr(self.nav, "_skip_inhibited", prev_skip_kick)
+                    self.nav._last_change_ts = time.time()
+                continue
+            except SkipTaskRequested:
+                self._clear_skip_signal()
                 continue
             except StopRequested:
                 logger.info("定时调度已按用户请求停止。")
@@ -1950,6 +2004,8 @@ class DailyRunner:
                 raise
             except Exception as e:
                 logger.exception("[定时调度] 本轮巡检出现异常，将在下个周期自动重试: %s", e)
+                prev_skip_err = bool(getattr(self.nav, "_skip_inhibited", False))
+                setattr(self.nav, "_skip_inhibited", True)
                 try:
                     self.nav.sleep(min(60.0, poll_min * 60))
                 except StopRequested:
@@ -1957,6 +2013,9 @@ class DailyRunner:
                     return
                 except ClanWarPreemptError:
                     continue
+                finally:
+                    setattr(self.nav, "_skip_inhibited", prev_skip_err)
+                    self.nav._last_change_ts = time.time()
 
     @staticmethod
     def _log_summary(

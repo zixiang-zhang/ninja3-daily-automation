@@ -250,7 +250,7 @@ set "EXE={literal(target_dir / exe_name)}"
 :waitloop
 tasklist /FI "PID eq %PID%" 2>nul | find /I "%PID%" >nul
 if not errorlevel 1 (
-    timeout /t 1 /nobreak >nul
+    ping -n 2 127.0.0.1 >nul
     goto waitloop
 )
 
@@ -266,10 +266,13 @@ del /F /Q "{literal(zip_path)}" >nul 2>&1
     cmd_path.write_text(script, encoding="utf-8")
 
     if launch:
+        # 绝不能与 DETACHED_PROCESS 混用：无控制台时 chcp 65001 失效，中文路径按 GBK 乱码导致 robocopy 失败！
+        # CREATE_NO_WINDOW + CREATE_NEW_PROCESS_GROUP 提供隐藏控制台且与父进程解耦。
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         subprocess.Popen(
             ["cmd.exe", "/d", "/c", cmd_path.name],
             cwd=str(work_dir),
-            creationflags=_CREATE_NO_WINDOW | _DETACHED_PROCESS,
+            creationflags=_CREATE_NO_WINDOW | new_group,
             close_fds=True,
         )
     return cmd_path

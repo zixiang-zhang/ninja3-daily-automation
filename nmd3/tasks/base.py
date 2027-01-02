@@ -4001,9 +4001,11 @@ class BaseTask(ABC):
         return 0<=elapsed<seconds[-1]-margin_seconds
 
     def _home_badge_absent(self,roi) -> bool:
+        from nmd3.core.navigator import ClanWarPreemptError, KickedOfflineError, StopRequested
         try:
             im=self.nav.capture(handle_interrupts=False,check_drift=False)
             return bool(self.nav.is_home(im) and self.nav.vision.has_red_dot_badge(im,roi,threshold=.58)==False)
+        except (StopRequested, KickedOfflineError, ClanWarPreemptError):raise
         except Exception:return False
 
     def _checkpoint_can_skip(self, record) -> bool:
