@@ -1085,7 +1085,7 @@ class DailyRunner:
         force: Optional[bool] = None,
     ) -> List[TaskResult]:
         require_active_license()
-        started_at = datetime.now()
+        started_at = datetime.now(timezone(timedelta(hours=8)))
         prev_inh_prep = bool(getattr(self.nav, "_preempt_inhibited", False))
         setattr(self.nav, "_preempt_inhibited", True)
         try:
@@ -1602,7 +1602,7 @@ class DailyRunner:
                 rec = self.history.append_run(
                     mode=mode,
                     started_at=started_at,
-                    finished_at=datetime.now(),
+                    finished_at=datetime.now(timezone(timedelta(hours=8))),
                     results=results,
                     resources_before=res_before,
                     resources_after=res_after,
@@ -1880,7 +1880,7 @@ class DailyRunner:
                     setattr(self.nav, "_skip_inhibited", prev_skip_idle)
                     self.nav._last_change_ts = time.time()
             except WudaoKnockoutPreemptError as wd_exc:
-                wd_started = datetime.now()
+                wd_started = datetime.now(timezone(timedelta(hours=8)))
                 try:
                     prev_inh_wp = bool(getattr(self.nav, "_preempt_inhibited", False))
                     setattr(self.nav, "_preempt_inhibited", True)
@@ -1892,7 +1892,7 @@ class DailyRunner:
                     rec = self.history.append_run(
                         mode="24h武道大会淘汰赛优先抢占蹲守",
                         started_at=wd_started,
-                        finished_at=datetime.now(),
+                        finished_at=datetime.now(timezone(timedelta(hours=8))),
                         results=[wd_res],
                         resources_before={},
                         resources_after=self._safe_read_resources(),
@@ -1936,14 +1936,14 @@ class DailyRunner:
                     logger.exception("[武道大会抢占] 24h调度执行武道大会淘汰赛蹲守异常: %s", wd_e)
                 continue
             except ClanWarPreemptError as cw_exc:
-                cw_started = datetime.now()
+                cw_started = datetime.now(timezone(timedelta(hours=8)))
                 try:
                     self.prepare()
                     cw_res = self._execute_preempted_clan_war(str(cw_exc))
                     rec = self.history.append_run(
                         mode="24h周六/日20点家族战优先抢占",
                         started_at=cw_started,
-                        finished_at=datetime.now(),
+                        finished_at=datetime.now(timezone(timedelta(hours=8))),
                         results=[cw_res],
                         resources_before={},
                         resources_after=self._safe_read_resources(),

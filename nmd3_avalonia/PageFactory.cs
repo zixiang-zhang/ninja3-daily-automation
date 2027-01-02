@@ -881,24 +881,25 @@ public sealed class PageFactory
         var bjChip = TouchBox(bjClockTb, new Thickness(8, 2.5), default, 8);
         Grid.SetColumn(bjChip, 1); tlHeader.Children.Add(bjChip);
 
-        bool isWeekendDay = dow is 6 or 0;      // Sat 05:00 – Sun 23:00 (daily 05:00 refresh)
-        bool isClanWarDay = dow is 6 or 0;      // Sat/Sun 20:00
-        bool isAbyssDay = dow == 5;             // Fri 20:00-21:00
+        bool isWeekendDay = dow is 6 or 0;      // Official live rule: Sat 09:00 – Sun 23:00 (daily 05:00 refresh)
+        bool isClanWarDay = dow is 6 or 0;      // Official live rule: Sat/Sun 20:00–21:30 battle, 21:30–24:00 claim
+        bool isAbyssDay = dow == 5;             // Official live rule: Fri 20:00–21:00 battle (21:05–Sun 04:00 chest)
         int end3v3 = isClanWarDay ? 20 * 60 : 23 * 60;
         bool open3v3 = mins >= 11 * 60 && mins < end3v3;
         int rem3v3 = end3v3 - mins;
-        bool openClanWar = isClanWarDay && mins >= 20 * 60 && mins <= 21 * 60 + 30;
+        bool openClanWarBattle = isClanWarDay && mins >= 20 * 60 && mins < 21 * 60 + 30;
+        bool openClanWarClaim = isClanWarDay && mins >= 21 * 60 + 30;
         bool openAbyss = isAbyssDay && mins >= 20 * 60 && mins < 21 * 60;
         bool openNightPatrol = bj.Hour >= 21 || bj.Hour < 2;
 
         var tlItems = new List<(string Title, string Sub, string Tag, string NodeHex, string TagFg, string TagBg, string View, string? SubTab)>();
 
-        // 1. 3V3 滑步匹配 (Daily; Sat/Sun closes early at 20:00 due to Clan War!)
+        // 1. 3V3 滑步匹配 (Official live rule: Mon–Fri 11:00–23:00, Sat–Sun 11:00–20:00)
         {
             bool en3v3 = Api.GetBool("duel.mode_3v3.enabled", false);
             var (done, hm, _) = CheckSched("mode_3v3");
             string sub = isClanWarDay
-                ? "11:00–20:00（避让家族战）"
+                ? "11:00–20:00（撞家族战提前）"
                 : "今日 11:00–23:00 开放";
             if (done)
                 tlItems.Add(("3V3 滑步匹配", string.IsNullOrEmpty(hm) ? "今日已完成打卡" : $"{hm} 已完成 · {sub}", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "combat", "duel"));
@@ -912,24 +913,26 @@ public sealed class PageFactory
                 tlItems.Add(("3V3 滑步匹配", sub, "今日已结束", "#94A3B8", "#64748B", "#1464748B", "combat", "duel"));
         }
 
-        // 2. 周末轮换活动 (Shown ONLY on Sat / Sun!)
+        // 2. 周末轮换活动 (Shown ONLY on Sat / Sun — Official live rule: Sat 09:00 – Sun 23:00, daily 05:00 reset)
         if (isWeekendDay)
         {
             bool enWe = Api.GetBool("assembly.weekend_events.enabled", true);
             var (done, hm, _) = CheckSched("weekend_event");
-            bool weClosed = (dow == 6 && bj.Hour < 5) || (dow == 0 && bj.Hour >= 23);
-            string weSub = dow == 0 ? "今日 05:00–23:00（今晚结束）" : "周六 05:00 – 周日 23:00";
+            bool weClosed = (dow == 6 && bj.Hour < 9) || (dow == 0 && bj.Hour >= 23);
+            string weSub = dow == 0
+                ? (bj.Hour < 5 ? "05:00 刷新 · 今晚 23:00 结束" : "今日 05:00–23:00（今晚结束）")
+                : "周六 09:00–周日 23:00";
             if (done)
-                tlItems.Add(("周末轮换活动", string.IsNullOrEmpty(hm) ? "今日奖励已打满" : $"{hm} 已完成 · {weSub}", "✓ 今日已完成", "#10B981", "#059669", "#1C10B981", "events", null));
+                tlItems.Add(("周末轮换活动", string.IsNullOrEmpty(hm) ? "今日奖励已打满" : $"{hm} 已完成今日奖励", "✓ 今日已完成", "#10B981", "#059669", "#1C10B981", "events", null));
             else if (!enWe)
                 tlItems.Add(("周末轮换活动", weSub, "未启用", "#94A3B8", "#64748B", "#1464748B", "events", null));
             else if (weClosed)
-                tlItems.Add(("周末轮换活动", weSub, dow == 0 ? "本期已结束" : "05:00开放", "#94A3B8", "#64748B", "#1464748B", "events", null));
+                tlItems.Add(("周末轮换活动", weSub, dow == 0 ? "本期已结束" : "09:00开放", "#94A3B8", "#64748B", "#1464748B", "events", null));
             else
                 tlItems.Add(("周末轮换活动", weSub, "开放中", "#2563EB", "#2563EB", "#182563EB", "events", null));
         }
 
-        // 3. 家族战 (Shown ONLY on Sat / Sun — tracks REAL today completion!)
+        // 3. 家族战团本 (Shown ONLY on Sat / Sun — Official live rule: 20:00–21:30 battle, 21:30–24:00 reward claim)
         if (isClanWarDay)
         {
             bool enCw = Api.GetBool("clan.enabled", true) && Api.GetBool("clan.clan_war", true);
@@ -937,16 +940,16 @@ public sealed class PageFactory
             if (done)
                 tlItems.Add(("家族战团本", string.IsNullOrEmpty(hm) ? "今日参战与宝箱已完成" : $"{hm} 已完成今日参战与领箱", "✓ 今日已完成", "#10B981", "#059669", "#1C10B981", "combat", "clan"));
             else if (!enCw)
-                tlItems.Add(("家族战团本", "今日 20:00 开战（未勾选家族战）", "未启用", "#94A3B8", "#64748B", "#1464748B", "combat", "clan"));
-            else if (openClanWar)
-                tlItems.Add(("家族战团本", "今日 20:00–21:30 正在进行（最高优先）", "进行中", "#2563EB", "#2563EB", "#182563EB", "combat", "clan"));
-            else if (mins < 20 * 60)
-                tlItems.Add(("家族战团本", "今日 20:00 开战 · 到点自动优先进场", "今晚20:00", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan"));
+                tlItems.Add(("家族战团本", "20:00–21:30 开战（未勾选家族战）", "未启用", "#94A3B8", "#64748B", "#1464748B", "combat", "clan"));
+            else if (openClanWarBattle)
+                tlItems.Add(("家族战团本", "20:00–21:30 对战进行中（最高优先）", "对战中", "#2563EB", "#2563EB", "#182563EB", "combat", "clan"));
+            else if (openClanWarClaim)
+                tlItems.Add(("家族战团本", "对战结束 · 24:00 前开放领取奖励", "待领奖", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan"));
             else
-                tlItems.Add(("家族战团本", "今日 20:00 场次已过（暂无完成记录）", "今日未完成", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan"));
+                tlItems.Add(("家族战团本", "今晚 20:00–21:30 开战 · 到点优先进场", "今晚20:00", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan"));
         }
 
-        // 4. 深渊挑战 (Shown ONLY on Friday — tracks REAL today completion!)
+        // 4. 深渊挑战 (Shown ONLY on Friday — Official live rule: Prep Sun 05:00–Fri 19:30; Battle Fri 20:00–21:00; Chest Fri 21:05–Sun 04:00)
         if (isAbyssDay)
         {
             bool enAb = Api.GetBool("clan.enabled", true) && Api.GetBool("clan.abyss_enabled", false);
@@ -956,36 +959,36 @@ public sealed class PageFactory
             else if (!enAb)
                 tlItems.Add(("深渊挑战", "今日 20:00–21:00（未开启深渊开关）", "未启用", "#94A3B8", "#64748B", "#1464748B", "combat", "clan"));
             else if (openAbyss)
-                tlItems.Add(("深渊挑战", "今日 20:00–21:00 正在进行", "进行中", "#2563EB", "#2563EB", "#182563EB", "combat", "clan"));
+                tlItems.Add(("深渊挑战", "20:00–21:00 正在进行（周五限定）", "进行中", "#2563EB", "#2563EB", "#182563EB", "combat", "clan"));
             else if (mins < 20 * 60)
-                tlItems.Add(("深渊挑战", "今日 20:00–21:00 开放", "今晚20:00", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan"));
+                tlItems.Add(("深渊挑战", "备战 19:30 截止 · 今晚 20:00–21:00", "今晚20:00", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan"));
             else
-                tlItems.Add(("深渊挑战", "今日 20:00–21:00 已结束（暂无完成记录）", "今日未完成", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan"));
+                tlItems.Add(("深渊挑战", "21:00 结束 · 21:05–周日 04:00 领箱", "可领宝箱", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan"));
         }
 
-        // 5. 竞技场 21:00 排行结算领奖 (Daily)
+        // 5. 竞技场 21:00 排行结算领奖 (Official live rule: Daily 21:00 Beijing Time settlement)
         {
             bool enRank = Api.GetBool("duel.arena.enabled", true) && Api.GetBool("duel.arena.claim_daily_rank_reward", true);
-            var (doneRank, hmRank, sumArena) = CheckSched("_scheduled_arena_rank_reward");
+            var (doneRank, hmRank, _) = CheckSched("_scheduled_arena_rank_reward");
             var (doneArena, hmArena, sumA) = CheckSched("arena_daily");
-            bool rankClaimed = doneRank || (doneArena && sumA.Contains("已领排行榜"));
+            bool rankClaimed = doneRank || (doneArena && (sumA.Contains("已领排行榜") || sumA.Contains("排行榜奖励今日已领")));
             string doneHm = !string.IsNullOrEmpty(hmRank) ? hmRank : hmArena;
             if (rankClaimed)
                 tlItems.Add(("竞技场排行领奖", string.IsNullOrEmpty(doneHm) ? "今日排行榜奖励已领取" : $"{doneHm} 已领取排行榜奖励", "✓ 已领取", "#10B981", "#059669", "#1C10B981", "combat", "duel"));
             else if (!enRank)
-                tlItems.Add(("竞技场排行领奖", "每晚 21:00 开放领取（未启用）", "未启用", "#94A3B8", "#64748B", "#1464748B", "combat", "duel"));
+                tlItems.Add(("竞技场排行领奖", "每晚 21:00 结算领奖（未启用）", "未启用", "#94A3B8", "#64748B", "#1464748B", "combat", "duel"));
             else if (bj.Hour >= 21 || bj.Hour < 5)
                 tlItems.Add(("竞技场排行领奖", "21:00 结算已开放 · 等待领取", "待领取", "#2563EB", "#2563EB", "#182563EB", "combat", "duel"));
             else
-                tlItems.Add(("竞技场排行领奖", "每晚 21:00 开放领取", "今晚21:00", "#94A3B8", "#64748B", "#1464748B", "combat", "duel"));
+                tlItems.Add(("竞技场排行领奖", "每晚 21:00 结算开放领取", "今晚21:00", "#94A3B8", "#64748B", "#1464748B", "combat", "duel"));
         }
 
-        // 6. 竹叶寨 8h 夜间巡逻 (21:00–02:00)
+        // 6. 竹叶寨 8h 夜间巡逻 (Official live rule: 21:00–02:00 Beijing Time)
         {
             bool enPat = Api.GetBool("daily.beast_patrol.enabled", true);
             string patLoc = Api.GetString("daily.beast_patrol.location", "忍村");
             var (donePat, hmPat, sumPat) = CheckSched("beast_patrol");
-            bool sentNight = donePat && sumPat.Contains("竹叶寨");
+            bool sentNight = donePat && sumPat.Contains("竹叶寨") && !sumPat.Contains("改派") && !sumPat.Contains("非夜间");
             if (sentNight)
                 tlItems.Add(("竹叶寨 8h 夜间巡逻", string.IsNullOrEmpty(hmPat) ? "今晚已派遣竹叶寨巡逻" : $"{hmPat} 已派遣竹叶寨", "✓ 已派遣", "#10B981", "#059669", "#1C10B981", "daily", null));
             else if (!enPat || patLoc != "竹叶寨")
@@ -1478,6 +1481,7 @@ public sealed class PageFactory
             cNums.Children.Add(NumField("等人超时", "clan.boss_wait_seconds", 30, 300, 90, "秒", 15));
             cNums.Children.Add(NumField("家族战巡逻上限", "clan.clan_war_patrol_minutes", 0, 240, 120, "分", 15));
             clBody.Children.Add(cNums);
+            clBody.Children.Add(NoteBox("官方时间（北京时间）：备战副本 周日 05:00–周五 19:30；家族战 周六/日 20:00–21:30 开战（21:30–24:00 领奖）。"));
             page.Children.Add(Card("家族一站式", "单次进入家族完成祈福、首领、备战与家族战宝箱", clBody, "clan.enabled", "主界面 → 家族"));
 
             var abBody = new StackPanel { Spacing = 8 };
@@ -1491,6 +1495,7 @@ public sealed class PageFactory
             aNums.Children.Add(ComboField("百分比卡牌时间", "parrot.clan.card_pct_time", new[] { "20:00后", "20:15后", "20:30后", "20:35后", "20:45后" }, "20:35后"));
             aNums.Children.Add(ComboField("普通卡牌时间", "parrot.clan.card_normal_time", new[] { "20:00后", "20:15后", "20:30后", "20:35后" }, "20:15后"));
             abBody.Children.Add(aNums);
+            abBody.Children.Add(NoteBox("官方时间（北京时间）：深渊挑战 每周五 20:00–21:00 开战；周五 21:05 至周日 04:00 开放领深渊宝箱（超时邮件补发）。"));
             page.Children.Add(Card("深渊挑战 (周五 20:00–21:00)", "自动进场装配卡牌与防卡房", abBody, "clan.abyss_enabled", "家族 → 深渊"));
         }
         else
@@ -1581,7 +1586,7 @@ public sealed class PageFactory
             weBody.Children.Add(r);
         }
         weBody.Children.Add(Chk("忍者委托 (只领取奖励，对应任务需自己勾选)", "parrot.weekend_detail.weituo_enabled", true, "待实现"));
-        page.Children.Add(Card("周末活动", "多个周末活动可一起勾选，脚本自动识别当前开放项", weBody, "assembly.weekend_events.enabled", "集会所 → 周末活动"));
+        page.Children.Add(Card("周末活动", "周六 09:00 – 周日 23:00（北京时间，每日 05:00 刷新）· 可多选自动识别", weBody, "assembly.weekend_events.enabled", "集会所 → 周末活动"));
 
         // 2. Rotating Seasonal Events Center (True Sliding ◀ / ▶ Carousel + Expand All!)
         var events = new[] { "拟态特训", "镜界百器", "异鬼活动", "天权演武", "幽狱永镇", "海音长鸣", "深渊军团", "藏宝图", "逆袭悬赏" };

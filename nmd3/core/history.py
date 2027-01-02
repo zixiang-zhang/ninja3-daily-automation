@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from nmd3.tasks.base import TaskResult
 
 logger = logging.getLogger("nmd3.history")
+CN_TZ = timezone(timedelta(hours=8))
 
 
 class HistoryStore:
@@ -56,7 +57,7 @@ class HistoryStore:
             logger.warning("读取历史记录失败，备份损坏文件后重建: %s", e)
             try:
                 backup = self.json_path.with_name(
-                    f"history.corrupt.{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+                    f"history.corrupt.{datetime.now(CN_TZ).strftime('%Y%m%d_%H%M%S')}.json"
                 )
                 self.json_path.replace(backup)
                 self.json_path.write_text("[]", encoding="utf-8")
@@ -96,16 +97,19 @@ class HistoryStore:
         resources_before: Optional[Dict[str, str]] = None,
         resources_after: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        duration = round((finished_at - started_at).total_seconds(), 1)
+        s_dt = started_at.astimezone(CN_TZ) if started_at.tzinfo is not None else started_at
+        f_dt = finished_at.astimezone(CN_TZ) if finished_at.tzinfo is not None else finished_at
+        duration = round((f_dt - s_dt).total_seconds(), 1)
         ok_cnt = sum(1 for r in results if r.status == "ok")
         partial_cnt = sum(1 for r in results if r.status == "partial")
         skip_cnt = sum(1 for r in results if r.status == "skipped")
         err_cnt = sum(1 for r in results if r.status == "error")
 
         record: Dict[str, Any] = {
-            "run_id": started_at.strftime("%Y%m%d_%H%M%S"),
-            "started_at": started_at.strftime("%Y-%m-%d %H:%M:%S"),
-            "finished_at": finished_at.strftime("%Y-%m-%d %H:%M:%S"),
+            "run_id": s_dt.strftime("%Y%m%d_%H%M%S"),
+            "started_at": s_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "finished_at": f_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "tz": "UTC+8",
             "duration_sec": duration,
             "mode": mode,
             "stats": {"ok": ok_cnt, "partial": partial_cnt, "skipped": skip_cnt, "error": err_cnt},

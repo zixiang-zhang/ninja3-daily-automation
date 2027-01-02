@@ -28,11 +28,12 @@ import os
 import tempfile
 import threading
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Union
 
 logger = logging.getLogger("nmd3.resilience")
+CN_TZ = timezone(timedelta(hours=8))
 
 # 保留的日期桶上限（今天 + 历史），超出时删最旧的，防止文件无限膨胀。
 _MAX_DAY_BUCKETS = 14
@@ -71,7 +72,7 @@ class CheckpointStore:
 
     def _backup_corrupt(self) -> Optional[Path]:
         """把损坏的 checkpoint 改名备份（不删除），返回备份路径。"""
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        stamp = datetime.now(CN_TZ).strftime("%Y%m%d-%H%M%S")
         backup = self.path.with_name(f"{self.path.name}.corrupt-{stamp}")
         counter = 1
         while backup.exists():
@@ -156,7 +157,7 @@ class CheckpointStore:
             bucket = data["days"].setdefault(day_key, {})
             bucket[str(task_id)] = {
                 "status": "ok",
-                "completed_at": datetime.now().isoformat(timespec="seconds"),
+                "completed_at": datetime.now(CN_TZ).isoformat(timespec="seconds"),
                 "summary": str(summary or "")[:1000],
             }
             if len(data["days"]) > _MAX_DAY_BUCKETS:

@@ -108,7 +108,7 @@ class LicenseStatus:
                 return f"{prefix}剩余 {mins} 分 {secs:02d} 秒"
             return f"{prefix}剩余 {secs} 秒"
         days = rem // 86400
-        end_s = dt.datetime.fromtimestamp(self.expires_at).strftime("%Y-%m-%d %H:%M")
+        end_s = dt.datetime.fromtimestamp(self.expires_at, dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
         if days >= 1:
             return f"{prefix}剩余 {days} 天（至 {end_s[:10]}）"
         hrs, rem_m = divmod(rem, 3600)

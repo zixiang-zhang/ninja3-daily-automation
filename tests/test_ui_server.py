@@ -190,6 +190,55 @@ class TestSukiUIServer(unittest.TestCase):
         self.assertEqual(st_r, 200)
         self.assertEqual(json.loads(raw_r.decode("utf-8"))["cleared"], 1)
 
+    def test_beijing_time_and_latest_history_stats(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from nmd3.core.history import HistoryStore
+        from nmd3.core.resilience import CheckpointStore
+        from nmd3.tasks.base import TaskResult
+        from nmd3.ui_server import _to_beijing_str
+
+        # Explicit non-Beijing TZ timestamps normalize cleanly to UTC+8
+        self.assertEqual(_to_beijing_str("2027-01-02T23:15:00+09:00"), "2027-01-02 22:15:00")
+        self.assertEqual(_to_beijing_str("2027-01-02T14:15:00+00:00"), "2027-01-02 22:15:00")
+        self.assertEqual(_to_beijing_str("2027-01-02 22:15:00", already_beijing=True), "2027-01-02 22:15:00")
+
+        # HistoryStore stores newest-first; dashboard stats MUST pick hist[0] (newest), not hist[-1]
+        log_dir = self.base / "logs"
+        hs = HistoryStore(log_dir)
+        jst = timezone(timedelta(hours=9))
+        hs.append_run(
+            mode="旧轮次",
+            started_at=datetime(2027, 1, 1, 10, 0, 0, tzinfo=jst),
+            finished_at=datetime(2027, 1, 1, 10, 5, 0, tzinfo=jst),
+            results=[TaskResult("邮件一键领取与未读消红", "ok", "ok", duration_sec=3.0)],
+            resources_before={"饭团": "10", "忍币": "100万", "勾玉": "500"},
+            resources_after={"饭团": "10", "忍币": "100万", "勾玉": "500"},
+        )
+        hs.append_run(
+            mode="最新轮次",
+            started_at=datetime(2027, 1, 2, 22, 30, 0, tzinfo=jst),  # 21:30 Beijing
+            finished_at=datetime(2027, 1, 2, 22, 45, 0, tzinfo=jst),
+            results=[TaskResult("邮件一键领取与未读消红", "ok", "ok", duration_sec=4.0)],
+            resources_before={"饭团": "14", "忍币": "357万", "勾玉": "7704"},
+            resources_after={"饭团": "7", "忍币": "361万", "勾玉": "7704"},
+        )
+
+        # CheckpointStore records explicit +08:00 Beijing ISO timestamps & dashboard merges cn_today
+        cp = CheckpointStore(log_dir / "checkpoint.json")
+        cn_today = datetime.now(timezone(timedelta(hours=8))).date()
+        cp.mark_completed("_clan_war_done", summary="家族战领箱完成：完整复查", day=cn_today)
+        rec = cp.get_record("_clan_war_done", day=cn_today)
+        self.assertIsNotNone(rec)
+        self.assertTrue(rec["completed_at"].endswith("+08:00"))
+
+        st, _, raw = self._req("/api/dashboard/stats", token=self.token)
+        self.assertEqual(st, 200)
+        dash = json.loads(raw.decode("utf-8"))
+        self.assertEqual(dash["last_run_mode"], "最新轮次")
+        self.assertEqual(dash["last_run_at"], "2027-01-02 21:30:00")
+        self.assertEqual(dash["last_resources"]["忍币"], "361万")
+        self.assertIn("_clan_war_done", dash["today_schedule_records"])
+
 
 if __name__ == "__main__":
     unittest.main()
