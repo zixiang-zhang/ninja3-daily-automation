@@ -158,16 +158,15 @@ def _fetch_bwiki_with_status(
     now = time.time() if now_ts is None else now_ts
     cutoff_bj = int(now) + 28800 - max(0, grace_hours) * 3600
     request_timeout = min(6.0, max(0.5, float(timeout)))
-    retry_available = True
 
     def get_json(url: str, label: str):
-        nonlocal retry_available
+        retries_left = 1
         while True:
             try:
                 return json.loads(_http_get_text(url, timeout=request_timeout))
             except Exception as exc:
-                if retry_available and _is_bwiki_retryable(exc):
-                    retry_available = False
+                if retries_left > 0 and _is_bwiki_retryable(exc):
+                    retries_left -= 1
                     logger.warning("[兑换码] BWIKI %s 暂时连接失败(%s)，0.8秒后仅重试一次。", label, exc)
                     time.sleep(0.8)
                     continue

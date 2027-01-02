@@ -437,6 +437,54 @@ class LiveAuditTaskFixesTests(unittest.TestCase):
         self.assertIn("忍书奇闻(雷刃幻影录)4章已核验", res.summary)
         self.assertIn(447, tapped_ys)
 
+    def test_recheck_skips_completed_friends_cap_and_settled_arena_checkpoint(self):
+        import tempfile
+        from pathlib import Path
+        from nmd3.core.resilience import CheckpointStore
+        from nmd3.tasks.basic_daily import FriendRiceBallTask
+        from nmd3.tasks.duel_arena import ArenaDailyTask
+
+        with tempfile.TemporaryDirectory() as td:
+            cp_path = Path(td) / "checkpoint.json"
+            cp = CheckpointStore(cp_path)
+            cfg = {"safety": {"checkpoint_path": str(cp_path)}}
+            nav = Mock()
+            nav.is_home.return_value = True
+            nav.capture.return_value = np.zeros((720, 1280, 3), dtype=np.uint8)
+            day = FriendRiceBallTask(nav, cfg)._game_day()
+            cp.mark_completed(
+                "friend_rice_ball",
+                summary="饭团今日已领取: 15/15；已点全部回赠(已达每日赠送上限)；列表补送: 0人(已达每日赠送上限)",
+                day=day,
+            )
+            cp.mark_completed(
+                "arena_daily",
+                summary="排行榜奖励今日已领(已核验)；今日问答已核验全部答完；竞技场周常挑战已全完成(3/3)",
+                day=day,
+            )
+            cp.mark_completed(
+                "_scheduled_arena_rank_reward",
+                summary="排行榜奖励今日已领(已核验)",
+                day=day,
+            )
+
+            runner = DailyRunner.__new__(DailyRunner)
+            runner.nav, runner.vision, runner.cfg = nav, Mock(), cfg
+            runner.vision.has_red_dot.return_value = True
+            runner._is_task_preskipped = Mock(return_value=False)
+            runner._notify = Mock()
+            runner._active_result_slots = {
+                "friend_rice_ball": ([TaskResult("好友饭团回赠与领取", "skipped", "今日已完成(checkpoint 2027-01-03T00:30:01+08:00)，断点续做跳过")], 0),
+                "arena_daily": ([TaskResult("竞技场一站式", "skipped", "今日已完成(checkpoint 2027-01-02T23:56:08+08:00)，断点续做跳过")], 0),
+            }
+            with (
+                patch.object(FriendRiceBallTask, "execute") as friends_exec,
+                patch.object(ArenaDailyTask, "recheck_daily_rewards") as arena_recheck,
+            ):
+                runner._recheck_daily_rewards()
+            friends_exec.assert_not_called()
+            arena_recheck.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2155,6 +2155,13 @@ class LimitedEventTask(BaseTask):
             details.append(mt_summary)
             if mt_status == "partial":
                 limited_unverified += 1
+            elif mt_status in ("ok", "skipped") and not self._safety_cfg().get("_disable_checkpoint_write", False):
+                try:
+                    self._checkpoint_store().mark_completed(
+                        MaotaiGiftTask.task_id, summary=mt_summary, day=self._game_day()
+                    )
+                except Exception:
+                    pass
         if want_cum and not cum_checked and not any("累充页未找到" in d for d in details):
             details.append("累充页未找到（未核验）")
 

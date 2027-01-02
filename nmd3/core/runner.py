@@ -1025,17 +1025,57 @@ class DailyRunner:
                 if not task.is_enabled() or "已领取神龙契约每日奖励(已核验)" in prev.summary:
                     continue
             elif cls is ArenaDailyTask:
+                rank_rec = None
+                arena_rec = None
+                try:
+                    cp_store = task._checkpoint_store()
+                    cp_day = task._game_day()
+                    rank_rec = cp_store.get_record("_scheduled_arena_rank_reward", day=cp_day)
+                    if checkpoint:
+                        arena_rec = cp_store.get_record(cls.task_id, day=cp_day)
+                except Exception:
+                    pass
+                arena_cp_sum = (arena_rec or {}).get("summary", "")
+                rank_already_claimed = bool(
+                    rank_rec
+                    and any(k in rank_rec.get("summary", "") for k in ("已领排行榜奖励", "排行榜奖励今日已领(已核验)"))
+                ) or any(k in arena_cp_sum for k in ("已领排行榜奖励", "排行榜奖励今日已领(已核验)"))
+                quiz_already_done_cp = bool(checkpoint and "今日问答已核验全部答完" in arena_cp_sum)
+                # If checkpoint already verified BOTH today's quiz AND today's rank reward (e.g. before
+                # midnight weekly settlement turned Arena into new-week pre-group with a red dot), skip!
+                if checkpoint and rank_already_claimed and quiz_already_done_cp:
+                    continue
                 quiz = arena.get("boss_lady_quiz", True) and (
-                    checkpoint or "今日问答已核验全部答完" in prev.summary or "问答未核验" in prev.summary
+                    (checkpoint and not quiz_already_done_cp)
+                    or "今日问答已核验全部答完" in prev.summary
+                    or "问答未核验" in prev.summary
                 )
-                rank = arena.get("claim_daily_rank_reward", True) and (
+                rank = arena.get("claim_daily_rank_reward", True) and (not rank_already_claimed) and (
                     checkpoint or "未到北京时间21:00" in prev.summary or "排行榜奖励尚未核验" in prev.summary
                     or (quiz and "等待北京时间21:00" in prev.summary)
                 )
                 if not (quiz or rank):
                     continue
-            elif cls is FriendRiceBallTask and ("→ 15/15" in prev.summary or "→15/15" in prev.summary):
-                continue
+            elif cls is FriendRiceBallTask:
+                eff_sum = prev.summary
+                if checkpoint:
+                    try:
+                        cp_rec = task._checkpoint_store().get_record(cls.task_id, day=task._game_day())
+                        if cp_rec and cp_rec.get("summary"):
+                            eff_sum = cp_rec["summary"]
+                    except Exception:
+                        pass
+                # Skip re-check when 15/15 received + daily send cap are ALREADY verified today
+                # (the Home Friends red dot stays permanently lit once >15 friends send rice balls!).
+                if (
+                    "→ 15/15" in eff_sum
+                    or "→15/15" in eff_sum
+                    or (
+                        "15/15" in eff_sum
+                        and ("已达每日赠送上限" in eff_sum or "列表补送: 15人" in eff_sum or "列表补送:15人" in eff_sum)
+                    )
+                ):
+                    continue
             try:
                 home = self.nav.capture(handle_interrupts=False, check_drift=False)
                 if not self.nav.is_home(home):
@@ -1408,15 +1448,30 @@ class DailyRunner:
                     mt_line = next((d for d in (res.details or []) if "猫太" in d), "")
                     if not mt_line and "猫太" in (res.summary or ""):
                         mt_line = res.summary
+                    if not mt_line and res.status == "skipped" and "checkpoint" in (res.summary or ""):
+                        try:
+                            lim_rec = task._checkpoint_store().get_record(cls.task_id, day=task._game_day())
+                            lim_sum = (lim_rec or {}).get("summary", "")
+                            mt_part = next((seg for seg in lim_sum.split("；") if "猫太" in seg), "")
+                            if mt_part:
+                                mt_line = mt_part
+                                if not task._safety_cfg().get("_disable_checkpoint_write", False):
+                                    if task._checkpoint_store().get_record(MaotaiGiftTask.task_id, day=task._game_day()) is None:
+                                        task._checkpoint_store().mark_completed(
+                                            MaotaiGiftTask.task_id, summary=mt_part, day=task._game_day()
+                                        )
+                        except Exception:
+                            pass
                     if mt_line:
                         mt_status = (
                             "partial"
                             if any(k in mt_line for k in ("未核验", "禁止点击", "安全跳过"))
-                            else "ok"
+                            else ("skipped" if (res.status == "skipped" and "checkpoint" in (res.summary or "")) else "ok")
                         )
-                        self._notify(MaotaiGiftTask.task_id, mt_status, f"已随顶部活动同步核验：{mt_line}")
+                        prefix = "今日已随顶部活动核验(checkpoint跳过)：" if mt_status == "skipped" else "已随顶部活动同步核验："
+                        self._notify(MaotaiGiftTask.task_id, mt_status, f"{prefix}{mt_line}")
                     else:
-                        self._notify(MaotaiGiftTask.task_id, res.status, "已随顶部活动同步巡检")
+                        self._notify(MaotaiGiftTask.task_id, res.status, "今日已随顶部活动核验完成(checkpoint跳过)" if res.status == "skipped" else "已随顶部活动同步巡检")
                 if not force_single:
                     self._remember_safe_daily_retry(cls,res)
                     self._remember_scheduled_event_result(cls.task_id,res)

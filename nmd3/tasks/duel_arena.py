@@ -1543,9 +1543,17 @@ class ArenaDailyTask(BaseTask):
         details = []
         ok = True
         if rank:
-            img, status, msg = self._claim_rank_reward_from_lobby(img)
-            details.append(msg)
-            ok = status != "partial"
+            rank_rec = None
+            try:
+                rank_rec = self._checkpoint_store().get_record("_scheduled_arena_rank_reward", day=self._game_day())
+            except Exception:
+                pass
+            if rank_rec and any(k in rank_rec.get("summary", "") for k in ("已领排行榜奖励", "排行榜奖励今日已领(已核验)")):
+                details.append("排行榜奖励今日已领(已核验)")
+            else:
+                img, status, msg = self._claim_rank_reward_from_lobby(img)
+                details.append(msg)
+                ok = status != "partial"
         if quiz:
             if not self.is_verified_arena_lobby(img, self.nav.vision):
                 return TaskResult(self.display_name, "partial", "大厅未核验，问答未复查", details=details)
