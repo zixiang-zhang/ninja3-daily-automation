@@ -53,10 +53,22 @@ def find_suki_command(base_dir: Path, *, auto_build: bool = True) -> Optional[Li
     csproj = proj_dir / "Nmd3SukiUI.csproj"
     rel_dll = proj_dir / "bin" / "Release" / "net8.0" / "Nmd3SukiUI.dll"
     if auto_build and not is_compiled_release() and csproj.is_file() and dotnet and _source_newer_than(proj_dir, rel_dll):
-        logger.info("检测到 SukiUI 源码更新或首次启动，正在自动构建 %s ...", csproj)
-        res = subprocess.run([dotnet, "build", str(csproj), "-c", "Release"], cwd=str(base_dir))
+        logger.info("检测到 SukiUI 源码更新或首次启动，正在静默自动构建 %s ...", csproj)
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        assets_json = proj_dir / "obj" / "project.assets.json"
+        cmd = [dotnet, "build", str(csproj), "-c", "Release"]
+        if assets_json.is_file():
+            cmd.append("--no-restore")
+        res = subprocess.run(cmd, cwd=str(base_dir), capture_output=True, text=True, creationflags=no_win)
+        if res.returncode != 0 and "--no-restore" in cmd:
+            res = subprocess.run(
+                [dotnet, "build", str(csproj), "-c", "Release"],
+                cwd=str(base_dir), capture_output=True, text=True, creationflags=no_win,
+            )
         if res.returncode == 0 and rel_dll.is_file():
             return [dotnet, str(rel_dll)]
+        if res.returncode != 0:
+            logger.warning("SukiUI 自动构建失败(code=%s): %s", res.returncode, (res.stdout or res.stderr or "")[-400:])
 
     # 3. Local source build outputs (prefer dotnet + dll when SDK is installed, else apphost exe)
     for cfg in ("Release", "Debug"):
