@@ -282,6 +282,48 @@ class TestSukiUIServer(unittest.TestCase):
         self.assertFalse(self.server.backend._test_running)
         self.assertEqual(self.server.backend.cfg["assembly"]["bounty"]["ss_plus_min_star"], orig_min)
 
+    def test_dashboard_live_timers_and_wudao_calendar(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from nmd3.core.resilience import CheckpointStore
+
+        log_dir = self.base / "logs"
+        cp = CheckpointStore(log_dir / "checkpoint.json")
+        cn_today = datetime.now(timezone(timedelta(hours=8))).date()
+        cp.mark_completed(
+            "ninja_cabin_training",
+            summary="已领取「风铭·戌时碎片」并继续修炼「风铭·戌时碎片」(22小时59分)",
+            day=cn_today,
+        )
+        cp.mark_completed(
+            "beast_patrol",
+            summary="已派遣巡逻并核验: 忍之谷(4小时, 3小时59分后巡逻结束)",
+            day=cn_today,
+        )
+        cp.mark_completed(
+            "mimic_training",
+            summary="普通模式·精英通关1场；特训点已清零(0/3)；特训点复查倒计时4小时38分41秒",
+            day=cn_today,
+        )
+
+        st, _, raw = self._req("/api/dashboard/stats", token=self.token)
+        self.assertEqual(st, 200)
+        dash = json.loads(raw.decode("utf-8"))
+        timers = dash["live_timers"]
+        self.assertTrue(timers["ninja_cabin_training"]["has_timer"])
+        self.assertEqual(timers["ninja_cabin_training"]["target"], "风铭·戌时碎片")
+        self.assertGreater(timers["ninja_cabin_training"]["duration_sec"], 80000)
+
+        self.assertTrue(timers["beast_patrol"]["has_timer"])
+        self.assertEqual(timers["beast_patrol"]["location"], "忍之谷")
+        self.assertEqual(timers["beast_patrol"]["duration_sec"], 3 * 3600 + 59 * 60)
+
+        self.assertTrue(timers["mimic_training"]["has_timer"])
+        self.assertTrue(timers["mimic_training"]["cleared"])
+        self.assertEqual(timers["mimic_training"]["recorded_points"], 0)
+        self.assertEqual(timers["mimic_training"]["duration_sec"], 4 * 3600 + 38 * 60 + 41)
+
+        self.assertIn(dash["wudao_calendar"]["phase"], ("points", "knockout", "off", "unknown"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -84,23 +84,162 @@ logger = logging.getLogger("nmd3.ui_server")
 CN_TZ = timezone(timedelta(hours=8))
 
 
-def _to_beijing_str(raw: str, *, already_beijing: bool = False) -> str:
-    """Convert any stored ISO / 'YYYY-MM-DD HH:MM:SS' timestamp to Beijing Time (UTC+8)."""
+def _to_beijing_dt(raw: str, *, already_beijing: bool = False) -> Optional[datetime]:
     s = str(raw or "").strip()
     if not s:
-        return ""
+        return None
     try:
         parsed = datetime.fromisoformat(s.replace("Z", "+00:00"))
         if parsed.tzinfo is not None:
-            bj = parsed.astimezone(CN_TZ)
-        elif already_beijing:
-            bj = parsed
-        else:
-            # Legacy timestamps written via naive datetime.now() on a non-UTC+8 host
-            bj = parsed.astimezone(CN_TZ)
-        return bj.strftime("%Y-%m-%d %H:%M:%S")
+            return parsed.astimezone(CN_TZ)
+        if already_beijing:
+            return parsed.replace(tzinfo=CN_TZ)
+        return parsed.astimezone(CN_TZ)
     except Exception:
-        return s
+        return None
+
+
+def _to_beijing_str(raw: str, *, already_beijing: bool = False) -> str:
+    """Convert any stored ISO / 'YYYY-MM-DD HH:MM:SS' timestamp to Beijing Time (UTC+8)."""
+    dt = _to_beijing_dt(raw, already_beijing=already_beijing)
+    return dt.strftime("%Y-%m-%d %H:%M:%S") if dt is not None else str(raw or "").strip()
+
+
+def _parse_last_cn_duration_sec(summary: str) -> Optional[int]:
+    """Extract the last contiguous Chinese countdown duration in seconds (same grammar as BaseTask)."""
+    matches = list(
+        re.finditer(
+            r"(?:(\d+)天)?\s*(?:(\d+)小时)?\s*(?:(\d+)分(?:钟)?)?\s*(?:(\d+)秒)?",
+            str(summary or ""),
+        )
+    )
+    vals: List[int] = []
+    for m in matches:
+        if not any(m.groups()):
+            continue
+        d, h, mi, sec = (int(x or 0) for x in m.groups())
+        tot = d * 86400 + h * 3600 + mi * 60 + sec
+        if tot > 0:
+            vals.append(tot)
+    return vals[-1] if vals else None
+
+
+def _extract_live_timers(
+    cp_days: Dict[str, Any],
+    hist: List[Dict[str, Any]],
+    bj_now: datetime,
+) -> Dict[str, Dict[str, Any]]:
+    """Compute exact UTC ready timestamps & Beijing ETA labels for countdown-driven tasks
+    (Ninja Cabin training, Beast Patrol, Mimic Training point recovery) across recent days."""
+    task_meta = {
+        "ninja_cabin_training": "忍者小屋碎片修炼",
+        "beast_patrol": "通灵兽巡逻(喂龙)",
+        "mimic_training": "拟态特训(普通模式/卖β核心/领日常)",
+    }
+    name_to_tid = {cls.display_name: cls.task_id for cls in TASK_CLASSES}
+    today_d = bj_now.date()
+    day_keys = [
+        (today_d - timedelta(days=offset)).isoformat()
+        for offset in (0, 1, 2)
+    ]
+
+    latest: Dict[str, Tuple[datetime, str]] = {}
+    if isinstance(cp_days, dict):
+        for dk in day_keys:
+            bucket = cp_days.get(dk)
+            if not isinstance(bucket, dict):
+                continue
+            for tid in task_meta:
+                rec = bucket.get(tid)
+                if not isinstance(rec, dict) or rec.get("status") != "ok":
+                    continue
+                dt = _to_beijing_dt(str(rec.get("completed_at") or ""))
+                if dt is None:
+                    continue
+                prev = latest.get(tid)
+                if prev is None or dt > prev[0]:
+                    latest[tid] = (dt, str(rec.get("summary") or ""))
+
+    # Fallback: check recent history entries if a task completed/partially ran without checkpoint
+    for run in (hist or [])[:12]:
+        if not isinstance(run, dict):
+            continue
+        run_dt = _to_beijing_dt(
+            str(run.get("finished_at") or run.get("started_at") or ""),
+            already_beijing=(run.get("tz") == "UTC+8"),
+        )
+        if run_dt is None or (bj_now - run_dt).total_seconds() > 36 * 3600:
+            continue
+        for t in (run.get("tasks") or []):
+            if not isinstance(t, dict) or t.get("status") not in ("ok", "partial"):
+                continue
+            tid = name_to_tid.get(str(t.get("name") or ""))
+            if tid not in task_meta:
+                continue
+            s = str(t.get("summary") or "")
+            if _parse_last_cn_duration_sec(s) is None:
+                continue
+            prev = latest.get(tid)
+            if prev is None or run_dt > prev[0]:
+                latest[tid] = (run_dt, s)
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for tid, (rec_dt, summary) in latest.items():
+        dur = _parse_last_cn_duration_sec(summary)
+        entry: Dict[str, Any] = {
+            "recorded_at_bj": rec_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "summary": summary[:160],
+            "has_timer": dur is not None,
+        }
+        if dur is not None:
+            ready_dt = rec_dt + timedelta(seconds=dur)
+            entry["duration_sec"] = dur
+            entry["ready_at_ts"] = ready_dt.timestamp()
+            if ready_dt.date() == today_d:
+                entry["ready_at_bj"] = ready_dt.strftime("%H:%M")
+            elif ready_dt.date() == today_d + timedelta(days=1):
+                entry["ready_at_bj"] = "明日 " + ready_dt.strftime("%H:%M")
+            else:
+                entry["ready_at_bj"] = ready_dt.strftime("%m-%d %H:%M")
+        if tid == "ninja_cabin_training":
+            m_n = re.search(r"继续修炼「([^」]+)」|领取「([^」]+)」", summary)
+            if m_n:
+                entry["target"] = m_n.group(1) or m_n.group(2) or ""
+        elif tid == "beast_patrol":
+            for loc in ("竹叶寨", "忍之谷", "忍村", "雾之湖", "雷王山", "云之国"):
+                if f"派遣巡逻并核验: {loc}" in summary or f"改派至「{loc}」" in summary:
+                    entry["location"] = loc
+                    break
+            else:
+                for loc in ("竹叶寨", "忍之谷", "忍村", "雾之湖", "雷王山", "云之国"):
+                    if loc in summary and "非夜间" not in summary:
+                        entry["location"] = loc
+                        break
+        elif tid == "mimic_training":
+            entry["cleared"] = ("特训点已清零" in summary)
+            entry["reserved_morning"] = ("凌晨预留" in summary)
+            m_rem = re.search(r"剩余特训点(\d)|已恢复至(\d)|凌晨预留(\d)个特训点", summary)
+            if m_rem:
+                entry["recorded_points"] = int(next(g for g in m_rem.groups() if g is not None))
+            elif entry["cleared"]:
+                entry["recorded_points"] = 0
+        out[tid] = entry
+    return out
+
+
+def _get_wudao_calendar_info(bj_now: datetime) -> Dict[str, str]:
+    """Read live-verified Wudao tournament phase from WudaoDahuiTask (no duplicated dates)."""
+    from nmd3.tasks.parrot_parity import WudaoDahuiTask
+    phase = str(WudaoDahuiTask.calendar_phase(bj_now) or "unknown")
+    gday = (bj_now - timedelta(hours=5, minutes=5)).date().isoformat()
+    next_hint = ""
+    if gday < "2027-01-04":
+        next_hint = "下组 天玑 1月4日-5日"
+    elif gday < "2027-01-06":
+        next_hint = "下组 天权 1月6日-7日"
+    elif gday <= "2027-01-07":
+        next_hint = "第27届 天权组进行中"
+    return {"phase": phase, "next_hint": next_hint}
 
 QUICK_TASKS: List[Dict[str, str]] = [
     {"id": "redeem_codes", "label": "兑换码 + 领邮", "sub": "拉取最新有效码并领邮", "icon": "gift"},
@@ -302,12 +441,14 @@ class UIBackend:
 
         completed_ids: List[str] = []
         schedule_records: Dict[str, Dict[str, str]] = {}
+        cp_days: Dict[str, Any] = {}
         cp_path = self._checkpoint_path()
         if cp_path.is_file():
             try:
                 cp_data = json.loads(cp_path.read_text(encoding="utf-8"))
                 days = cp_data.get("days") if isinstance(cp_data, dict) else {}
                 if isinstance(days, dict):
+                    cp_days = days
                     bucket = days.get(game_day) or days.get(cn_today) or {}
                     if isinstance(bucket, dict):
                         completed_ids = sorted(
@@ -328,6 +469,10 @@ class UIBackend:
             except Exception:
                 pass
 
+        bj_now = datetime.now(CN_TZ)
+        live_timers = _extract_live_timers(cp_days, hist, bj_now)
+        wudao_calendar = _get_wudao_calendar_info(bj_now)
+
         return {
             "total_runs": len(hist),
             "today_runs": len(today_runs),
@@ -335,6 +480,8 @@ class UIBackend:
             "game_day": game_day,
             "today_completed_ids": completed_ids,
             "today_schedule_records": schedule_records,
+            "live_timers": live_timers,
+            "wudao_calendar": wudao_calendar,
             "today_task_durations": today_task_durations,
             "last_run_at": last_run_at_bj,
             "last_run_duration": float(last_run.get("duration_sec", 0.0)) if isinstance(last_run, dict) else 0.0,
