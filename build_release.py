@@ -54,6 +54,10 @@ def _stage_clean_source(stage_dir: Path, app_ver: str, server_url: str, pubkey: 
     shutil.copytree(REPO_ROOT / "nmd3", stage_dir / "nmd3", ignore=_ignore)
     if (REPO_ROOT / "assets").is_dir():
         shutil.copytree(REPO_ROOT / "assets", stage_dir / "assets")
+    suki_ico = REPO_ROOT / "nmd3_avalonia" / "Assets" / "app.ico"
+    if suki_ico.is_file():
+        (stage_dir / "assets").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(suki_ico, stage_dir / "assets" / "app.ico")
 
     # Patch ONLY the staging copy of nmd3/core/version.py for release enforcement!
     ver_file = stage_dir / "nmd3" / "core" / "version.py"
@@ -69,17 +73,59 @@ HIDE_DEV_TABS = {bool(hide_dev_tabs)!r}
     ver_file.write_text(ver_code, encoding="utf-8")
 
 
+def _publish_suki_ui(dist_dir: Path) -> Path:
+    """Publish self-contained .NET 8 Avalonia + SukiUI frontend into `<dist_dir>/suki_ui/`."""
+    csproj = REPO_ROOT / "nmd3_avalonia" / "Nmd3SukiUI.csproj"
+    if not csproj.is_file():
+        raise RuntimeError(f"未找到 SukiUI 工程文件：{csproj}")
+    dotnet = shutil.which("dotnet")
+    if not dotnet:
+        raise RuntimeError("未检测到 dotnet CLI，请先安装 .NET 8 SDK 再打包 SukiUI 前端（或传入 --skip-suki-publish）")
+
+    suki_out = dist_dir / "suki_ui"
+    if suki_out.exists():
+        shutil.rmtree(suki_out, ignore_errors=True)
+    suki_out.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        dotnet,
+        "publish",
+        str(csproj),
+        "-c",
+        "Release",
+        "-r",
+        "win-x64",
+        "--self-contained",
+        "true",
+        "-p:DebugType=None",
+        "-p:DebugSymbols=false",
+        "-o",
+        str(suki_out),
+    ]
+    print("CMD:", " ".join(cmd), flush=True)
+    res = subprocess.run(cmd, cwd=str(REPO_ROOT))
+    if res.returncode != 0:
+        raise RuntimeError(f"dotnet publish SukiUI 失败 (exit={res.returncode})")
+    exe = suki_out / "Nmd3SukiUI.exe"
+    if not exe.is_file():
+        raise RuntimeError(f"SukiUI 发布产物缺失：{exe}")
+    return exe
+
+
 def _audit_release_dir(dist_dir: Path) -> None:
-    """Hard security audit: fail build if ANY project .py/.pyc or personal secret file leaked into dist!"""
+    """Hard security audit: fail build if ANY project .py/.pyc/.cs/.axaml or secret file leaked into dist!"""
     leaks = []
     for p in dist_dir.rglob("*"):
         if not p.is_file():
             continue
         rel = p.relative_to(dist_dir).as_posix()
         name = p.name.lower()
+        suf = p.suffix.lower()
         # Reject any project source or personal files (allow third-party rapidocr_onnxruntime/config.yaml)
-        if rel.startswith("nmd3/") and p.suffix.lower() in (".py", ".pyc", ".pyo"):
+        if rel.startswith("nmd3/") and suf in (".py", ".pyc", ".pyo"):
             leaks.append(f"源码泄露: {rel}")
+        if suf in (".cs", ".axaml", ".csproj") or (rel.startswith("suki_ui/") and suf == ".pdb"):
+            leaks.append(f"前端源码/调试符号泄露: {rel}")
         if rel == "config.yaml" or name in ("run_gui.py", ".admin_secrets.json", "admin_cli.py", "license.dat"):
             leaks.append(f"敏感/个人文件泄露: {rel}")
     if leaks:
@@ -117,6 +163,7 @@ def main() -> None:
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
     ap.add_argument("--keep-dev-tabs", action="store_true", help="保留单模块测试页（默认隐藏）")
     ap.add_argument("--allow-unconfigured", action="store_true", help="允许仅做编译演练（无线上服务器地址）")
+    ap.add_argument("--skip-suki-publish", action="store_true", help="跳过发布 .NET 8 SukiUI 前端（仅编译 Python 主程序）")
     args = ap.parse_args()
 
     sys.path.insert(0, str(REPO_ROOT))
@@ -135,10 +182,10 @@ def main() -> None:
     stage_dir = out_dir / "_stage_src"
     build_out = out_dir / "_nuitka_build"
 
-    print(f"=== [1/4] 准备干净源码隔离目录 -> {stage_dir} ===", flush=True)
+    print(f"=== [1/5] 准备干净源码隔离目录 -> {stage_dir} ===", flush=True)
     _stage_clean_source(stage_dir, app_ver, server_url, pubkey, hide_dev_tabs=(not args.keep_dev_tabs))
 
-    print(f"=== [2/4] 启动 Nuitka 原生 C/C++ 编译 (v{app_ver}) ===", flush=True)
+    print(f"=== [2/5] 启动 Nuitka 原生 C/C++ 编译 (v{app_ver}) ===", flush=True)
     cmd = [
         sys.executable,
         "-m",
@@ -158,8 +205,11 @@ def main() -> None:
         f"--output-dir={build_out}",
         f"--output-filename={EXE_DISPLAY_NAME}",
         "--nofollow-import-to=pytest,unittest,tests",
-        "run_gui.py",
     ]
+    staged_ico = stage_dir / "assets" / "app.ico"
+    if staged_ico.is_file():
+        cmd.append(f"--windows-icon-from-ico={staged_ico}")
+    cmd.append("run_gui.py")
     print("CMD:", " ".join(cmd), flush=True)
     res = subprocess.run(cmd, cwd=str(stage_dir))
     if res.returncode != 0:
@@ -174,15 +224,24 @@ def main() -> None:
             sys.exit(1)
         dist_dir = cands[0]
 
-    print("=== [3/4] 执行发布包零源码泄露安全自检 ===", flush=True)
-    for required in (EXE_DISPLAY_NAME, "config.example.yaml", "nmd3/core/win_ocr_worker.ps1"):
+    if args.skip_suki_publish:
+        print("=== [3/5] 已跳过 SukiUI 发布（--skip-suki-publish） ===", flush=True)
+    else:
+        print("=== [3/5] 发布自包含 .NET 8 SukiUI 前端 -> suki_ui/ ===", flush=True)
+        _publish_suki_ui(dist_dir)
+
+    print("=== [4/5] 执行发布包零源码泄露安全自检 ===", flush=True)
+    required_files = [EXE_DISPLAY_NAME, "config.example.yaml", "nmd3/core/win_ocr_worker.ps1"]
+    if not args.skip_suki_publish:
+        required_files.append("suki_ui/Nmd3SukiUI.exe")
+    for required in required_files:
         if not (dist_dir / required).is_file():
             raise RuntimeError(f"发布目录缺少运行文件 {required}")
     _audit_release_dir(dist_dir)
-    print("✓ 安全自检通过：0 个项目 .py/.pyc 源码，0 个个人配置或私钥文件！", flush=True)
+    print("✓ 安全自检通过：0 个项目 .py/.pyc/.cs/.axaml 源码，0 个个人配置或私钥文件！", flush=True)
 
     zip_path = out_dir / f"忍卷日常助手_v{app_ver}.zip"
-    print(f"=== [4/4] 压缩发布包 -> {zip_path} ===", flush=True)
+    print(f"=== [5/5] 压缩发布包 -> {zip_path} ===", flush=True)
     sha256 = _zip_directory(dist_dir, zip_path, f"忍卷日常助手_v{app_ver}")
     size_mb = zip_path.stat().st_size / (1024 * 1024)
     print(f"\n✓ 发布包构建完成！")

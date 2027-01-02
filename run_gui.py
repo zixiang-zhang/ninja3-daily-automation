@@ -6563,5 +6563,11 @@ def _ensure_gui_startup_license() -> bool:
 if __name__ == "__main__":
     if not _ensure_gui_startup_license():
         sys.exit(0)
+    use_legacy = "--legacy" in sys.argv
+    if not use_legacy:
+        from nmd3.suki_launcher import launch_suki_ui
+
+        if launch_suki_ui(BASE_DIR):
+            sys.exit(0)
     app = Nmd3AssistantGUI()
     app.mainloop()

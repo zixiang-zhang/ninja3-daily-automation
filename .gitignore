@@ -23,3 +23,7 @@ Thumbs.db
 *.log
 .nmd3.lock
 *.bak
+
+# .NET Avalonia SukiUI build outputs
+nmd3_avalonia/bin/
+nmd3_avalonia/obj/

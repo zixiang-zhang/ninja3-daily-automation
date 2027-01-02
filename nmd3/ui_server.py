@@ -1,0 +1,1051 @@
+"""Local HTTP + SSE backend bridge for the native .NET 8 Avalonia + SukiUI desktop client.
+
+Security model:
+  - Binds exclusively to 127.0.0.1 on an ephemeral port (port 0).
+  - Generates a cryptographic per-session token (32 bytes URL-safe).
+  - Every /api/* endpoint requires the token via `X-Session-Token` header or
+    `?token=` query parameter, verified in constant time.
+  - Reuses all core modules (`config`, `runner`, `license`, `updater`, `history`,
+    `adb_client`, `gift_codes`, `module_harness`) with zero duplication.
+"""
+
+from __future__ import annotations
+
+import copy
+import hmac
+import json
+import logging
+import os
+import queue
+import re
+import secrets
+import sys
+import threading
+import time
+import urllib.parse
+from dataclasses import asdict
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+import cv2
+import numpy as np
+
+from nmd3.core import version as app_version
+from nmd3.core.config import (
+    deep_merge,
+    delete_preset,
+    list_presets,
+    load_config,
+    load_preset,
+    rename_preset,
+    save_config,
+    save_preset,
+)
+from nmd3.core.history import HistoryStore
+from nmd3.core.instance_lock import AlreadyRunningError, InstanceLock
+from nmd3.core.license import (
+    LicenseError,
+    LicenseStatus,
+    format_device_code,
+    get_license_manager,
+    is_compiled_release,
+)
+from nmd3.core.module_harness import (
+    format_report_text,
+    list_module_specs,
+    load_history as load_test_history,
+    record_user_verdict,
+    run_module_test,
+)
+from nmd3.core.navigator import StopRequested
+from nmd3.core.runner import TASK_CLASSES, DailyRunner
+from nmd3.core.squad import SQUAD_CHOICES, SUGGESTED_POSITIONS
+from nmd3.core.task_progress import progress_state
+from nmd3.core.updater import (
+    check_for_update,
+    download_update_zip,
+    prepare_and_launch_hot_update,
+)
+
+logger = logging.getLogger("nmd3.ui_server")
+
+QUICK_TASKS: List[Dict[str, str]] = [
+    {"id": "redeem_codes", "label": "兑换码 + 领邮", "sub": "拉取最新有效码并领邮", "icon": "gift"},
+    {"id": "shop_all", "label": "商店一站式", "sub": "神龙 / 限购 / 神秘商店", "icon": "bag"},
+    {"id": "summon_free", "label": "召唤一站式", "sub": "白银武库 / 咒印 / 签到", "icon": "sparkles"},
+    {"id": "bounty_daily", "label": "悬赏一站式", "sub": "清满次数与 200 龙血", "icon": "scroll"},
+    {"id": "call_bounty_camp", "label": "专蹲 SS+ 悬赏", "sub": "按星级自动筛抢召令", "icon": "flame"},
+    {"id": "arena_daily", "label": "竞技场一站式", "sub": "排行 / 问答 / 周常跑图", "icon": "swords"},
+    {"id": "clan_daily", "label": "家族一站式", "sub": "祈福 / 首领 / 备战 / 家族战", "icon": "castle"},
+    {"id": "village_trial", "label": "忍村试炼扫荡", "sub": "按优先级扫荡最高层", "icon": "bolt"},
+    {"id": "region_hangup", "label": "地区频道蹭车", "sub": "多目标满次自动停", "icon": "globe"},
+    {"id": "weekend_event", "label": "周末活动", "sub": "自动识别并打满奖励", "icon": "trophy"},
+    {"id": "mail_claim", "label": "邮件一键领", "sub": "一键读取并清空附件", "icon": "mail"},
+    {"id": "red_dot_sweep", "label": "私聊钱袋 / 红包", "sub": "私聊祝福袋与家族红包", "icon": "coins"},
+]
+
+
+class _SSELogHandler(logging.Handler):
+    def __init__(self, backend: "UIBackend"):
+        super().__init__(level=logging.INFO)
+        self._backend = backend
+        self.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+            lvl = record.levelname
+            if lvl in ("WARNING", "ERROR", "CRITICAL"):
+                tag = "ERROR" if lvl in ("ERROR", "CRITICAL") else "WARNING"
+            elif any(k in msg for k in ("✓", "[OK]", "已全完成", "已完成", "成功")):
+                tag = "SUCCESS"
+            elif any(k in msg for k in ("①", "②", "③", "④", "▶ ", "开始执行模块")):
+                tag = "STEP"
+            else:
+                tag = "INFO"
+            self._backend.push_log(tag, msg)
+        except Exception:
+            pass
+
+
+def _serialize_license_status(st: LicenseStatus, lm) -> Dict[str, Any]:
+    rel = st.release
+    return {
+        "valid": bool(st.valid),
+        "enforced": bool(st.enforced),
+        "code": st.masked_code if st.code else "",
+        "has_code": bool(st.code),
+        "is_trial": bool(st.is_trial),
+        "card_type": str(st.card_type or ""),
+        "expires_at": st.expires_at,
+        "expiry_text": st.expiry_text,
+        "reason": str(st.reason or ""),
+        "error_code": str(st.error_code or ""),
+        "device_code": format_device_code(st.machine_id),
+        "needs_online_verify": bool(st.needs_online_verify),
+        "server_configured": bool(lm.server_url),
+        "release": {
+            "latest_version": str(rel.latest_version or app_version.APP_VERSION),
+            "min_version": str(rel.min_version or app_version.APP_VERSION),
+            "has_package": bool(rel.has_package),
+            "release_notes": str(rel.release_notes or ""),
+            "trial_minutes": int(rel.trial_minutes or 0),
+            "rebind_cooldown_days": int(rel.rebind_cooldown_days or 0),
+            "notice_text": str(rel.notice_text or ""),
+        },
+    }
+
+
+class UIBackend:
+    """Thread-safe local bridge for the native Avalonia SukiUI frontend."""
+
+    def __init__(self, base_dir: Path, config_path: Optional[Path] = None, presets_dir: Optional[Path] = None):
+        self.base_dir = Path(base_dir).resolve()
+        self.config_path = Path(config_path) if config_path else (self.base_dir / "config.yaml")
+        self.presets_dir = Path(presets_dir) if presets_dir else (self.base_dir / "presets")
+        self.session_token = secrets.token_urlsafe(32)
+
+        self._lock = threading.RLock()
+        self.cfg: Dict[str, Any] = load_config(self.config_path)
+        self.log_dir = self.base_dir / self.cfg.get("logging", {}).get("log_dir", "logs")
+        self.history_store = HistoryStore(self.log_dir)
+
+        self.stop_event = threading.Event()
+        self.pause_event = threading.Event()
+        self.skip_event = threading.Event()
+        self._preskip_task_ids: Set[str] = set()
+        self._running_task_id: str = ""
+        self.worker_thread: Optional[threading.Thread] = None
+        self._run_lock: Optional[InstanceLock] = None
+        self._probe_running = False
+        self._test_running = False
+        self._update_running = False
+        self._active_mode: str = ""
+
+        self._task_states: Dict[str, Dict[str, str]] = {
+            cls.task_id: {"state": "idle", "label": "待运行", "summary": ""}
+            for cls in TASK_CLASSES
+        }
+        self._quick_states: Dict[str, str] = {}
+        self._banner: Dict[str, str] = {
+            "status": "idle",
+            "title": "就绪 · 点击上方「一键日常」或任一快捷作战卡启动",
+            "detail": "按游戏大厅同入口自动串联，已完成项秒退，运行中可点击右侧进度随时跳过单项。",
+        }
+        self._conn_badge: Dict[str, str] = {"state": "idle", "text": "待连接"}
+
+        self._preview_lock = threading.Lock()
+        self._preview_jpeg: Optional[bytes] = None
+        self._preview_seq: int = 0
+        self._last_preview_ts: float = 0.0
+
+        self._sse_lock = threading.Lock()
+        self._sse_clients: Set[queue.Queue] = set()
+        self._log_ring: List[Dict[str, Any]] = []
+        self._log_seq: int = 0
+        self._log_handler: Optional[_SSELogHandler] = None
+        self._shutdown_cb: Optional[Any] = None
+        self._attach_log_handler()
+
+    def _attach_log_handler(self) -> None:
+        root_logger = logging.getLogger("nmd3")
+        if root_logger.level == logging.NOTSET or root_logger.level > logging.INFO:
+            root_logger.setLevel(logging.INFO)
+        handler = _SSELogHandler(self)
+        root_logger.addHandler(handler)
+        self._log_handler = handler
+
+    def detach_log_handler(self) -> None:
+        if self._log_handler is not None:
+            try:
+                logging.getLogger("nmd3").removeHandler(self._log_handler)
+            except Exception:
+                pass
+            self._log_handler = None
+
+    def set_shutdown_callback(self, cb) -> None:
+        self._shutdown_cb = cb
+
+    def verify_token(self, token: str) -> bool:
+        return bool(token) and hmac.compare_digest(str(token), self.session_token)
+
+    def subscribe_sse(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=256)
+        with self._sse_lock:
+            self._sse_clients.add(q)
+        return q
+
+    def unsubscribe_sse(self, q: queue.Queue) -> None:
+        with self._sse_lock:
+            self._sse_clients.discard(q)
+
+    def broadcast(self, event: str, data: Any) -> None:
+        payload = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        dead = []
+        with self._sse_lock:
+            for q in list(self._sse_clients):
+                try:
+                    q.put_nowait(payload)
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                        q.put_nowait(payload)
+                    except Exception:
+                        dead.append(q)
+            for q in dead:
+                self._sse_clients.discard(q)
+
+    def push_log(self, tag: str, line: str) -> None:
+        with self._lock:
+            self._log_seq += 1
+            entry = {"seq": self._log_seq, "tag": tag, "text": line}
+            self._log_ring.append(entry)
+            if len(self._log_ring) > 1500:
+                self._log_ring = self._log_ring[-1200:]
+        self.broadcast("log", entry)
+
+    def update_preview(self, bgr: np.ndarray) -> None:
+        now = time.monotonic()
+        if now - self._last_preview_ts < 0.14:
+            return
+        self._last_preview_ts = now
+        try:
+            h, w = bgr.shape[:2]
+            if w > 640:
+                scale = 640.0 / float(w)
+                frame = cv2.resize(bgr, (640, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+            else:
+                frame = bgr
+            ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            if not ok:
+                return
+            with self._preview_lock:
+                self._preview_jpeg = buf.tobytes()
+                self._preview_seq += 1
+                seq = self._preview_seq
+            self.broadcast("preview", {"seq": seq})
+        except Exception:
+            pass
+
+    def get_preview_jpeg(self) -> Tuple[Optional[bytes], int]:
+        with self._preview_lock:
+            return self._preview_jpeg, self._preview_seq
+
+    def is_running(self) -> bool:
+        return bool(self.worker_thread is not None and self.worker_thread.is_alive())
+
+    def get_bootstrap(self) -> Dict[str, Any]:
+        lm = get_license_manager()
+        st = lm.check_local()
+        tasks = [
+            {"task_id": cls.task_id, "display_name": cls.display_name, "hub_key": str(getattr(cls, "hub_key", "") or "")}
+            for cls in TASK_CLASSES
+        ]
+        with self._lock:
+            cfg_copy = copy.deepcopy(self.cfg)
+            task_states = copy.deepcopy(self._task_states)
+            quick_states = dict(self._quick_states)
+            banner = dict(self._banner)
+            conn_badge = dict(self._conn_badge)
+            logs = list(self._log_ring[-250:])
+
+        hist = self.history_store.load_all()
+        today_str = time.strftime("%Y-%m-%d")
+        today_runs = [r for r in hist if str(r.get("started_at", "")).startswith(today_str)]
+        today_ok = sum(int((r.get("stats") or {}).get("ok", 0)) for r in today_runs)
+
+        return {
+            "app_version": app_version.APP_VERSION,
+            "is_compiled": is_compiled_release(),
+            "hide_dev_tabs": bool(getattr(app_version, "HIDE_DEV_TABS", False)),
+            "cfg": cfg_copy,
+            "tasks": tasks,
+            "quick_tasks": QUICK_TASKS,
+            "squad_choices": SQUAD_CHOICES,
+            "suggested_positions": SUGGESTED_POSITIONS,
+            "presets": list_presets(self.presets_dir),
+            "license": _serialize_license_status(st, lm),
+            "runtime": {
+                "running": self.is_running(),
+                "paused": self.pause_event.is_set(),
+                "mode": self._active_mode,
+                "running_task_id": self._running_task_id,
+                "task_states": task_states,
+                "quick_states": quick_states,
+                "banner": banner,
+                "conn_badge": conn_badge,
+                "preview_seq": self._preview_seq,
+                "probe_running": self._probe_running,
+                "test_running": self._test_running,
+            },
+            "stats_summary": {
+                "total_runs": len(hist),
+                "today_runs": len(today_runs),
+                "today_ok_modules": today_ok,
+            },
+            "logs": logs,
+        }
+
+    def save_cfg(self, new_cfg: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(new_cfg, dict):
+            raise ValueError("配置必须是 JSON 对象")
+        with self._lock:
+            merged = deep_merge(self.cfg, new_cfg)
+            self._sync_derived_cfg(merged)
+            save_config(merged, self.config_path)
+            self.cfg = load_config(self.config_path)
+            self.log_dir = self.base_dir / self.cfg.get("logging", {}).get("log_dir", "logs")
+            self.history_store = HistoryStore(self.log_dir)
+            result = copy.deepcopy(self.cfg)
+        logger.info("配置已保存到 %s", self.config_path)
+        self.broadcast("config_saved", {"ok": True})
+        return result
+
+    @staticmethod
+    def _sync_derived_cfg(cfg: Dict[str, Any]) -> None:
+        b = (cfg.get("assembly") or {}).get("bounty")
+        if isinstance(b, dict):
+            lo = max(1, min(6, int(b.get("ss_plus_min_star", 1) or 1)))
+            hi = max(lo, min(6, int(b.get("ss_plus_max_star", 5) or 5)))
+            b["ss_plus_min_star"] = lo
+            b["ss_plus_max_star"] = hi
+            b["ss_plus_allowed_stars"] = list(range(lo, hi + 1))
+
+        we = (cfg.get("assembly") or {}).get("weekend_events")
+        if isinstance(we, dict) and we.get("enabled"):
+            we["auto_play_matches"] = True
+            we["max_matches"] = max(9, int(we.get("max_matches", 9) or 9))
+
+        snow_asm = (cfg.get("assembly") or {}).get("snow_realm_event")
+        snow_p = (cfg.get("parity") or {}).get("snow_realm_daily")
+        if isinstance(snow_asm, dict) and isinstance(snow_p, dict):
+            modes = snow_p.get("modes") if isinstance(snow_p.get("modes"), list) else []
+            snow_p["enabled"] = bool(snow_asm.get("enabled") and modes)
+            if snow_p["enabled"]:
+                snow_p["auto_combat"] = True
+                snow_p["max_matches_per_mode"] = max(10, int(snow_p.get("max_matches_per_mode", 0) or 0))
+            mlim_s = str(((cfg.get("parrot") or {}).get("snow_detail") or {}).get("multi_limit", "限时90分钟") or "限时90分钟")
+            m = re.search(r"(\d+)", mlim_s)
+            if m:
+                snow_p["max_total_minutes"] = max(10, min(180, int(m.group(1))))
+
+        reg = cfg.get("region")
+        if isinstance(reg, dict):
+            s_cfgs = reg.get("seasonal_configs") or {}
+            s_flags = reg.setdefault("seasonal_events", {})
+            for ev in ("镜界百器", "异鬼活动", "拟态特训", "天权演武", "幽狱永镇", "海音长鸣"):
+                if isinstance(s_cfgs.get(ev), dict):
+                    s_flags[ev] = bool(s_cfgs[ev].get("enabled", False))
+
+    def preset_save(self, name: str, cfg_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        clean = str(name or "").strip()
+        if not clean:
+            raise ValueError("模板名称不能为空")
+        if isinstance(cfg_payload, dict):
+            self.save_cfg(cfg_payload)
+        with self._lock:
+            save_preset(self.cfg, self.presets_dir, clean)
+        return {"presets": list_presets(self.presets_dir), "active": clean}
+
+    def preset_load(self, name: str) -> Dict[str, Any]:
+        if self.is_running() or self._probe_running or self._test_running:
+            raise RuntimeError("请先停止当前运行中的任务再切换配置模板")
+        loaded = load_preset(self.presets_dir, str(name or "").strip())
+        with self._lock:
+            save_config(loaded, self.config_path)
+            self.cfg = load_config(self.config_path)
+            self.log_dir = self.base_dir / self.cfg.get("logging", {}).get("log_dir", "logs")
+            self.history_store = HistoryStore(self.log_dir)
+            cfg_copy = copy.deepcopy(self.cfg)
+        logger.info("已加载配置模板「%s」", name)
+        return {"cfg": cfg_copy, "presets": list_presets(self.presets_dir), "active": name}
+
+    def preset_rename(self, old_name: str, new_name: str) -> Dict[str, Any]:
+        renamed = rename_preset(self.presets_dir, str(old_name or "").strip(), str(new_name or "").strip())
+        if not renamed:
+            raise ValueError("重命名失败：目标名称无效或已存在")
+        return {"presets": list_presets(self.presets_dir), "active": renamed}
+
+    def preset_delete(self, name: str) -> Dict[str, Any]:
+        if not delete_preset(self.presets_dir, str(name or "").strip()):
+            raise ValueError("模板不存在")
+        return {"presets": list_presets(self.presets_dir)}
+
+    def _is_task_preskipped(self, task_id: str) -> bool:
+        with self._lock:
+            return task_id in self._preskip_task_ids
+
+    def _set_banner(self, status: str, title: str, detail: str) -> None:
+        with self._lock:
+            self._banner = {"status": status, "title": title, "detail": detail}
+        self.broadcast("banner", self._banner)
+
+    def _set_conn_badge(self, state: str, text: str) -> None:
+        with self._lock:
+            self._conn_badge = {"state": state, "text": text}
+        self.broadcast("conn_badge", self._conn_badge)
+
+    def _on_task_update(self, task_id: str, status: str, summary: str) -> None:
+        display_state = progress_state(task_id, status, summary)
+        label_map = {
+            "running": "执行中", "ok": "已完成", "partial": "未完成",
+            "skipped": "已跳过", "error": "异常", "completed": "今日已完成",
+            "checked": "已巡检", "waiting": "等待复查",
+        }
+        lbl = label_map.get(display_state, "待运行")
+        with self._lock:
+            self._task_states[task_id] = {"state": display_state, "label": lbl, "summary": summary or ""}
+            if status == "running":
+                self._running_task_id = task_id
+            elif self._running_task_id == task_id:
+                self._running_task_id = ""
+            if any(q["id"] == task_id for q in QUICK_TASKS):
+                self._quick_states[task_id] = status
+        self.broadcast("task_update", {
+            "task_id": task_id, "state": display_state, "raw_status": status,
+            "label": lbl, "summary": summary or "", "running_task_id": self._running_task_id,
+        })
+        q_item = next((q for q in QUICK_TASKS if q["id"] == task_id), None)
+        if q_item:
+            name = q_item["label"]
+            if status == "running":
+                self._set_banner("running", f"正在执行「{name}」", "正在自动扫描并完成模块闭环，详见右侧日志。")
+            elif status == "ok":
+                self._set_banner("ok", f"「{name}」已完成", summary or "已完成")
+            elif status == "partial":
+                self._set_banner("partial", f"「{name}」部分完成", summary or "")
+            elif status == "error":
+                self._set_banner("error", f"「{name}」执行异常", summary or "")
+
+    def start_run(self, daemon: bool = False, only_task_ids: Optional[List[str]] = None,
+                  cfg_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if self.is_running() or self._probe_running or self._test_running:
+            raise RuntimeError("当前已有任务、检测或单模块测试在运行，请先停止。")
+        if isinstance(cfg_payload, dict):
+            self.save_cfg(cfg_payload)
+
+        lm = get_license_manager()
+        if lm.enforced:
+            st = lm.check_local()
+            if not st.valid:
+                raise PermissionError(st.reason or "软件未激活，请先输入邀请码")
+
+        try:
+            run_lock = InstanceLock(self.base_dir).acquire()
+        except AlreadyRunningError as exc:
+            raise RuntimeError(str(exc)) from exc
+
+        run_cfg = copy.deepcopy(self.cfg)
+        self.stop_event.clear()
+        self.pause_event.clear()
+        self.skip_event.clear()
+        target_only = set(only_task_ids) if only_task_ids else None
+        mode_name = "daemon" if daemon else ("single" if target_only else "once")
+
+        with self._lock:
+            self._run_lock = run_lock
+            self._preskip_task_ids.clear()
+            self._running_task_id = ""
+            self._active_mode = mode_name
+            for cls in TASK_CLASSES:
+                tid = cls.task_id
+                if target_only is not None and tid not in target_only:
+                    self._task_states[tid] = {"state": "disabled", "label": "—", "summary": ""}
+                else:
+                    self._task_states[tid] = {"state": "pending", "label": "待运行", "summary": ""}
+            for q in QUICK_TASKS:
+                if target_only is None or q["id"] in target_only:
+                    self._quick_states.pop(q["id"], None)
+
+        if only_task_ids and len(only_task_ids) == 1:
+            q_item = next((q for q in QUICK_TASKS if q["id"] == only_task_ids[0]), None)
+            lbl = q_item["label"] if q_item else only_task_ids[0]
+            self._set_banner("running", f"正在启动「{lbl}」", "正在连接模拟器并进入该一站式板块...")
+        elif daemon:
+            self._set_banner("running", "24h 智能托管运行中", "已启动无人值守巡检，按定时与冷却自动接管全部日常。")
+        else:
+            self._set_banner("running", "正在执行全量一键日常", "按同入口一站式顺序扫描并清理全部已勾选日常模块。")
+
+        self._set_conn_badge("running", "运行中")
+        self.broadcast("run_started", {
+            "mode": mode_name,
+            "only_task_ids": list(only_task_ids) if only_task_ids else None,
+            "task_states": copy.deepcopy(self._task_states),
+        })
+
+        def _worker():
+            run_results = []
+            run_error = ""
+            run_cancelled = False
+            try:
+                runner = DailyRunner(
+                    run_cfg, self.base_dir,
+                    stop_check=self.stop_event.is_set,
+                    pause_check=self.pause_event.is_set,
+                    on_task_update=self._on_task_update,
+                    on_screenshot=self.update_preview,
+                    on_history_saved=lambda rec: self.broadcast("history_saved", rec),
+                    skip_check=self.skip_event.is_set,
+                    consume_skip=self.skip_event.clear,
+                    preskip_check=self._is_task_preskipped,
+                )
+                if daemon:
+                    runner.run_daemon()
+                else:
+                    run_results = runner.run_once(only_task_ids=only_task_ids) or []
+            except StopRequested:
+                run_cancelled = True
+                logger.info("已按用户请求安全停止。")
+            except LicenseError as exc:
+                run_error = str(exc)
+                logger.warning("授权校验未通过: %s", exc)
+            except Exception as exc:
+                run_error = str(exc)
+                logger.exception("运行异常: %s", exc)
+            finally:
+                with self._lock:
+                    lock_ref = self._run_lock
+                    self._run_lock = None
+                    self._preskip_task_ids.clear()
+                    self._running_task_id = ""
+                    self._active_mode = ""
+                if lock_ref is not None:
+                    try:
+                        lock_ref.release()
+                    except Exception:
+                        pass
+                self.pause_event.clear()
+                self.skip_event.clear()
+
+                summary_payload: Dict[str, Any] = {"ok": not run_error and not run_cancelled, "cancelled": run_cancelled, "error": run_error}
+                if run_error:
+                    self._set_conn_badge("error", "执行异常")
+                    self._set_banner("error", "执行出现异常", run_error[:200])
+                    summary_payload.update({"status": "error", "title": "执行异常", "detail": run_error[:200]})
+                elif run_cancelled:
+                    detail = "任务已按请求安全停止；已完成模块可在「战果历史」中查看。"
+                    self._set_conn_badge("warn", "已停止")
+                    self._set_banner("partial", "本轮日常已停止", detail)
+                    summary_payload.update({"status": "partial", "title": "本轮日常已停止", "detail": detail})
+                elif run_results:
+                    if len(run_results) == 1:
+                        r = run_results[0]
+                        tid = only_task_ids[0] if (only_task_ids and len(only_task_ids) == 1) else ""
+                        q_item = next((q for q in QUICK_TASKS if q["id"] == tid), None)
+                        name = q_item["label"] if q_item else r.name
+                        word = {"ok": "已完成", "partial": "部分完成", "skipped": "已跳过"}.get(r.status, "执行异常")
+                        title = f"「{name}」{word} ({r.duration_sec:.1f}s)"
+                        detail = r.summary or "已完成扫描与检查。"
+                        b_st = "idle" if r.status == "skipped" else r.status
+                        self._set_conn_badge("ok" if r.status == "ok" else ("warn" if r.status == "partial" else "idle"), f"{name} {word}")
+                        self._set_banner(b_st, title, detail)
+                        summary_payload.update({"status": b_st, "title": title, "detail": detail})
+                    else:
+                        ok_n = sum(1 for r in run_results if r.status == "ok")
+                        part_n = sum(1 for r in run_results if r.status == "partial")
+                        err_n = sum(1 for r in run_results if r.status == "error")
+                        tot_sec = sum(r.duration_sec for r in run_results)
+                        overall = "error" if err_n > 0 else ("partial" if part_n > 0 else "ok")
+                        title = f"本轮日常已完成 ({tot_sec:.0f}s)"
+                        detail = f"成功 {ok_n} 项 · 部分完成 {part_n} 项 · 异常 {err_n} 项"
+                        self._set_conn_badge(overall, f"本轮完成 ({ok_n}成)")
+                        self._set_banner(overall, title, detail)
+                        summary_payload.update({"status": overall, "title": title, "detail": detail})
+                else:
+                    self._set_conn_badge("idle", "已就绪")
+                    summary_payload.update({"status": "idle", "title": "已就绪", "detail": ""})
+                self.broadcast("run_finished", summary_payload)
+
+        t = threading.Thread(target=_worker, name="nmd3-ui-runner", daemon=True)
+        self.worker_thread = t
+        t.start()
+        return {"ok": True, "mode": mode_name}
+
+    def toggle_pause(self) -> Dict[str, Any]:
+        if not self.is_running():
+            return {"paused": False}
+        if self.pause_event.is_set():
+            self.pause_event.clear()
+            logger.info("已恢复执行。")
+            paused = False
+        else:
+            self.pause_event.set()
+            logger.info("已暂停执行，点击「继续」恢复。")
+            paused = True
+        self.broadcast("pause_changed", {"paused": paused})
+        return {"paused": paused}
+
+    def stop_run(self) -> Dict[str, Any]:
+        self.stop_event.set()
+        self.pause_event.clear()
+        logger.warning("已发送停止信号，正在安全退出当前步骤...")
+        self.broadcast("stopping", {"stopping": True})
+        return {"ok": True}
+
+    def skip_task(self, task_id: str) -> Dict[str, Any]:
+        if not self.is_running():
+            return {"ok": False, "reason": "当前未在运行"}
+        disp = next((cls.display_name for cls in TASK_CLASSES if cls.task_id == task_id), task_id)
+        with self._lock:
+            cur_state = (self._task_states.get(task_id) or {}).get("state", "")
+            is_current = (cur_state == "running" or task_id == self._running_task_id)
+        if is_current:
+            if not self.skip_event.is_set():
+                self.skip_event.set()
+                if self.pause_event.is_set():
+                    self.pause_event.clear()
+                    self.broadcast("pause_changed", {"paused": False})
+                with self._lock:
+                    self._task_states[task_id] = {"state": "skipping", "label": "跳过中...", "summary": "正在安全退回主界面"}
+                self.broadcast("task_update", {
+                    "task_id": task_id, "state": "skipping", "raw_status": "skipping",
+                    "label": "跳过中...", "summary": "正在安全退回主界面", "running_task_id": self._running_task_id,
+                })
+                logger.warning("[手动跳过] 已请求跳过当前模块「%s」...", disp)
+            return {"ok": True, "action": "skip_running"}
+        if cur_state in ("pending", "preskipped"):
+            with self._lock:
+                if task_id in self._preskip_task_ids:
+                    self._preskip_task_ids.remove(task_id)
+                    preskipped = False
+                    self._task_states[task_id] = {"state": "pending", "label": "待运行", "summary": ""}
+                else:
+                    self._preskip_task_ids.add(task_id)
+                    preskipped = True
+                    self._task_states[task_id] = {"state": "preskipped", "label": "将跳过", "summary": "已预设跳过（再点可撤销）"}
+            self.broadcast("task_update", {
+                "task_id": task_id,
+                "state": "preskipped" if preskipped else "pending",
+                "raw_status": "preskipped" if preskipped else "pending",
+                "label": "将跳过" if preskipped else "待运行",
+                "summary": "已预设跳过（再点可撤销）" if preskipped else "",
+                "running_task_id": self._running_task_id,
+            })
+            return {"ok": True, "action": "preskip" if preskipped else "unskip", "preskipped": preskipped}
+        return {"ok": False, "reason": "该模块当前不可跳过"}
+
+    def probe_emulator(self) -> Dict[str, Any]:
+        if self.is_running() or self._probe_running or self._test_running:
+            raise RuntimeError("请先停止正在运行的任务再检测模拟器连接")
+        self._probe_running = True
+        probe_cfg = copy.deepcopy(self.cfg)
+        try:
+            from nmd3.core.adb_client import AdbClient
+            with InstanceLock(self.base_dir):
+                adb = AdbClient(probe_cfg.get("emulator", {}), probe_cfg.get("safety", {}))
+                serial = adb.connect()
+                adb._auto_detect_game_package()
+                try:
+                    frame = adb.screencap()
+                    if frame is not None:
+                        self.update_preview(frame)
+                except Exception:
+                    pass
+            self._set_conn_badge("ok", f"{serial}")
+            return {"ok": True, "serial": serial, "width": int(adb.actual_w), "height": int(adb.actual_h), "game_package": str(adb.game_package or "自动识别")}
+        finally:
+            self._probe_running = False
+
+    def clean_screenshots(self) -> Dict[str, Any]:
+        removed = 0
+        for sub in ("rewards", "errors"):
+            d = self.log_dir / sub
+            if d.exists():
+                for f in d.glob("*.png"):
+                    try:
+                        f.unlink()
+                        removed += 1
+                    except OSError:
+                        pass
+        return {"ok": True, "removed": removed}
+
+    def clear_redeem_ledger(self) -> Dict[str, Any]:
+        from nmd3.core.gift_codes import GiftCodeLedger
+        return {"ok": True, "cleared": GiftCodeLedger(self.log_dir / "redeemed_codes.json").clear()}
+
+    def open_folder(self, kind: str) -> Dict[str, Any]:
+        target = self.log_dir / "rewards" if kind == "rewards" else self.log_dir
+        target.mkdir(parents=True, exist_ok=True)
+        if hasattr(os, "startfile"):
+            os.startfile(str(target))
+        return {"ok": True, "path": str(target)}
+
+    def get_history(self) -> Dict[str, Any]:
+        records = self.history_store.load_all()
+        enriched = []
+        for idx, rec in enumerate(records):
+            item = dict(rec)
+            item["_index"] = idx
+            item["resource_delta"] = self.history_store.format_resource_delta(rec.get("resources_before", {}), rec.get("resources_after", {}))
+            item["detail_text"] = self.history_store.format_record_detail(rec)
+            enriched.append(item)
+        return {"records": enriched}
+
+    def clear_history(self) -> Dict[str, Any]:
+        self.history_store.clear()
+        return {"ok": True}
+
+    def license_status(self, fetch_public: bool = False) -> Dict[str, Any]:
+        lm = get_license_manager()
+        if fetch_public and lm.server_url:
+            lm.fetch_public_info(timeout=6.0)
+        return _serialize_license_status(lm.check_local(), lm)
+
+    def license_activate(self, code: str) -> Dict[str, Any]:
+        lm = get_license_manager()
+        res = _serialize_license_status(lm.activate(code), lm)
+        self.broadcast("license_updated", res)
+        return res
+
+    def license_recharge(self, recharge_code: str, primary_code: str = "") -> Dict[str, Any]:
+        lm = get_license_manager()
+        p_code = str(primary_code or lm.get_saved_code() or "").strip()
+        st, msg = lm.recharge(p_code, recharge_code)
+        res = _serialize_license_status(st, lm)
+        res["message"] = msg or st.reason
+        self.broadcast("license_updated", res)
+        return res
+
+    def license_rebind(self, code: str) -> Dict[str, Any]:
+        lm = get_license_manager()
+        res = _serialize_license_status(lm.self_rebind(code), lm)
+        self.broadcast("license_updated", res)
+        return res
+
+    def license_trial(self) -> Dict[str, Any]:
+        lm = get_license_manager()
+        res = _serialize_license_status(lm.start_trial(), lm)
+        self.broadcast("license_updated", res)
+        return res
+
+    def update_check(self) -> Dict[str, Any]:
+        return asdict(check_for_update(get_license_manager(), require_network=True))
+
+    def update_apply(self) -> Dict[str, Any]:
+        if self._update_running:
+            raise RuntimeError("正在下载更新中，请稍候")
+        lm = get_license_manager()
+        upd = check_for_update(lm, require_network=True)
+        if not upd.has_package:
+            raise RuntimeError(upd.error or "云端暂未配置更新包")
+        if not is_compiled_release():
+            raise RuntimeError("源码开发模式不支持自覆盖更新，请直接 git pull 更新源码")
+        self._update_running = True
+
+        def _dl_worker():
+            try:
+                def _prog(done: int, total: int):
+                    pct = min(100, int(done * 100 / total)) if total > 0 else 0
+                    self.broadcast("update_progress", {"done": done, "total": total, "percent": pct})
+                zpath = download_update_zip(lm, expected_sha256=upd.sha256, progress_cb=_prog)
+                self.broadcast("update_progress", {"done": 1, "total": 1, "percent": 100, "stage": "applying"})
+                prepare_and_launch_hot_update(zpath)
+                self.broadcast("update_ready", {"restarting": True})
+                if self._shutdown_cb:
+                    threading.Timer(0.6, self._shutdown_cb).start()
+            except Exception as exc:
+                self.broadcast("update_error", {"error": str(exc)})
+            finally:
+                self._update_running = False
+
+        threading.Thread(target=_dl_worker, daemon=True).start()
+        return {"ok": True, "started": True}
+
+    def get_test_specs(self) -> Dict[str, Any]:
+        return {"specs": list_module_specs(), "history": load_test_history(self.base_dir, self.cfg)}
+
+    def run_single_test(self, task_id: str, mode: str = "inspect") -> Dict[str, Any]:
+        if self.is_running() or self._probe_running or self._test_running:
+            raise RuntimeError("已有任务或测试正在运行，请先停止")
+        if mode not in ("inspect", "dry", "live"):
+            raise ValueError("无效的测试模式")
+        self._test_running = True
+        self.stop_event.clear()
+        run_cfg = copy.deepcopy(self.cfg)
+
+        def _worker():
+            try:
+                report = run_module_test(
+                    task_id, run_cfg, self.base_dir, mode=mode,
+                    stop_check=self.stop_event.is_set,
+                    on_log=lambda line: self.broadcast("test_log", {"task_id": task_id, "line": line}),
+                )
+                report["formatted_text"] = format_report_text(report)
+                self.broadcast("test_finished", {"ok": True, "report": report, "history": load_test_history(self.base_dir, self.cfg)})
+            except Exception as exc:
+                self.broadcast("test_finished", {"ok": False, "error": str(exc)})
+            finally:
+                self._test_running = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True, "started": True}
+
+    def judge_test(self, task_id: str, verdict: str, note: str = "") -> Dict[str, Any]:
+        entry = record_user_verdict(task_id, verdict, note, self.base_dir, self.cfg)
+        return {"ok": True, "entry": entry, "history": load_test_history(self.base_dir, self.cfg)}
+
+    def run_doctor_check(self) -> Dict[str, Any]:
+        from nmd3.core.doctor import format_doctor_text, run_doctor
+        return {"ok": True, "text": format_doctor_text(run_doctor(copy.deepcopy(self.cfg), self.base_dir))}
+
+
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def _make_handler(backend: UIBackend, shutdown_fn):
+    class UIRequestHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def _extract_token(self, query: Dict[str, List[str]]) -> str:
+            hdr = self.headers.get("X-Session-Token", "")
+            if hdr:
+                return hdr.strip()
+            vals = query.get("token")
+            return vals[0].strip() if vals else ""
+
+        def _send_bytes(self, status: int, content_type: str, body: bytes, extra: Optional[Dict[str, str]] = None) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if extra:
+                for k, v in extra.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, status: int, data: Any) -> None:
+            self._send_bytes(status, "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+        def _read_json(self) -> Dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return {}
+            if length > 4 * 1024 * 1024:
+                raise ValueError("请求体过大")
+            raw = self.rfile.read(length)
+            if not raw:
+                return {}
+            obj = json.loads(raw.decode("utf-8"))
+            if not isinstance(obj, dict):
+                raise ValueError("JSON 顶层应为对象")
+            return obj
+
+        def _require_auth(self, query: Dict[str, List[str]]) -> bool:
+            if not backend.verify_token(self._extract_token(query)):
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "invalid_session_token"})
+                return False
+            return True
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            path, query = parsed.path, urllib.parse.parse_qs(parsed.query)
+            if not self._require_auth(query):
+                return
+            if path == "/api/bootstrap":
+                self._send_json(200, backend.get_bootstrap())
+            elif path == "/api/history":
+                self._send_json(200, backend.get_history())
+            elif path == "/api/license/status":
+                self._send_json(200, backend.license_status(fetch_public=query.get("public", ["0"])[0] in ("1", "true")))
+            elif path == "/api/tests/specs":
+                if getattr(app_version, "HIDE_DEV_TABS", False):
+                    self._send_json(403, {"ok": False, "error": "dev_disabled"})
+                    return
+                self._send_json(200, backend.get_test_specs())
+            elif path == "/api/preview.jpg":
+                jpg, seq = backend.get_preview_jpeg()
+                if not jpg:
+                    self._send_bytes(204, "image/jpeg", b"")
+                else:
+                    self._send_bytes(200, "image/jpeg", jpg, {"X-Preview-Seq": str(seq)})
+            elif path == "/api/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache, no-store")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                q = backend.subscribe_sse()
+                try:
+                    self.wfile.write(b": connected\n\n")
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            self.wfile.write(q.get(timeout=15.0).encode("utf-8"))
+                            self.wfile.flush()
+                        except queue.Empty:
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    backend.unsubscribe_sse(q)
+            else:
+                self._send_json(404, {"ok": False, "error": "not_found"})
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            path, query = parsed.path, urllib.parse.parse_qs(parsed.query)
+            if not self._require_auth(query):
+                return
+            try:
+                body = self._read_json()
+                if path == "/api/config/save":
+                    self._send_json(200, {"ok": True, "cfg": backend.save_cfg(body.get("cfg") if "cfg" in body else body)})
+                elif path == "/api/presets/save":
+                    self._send_json(200, {"ok": True, **backend.preset_save(body.get("name", ""), body.get("cfg"))})
+                elif path == "/api/presets/load":
+                    self._send_json(200, {"ok": True, **backend.preset_load(body.get("name", ""))})
+                elif path == "/api/presets/rename":
+                    self._send_json(200, {"ok": True, **backend.preset_rename(body.get("old_name", ""), body.get("new_name", ""))})
+                elif path == "/api/presets/delete":
+                    self._send_json(200, {"ok": True, **backend.preset_delete(body.get("name", ""))})
+                elif path == "/api/run/start":
+                    self._send_json(200, backend.start_run(daemon=bool(body.get("daemon", False)), only_task_ids=body.get("only_task_ids"), cfg_payload=body.get("cfg")))
+                elif path == "/api/run/pause":
+                    self._send_json(200, {"ok": True, **backend.toggle_pause()})
+                elif path == "/api/run/stop":
+                    self._send_json(200, backend.stop_run())
+                elif path == "/api/run/skip":
+                    self._send_json(200, backend.skip_task(str(body.get("task_id") or "")))
+                elif path == "/api/tools/probe_emulator":
+                    self._send_json(200, backend.probe_emulator())
+                elif path == "/api/tools/clean_screenshots":
+                    self._send_json(200, backend.clean_screenshots())
+                elif path == "/api/tools/clear_redeem_ledger":
+                    self._send_json(200, backend.clear_redeem_ledger())
+                elif path == "/api/tools/open_folder":
+                    self._send_json(200, backend.open_folder(str(body.get("kind") or "logs")))
+                elif path == "/api/history/clear":
+                    self._send_json(200, backend.clear_history())
+                elif path == "/api/license/activate":
+                    self._send_json(200, backend.license_activate(str(body.get("code") or "")))
+                elif path == "/api/license/recharge":
+                    self._send_json(200, backend.license_recharge(str(body.get("recharge_code") or ""), str(body.get("primary_code") or "")))
+                elif path == "/api/license/rebind":
+                    self._send_json(200, backend.license_rebind(str(body.get("code") or "")))
+                elif path == "/api/license/trial":
+                    self._send_json(200, backend.license_trial())
+                elif path == "/api/update/check":
+                    self._send_json(200, {"ok": True, **backend.update_check()})
+                elif path == "/api/update/apply":
+                    self._send_json(200, backend.update_apply())
+                elif path == "/api/tests/run":
+                    if getattr(app_version, "HIDE_DEV_TABS", False):
+                        self._send_json(403, {"ok": False, "error": "dev_disabled"})
+                        return
+                    self._send_json(200, backend.run_single_test(str(body.get("task_id") or ""), str(body.get("mode") or "inspect")))
+                elif path == "/api/tests/judge":
+                    if getattr(app_version, "HIDE_DEV_TABS", False):
+                        self._send_json(403, {"ok": False, "error": "dev_disabled"})
+                        return
+                    self._send_json(200, backend.judge_test(str(body.get("task_id") or ""), str(body.get("verdict") or ""), str(body.get("note") or "")))
+                elif path == "/api/tests/doctor":
+                    if getattr(app_version, "HIDE_DEV_TABS", False):
+                        self._send_json(403, {"ok": False, "error": "dev_disabled"})
+                        return
+                    self._send_json(200, backend.run_doctor_check())
+                elif path == "/api/shutdown":
+                    self._send_json(200, {"ok": True})
+                    threading.Thread(target=shutdown_fn, daemon=True).start()
+                else:
+                    self._send_json(404, {"ok": False, "error": "not_found"})
+            except PermissionError as exc:
+                self._send_json(403, {"ok": False, "error": str(exc)})
+            except (ValueError, FileNotFoundError) as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except RuntimeError as exc:
+                self._send_json(409, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                logger.exception("API 错误 (%s): %s", path, exc)
+                self._send_json(500, {"ok": False, "error": str(exc)})
+
+    return UIRequestHandler
+
+
+class Nmd3UIServer:
+    """Lifecycle wrapper around the local ThreadingHTTPServer + UIBackend."""
+
+    def __init__(self, base_dir: Path, config_path: Optional[Path] = None, presets_dir: Optional[Path] = None, port: int = 0):
+        self.backend = UIBackend(base_dir, config_path=config_path, presets_dir=presets_dir)
+        self.shutdown_event = threading.Event()
+        self._httpd = _QuietThreadingHTTPServer(("127.0.0.1", port), _make_handler(self.backend, self.request_shutdown))
+        self._httpd.daemon_threads = True
+        self.port: int = int(self._httpd.server_address[1])
+        self._thread: Optional[threading.Thread] = None
+        self.backend.set_shutdown_callback(self.request_shutdown)
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
+        self._thread.start()
+
+    def request_shutdown(self) -> None:
+        self.shutdown_event.set()
+
+    def stop(self) -> None:
+        self.backend.stop_run()
+        self.backend.detach_log_handler()
+        try:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+        except Exception:
+            pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)

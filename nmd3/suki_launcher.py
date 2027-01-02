@@ -1,0 +1,101 @@
+"""Shared launcher for the native .NET 8 Avalonia + SukiUI desktop interface.
+
+Lookup order:
+  1. Packaged release binary: `<base_dir>/suki_ui/Nmd3SukiUI.exe` or `<base_dir>/Nmd3SukiUI.exe`
+  2. Source-mode Release/Debug build: `<base_dir>/nmd3_avalonia/bin/{Release,Debug}/net8.0/Nmd3SukiUI.{dll,exe}`
+  3. Source-mode auto-build via `dotnet build nmd3_avalonia/Nmd3SukiUI.csproj -c Release` (one-time)
+"""
+
+from __future__ import annotations
+
+import logging
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import List, Optional
+
+from nmd3.core.license import is_compiled_release
+from nmd3.ui_server import Nmd3UIServer
+
+logger = logging.getLogger("nmd3.suki_launcher")
+
+
+def find_suki_command(base_dir: Path, *, auto_build: bool = True) -> Optional[List[str]]:
+    """Locate compiled Nmd3SukiUI command; auto-builds in source mode if dotnet SDK is available."""
+    base_dir = Path(base_dir).resolve()
+
+    # 1. Self-contained release bundle next to the compiled executable
+    for rel_exe in (
+        base_dir / "suki_ui" / "Nmd3SukiUI.exe",
+        base_dir / "Nmd3SukiUI.exe",
+    ):
+        if rel_exe.is_file():
+            return [str(rel_exe)]
+
+    # 2. Local source build outputs (prefer dotnet + dll when SDK is installed, else apphost exe)
+    dotnet = shutil.which("dotnet")
+    for cfg in ("Release", "Debug"):
+        out_dir = base_dir / "nmd3_avalonia" / "bin" / cfg / "net8.0"
+        dll = out_dir / "Nmd3SukiUI.dll"
+        exe = out_dir / "Nmd3SukiUI.exe"
+        if dll.is_file() and dotnet:
+            return [dotnet, str(dll)]
+        if exe.is_file():
+            return [str(exe)]
+
+    # 3. Auto-build once in source mode if dotnet SDK is installed
+    csproj = base_dir / "nmd3_avalonia" / "Nmd3SukiUI.csproj"
+    if auto_build and not is_compiled_release() and csproj.is_file() and dotnet:
+        logger.info("首次启动未找到已编译 SukiUI，正在自动构建 %s ...", csproj)
+        res = subprocess.run([dotnet, "build", str(csproj), "-c", "Release"], cwd=str(base_dir))
+        if res.returncode == 0:
+            dll = base_dir / "nmd3_avalonia" / "bin" / "Release" / "net8.0" / "Nmd3SukiUI.dll"
+            exe = base_dir / "nmd3_avalonia" / "bin" / "Release" / "net8.0" / "Nmd3SukiUI.exe"
+            if dll.is_file():
+                return [dotnet, str(dll)]
+            if exe.is_file():
+                return [str(exe)]
+
+    return None
+
+
+def launch_suki_ui(base_dir: Path, *, port: int = 0, auto_build: bool = True) -> bool:
+    """Start local authenticated backend bridge and run Nmd3SukiUI until window closes.
+
+    Returns True if SukiUI launched and exited cleanly, False if SukiUI binary is unavailable
+    (caller may fall back to legacy Tkinter GUI).
+    """
+    cmd_prefix = find_suki_command(base_dir, auto_build=auto_build)
+    if not cmd_prefix:
+        return False
+
+    server = Nmd3UIServer(base_dir, port=port)
+    server.start()
+    proc: Optional[subprocess.Popen] = None
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if cmd_prefix[0].lower().endswith("dotnet.exe") or cmd_prefix[0].lower() == "dotnet" else 0
+    try:
+        cmd = [*cmd_prefix, "--server", server.base_url, "--token", server.backend.session_token]
+        proc = subprocess.Popen(cmd, creationflags=creationflags)
+        while proc.poll() is None and not server.shutdown_event.is_set():
+            time.sleep(0.25)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+    except KeyboardInterrupt:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    finally:
+        server.stop()
+    return True

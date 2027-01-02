@@ -1,0 +1,15 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:suki="https://github.com/kikipoulet/SukiUI"
+             x:Class="Nmd3SukiUI.App"
+             RequestedThemeVariant="Light">
+  <Application.Styles>
+    <suki:SukiTheme ThemeColor="Blue" />
+    <Style Selector="Window">
+      <Setter Property="FontFamily" Value="Microsoft YaHei UI, Segoe UI Variable Text, Segoe UI, Inter, sans-serif" />
+    </Style>
+    <Style Selector="TextBlock">
+      <Setter Property="FontFamily" Value="Microsoft YaHei UI, Segoe UI Variable Text, Segoe UI, Inter, sans-serif" />
+    </Style>
+  </Application.Styles>
+</Application>
