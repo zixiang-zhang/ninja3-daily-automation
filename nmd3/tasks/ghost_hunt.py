@@ -71,9 +71,9 @@ class GhostHunt:
         self.notes = []
         self.gifts_checked = set()
 
-    def frame(self):
+    def frame(self, handle_interrupts=True):
         self.nav.check_control()
-        return self.nav.capture(check_drift=False)
+        return self.nav.capture(handle_interrupts=handle_interrupts, check_drift=False)
 
     def text(self, img, roi):
         return self.vision.read_text_concat(img, roi=roi) or ""
@@ -121,14 +121,34 @@ class GhostHunt:
         return self.wait_board()
 
     def room_button(self, img, star):
-        top = self.text(img, (80, 0, 1040, 142))
+        # 3星多词条+双奖励图标会把「贡献度+90」右推过 x=1040，覆盖完整顶栏宽度避免裁断。
+        top = self.text(img, (80, 0, 1270, 165))
         bot = self.text(img, (240, 535, 1270, 718))
-        if not (title(top) and "一二三"[star-1]+"星" in top and f"贡献度+{star*30}" in re.sub(r"\s+", "", top)
-                and "队长" in bot and "战斗部署" in bot):
+        top_clean = re.sub(r"\s+", "", top)
+        bot_clean = re.sub(r"\s+", "", bot)
+        star_ok = ("一二三"[star - 1] + "星" in top_clean) or (f"{star}星" in top_clean)
+        if not (title(top_clean) and star_ok and f"贡献度+{star * 30}" in top_clean
+                and "队长" in bot_clean and "战斗部署" in bot_clean):
             return None
-        if self.unsafe(top+bot):
+        if self.unsafe(top_clean + bot_clean):
             return None
         return self.safe_button(img, "出发", (954, 605, 1272, 718))
+
+    def _in_team_room(self, img):
+        bot = re.sub(r"\s+", "", self.text(img, (240, 535, 1270, 718)))
+        return "队长" in bot and "战斗部署" in bot
+
+    def wait_room(self, star, tries=4):
+        last_img = None
+        for idx in range(tries):
+            img = self.frame()
+            last_img = img
+            start = self.room_button(img, star)
+            if start:
+                return start, img
+            if idx + 1 < tries:
+                self.nav.sleep(.6)
+        return None, last_img
 
     @staticmethod
     def unsafe(text):
@@ -138,7 +158,7 @@ class GhostHunt:
 
     def leave_room(self):
         self.tap((65, 46), .8)
-        img = self.frame()
+        img = self.frame(handle_interrupts=False)
         mid = self.text(img, (370, 252, 908, 580))
         if "确定离开队伍" not in mid or self.unsafe(mid):
             return False
@@ -150,31 +170,38 @@ class GhostHunt:
 
     def fight(self, board, star):
         self.tap(board.centers[star-1], 1.8)
-        img = self.frame()
-        start = self.room_button(img, star)
+        start, img = self.wait_room(star, tries=4)
         if not start:
+            if img is not None:
+                top_dbg = self.text(img, (80, 0, 1270, 165))
+                bot_dbg = self.text(img, (240, 535, 1270, 718))
+                logger.warning("[讨伐鬼族] %d星进房核验失败: top=%r bot=%r", star, top_dbg[:80], bot_dbg[:60])
+                if "队长" in bot_dbg and "战斗部署" in bot_dbg:
+                    self.leave_room()
             self.notes.append(f"{star}星自开队长房或出发按钮未核验")
             return None
         logger.info("[讨伐鬼族] 已核验%d星、队长及出发按钮，当前奖励次数%s", star, board.kills)
         self.tap(start, 1.2)
-        img = self.frame()
+        img = self.frame(handle_interrupts=False)
         mid = self.text(img, (240, 145, 1050, 605))
         if self.unsafe(mid):
             cancel = self.safe_button(img, "取消", (300, 420, 660, 630))
             if cancel:
                 self.tap(cancel)
+            self.leave_room()
             self.notes.append("出现消费、次数或模式限制，停止出发")
             return None
         if any(w in mid for w in ("独自出发", "单人出发", "一个人出发", "是否直接出发", "是否继续出发")):
             ok = self.safe_button(img, "确定", (668, 405, 980, 601))
             if not ok or "取消" not in mid:
                 self.notes.append("单人出发确认未核验")
+                self.leave_room()
                 return None
             self.tap(ok, 1.5)
         self.combat.run_until_settled(mode=self.cfg.get("combat_mode", "auto"), max_seconds=180,
                                       label=f"讨伐鬼族{star}星", bounty_mvp_burst=False)
         img = self.frame()
-        if self.room_button(img, star):
+        if self.room_button(img, star) or self._in_team_room(img):
             if not self.leave_room():
                 return None
         after = self.wait_board()
@@ -196,7 +223,8 @@ class GhostHunt:
                 return False
             self.gifts_checked.add(tier)
             self.tap((x, 652), .9)
-            pop = self.frame()
+            # 先关闭中断自动关窗再截弹窗，防止 capture() 提前把「恭喜获得」关掉导致漏记领取！
+            pop = self.frame(handle_interrupts=False)
             txt = self.text(pop, (255, 40, 1020, 695))
             if self.unsafe(txt):
                 return False
@@ -204,7 +232,7 @@ class GhostHunt:
                 claim = self.safe_button(pop, "领取", (420, 485, 870, 695))
                 if claim:
                     self.tap(claim)
-                    pop = self.frame()
+                    pop = self.frame(handle_interrupts=False)
                     txt = self.text(pop, (255, 40, 1020, 695))
                 else:
                     self.tap((1004, 539), .7)
@@ -212,6 +240,7 @@ class GhostHunt:
                         return False
                     continue
             if any(w in txt for w in ("恭喜获得", "获得奖励", "领取成功")):
+                logger.info("[讨伐鬼族] 已核验领取%d点贡献礼包！", tier * 50)
                 self.notes.append(f"已领取{tier*50}点贡献礼包")
                 self.nav.dismiss_reward_popups(2)
             elif self.board(pop) != board:

@@ -687,6 +687,8 @@ class GameNavigator:
                 return "patrol"
             if "集会所" in top_left:
                 return "assembly"
+            if any(k in top_left for k in ("讨伐鬼族", "讨代鬼族", "讨代魂族", "付代电旅")):
+                return "weekend_event"
             if any(k in top_left for k in ("创意工坊", "创意工")):
                 return "workshop"
             if "忍村试炼" in top_left and not re.search(r"通关\s*\d+\s*次|还差", top_left):
@@ -973,7 +975,14 @@ class GameNavigator:
         # Assembly & Sub-screens
         if any(k in txt for k in ("悬赏奖册", "赏奖册")):
             return "bounty"
-        if any(k in txt for k in ("忍村试炼", "关卡列表", "战斗部署", "剩余挑战次数")):
+        # 讨伐鬼族组队房底部也有「战斗部署」，必须在 village_trial 之前识别，禁止误判成忍村试炼！
+        if any(k in txt for k in ("讨伐鬼族", "讨代鬼族", "讨代魂族", "付代电旅")) and any(
+            k in txt for k in ("贡献度", "今日奖励次数", "活动商店", "战斗部署", "全国排名", "允许队员")
+        ):
+            return "weekend_event"
+        if any(k in txt for k in ("忍村试炼", "关卡列表", "剩余挑战次数")) or (
+            "战斗部署" in txt and not any(g in txt for g in ("讨伐鬼族", "鬼族", "贡献度", "允许队员", "点击邀请好友", "队长"))
+        ):
             return "village_trial"
         if any(k in txt for k in ("地图作品", "工坊挑战", "工坊赏金")) or ("创意工坊" in txt and "集会所" not in txt):
             return "workshop"
@@ -3395,6 +3404,15 @@ class GameNavigator:
                     continue
                 self.tap(640, 675, wait=1.1, check_drift=False)
                 continue
+            mid_txt = self.vision.read_text_concat(cur, roi=(320, 210, 960, 595)) or ""
+            if (
+                any(k in mid_txt for k in ("确定离开队伍", "确认离开队伍", "是否离开队伍", "确定退出队伍"))
+                and not self.looks_like_payment_request_text(mid_txt)
+            ):
+                ok_btn = self.vision.find_text(cur, ["确定", "离开"], roi=(660, 440, 960, 610), exact=True)
+                if ok_btn is not None:
+                    self.tap(ok_btn.cx, ok_btn.cy, wait=1.4, check_drift=False)
+                    continue
             self.tap(60, 52, wait=1.2, check_drift=False)
         return self.detect_page(self.capture(handle_interrupts=True, check_drift=False)) in (hub_page, "home")
 

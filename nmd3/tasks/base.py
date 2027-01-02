@@ -587,18 +587,29 @@ class CombatAdapter:
         - Lower-mid-left Multiplayer/Seasonal Boss HUD orb at (74, 376)
         """
         if is_bounty:
-            if allow_top and cls._check_ult_ring_at(img, cls.ULTIMATE_TOP_XY[0], cls.ULTIMATE_TOP_XY[1], cls._ULT_TOP_SECTORS, allow_full_gold=True):
-                return cls.ULTIMATE_TOP_XY
             if cls._check_ult_ring_at(img, cls.ULTIMATE_MID_LOW_XY[0], cls.ULTIMATE_MID_LOW_XY[1], cls._ULT_SECTORS, allow_full_gold=True):
                 return cls.ULTIMATE_MID_LOW_XY
             if cls._check_ult_ring_at(img, cls.ULTIMATE_XY[0], cls.ULTIMATE_XY[1], cls._ULT_SECTORS, allow_full_gold=True):
                 return cls.ULTIMATE_XY
+            # 有中部能量环按钮时，左上角状态/头像图标 (63,67) 绝不能误触发成大招！
+            if (
+                allow_top
+                and mimic_combat.gauge(img) is None
+                and cls._has_top_left_ult_orb(img)
+                and cls._check_ult_ring_at(img, cls.ULTIMATE_TOP_XY[0], cls.ULTIMATE_TOP_XY[1], cls._ULT_TOP_SECTORS, allow_full_gold=True)
+            ):
+                return cls.ULTIMATE_TOP_XY
             return None
         if cls._check_ult_ring_at(img, cls.ULTIMATE_XY[0], cls.ULTIMATE_XY[1], cls._ULT_SECTORS, allow_full_gold=False):
             return cls.ULTIMATE_XY
         if cls._check_ult_ring_at(img, cls.ULTIMATE_MID_LOW_XY[0], cls.ULTIMATE_MID_LOW_XY[1], cls._ULT_SECTORS, allow_full_gold=False):
             return cls.ULTIMATE_MID_LOW_XY
-        if allow_top and cls._check_ult_ring_at(img, cls.ULTIMATE_TOP_XY[0], cls.ULTIMATE_TOP_XY[1], cls._ULT_TOP_SECTORS, allow_full_gold=False):
+        if (
+            allow_top
+            and mimic_combat.gauge(img) is None
+            and cls._has_top_left_ult_orb(img)
+            and cls._check_ult_ring_at(img, cls.ULTIMATE_TOP_XY[0], cls.ULTIMATE_TOP_XY[1], cls._ULT_TOP_SECTORS, allow_full_gold=False)
+        ):
             return cls.ULTIMATE_TOP_XY
         return None
 
@@ -1278,7 +1289,8 @@ class CombatAdapter:
         if seasonal_event_combat:
             ult_xy = (blood_center if blood_full else None) if blood_center is not None else self.seasonal_ult_ready_xy(img, solo=is_solo_seasonal)
         else:
-            ult_xy = self.detect_ultimate_ready_xy(img, is_bounty=(not is_arena), allow_top=True)
+            allow_top = not (label or "").startswith("讨伐鬼族") and not ms.get("role")
+            ult_xy = self.detect_ultimate_ready_xy(img, is_bounty=(not is_arena), allow_top=allow_top)
         # 标准 Boss HUD 共用角色操作，保留各玩法自己的开大时机和每日悬赏的武器同步。
         role = button = orb = None
         if not is_arena and not seasonal_event_combat and (bounty_mvp_burst or boss_exposed or ms.get("role")):
@@ -1560,7 +1572,7 @@ class CombatAdapter:
         locked_ult_xy = ms.get("ult_xy") if (now < ult_burst_until and ms.get("ult_xy")) else None
         probe_fallback_xy = (
             self.ULTIMATE_TOP_XY
-            if (not is_arena and self._has_top_left_ult_orb(img))
+            if (not is_arena and allow_top and mimic_combat.gauge(img) is None and self._has_top_left_ult_orb(img))
             else (
                 self.ULTIMATE_MID_LOW_XY
                 if (not is_arena and (bounty_mvp_burst or tick % 2 == 0))
@@ -3844,12 +3856,22 @@ class BaseTask(ABC):
                 self.nav._invite_interrupted_task = False
             try:
                 res = self.run()
+                # If a task actually ran run() and returned "skipped" after navigating away from Home/Hub
+                # (e.g. absent Snow Realm / multi-phase Wudao/Weekend events), verify hub handoff or run Home gate!
+                skipped_after_nav = (
+                    res.status == "skipped"
+                    and res.summary != "配置已关闭"
+                    and "checkpoint" not in (res.summary or "")
+                )
+                can_stay_in_hub = (
+                    self.stay_in_hub
+                    and bool(self.hub_key)
+                    and (res.status in ("ok", "partial") or skipped_after_nav)
+                )
                 # Strict post-module Home / Hub exit gate: if staying inside a shared hub, verify we ACTUALLY
                 # landed on self.hub_key (otherwise fall through to Home exit gate so broken hubs never leak!).
                 if (
-                    self.stay_in_hub
-                    and self.hub_key
-                    and res.status in ("ok", "partial")
+                    can_stay_in_hub
                     and hasattr(self.nav, "detect_page")
                     and getattr(self.nav, "adb", None) is not None
                 ):
@@ -3868,14 +3890,8 @@ class BaseTask(ABC):
                             self.display_name, self.hub_key, self.nav.detect_page(hub_img),
                         )
                         self.stay_in_hub = False
+                        can_stay_in_hub = False
 
-                # If a task actually ran run() and returned "skipped" after navigating away from Home/Hub
-                # (e.g. multi-phase Wudao/Weekend events), still run the Home exit gate so stray pages never leak!
-                skipped_after_nav = (
-                    res.status == "skipped"
-                    and res.summary != "配置已关闭"
-                    and "checkpoint" not in (res.summary or "")
-                )
                 need_home_gate = (res.status != "skipped" or skipped_after_nav) and (not self.stay_in_hub or res.status == "error")
                 if need_home_gate and hasattr(self.nav, "is_home") and getattr(self.nav, "adb", None) is not None:
                     self.nav.clear_expected_pages()
@@ -3902,9 +3918,9 @@ class BaseTask(ABC):
                             if not any(k in res.summary for k in ("未能返回主界面", "未能退出", "无法返回主界面")):
                                 res.details.append("收尾未能返回主界面")
                                 res.summary = f"{res.summary}；收尾未能返回主界面" if res.summary else "收尾未能返回主界面"
-                elif self.stay_in_hub and self.hub_key and res.status in ("ok", "partial"):
-                    # 留在共享 hub 等下一同 hub 模块无缝衔接：明确标记未回主界面，
-                    # 下一模块 execute 开始前据 _hub_handoff_key 跳过强制归位。
+                elif can_stay_in_hub:
+                    # 留在共享 hub 等下一同 hub 模块无缝衔接（含已进集会所后 skip 的模块，如未找到雪落忍界）：
+                    # 明确标记 _hub_handoff_key，避免下一同 hub 模块误触发回主界面再进集会所！
                     setattr(self.nav, "_hub_handoff_key", self.hub_key)
                     setattr(self.nav, "_last_task_ended_home", False)
                 elif res.status != "skipped":

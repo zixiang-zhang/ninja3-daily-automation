@@ -41,6 +41,8 @@ def find_and_tap_assembly_card(
     )
     prev_dir = None
     prev_img = None
+    hit_left_edge = False
+    hit_right_edge = False
     cur = nav.capture(check_drift=False)
     if verify_fn is not None and verify_fn(cur):
         return cur
@@ -52,8 +54,16 @@ def find_and_tap_assembly_card(
 
     for step_dir in swipe_plan:
         if step_dir is not None:
+            if hit_left_edge and hit_right_edge:
+                break
             if prev_dir == step_dir and prev_img is not None:
                 if nav.vision.screen_diff(prev_img, cur, roi=(150, 100, 1265, 660)) < 1.5:
+                    if step_dir == "right":
+                        hit_left_edge = True
+                    else:
+                        hit_right_edge = True
+                    if hit_left_edge and hit_right_edge:
+                        break
                     continue
             prev_img = cur
             prev_dir = step_dir
@@ -66,6 +76,12 @@ def find_and_tap_assembly_card(
             cur = nav.capture(check_drift=False)
             if verify_fn is not None and verify_fn(cur):
                 return cur
+            if nav.vision.screen_diff(prev_img, cur, roi=(150, 100, 1265, 660)) < 1.5:
+                if step_dir == "right":
+                    hit_left_edge = True
+                else:
+                    hit_right_edge = True
+                continue
 
         box = nav.vision.find_text(cur, keywords, roi=card_roi)
         if box is None:
