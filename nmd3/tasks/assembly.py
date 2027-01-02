@@ -31,6 +31,8 @@ def find_and_tap_assembly_card(
     never leapfrogged and settled card positions never drift under a tap.
     Returns the verified landed frame, or None on failure.
     """
+    if card_label == "雪落忍界":
+        nav._snow_card_seen = False
     card_roi = (90, 80, 1275, 680)
     swipe_plan = (
         [None, "left", "left", "left", "left", "right", "right", "right", "right"]
@@ -69,6 +71,8 @@ def find_and_tap_assembly_card(
         if box is None:
             continue
         # If the matched card sits clipped near the left/right screen edge, gently nudge it inward first
+        if card_label == "雪落忍界":
+            nav._snow_card_seen = True
         if box.cx < 200 or box.cx > 1150:
             if box.cx < 200:
                 nav.swipe(420, 360, 700, 360, ms=620, wait=0.85, check_drift=False)
@@ -3236,6 +3240,7 @@ class SnowRealmEventTask(BaseTask):
                 or ("雪落" in t and any(k in t for k in ("任务", "商店", "排行榜", "活动剩余")))
             )
 
+        self.nav._snow_absent_this_run = False
         sr_img = find_and_tap_assembly_card(
             self.nav,
             ["雪落忍界", "雪落"],
@@ -3248,7 +3253,10 @@ class SnowRealmEventTask(BaseTask):
             cur_asm = self.nav.capture(check_drift=False)
             if self.nav.detect_page(cur_asm) == "assembly":
                 self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
-                return TaskResult(self.display_name, "skipped", "当前集会所未核验找到雪落忍界入口，跳过")
+                if getattr(self.nav, "_snow_card_seen", False) is True:
+                    return TaskResult(self.display_name, "partial", "雪落卡片可见，尚未核验进入活动页")
+                self.nav._snow_absent_this_run = True
+                return TaskResult(self.display_name, "skipped", "集会所未找到雪落忍界，本轮跳过")
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "error", "未能进入雪落忍界界面")
 

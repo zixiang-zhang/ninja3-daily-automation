@@ -187,7 +187,8 @@ def observe_role(img, ms, taps, label):
                 ms.pop(key, None)
             taps.clear()
         ms["role"] = role
-        ms.pop("meter_logged", None)
+        ms.pop("meter_status", None)
+        ms.pop("mixed_xy", None)
         logger.info("[%s] 技能图标确认当前出场角色 %s", label, role)
     if role == "紫原":
         ms["purple"] = True
@@ -330,7 +331,7 @@ def play_ultimate(ca: CombatAdapter, img, label, now, elapsed, ms, taps, boss, o
                 kind = "卫鲤"
             else:
                 kind = ms.get("role") or ("双焰" if fire else "忍术")
-            press(xy, f"{kind}满能开大，已发送点击")
+            press(xy, f"{kind}忍术就绪，已发送开大点击")
             ms.update(ult_opened_ts=now, offset=offset, kind=kind)
             return True
     if opened is None:
@@ -339,8 +340,10 @@ def play_ultimate(ca: CombatAdapter, img, label, now, elapsed, ms, taps, boss, o
         # 只有满能键持续未变才补点，不能被灰色场景或队友特效锁住。
         # 紫原开大到四颗标记完全亮起实录约 3.3～3.8 秒，白环先出现，不能中途重置起手。
         retry_after = 4.2 if ms.get("purple") else 1.2
-        if orb and age >= retry_after and ms.get("retries", 0) < 2:
-            press(orb[0], f"{ms['kind']}满能键仍在，补点开大")
+        if ms.get("retries", 0) >= 2:
+            retry_after = max(retry_after, 4.)
+        if orb and age >= retry_after:
+            press(orb[0], f"{ms['kind']}忍术键仍亮且无起手反馈，补点开大")
             ms["retries"] = ms.get("retries", 0) + 1
             ms["ult_opened_ts"] = now
             return True

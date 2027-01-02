@@ -424,13 +424,14 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
     "mimic_training": [
         ("region.seasonal_configs.拟态特训.difficulty", "普通模式难度"),
         ("region.seasonal_configs.拟态特训.do_daily_tasks", "做每日任务并领奖"),
-        ("region.seasonal_configs.拟态特训.auto_sell_highest", "找最高价出售β核心"),
+        ("region.seasonal_configs.拟态特训.auto_sell_highest", "达底价出售β核心（自家优先）"),
         ("region.seasonal_configs.拟态特训.min_sell_price", "最低出售价(β币)"),
         ("parrot.relay_extra.拟态特训接力.enabled", "启用拟态特训接力"),
         ("parrot.relay_extra.拟态特训接力.slot1", "接力槽位"),
     ],
     "weekend_event": [
         ("assembly.weekend_events.auto_play_matches", "开放时自动打局"),
+        ("parrot.weekend_detail.taofa_guizu_enabled", "讨伐鬼族（自开房间）"),
         ("assembly.weekend_events.max_matches", "最多局数"),
         ("assembly.weekend_events.combat_mode", "战斗策略"),
     ],

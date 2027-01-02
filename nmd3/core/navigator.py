@@ -3290,6 +3290,15 @@ class GameNavigator:
                 if not self.return_home():
                     return False
                 continue
+            if entry_key == "cabin" and actual == "home":
+                # 入小屋的淡出较慢，先确认延迟加载，避免把第二次点击送到小屋页面。
+                self.sleep(1.1)
+                late = self.capture(handle_interrupts=True, check_drift=False)
+                if self.detect_page(late) == "cabin" and (expected_pages is None or "cabin" in expected_pages):
+                    if expected_pages is not None:
+                        self.set_expected_pages(expected_pages)
+                    self.note_task_progress("verified_entry", entry_key)
+                    return True
             if retry < 3:
                 logger.info("[入口重试] 点击 %s 后仍在主界面，重试一次...", entry_key)
         return False
@@ -3414,6 +3423,11 @@ class GameNavigator:
         active=any("使用中" in b.text and 8<selected.cy-b.cy<75 for b in boxes)
         return True,bool(active and self.vision.find_text(img,"一键上阵",roi=(995,640,1275,718),exact=True))
 
+    def squad_is_current(self, slot_index: int) -> bool:
+        verified_at = getattr(self, "_squad_verified_at", 0.0)
+        return bool(slot_index and getattr(self, "_verified_squad_slot", None) == slot_index
+                    and verified_at and 0 <= time.monotonic() - verified_at < 600)
+
     def switch_squad_preset(self, slot_index: int) -> bool:
         """Apply saved plan #1..11 in the actual 方案列表 (not 当前装备).
 
@@ -3424,9 +3438,7 @@ class GameNavigator:
         if slot_index==0:return True
         if not isinstance(slot_index,int) or isinstance(slot_index,bool) or not 1<=slot_index<=11:
             logger.warning("[小队切换] 非法预设槽位 %r，跳过切队。",slot_index);return False
-        verified_at = getattr(self, "_squad_verified_at", 0.0)
-        if (getattr(self, "_verified_squad_slot", None) == slot_index and verified_at
-                and 0 <= time.monotonic() - verified_at < 600):
+        if self.squad_is_current(slot_index):
             logger.info("[小队切换] 复用本轮已核验使用中的方案%d", slot_index)
             return True
         self._verified_squad_slot = None

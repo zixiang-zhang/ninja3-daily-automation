@@ -1780,7 +1780,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         # ----- 3.3 拟态特训 -----
         nt = s_cfgs.get("拟态特训", {})
-        p_nt, t_nt = _make_ev_pane("拟态特训", "挑战失败不扣能量 · 难度单选 · 家族高价找商人")
+        p_nt, t_nt = _make_ev_pane("拟态特训", "挑战失败不扣能量 · 难度单选 · 自家优先达标出售")
         _add_single_radio_row(p_nt, t_nt, ev_vars["拟态特训"], "难度:", "region.seasonal_configs.拟态特训.difficulty", ["入门", "标准", "精英"], str(nt.get("difficulty", "精英")))
         _reg(
             t_nt,
@@ -1800,7 +1800,7 @@ class Nmd3AssistantGUI(tk.Tk):
             ev_vars["拟态特训"],
             CircleToggle(
                 nt_sell_row,
-                "找最高价出售β核心（优先家族好友+5%加成，自己高价则直接自售）",
+                "达底价出售β核心（自家优先，未达标再找好友）",
                 self._get_bool_var("region.seasonal_configs.拟态特训.auto_sell_highest", bool(nt.get("auto_sell_highest", False))),
                 self.icons,
                 t,
@@ -1817,8 +1817,8 @@ class Nmd3AssistantGUI(tk.Tk):
         ).pack(side="left")
         tk.Label(nt_sell_row, text="β币", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(3, 0))
         _add_tip(p_nt, "① 优先加入公开队伍，找不到队伍时建房。特训点用完后，24h 托管会在恢复倒计时结束后巡检。不会购买能量或重抽环境。", "blue")
-        _add_tip(p_nt, "② 高价出售会比较自家和家族好友的实际回收价，跳过非好友及满额摊位。达到底价才全部出售，低于底价时保留核心，托管时再查。", "blue")
-        _add_tip(p_nt, "• 每日出售任务未完成时，先在自家卖1个并领奖，不受底价限制。剩余核心按高价出售设置处理。", "red")
+        _add_tip(p_nt, "② 自家回收价达到底价就直接出售。否则找到首个达标且有额度的好友就卖，售空即停。无人达标则保留核心。", "blue")
+        _add_tip(p_nt, "• 每日出售任务未完成时，先在自家卖1个，不受底价限制。余量按底价处理，小屋任务结束后统一领奖。", "red")
 
         # ----- 3.4 天权演武 -----
         tq = s_cfgs.get("天权演武", {})
@@ -2816,6 +2816,12 @@ class Nmd3AssistantGUI(tk.Tk):
             )
         ).pack(anchor="w", padx=8, pady=(0, 4))
 
+        we_row = tk.Frame(c6.body, bg=t["surface"])
+        we_row.pack(fill="x", padx=8, pady=(0, 4))
+        tk.Label(we_row, text="周末活动本轮最多局数", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left")
+        self._make_spin(we_row, self._get_int_var("assembly.weekend_events.max_matches", int(we.get("max_matches", 4))), 1, 10, 1, 4).pack(side="left", padx=6)
+        tk.Label(we_row, text="讨伐鬼族每天最多 9 局有奖励", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left")
+
         # 7. 创意工坊（工坊挑战/赏金细项挂本卡，见 _build_parrot_cards）
         ws_cfg = asm["workshop_daily"]
         v_ws = self._get_bool_var("assembly.workshop_daily.enabled", ws_cfg["enabled"])
@@ -3186,7 +3192,7 @@ class Nmd3AssistantGUI(tk.Tk):
 
         if "weekend" in sections:
             wk = sub("weekend_detail")
-            c = card("周末活动细分目标", parent=parents.get("weekend"), unimplemented=True)
+            c = card("周末活动细分目标", parent=parents.get("weekend"))
             bg_c = getattr(c, "card_bg", t["surface"])
             race_goals = ["完成4个任务后结束任务", "完成5个任务后结束（含第一名）", "跑25局进排行榜后结束任务", "跑25局以上并且拿到第一名后结束"]
             paired_specs = [
@@ -3212,7 +3218,7 @@ class Nmd3AssistantGUI(tk.Tk):
                 ("parrot.weekend_detail.weituo_enabled", "忍者委托（仅领取奖励）", wk.get("weituo_enabled", True)),
                 ("parrot.weekend_detail.taofa_guizu_enabled", "讨伐鬼族（自开房间）", wk.get("taofa_guizu_enabled", True)),
             ], cols=2)
-            note(c, "说明：上方周末活动总开关已支持通用领奖与基础打局；此处按具体玩法设定积分目标暂未实现。")
+            note(c, "讨伐鬼族逐星解锁，优先挑战有奖励的最高星，领取贡献礼包，不打四星排行。关闭自动打局时只检查奖励。其他玩法的积分目标暂未实现。")
 
         if "workshop" in sections:
             ws = sub("workshop")
@@ -4532,7 +4538,7 @@ class Nmd3AssistantGUI(tk.Tk):
         _ev_bool(nr1, "做每日任务并领奖", "region.seasonal_configs.拟态特训.do_daily_tasks", bool(nt.get("do_daily_tasks", False)), t_nt, ev_vars["拟态特训"]).pack(side="left")
         nr2 = tk.Frame(p_nt, bg=t["surface"])
         nr2.pack(fill="x", pady=2)
-        _ev_bool(nr2, "高价出售β核心", "region.seasonal_configs.拟态特训.auto_sell_highest", bool(nt.get("auto_sell_highest", False)), t_nt, ev_vars["拟态特训"]).pack(side="left", padx=(0, 12))
+        _ev_bool(nr2, "达底价出售β核心", "region.seasonal_configs.拟态特训.auto_sell_highest", bool(nt.get("auto_sell_highest", False)), t_nt, ev_vars["拟态特训"]).pack(side="left", padx=(0, 12))
         tk.Label(nr2, text="底价（β币）", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 8)).pack(side="left")
         nt_key = "region.seasonal_configs.拟态特训.min_sell_price"
         nt_price = tk.StringVar(value=str(overrides.get(nt_key, nt.get("min_sell_price", 400))))

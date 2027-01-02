@@ -1113,6 +1113,7 @@ class DailyRunner:
         # must not abort unrelated rewards or a mode with its own valid plan.
         self.nav._verified_squad_slot = None
         self.nav._snow_finished_this_run = False
+        self.nav._snow_absent_this_run = False
         self.nav._wudao_top_this_run = None
         try:
             default_slot = squad_slot(self.cfg)
@@ -1324,7 +1325,8 @@ class DailyRunner:
                             if self._safe_is_enabled(nxt):
                                 if (
                                     nxt.hub_key == task.hub_key
-                                    and nxt.required_squad_slot() <= 0
+                                    and (nxt.required_squad_slot() <= 0 or
+                                         GameNavigator.squad_is_current(self.nav, nxt.required_squad_slot()))
                                     and not (deferred_rice_ball and nxt.task_id in ("village_trial", "region_hangup", "call_bounty_camp"))
                                 ):
                                     task.stay_in_hub = True

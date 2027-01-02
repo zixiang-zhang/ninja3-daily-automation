@@ -200,3 +200,21 @@ def test_purple_flash_during_second_strike_cannot_reopen_ult():
     tick(3.5, partial)
     tick(4.5, purple(0, "defend", 3))
     assert clicks == [(76, 330), (80, 338), (80, 338)]
+
+
+def test_mixed_yellow_white_ult_at_first_boss_needs_no_manual_start():
+    _, tick, clicks, ms = engine()
+    i = blank()
+    i[285:465, :160] = image("ult_mixed_ring")
+    g = mimic_combat.gauge(i)
+    assert (g.white, g.gold) == (45, 98)
+    tick(0, i, False)
+    tick(1, i, False)
+    assert not clicks
+    tick(2, i)
+    tick(2.2, i)
+    tick(2.4, i)
+    assert clicks == [(74, 376)]
+    tick(3.6, i)
+    assert clicks == [(74, 376)] * 2
+    assert ms["mimic_ult"]["retries"] == 1

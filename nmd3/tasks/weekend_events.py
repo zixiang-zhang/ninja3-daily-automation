@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone, timedelta
 from typing import List, Tuple
 
 from nmd3.core.navigator import GameNavigator
 from nmd3.core.squad import event_slot
 from nmd3.tasks.base import BaseTask, TaskResult
+from nmd3.tasks import ghost_hunt
 
 logger = logging.getLogger("nmd3.tasks.weekend")
 
@@ -26,7 +26,7 @@ class WeekendEventTask(BaseTask):
         # An event's current reward absence or completed settlement does not
         # prove every later time-gated reward has opened. Off-weekend absence
         # is definitive for the game day, otherwise preserve real rechecks.
-        return "非周末时段，集会所无周末活动" in record.get("summary", "")
+        return "一至三星今日次数已满" in record.get("summary", "") or "非周末时段，集会所无周末活动" in record.get("summary", "")
 
     KNOWN_EVENTS = ("同屏竞速", "多人竞速", "忍界乱斗", "光影忍法帖", "忍者委托", "讨伐鬼族", "逆袭悬赏", "藏宝图", "深渊军团")
     # 排位确认文案（裸「排位模式」按钮标签不算，确认类文案才中止）
@@ -120,8 +120,13 @@ class WeekendEventTask(BaseTask):
         def _scan_card(frame_img):
             cb = self.nav.vision.find_text(frame_img, list(self.KNOWN_EVENTS), roi=(140, 100, 1278, 695))
             if cb is None:
+                cb = next((b for b in self.nav.vision.ocr(frame_img, roi=(140, 100, 1278, 274))
+                           if ghost_hunt.title(b.text)), None)
+            if cb is None:
                 return None, "", False, False
-            mn = next((ev for ev in self.KNOWN_EVENTS if ev in cb.text), cb.text)
+            mn = ghost_hunt.NAME if ghost_hunt.title(cb.text) else next(
+                (ev for ev in self.KNOWN_EVENTS if ev in cb.text), cb.text
+            )
             c_roi = (max(140, cb.cx - 160), 100, min(1278, cb.cx + 160), 695)
             ct = self.nav.vision.read_text_concat(frame_img, roi=c_roi)
             settled = "已结算" in ct or "已结束" in ct
@@ -157,20 +162,19 @@ class WeekendEventTask(BaseTask):
         card_box, matched_name, is_settled, has_dot = self._find_event_card()
         if card_box is None:
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
-            # 工作日无周末活动属预期跳过；周末找不到卡片可能是 OCR/页面
-            # 变化，不能报 ok 写 checkpoint，报未核验下次重试。
-            # Game dates use Beijing time and the daily 05:00 reset.
-            if (datetime.now(timezone(timedelta(hours=8))) - timedelta(hours=5)).weekday() >= 5:
-                return TaskResult(self.display_name, "partial",
-                                  "周末未在集会所检测到周末活动卡片，未核验完成，下次重试")
-            return TaskResult(self.display_name, "ok", "非周末时段，集会所无周末活动，跳过")
+            if getattr(self.nav.vision, "last_ocr_failed", False) is True:
+                return TaskResult(self.display_name, "partial", "周末活动入口识别失败")
+            return TaskResult(self.display_name, "skipped", "未找到本期周末活动卡，本轮跳过")
 
         label = matched_name or "周末活动"
+        if label == ghost_hunt.NAME and not self.cfg.get("parrot", {}).get("weekend_detail", {}).get("taofa_guizu_enabled", True):
+            self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
+            return TaskResult(self.display_name, "skipped", "本期讨伐鬼族未勾选")
         slot = event_slot(self.cfg, label, "weekend_slot")
         if slot and not is_settled and w_cfg.get("auto_play_matches", False):
             if blocked := self.prepare_squad(slot, label):
                 return blocked
-            if not self.nav.goto_home_entry("assembly", wait=1.5, expected_pages={"assembly"}):
+            if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly"}):
                 return TaskResult(self.display_name, "partial", "切队后未能回到集会所")
             card_box, current, is_settled, has_dot = self._find_event_card()
             if card_box is None or current != label:
@@ -178,6 +182,12 @@ class WeekendEventTask(BaseTask):
         tap_x = min(1220, max(200, card_box.cx))
         tap_y = min(500, max(320, card_box.cy + 160)) if card_box.cy < 300 else min(500, max(280, card_box.cy))
         logger.info("[周末活动] 动态定位到活动卡片「%s」(%d, %d, 红点=%s, 已结算=%s)，进入检查领奖...", label, tap_x, tap_y, has_dot, is_settled)
+        if label == ghost_hunt.NAME:
+            self.nav.clear_expected_pages()
+            self.nav.tap(tap_x, tap_y, wait=2.2, check_drift=False)
+            result = ghost_hunt.GhostHunt(self).run(is_settled)
+            self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
+            return result
         entered = False
         for _attempt in range(2):
             self.nav.tap(tap_x, tap_y, wait=2.2)

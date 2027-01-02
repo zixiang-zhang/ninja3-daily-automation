@@ -167,7 +167,7 @@ class TestReturningTraining(unittest.TestCase):
                 task._open_cabin_merchant.assert_not_called()
                 task._sell_cores_at_highest_price.assert_not_called()
 
-    def test_daily_sale_and_claim_precede_high_price_scan(self):
+    def test_daily_sale_reuses_own_cabin_before_one_final_claim(self):
         task = self._merchant_task()
         calls = Mock()
         calls.attach_mock(task._open_cabin_merchant, "own")
@@ -176,8 +176,8 @@ class TestReturningTraining(unittest.TestCase):
         calls.attach_mock(task._sell_cores_at_highest_price, "bulk")
         with patch("nmd3.tasks.mimic_training.find_and_tap_assembly_card", return_value="main"):
             result = task.run()
-        self.assertEqual([c[0] for c in calls.mock_calls], ["own", "one", "claim", "bulk"])
-        task._sell_cores_at_highest_price.assert_called_once_with(480, friend_quotes=[])
+        self.assertEqual([c[0] for c in calls.mock_calls], ["own", "one", "bulk", "claim"])
+        task._sell_cores_at_highest_price.assert_called_once_with(480, own_modal=task.nav.capture.return_value, visits=None)
         task._run_normal_clears.assert_not_called()
         self.assertEqual(result.status, "partial")
         self.assertIn("每日目标已全领", result.summary)
@@ -197,7 +197,7 @@ class TestReturningTraining(unittest.TestCase):
                 with patch("nmd3.tasks.mimic_training.find_and_tap_assembly_card", return_value="main"):
                     task.run()
                 task._sell_one_core.assert_not_called()
-                task._sell_cores_at_highest_price.assert_called_once_with(480, friend_quotes=[])
+                task._sell_cores_at_highest_price.assert_called_once_with(480, own_modal=None, visits=None)
 
     def test_daily_only_claims_and_leaves_remaining_cores(self):
         task = self._merchant_task(high=False)

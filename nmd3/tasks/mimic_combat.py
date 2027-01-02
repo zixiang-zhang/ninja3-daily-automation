@@ -27,7 +27,7 @@ class Gauge(NamedTuple):
 
     @property
     def ready(self):
-        # 满能还会有顶部黑色刻线。环中有黄缺口时，即便只剩 2% 也要等。
+        # 全白环可单帧确认，黄白混合环需要结合可点击的大按钮复核。
         return self.white >= 139 and self.gold == 0
 
 
@@ -57,14 +57,24 @@ def play_ultimate(ca, img, state, taps, now, elapsed, label):
     if meter is None:
         xy = ca.mimic_top_ult_ready_xy(img)
     offset = meter.offset if meter else state.get("offset", 0)
-    if not state.get("meter_logged"):
-        info = f"白环{meter.white}/144，黄缺口{meter.gold}/144" if meter else "中部能量环未定位"
-        logger.info("[%s] %s %s，%s", label, role, info, "大招就绪" if xy else "等待满能")
-        state["meter_logged"] = True
+    # 实录中双焰已能开大时是 45 白 + 98 黄，黄色也属于点亮的外环。
+    # 有血条时连续两帧核验同一大按钮，排除跑道、白闪、单帧特效和正在消退的残环。
+    mixed = None
+    if meter and meter.gold and meter.white + meter.gold >= 139:
+        expanded = ninja.ready_orb(img)
+        if expanded and expanded[1] == meter.offset:
+            mixed = meter.xy
+    if mixed and state.get("mixed_xy") == mixed:
+        xy = mixed
+    state["mixed_xy"] = mixed
+    status = "按钮就绪" if xy else "复核黄白环" if mixed else "等待忍术按钮"
+    if state.get("meter_status") != status and (xy or not state.get("meter_status")):
+        info = f"白环{meter.white}/144，黄环{meter.gold}/144" if meter else "中部能量环未定位"
+        logger.info("[%s] %s %s，%s", label, role, info, status)
+        state["meter_status"] = status
 
-    # 灰色背景不代表已经开大。能量环重新蓄力则结束旧连招，不能让前一轮计时挡住新满能。
-    # 追击特效会把消退中的白环重新照满。只有重新出现充能缺口才解锁下一轮。
-    if "ult_opened_ts" in state and meter and meter.gold >= 3:
+    # 连续亮着的黄环不是新一轮充能。先看到分段或耗能反馈，才允许下一轮起手。
+    if mixed and xy and state.get("cast_confirmed") and now - state["ult_opened_ts"] >= 4:
         ninja.reset_cast(state)
 
     drained = bool(meter and not meter.ready and meter.white >= 65 and not meter.gold)

@@ -282,7 +282,11 @@ class SafeEventTask(BaseTask):
                 break
         if saw_unverified:
             return "unverified", details
-        return ("absent" if hub_opened else "hub_error"), details
+        if not hub_opened:
+            return "hub_error", details
+        if any("入口未能打开" in note or "复核消失" in note for note in details):
+            return "unverified", details
+        return "absent", details
 
     # ---------- 免费领取扫描 ----------
     def _claim_free_rewards(self, max_rounds: int = 6) -> Tuple[int, bool, int]:
@@ -443,9 +447,7 @@ class SafeEventTask(BaseTask):
             return blocked
         state, details = self._enter_event()
         if state == "absent":
-            # 找不到入口可能是活动未开，也可能是入口词/OCR 未命中；入口未经
-            # 实机核验，不能报 ok 写 checkpoint 当天不重试——报未核验。
-            return self._finish("partial", details + ["未找到活动入口（活动未开或入口未核验），未核验完成，下次重试"])
+            return self._finish("skipped", details + ["未找到活动入口，本轮跳过，未核验完成"])
         if state == "hub_error":
             return self._finish("error", details + ["入口大厅均未能打开"])
         if state == "unverified":
@@ -654,7 +656,8 @@ class SnowRealmDailyTask(SafeEventTask):
     MULTI_BACK_BTN = (52, 54)
     MULTI_REWARD_SLOTS = ((682, 188), (781, 188), (880, 188), (980, 188), (1079, 188))
     # 常驻集会所卡片名（换皮兜底找「后结束」限时卡时严格排除）
-    PERMANENT_ASSEMBLY_CARDS = ("悬赏令", "四象探秘", "创意工坊", "忍村试炼", "多人竞速", "距离悬赏令失效")
+    PERMANENT_ASSEMBLY_CARDS = ("悬赏令", "四象探秘", "创意工坊", "忍村试炼", "多人竞速", "距离悬赏令失效",
+                                "拟态", "讨伐鬼族", "周末活动", "同屏竞速", "光影忍法帖", "忍者委托", "忍界乱斗")
     EVENT_ENDED_KEYWORDS = ("活动已结束", "活动已经结束", "玩法已结束", "已结束领奖", "活动结束")
 
     def _is_event_ended(self, img) -> bool:
@@ -690,7 +693,8 @@ class SnowRealmDailyTask(SafeEventTask):
                 continue
             # Return a box centered in the upper card body so tapping enters the seasonal event cleanly
             from nmd3.core.vision import TextBox
-            return TextBox(card_txt[:12] or "限时活动", 0.9, eb.cx - 80, 310, eb.cx + 80, 410)
+            if any(k in card_txt for k in ("忍界", "暖雪", "雪落")):
+                return TextBox(card_txt[:12], 0.9, eb.cx - 80, 310, eb.cx + 80, 410)
         return None
 
     def _is_snow_entry_home(self, img) -> bool:
@@ -2698,13 +2702,15 @@ class SnowRealmDailyTask(SafeEventTask):
         return False,"多人到达配置时限，累计伤害及档位奖励待核验"
 
     def run(self) -> TaskResult:
+        if getattr(self.nav, "_snow_absent_this_run", False) is True:
+            return TaskResult(self.display_name, "skipped", "本轮领奖时已核验集会所没有雪落入口，跳过每日任务")
         if getattr(self.nav, "_snow_finished_this_run", False) is True:
             return TaskResult(self.display_name, "ok", "雪落忍界活动已结束，本轮任务奖励已核验，不再进场")
         if self.auto_combat and (blocked := self.prepare_squad()):
             return blocked
         state, details = self._enter_event()
         if state == "absent":
-            return self._finish("partial", details + ["集会所未找到雪落忍界/限时活动入口（活动未开或入口未核验），未核验完成，下次重试"])
+            return self._finish("skipped", details + ["集会所无对应活动，本轮跳过"])
         if state == "hub_error":
             return self._finish("error", details + ["无法进入集会所"])
         if state == "unverified":

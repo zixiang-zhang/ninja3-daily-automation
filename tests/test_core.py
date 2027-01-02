@@ -4713,7 +4713,7 @@ def test_no_inflated_success_reporting():
     task._enter_event = lambda: ("absent", ["activity内未找到入口"])
     task._finish = lambda status, details: NS(status=status, details=details)
     res = task.run()
-    assert res.status == "partial" and any("未核验" in d for d in res.details)
+    assert res.status == "skipped" and any("未核验" in d for d in res.details)
 
     # 周末领奖同理：按钮还在不计数
     wk = WeekendEventTask.__new__(WeekendEventTask)

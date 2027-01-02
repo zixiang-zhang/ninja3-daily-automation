@@ -24,6 +24,8 @@ def progress_state(task_id, status, summary):
     if task_id in ("ninja_cabin_training", "beast_patrol"):
         if status == "ok" or "今日已完成(checkpoint" in text or "倒计时未到" in text:
             return "waiting"
+    if task_id == "weekend_event" and "一至三星今日次数已满" in text:
+        return "completed"
     if task_id in ("mail_claim", "red_dot_sweep", "redeem_codes", "clan_league", "juesheng_xialu", "village_trial") or (task_id == "weekend_event" and "非周末时段" not in text):
         if status == "ok" or "今日已完成(checkpoint" in text:
             return "checked"
