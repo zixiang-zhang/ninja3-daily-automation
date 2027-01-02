@@ -923,15 +923,14 @@ public sealed class PageFactory
         Grid.SetColumn(weeklyCountdownTb, 1); weeklyTop.Children.Add(weeklyCountdownTb);
 
         var resetFoot = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(0, 2, 0, 0) };
-        resetFoot.Children.Add(new TextBlock { Text = $"今日已打 {doneTaskCount} / {totalTaskCount} 模块", FontSize = 10.6, Opacity = 0.62 });
-        var histCountTb = new TextBlock { Text = $"累计 {totalRuns} 份战报", FontSize = 10.6, Opacity = 0.62 };
+        resetFoot.Children.Add(new TextBlock { Text = $"今日已打 {doneTaskCount} / {totalTaskCount} 模块", FontSize = 10.6, Opacity = 0.62, VerticalAlignment = VerticalAlignment.Center });
+        var histCountTb = new TextBlock { Text = $"累计 {totalRuns} 份战报", FontSize = 10.6, Opacity = 0.62, VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(histCountTb, 1); resetFoot.Children.Add(histCountTb);
         var resetBox = TouchBox(new StackPanel { Spacing = 5, Children = { resetTop, resetBar, weeklyTop, weeklyResetBar, resetFoot } }, new Thickness(11, 9), default, 10);
 
         var resHeader = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         resHeader.Children.Add(new TextBlock { Text = "账号资源与刷新态势", FontSize = 13.8, FontWeight = FontWeight.Bold, VerticalAlignment = VerticalAlignment.Center });
-        string updTag = lastRunAt.Length >= 16 ? $"更新 {lastRunAt.Substring(11, 5)}" : "战果详情";
-        var btnToHist = new Button { Content = updTag, Classes = { "Basic" }, Padding = new Thickness(6, 2), FontSize = 10.8 };
+        var btnToHist = new Button { Content = "历史战报 ›", Classes = { "Basic" }, Padding = new Thickness(7, 2), FontSize = 11.0, FontWeight = FontWeight.Medium };
         btnToHist.Click += (_, _) => _win.Navigate("history");
         Grid.SetColumn(btnToHist, 1); resHeader.Children.Add(btnToHist);
 
@@ -2209,6 +2208,7 @@ public sealed class PageFactory
             b.Click += (_, _) => a();
             return b;
         }
+        tools.Children.Add(Btn("← 返回作战台", "Flat", () => _win.Navigate("dashboard")));
         tools.Children.Add(Btn("刷新战报", "Outlined", () => _ = _win.LoadHistoryAsync()));
         tools.Children.Add(Btn("打开日志目录", "Basic", async () => { try { await Api.PostAsync("/api/tools/open_folder", new { kind = "logs" }); } catch { } }));
         tools.Children.Add(Btn("打开奖励截图", "Basic", async () => { try { await Api.PostAsync("/api/tools/open_folder", new { kind = "rewards" }); } catch { } }));
@@ -2259,7 +2259,10 @@ public sealed class PageFactory
         {
             Text = recs[sel]["detail_text"]?.GetValue<string>() ?? "",
             IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
-            MaxHeight = 520, FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI"), FontSize = 11.8
+            VerticalContentAlignment = VerticalAlignment.Top,
+            Padding = new Thickness(12, 10),
+            MinHeight = 360, MaxHeight = 520,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI"), FontSize = 11.8
         };
         var leftSc = new ScrollViewer { MaxHeight = 520, Content = list };
         Grid.SetColumn(leftSc, 0); Grid.SetColumn(detailBox, 1);
