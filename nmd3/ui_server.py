@@ -262,7 +262,9 @@ class UIBackend:
                         pass
 
         completed_ids: List[str] = []
+        schedule_records: Dict[str, Dict[str, str]] = {}
         cp_path = self._checkpoint_path()
+        cn_today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
         if cp_path.is_file():
             try:
                 cp_data = json.loads(cp_path.read_text(encoding="utf-8"))
@@ -274,6 +276,17 @@ class UIBackend:
                             tid for tid, rec in bucket.items()
                             if not str(tid).startswith("_") and isinstance(rec, dict) and rec.get("status") == "ok"
                         )
+                    # Merge game_day and cn_today buckets so _clan_war_done (keyed by cn_today) is always included!
+                    for dk in dict.fromkeys((game_day, cn_today, today_str)):
+                        b = days.get(dk)
+                        if not isinstance(b, dict):
+                            continue
+                        for tid, rec in b.items():
+                            if isinstance(rec, dict) and rec.get("status") == "ok" and tid not in schedule_records:
+                                schedule_records[str(tid)] = {
+                                    "completed_at": str(rec.get("completed_at") or ""),
+                                    "summary": str(rec.get("summary") or "")[:120],
+                                }
             except Exception:
                 pass
 
@@ -283,6 +296,7 @@ class UIBackend:
             "today_ok_modules": today_ok,
             "game_day": game_day,
             "today_completed_ids": completed_ids,
+            "today_schedule_records": schedule_records,
             "today_task_durations": today_task_durations,
             "last_run_at": str(last_run.get("started_at", "")) if isinstance(last_run, dict) else "",
             "last_run_duration": float(last_run.get("duration_sec", 0.0)) if isinstance(last_run, dict) else 0.0,
