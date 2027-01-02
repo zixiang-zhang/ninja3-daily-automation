@@ -121,6 +121,75 @@ class TestSukiUIServer(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 _audit_release_dir(dist)
 
+    def test_auto_cleanup_preserves_ledgers_and_dashboard_endpoints(self) -> None:
+        import os
+        import time
+        from nmd3.core.cleanup import (
+            auto_prune_runtime_artifacts,
+            deep_clean_screenshots_and_cache,
+            get_storage_stats,
+        )
+
+        log_dir = self.base / "logs"
+        (log_dir / "errors").mkdir(parents=True, exist_ok=True)
+        (log_dir / "rewards").mkdir(parents=True, exist_ok=True)
+        (log_dir / "old_probe_dir").mkdir(parents=True, exist_ok=True)
+
+        # Protected ledgers MUST survive both auto-prune and deep clean
+        protected = [
+            log_dir / "history.json",
+            log_dir / "history_report.txt",
+            log_dir / "checkpoint.json",
+            log_dir / "redeemed_codes.json",
+            log_dir / "boss_lady_quiz_kb.json",
+        ]
+        for p in protected:
+            p.write_text('{"keep": true}', encoding="utf-8")
+
+        # Create 25 error shots (cap=15) and 2 loose old images + 1 stale probe folder
+        old_ts = time.time() - 86400 * 5
+        for i in range(25):
+            f = log_dir / "errors" / f"err_{i:02d}.png"
+            f.write_bytes(b"x" * 2048)
+        loose = log_dir / "loose_debug.png"
+        loose.write_bytes(b"y" * 4096)
+        os.utime(loose, (old_ts, old_ts))
+        probe_file = log_dir / "old_probe_dir" / "frame.png"
+        probe_file.write_bytes(b"z" * 8192)
+
+        # Auto-prune trims errors to 15 and removes old loose image, leaves probe dir untouched
+        pruned = auto_prune_runtime_artifacts(log_dir, keep_error_shots=15)
+        self.assertGreaterEqual(pruned["removed"], 11)
+        self.assertEqual(len(list((log_dir / "errors").glob("*.png"))), 15)
+        self.assertFalse(loose.exists())
+        self.assertTrue(probe_file.exists())
+        for p in protected:
+            self.assertTrue(p.exists(), f"auto_prune deleted protected ledger {p.name}")
+
+        # Dashboard stats endpoint reports storage & cleanable files accurately
+        st, _, raw = self._req("/api/dashboard/stats", token=self.token)
+        self.assertEqual(st, 200)
+        dash = json.loads(raw.decode("utf-8"))
+        self.assertGreater(dash["storage"]["cleanable_files"], 0)
+
+        # Deep clean via API removes remaining errors + old_probe_dir while keeping all ledgers
+        st_c, _, raw_c = self._req("/api/tools/clean_screenshots", method="POST", body={}, token=self.token)
+        self.assertEqual(st_c, 200)
+        clean_res = json.loads(raw_c.decode("utf-8"))
+        self.assertGreaterEqual(clean_res["removed"], 16)
+        self.assertEqual(clean_res["stats_summary"]["storage"]["cleanable_files"], 0)
+        self.assertFalse((log_dir / "old_probe_dir").exists())
+        for p in protected:
+            self.assertTrue(p.exists(), f"deep_clean deleted protected ledger {p.name}")
+
+        # Checkpoint reset clears today's bucket cleanly
+        cp_path = log_dir / "checkpoint.json"
+        gday = self.server.backend._current_game_day()
+        cp_path.write_text(json.dumps({"version": 1, "days": {gday: {"mail_claim": {"status": "ok"}}}}), encoding="utf-8")
+        st_r, _, raw_r = self._req("/api/tools/reset_checkpoint", method="POST", body={}, token=self.token)
+        self.assertEqual(st_r, 200)
+        self.assertEqual(json.loads(raw_r.decode("utf-8"))["cleared"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

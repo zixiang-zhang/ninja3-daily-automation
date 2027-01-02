@@ -288,6 +288,8 @@ class GameNavigator:
         self.log_dir = Path(log_cfg.get("log_dir", "logs"))
         self.save_rewards = bool(log_cfg.get("save_reward_screenshots", True))
         self.save_errors = bool(log_cfg.get("save_error_screenshots", True))
+        self.auto_clean_screenshots = bool(log_cfg.get("auto_clean_screenshots", True))
+        self._shots_saved_count: int = 0
 
         self._last_img: Optional[np.ndarray] = None
         self._last_capture_ts: float = 0.0
@@ -1202,6 +1204,13 @@ class GameNavigator:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         path = self.log_dir / subfolder / f"{ts}_{prefix}.png"
         imwrite_unicode(path, img)
+        self._shots_saved_count += 1
+        if self.auto_clean_screenshots and self._shots_saved_count % 20 == 0:
+            try:
+                from .cleanup import auto_prune_runtime_artifacts
+                auto_prune_runtime_artifacts(self.log_dir)
+            except Exception:
+                pass
         return path
 
     def tap(

@@ -449,6 +449,14 @@ public partial class MainWindow : SukiWindow
                     break;
                 case "history_saved":
                     _ = LoadHistoryAsync();
+                    _ = RefreshDashboardStatsAsync();
+                    break;
+                case "dashboard_stats":
+                    if (data is JsonObject ds)
+                    {
+                        Api.StatsSummary = ds.DeepClone().AsObject();
+                        if (_activePage == "dashboard") RefreshPage();
+                    }
                     break;
                 case "license_updated":
                     if (data is JsonObject lic)
@@ -597,7 +605,58 @@ public partial class MainWindow : SukiWindow
         PageScroll.ScrollToHome();
         if (key == "history") _ = LoadHistoryAsync();
         else if (key == "dev_test") _ = LoadTestSpecsAsync();
-        else RefreshPage();
+        else
+        {
+            RefreshPage();
+            if (key == "dashboard" && Api.Connected) _ = RefreshDashboardStatsAsync();
+        }
+    }
+
+    public async Task RefreshDashboardStatsAsync()
+    {
+        try
+        {
+            var fresh = await Api.GetAsync("/api/dashboard/stats");
+            Api.StatsSummary = fresh.DeepClone().AsObject();
+            if (_activePage == "dashboard") RefreshPage();
+        }
+        catch { }
+    }
+
+    public async Task CleanStorageAsync()
+    {
+        try
+        {
+            var r = await Api.PostAsync("/api/tools/clean_screenshots");
+            if (r["stats_summary"] is JsonObject st)
+                Api.StatsSummary = st.DeepClone().AsObject();
+            int removed = r["removed"]?.GetValue<int>() ?? 0;
+            double freedMb = r["freed_mb"]?.GetValue<double>() ?? 0.0;
+            string sizeStr = freedMb >= 1024 ? $"{freedMb / 1024.0:F2} GB" : $"{freedMb:F1} MB";
+            ShowToast("瘦身清理完成", removed > 0 ? $"已清理 {removed} 个无用截图/缓存文件，释放 {sizeStr} 空间。" : "当前没有可清理的冗余截图或缓存。", NotificationType.Success);
+            if (_activePage == "dashboard") RefreshPage();
+        }
+        catch (Exception ex)
+        {
+            ShowToast("清理失败", ex.Message, NotificationType.Error);
+        }
+    }
+
+    public async Task ResetTodayCheckpointAsync()
+    {
+        try
+        {
+            var r = await Api.PostAsync("/api/tools/reset_checkpoint");
+            if (r["stats_summary"] is JsonObject st)
+                Api.StatsSummary = st.DeepClone().AsObject();
+            int cleared = r["cleared"]?.GetValue<int>() ?? 0;
+            ShowToast("已重置今日打卡记录", cleared > 0 ? $"已重置 {cleared} 项已完成记录，下次运行将重新巡检。" : "今日暂无已完成打卡记录。", NotificationType.Information);
+            if (_activePage == "dashboard") RefreshPage();
+        }
+        catch (Exception ex)
+        {
+            ShowToast("重置失败", ex.Message, NotificationType.Error);
+        }
     }
 
     public void RefreshPage()

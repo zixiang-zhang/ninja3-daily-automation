@@ -339,6 +339,7 @@ logging:
   level: INFO
   save_reward_screenshots: true
   save_error_screenshots: true
+  auto_clean_screenshots: true
   log_dir: logs
 
 # 鹦鹉对照补齐任务(待实机验证)与鹦鹉UI复现补齐项(TODO 仅保存配置)

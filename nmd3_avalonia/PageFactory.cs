@@ -312,16 +312,184 @@ public sealed class PageFactory
 
     /* ==================== PAGE 1: 作战台 (Dashboard) ==================== */
 
+    private bool IsQuickTaskEnabled(string taskId) => taskId switch
+    {
+        "redeem_codes" => Api.GetBool("daily.redeem_auto_fetch", true),
+        "shop_all" => Api.GetBool("daily.shenlong_contract", true) || Api.GetBool("daily.limit_shop_free_claim", true) || Api.GetBool("daily.mystery_shop.enabled", true),
+        "summon_free" => Api.GetBool("daily.summon_free_silver", true) || Api.GetBool("daily.summon_free_seal_refine", true) || Api.GetBool("daily.summon_10day_signin", false),
+        "bounty_daily" => Api.GetBool("assembly.bounty.enabled", true),
+        "call_bounty_camp" => Api.GetBool("assembly.bounty.enabled", true) && Api.GetStringList("assembly.bounty.target_grades", new[] { "A", "S", "SS+" }).Any(g => g.Equals("SS+", StringComparison.OrdinalIgnoreCase)),
+        "arena_daily" => Api.GetBool("duel.arena.enabled", true),
+        "clan_daily" => Api.GetBool("clan.enabled", true),
+        "village_trial" => Api.GetBool("daily.village_trial.enabled", true),
+        "region_hangup" => Api.GetBool("region.enabled", true),
+        "weekend_event" => Api.GetBool("assembly.weekend_events.enabled", true),
+        "mail_claim" => Api.GetBool("daily.mail_claim", true),
+        "red_dot_sweep" => Api.GetBool("daily.red_dot_sweep", true),
+        _ => true
+    };
+
+    private static string FormatSizeMb(double mb) => mb >= 1024.0 ? $"{mb / 1024.0:F2} GB" : $"{mb:F1} MB";
+
     public Control BuildDashboard()
     {
         var page = new StackPanel();
 
-        // 1. Compact Beijing-Time Open Activity Radar Strip
+        // Parse live dashboard stats from backend
+        var stats = Api.StatsSummary;
+        int todayRuns = stats["today_runs"]?.GetValue<int>() ?? 0;
+        int totalRuns = stats["total_runs"]?.GetValue<int>() ?? 0;
+        int todayOkModules = stats["today_ok_modules"]?.GetValue<int>() ?? 0;
+        string lastRunAt = stats["last_run_at"]?.GetValue<string>() ?? "";
+        string lastResDelta = stats["last_resource_delta"]?.GetValue<string>() ?? "-";
+        var completedToday = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (stats["today_completed_ids"] is JsonArray compArr)
+        {
+            foreach (var n in compArr)
+            {
+                var s = n?.GetValue<string>();
+                if (!string.IsNullOrEmpty(s)) completedToday.Add(s);
+            }
+        }
+        var storage = stats["storage"] as JsonObject;
+        double cleanableMb = storage?["cleanable_mb"]?.GetValue<double>() ?? 0.0;
+        int cleanableFiles = storage?["cleanable_files"]?.GetValue<int>() ?? 0;
+        bool autoCleanOn = Api.GetBool("logging.auto_clean_screenshots", true);
+
+        // Beijing time + 05:00 reset countdown
         var bj = DateTime.UtcNow.AddHours(8);
         int dow = (int)bj.DayOfWeek; // 0=Sun..6=Sat
         int mins = bj.Hour * 60 + bj.Minute;
         string[] wk = { "周日", "周一", "周二", "周三", "周四", "周五", "周六" };
+        var nextReset = bj.Hour < 5 ? bj.Date.AddHours(5) : bj.Date.AddDays(1).AddHours(5);
+        var toReset = nextReset - bj;
 
+        int enabledQuickCount = Api.QuickTasks.Count(q => IsQuickTaskEnabled(q.Id));
+        int doneQuickCount = Api.QuickTasks.Count(q => completedToday.Contains(q.Id) || (_win.QuickStates.TryGetValue(q.Id, out var qs0) && qs0 == "ok"));
+
+        // Enabled seasonal events summary
+        var allSeasonals = new[] { "拟态特训", "镜界百器", "异鬼活动", "天权演武", "幽狱永镇", "海音长鸣", "深渊军团", "藏宝图", "逆袭悬赏" };
+        var activeSeasonals = new List<string>();
+        for (int i = 0; i < allSeasonals.Length; i++)
+        {
+            bool on = i < 6
+                ? Api.GetBool($"region.seasonal_configs.{allSeasonals[i]}.enabled", false)
+                : Api.GetBool($"region.seasonal_events.{allSeasonals[i]}", false);
+            if (on) activeSeasonals.Add(allSeasonals[i]);
+        }
+
+        // 0. 4-Column Live KPI Metric Strip
+        GlassCard KpiCard(string label, string value, string valueHex, string sub, Control? trailing = null, Action? onClick = null)
+        {
+            var top = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+            top.Children.Add(new TextBlock { Text = label, FontSize = 11.4, Opacity = 0.66, VerticalAlignment = VerticalAlignment.Center });
+            if (trailing != null)
+            {
+                Grid.SetColumn(trailing, 1);
+                top.Children.Add(trailing);
+            }
+            var valTb = new TextBlock
+            {
+                Text = value,
+                FontSize = value.Length > 12 ? 13.8 : 16.5,
+                FontWeight = FontWeight.Bold,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            ToolTip.SetTip(valTb, value);
+            if (!string.IsNullOrEmpty(valueHex))
+                valTb.Foreground = new SolidColorBrush(Color.Parse(valueHex));
+
+            var subTb = new TextBlock
+            {
+                Text = sub,
+                FontSize = 10.8,
+                Opacity = 0.62,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+
+            var content = new StackPanel { Spacing = 4, Children = { top, valTb, subTb } };
+            var card = new GlassCard
+            {
+                Padding = new Thickness(13, 10),
+                Margin = new Thickness(4, 0, 4, 12),
+                CornerRadius = new CornerRadius(14),
+                Content = content
+            };
+            if (onClick != null)
+            {
+                card.Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand);
+                card.PointerPressed += (_, _) => onClick();
+            }
+            return card;
+        }
+
+        var kpi1 = KpiCard(
+            "今日打卡进度",
+            $"{doneQuickCount} / {Math.Max(1, enabledQuickCount)} 板块",
+            doneQuickCount > 0 ? "#059669" : "",
+            $"今日 {todayRuns} 轮 · 成功 {todayOkModules} 项",
+            Badge("战果", "#2563EB", "#162563EB"),
+            () => _win.Navigate("history"));
+
+        string resDisplay = "-";
+        string jadeNote = "";
+        if (stats["last_resources"] is JsonObject lr && lr.Count > 0)
+        {
+            var parts = new List<string>();
+            foreach (var key in new[] { "饭团", "忍币" })
+            {
+                var v = lr[key]?.ToString();
+                if (!string.IsNullOrEmpty(v) && v != "?") parts.Add($"{key} {v}");
+            }
+            var jv = lr["勾玉"]?.ToString();
+            if (!string.IsNullOrEmpty(jv) && jv != "?") jadeNote = $"勾玉 {jv}";
+            if (parts.Count > 0) resDisplay = string.Join(" · ", parts);
+            else if (!string.IsNullOrEmpty(jadeNote)) { resDisplay = jadeNote; jadeNote = ""; }
+        }
+        if (resDisplay == "-" && !string.IsNullOrEmpty(lastResDelta) && lastResDelta != "-")
+            resDisplay = lastResDelta;
+        string lastTimeShort = lastRunAt.Length >= 16 ? lastRunAt.Substring(5, 11) : lastRunAt;
+        string resSub = string.IsNullOrEmpty(lastRunAt)
+            ? "运行后自动记录饭团/忍币/勾玉"
+            : (string.IsNullOrEmpty(jadeNote) ? $"更新于 {lastTimeShort}" : $"{jadeNote} · {lastTimeShort}");
+        var kpi2 = KpiCard(
+            "最近资源快照",
+            resDisplay == "-" ? "等待首次运行" : resDisplay,
+            "",
+            resSub,
+            null,
+            () => _win.Navigate("history"));
+
+        var kpi3 = KpiCard(
+            "05:00 刷新倒计时",
+            $"余 {(int)toReset.TotalHours}h {toReset.Minutes:00}m",
+            "#2563EB",
+            activeSeasonals.Count > 0 ? $"复刻：{string.Join("、", activeSeasonals.Take(2))}" : "未开复刻 · 点此前往活动页",
+            activeSeasonals.Count > 0 ? Badge($"{activeSeasonals.Count}项开", "#059669", "#1C10B981") : null,
+            () => _win.Navigate("events"));
+
+        var btnQuickClean = new Button
+        {
+            Content = "一键瘦身",
+            Classes = { cleanableMb >= 100.0 ? "Flat" : "Basic" },
+            Padding = new Thickness(7, 2),
+            FontSize = 10.6,
+            CornerRadius = new CornerRadius(9)
+        };
+        btnQuickClean.Click += async (_, _) => await _win.CleanStorageAsync();
+        string storageHex = cleanableMb >= 500.0 ? "#DC2626" : (cleanableMb >= 100.0 ? "#D97706" : "#059669");
+        var kpi4 = KpiCard(
+            "截图与缓存占用",
+            cleanableFiles > 0 ? FormatSizeMb(cleanableMb) : "已精简 (0 MB)",
+            storageHex,
+            $"{cleanableFiles} 个文件 · 自动清理{(autoCleanOn ? "开" : "关")}",
+            btnQuickClean);
+
+        var kpiGrid = GridCols(4, kpi1, kpi2, kpi3, kpi4);
+        kpiGrid.Margin = new Thickness(-4, 0, -4, 0);
+        page.Children.Add(kpiGrid);
+
+        // 1. Compact Beijing-Time Open Activity Radar Strip
         bool openWeekend = (dow == 5 && bj.Hour >= 5) || dow == 6 || dow == 0 || (dow == 1 && bj.Hour < 5);
         int end3v3 = (dow == 0 || dow == 6) ? 20 * 60 : 23 * 60;
         bool open3v3 = mins >= 11 * 60 && mins < end3v3;
@@ -368,7 +536,7 @@ public sealed class PageFactory
             Content = radarRow
         });
 
-        // 2. 12 One-Stop Quick Launchers (Click tile -> run, Click ⚙ -> jump to config!)
+        // 2. 12 One-Stop Quick Launchers (Live Status Dot + Enabled Indicator + Click ⚙ -> Jump to Config!)
         var qGrid = new Grid();
         for (int c = 0; c < 4; c++) qGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star));
         int rows = Math.Max(1, (Api.QuickTasks.Count + 3) / 4);
@@ -378,21 +546,55 @@ public sealed class PageFactory
         {
             var (tid, lbl, sub, _) = Api.QuickTasks[i];
             var qState = _win.QuickStates.TryGetValue(tid, out var qs) ? qs : "";
-            var statusTag = qState switch { "running" => "运行中", "ok" => "✓", "partial" => "△", "error" => "✕", _ => "" };
+            bool doneToday = completedToday.Contains(tid) || qState == "ok";
+            bool isEnabled = IsQuickTaskEnabled(tid);
+
+            string dotHex = qState switch
+            {
+                "running" => "#2563EB",
+                "error" => "#EF4444",
+                "partial" => "#F59E0B",
+                _ => doneToday ? "#10B981" : (isEnabled ? "#94A3B8" : "#CBD5E1")
+            };
+            string statusTag = qState switch
+            {
+                "running" => "运行中",
+                "error" => "异常",
+                "partial" => "未全完",
+                _ => doneToday ? "✓" : (isEnabled ? "" : "已关")
+            };
+
+            var titleLine = new StackPanel
+            {
+                Orientation = Orientation.Horizontal, Spacing = 6,
+                Children =
+                {
+                    new Ellipse { Width = 7, Height = 7, Fill = new SolidColorBrush(Color.Parse(dotHex)), VerticalAlignment = VerticalAlignment.Center },
+                    new TextBlock
+                    {
+                        Text = string.IsNullOrEmpty(statusTag) ? lbl : $"{lbl} · {statusTag}",
+                        FontSize = 12.4,
+                        FontWeight = FontWeight.SemiBold,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        VerticalAlignment = VerticalAlignment.Center
+                    }
+                }
+            };
 
             var mainBtn = new Button
             {
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Left,
-                Padding = new Thickness(12, 9, 30, 9),
+                Padding = new Thickness(11, 9, 28, 9),
                 CornerRadius = new CornerRadius(11),
+                Opacity = (isEnabled || doneToday || qState == "running") ? 1.0 : 0.62,
                 Content = new StackPanel
                 {
                     Spacing = 2,
                     Children =
                     {
-                        new TextBlock { Text = string.IsNullOrEmpty(statusTag) ? lbl : $"{lbl}  {statusTag}", FontSize = 12.6, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
-                        new TextBlock { Text = sub, FontSize = 10.6, Opacity = 0.62, TextTrimming = TextTrimming.CharacterEllipsis }
+                        titleLine,
+                        new TextBlock { Text = sub, FontSize = 10.6, Opacity = 0.62, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(13, 0, 0, 0) }
                     }
                 }
             };
@@ -431,23 +633,23 @@ public sealed class PageFactory
             Spacing = 10,
             Children = { qGrid, NoteBox($"{_win.BannerTitle}  —  {_win.BannerDetail}", bannerKind) }
         };
-        page.Children.Add(Card("一站式快捷作战台", "点卡片立即单跑闭环 · 点右上角齿轮直达对应配置", c1Body));
+        page.Children.Add(Card(
+            "一站式快捷作战台",
+            $"已启用 {enabledQuickCount}/12 板块 · 绿点表示今日已完成 · 点卡片单跑闭环 · 点右上角齿轮直达配置",
+            c1Body));
 
-        // 3. Tools & Diagnostics (All wired to real backend!)
+        // 3. Tools & Maintenance (All wired to real backend!)
         var tRow = new WrapPanel { Orientation = Orientation.Horizontal };
         Button ToolBtn(string text, string cls, Action click)
         {
-            var b = new Button { Content = text, Padding = new Thickness(13, 6), Margin = new Thickness(0, 2, 8, 2), CornerRadius = new CornerRadius(15) };
+            var b = new Button { Content = text, Padding = new Thickness(12, 6), Margin = new Thickness(0, 2, 8, 2), CornerRadius = new CornerRadius(15) };
             if (!string.IsNullOrEmpty(cls)) b.Classes.Add(cls);
             b.Click += (_, _) => click();
             return b;
         }
         tRow.Children.Add(ToolBtn("检测模拟器连接", "Flat", () => _win.OnProbeClick(null, new Avalonia.Interactivity.RoutedEventArgs())));
-        tRow.Children.Add(ToolBtn("清理所有功能截图", "Outlined", async () =>
-        {
-            try { var r = await Api.PostAsync("/api/tools/clean_screenshots"); _win.ShowToast("清理完成", $"已删除 {r["removed"]} 张历史截图。", NotificationType.Success); }
-            catch (Exception ex) { _win.ShowToast("清理失败", ex.Message, NotificationType.Error); }
-        }));
+        tRow.Children.Add(ToolBtn(cleanableFiles > 0 ? $"清理无用截图与缓存 ({FormatSizeMb(cleanableMb)})" : "清理无用截图与缓存", "Outlined", async () => await _win.CleanStorageAsync()));
+        tRow.Children.Add(ToolBtn("重置今日打卡记录", "", async () => await _win.ResetTodayCheckpointAsync()));
         tRow.Children.Add(ToolBtn("清空已兑换码台账", "", async () =>
         {
             try { var r = await Api.PostAsync("/api/tools/clear_redeem_ledger"); _win.ShowToast("台账已清空", $"已清空 {r["cleared"]} 条历史兑换记录。", NotificationType.Success); }
@@ -456,7 +658,7 @@ public sealed class PageFactory
         tRow.Children.Add(ToolBtn("打开日志目录", "Basic", async () => { try { await Api.PostAsync("/api/tools/open_folder", new { kind = "logs" }); } catch { } }));
         tRow.Children.Add(ToolBtn("打开奖励截图", "Basic", async () => { try { await Api.PostAsync("/api/tools/open_folder", new { kind = "rewards" }); } catch { } }));
 
-        page.Children.Add(Card("工具箱与连接诊断", "ADB 自动发现雷电 / MuMu / 夜神 / BlueStacks · 一键清理缓存", tRow));
+        page.Children.Add(Card("工具箱与一键维护", "支持一键释放冗余截图与缓存、重置今日打卡断点（严格保留战果历史、兑换码台账与老板娘题库）", tRow));
         return page;
     }
 
@@ -1205,6 +1407,12 @@ public sealed class PageFactory
         pRow.Children.Add(NumField("24h巡检间隔", "schedule.daemon_poll_minutes", 5, 120, 15, "分", 5));
         pRow.Children.Add(NumField("顶号重登冷却", "safety.kicked_relogin_minutes", 5, 180, 60, "分", 5));
         safBody.Children.Add(pRow);
+        safBody.Children.Add(SubDivider("截图与磁盘自动清理（普通识别全内存运行，仅按需落盘留证并自动瘦身）"));
+        var cleanRow = new WrapPanel { Orientation = Orientation.Horizontal };
+        cleanRow.Children.Add(Chk("自动清理过期截图与旧日志", "logging.auto_clean_screenshots", true));
+        cleanRow.Children.Add(Chk("保存奖励截图 (留7天/40张)", "logging.save_reward_screenshots", true));
+        cleanRow.Children.Add(Chk("保存异常截图 (留3天/15张)", "logging.save_error_screenshots", true));
+        safBody.Children.Add(cleanRow);
         page.Children.Add(Card("执行速度与安全护栏", "勾玉/龙玉按需直勾生效，未勾选全程拦截", safBody));
 
         // 13 Squad Presets

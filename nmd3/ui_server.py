@@ -24,6 +24,7 @@ import threading
 import time
 import urllib.parse
 from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,6 +34,11 @@ import cv2
 import numpy as np
 
 from nmd3.core import version as app_version
+from nmd3.core.cleanup import (
+    auto_prune_runtime_artifacts,
+    deep_clean_screenshots_and_cache,
+    get_storage_stats,
+)
 from nmd3.core.config import (
     deep_merge,
     delete_preset,
@@ -188,6 +194,82 @@ class UIBackend:
         self._log_handler: Optional[_SSELogHandler] = None
         self._shutdown_cb: Optional[Any] = None
         self._attach_log_handler()
+        if bool((self.cfg.get("logging", {}) or {}).get("auto_clean_screenshots", True)):
+            threading.Thread(
+                target=self._startup_auto_prune,
+                name="nmd3-auto-prune",
+                daemon=True,
+            ).start()
+
+    def _startup_auto_prune(self) -> None:
+        try:
+            res = auto_prune_runtime_artifacts(self.log_dir)
+            if res.get("removed", 0) > 0:
+                logger.info(
+                    "[启动自动清理] 已自动清理 %d 个过期截图/旧日志，释放 %.2f MB 空间",
+                    res["removed"], res["freed_mb"],
+                )
+                self.broadcast("dashboard_stats", self.get_dashboard_stats())
+        except Exception:
+            pass
+
+    @staticmethod
+    def _current_game_day() -> str:
+        bj = datetime.now(timezone(timedelta(hours=8)))
+        return (bj - timedelta(hours=5)).date().isoformat()
+
+    def _checkpoint_path(self) -> Path:
+        raw = str(((self.cfg.get("safety", {}) or {}).get("checkpoint_path") or "")).strip()
+        if raw and raw != "logs/checkpoint.json":
+            p = Path(raw)
+            return p if p.is_absolute() else (self.base_dir / p)
+        return self.log_dir / "checkpoint.json"
+
+    def get_dashboard_stats(self) -> Dict[str, Any]:
+        hist = self.history_store.load_all()
+        today_str = time.strftime("%Y-%m-%d")
+        game_day = self._current_game_day()
+        today_runs = [r for r in hist if str(r.get("started_at", "")).startswith(today_str)]
+        today_ok = sum(int((r.get("stats") or {}).get("ok", 0)) for r in today_runs)
+
+        last_run = hist[-1] if hist else None
+        last_res_delta = "-"
+        last_resources: Dict[str, Any] = {}
+        if isinstance(last_run, dict):
+            rb = last_run.get("resources_before") or {}
+            ra = last_run.get("resources_after") or {}
+            last_res_delta = self.history_store.format_resource_delta(rb, ra)
+            last_resources = {**rb, **{k: v for k, v in ra.items() if v not in (None, "", "?")}}
+
+        completed_ids: List[str] = []
+        cp_path = self._checkpoint_path()
+        if cp_path.is_file():
+            try:
+                cp_data = json.loads(cp_path.read_text(encoding="utf-8"))
+                days = cp_data.get("days") if isinstance(cp_data, dict) else {}
+                if isinstance(days, dict):
+                    bucket = days.get(game_day) or days.get(today_str) or {}
+                    if isinstance(bucket, dict):
+                        completed_ids = sorted(
+                            tid for tid, rec in bucket.items()
+                            if not str(tid).startswith("_") and isinstance(rec, dict) and rec.get("status") == "ok"
+                        )
+            except Exception:
+                pass
+
+        return {
+            "total_runs": len(hist),
+            "today_runs": len(today_runs),
+            "today_ok_modules": today_ok,
+            "game_day": game_day,
+            "today_completed_ids": completed_ids,
+            "last_run_at": str(last_run.get("started_at", "")) if isinstance(last_run, dict) else "",
+            "last_run_duration": float(last_run.get("duration_sec", 0.0)) if isinstance(last_run, dict) else 0.0,
+            "last_run_mode": str(last_run.get("mode", "")) if isinstance(last_run, dict) else "",
+            "last_resource_delta": last_res_delta,
+            "last_resources": last_resources,
+            "storage": get_storage_stats(self.log_dir),
+        }
 
     def _attach_log_handler(self) -> None:
         root_logger = logging.getLogger("nmd3")
@@ -291,10 +373,7 @@ class UIBackend:
             conn_badge = dict(self._conn_badge)
             logs = list(self._log_ring[-250:])
 
-        hist = self.history_store.load_all()
-        today_str = time.strftime("%Y-%m-%d")
-        today_runs = [r for r in hist if str(r.get("started_at", "")).startswith(today_str)]
-        today_ok = sum(int((r.get("stats") or {}).get("ok", 0)) for r in today_runs)
+        stats_summary = self.get_dashboard_stats()
 
         return {
             "app_version": app_version.APP_VERSION,
@@ -320,11 +399,7 @@ class UIBackend:
                 "probe_running": self._probe_running,
                 "test_running": self._test_running,
             },
-            "stats_summary": {
-                "total_runs": len(hist),
-                "today_runs": len(today_runs),
-                "today_ok_modules": today_ok,
-            },
+            "stats_summary": stats_summary,
             "logs": logs,
         }
 
@@ -597,6 +672,7 @@ class UIBackend:
                     self._set_conn_badge("idle", "已就绪")
                     summary_payload.update({"status": "idle", "title": "已就绪", "detail": ""})
                 self.broadcast("run_finished", summary_payload)
+                self.broadcast("dashboard_stats", self.get_dashboard_stats())
 
         t = threading.Thread(target=_worker, name="nmd3-ui-runner", daemon=True)
         self.worker_thread = t
@@ -689,17 +765,34 @@ class UIBackend:
             self._probe_running = False
 
     def clean_screenshots(self) -> Dict[str, Any]:
-        removed = 0
-        for sub in ("rewards", "errors"):
-            d = self.log_dir / sub
-            if d.exists():
-                for f in d.glob("*.png"):
-                    try:
-                        f.unlink()
-                        removed += 1
-                    except OSError:
-                        pass
-        return {"ok": True, "removed": removed}
+        res = deep_clean_screenshots_and_cache(self.log_dir)
+        stats = self.get_dashboard_stats()
+        self.broadcast("dashboard_stats", stats)
+        logger.info("已深度清理 %d 个无用截图与缓存文件，释放 %.2f MB 磁盘空间", res["removed"], res["freed_mb"])
+        return {"ok": True, "removed": res["removed"], "freed_mb": res["freed_mb"], "stats_summary": stats}
+
+    def reset_today_checkpoint(self) -> Dict[str, Any]:
+        cp_path = self._checkpoint_path()
+        cleared = 0
+        if cp_path.is_file():
+            try:
+                data = json.loads(cp_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("days"), dict):
+                    gday = self._current_game_day()
+                    tday = time.strftime("%Y-%m-%d")
+                    for dk in {gday, tday}:
+                        bucket = data["days"].pop(dk, None)
+                        if isinstance(bucket, dict):
+                            cleared += len(bucket)
+                    tmp = cp_path.with_suffix(".json.tmp")
+                    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
+                    os.replace(tmp, cp_path)
+            except Exception as exc:
+                raise RuntimeError(f"重置打卡记录失败: {exc}") from exc
+        stats = self.get_dashboard_stats()
+        self.broadcast("dashboard_stats", stats)
+        logger.info("已重置今日打卡记录 (%d 项)，下次执行将重新全量巡检", cleared)
+        return {"ok": True, "cleared": cleared, "stats_summary": stats}
 
     def clear_redeem_ledger(self) -> Dict[str, Any]:
         from nmd3.core.gift_codes import GiftCodeLedger
@@ -897,6 +990,8 @@ def _make_handler(backend: UIBackend, shutdown_fn):
                 return
             if path == "/api/bootstrap":
                 self._send_json(200, backend.get_bootstrap())
+            elif path == "/api/dashboard/stats":
+                self._send_json(200, backend.get_dashboard_stats())
             elif path == "/api/history":
                 self._send_json(200, backend.get_history())
             elif path == "/api/license/status":
@@ -965,6 +1060,8 @@ def _make_handler(backend: UIBackend, shutdown_fn):
                     self._send_json(200, backend.probe_emulator())
                 elif path == "/api/tools/clean_screenshots":
                     self._send_json(200, backend.clean_screenshots())
+                elif path == "/api/tools/reset_checkpoint":
+                    self._send_json(200, backend.reset_today_checkpoint())
                 elif path == "/api/tools/clear_redeem_ledger":
                     self._send_json(200, backend.clear_redeem_ledger())
                 elif path == "/api/tools/open_folder":

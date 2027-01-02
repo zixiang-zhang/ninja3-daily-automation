@@ -1613,6 +1613,17 @@ class DailyRunner:
                     except Exception:
                         pass
             self._log_summary(results, res_before, res_after)
+            if bool((self.cfg.get("logging", {}) or {}).get("auto_clean_screenshots", True)):
+                try:
+                    from nmd3.core.cleanup import auto_prune_runtime_artifacts
+                    pruned = auto_prune_runtime_artifacts(self.log_dir)
+                    if pruned.get("removed", 0) > 0:
+                        logger.info(
+                            "[自动清理] 已清理 %d 个过期截图/日志，释放 %.2f MB 空间",
+                            pruned["removed"], pruned["freed_mb"],
+                        )
+                except Exception:
+                    pass
         return results
 
     def _remember_safe_daily_retry(self, cls, res):

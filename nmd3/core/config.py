@@ -541,6 +541,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "level": "INFO",
         "save_reward_screenshots": True,
         "save_error_screenshots": True,
+        "auto_clean_screenshots": True,
         "log_dir": "logs",
     },
 }
