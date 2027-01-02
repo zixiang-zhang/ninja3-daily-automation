@@ -78,8 +78,15 @@ public partial class MainWindow : SukiWindow
     public List<JsonObject> TestSpecs { get; set; } = new();
     public JsonObject TestHistory { get; set; } = new();
     public string SelectedTestId { get; set; } = "";
-    public string TestOutputText { get; set; } = "选择左侧模块并点击「离线检查 / 演练 / 实机单跑」查看黑盒测试报告。";
+    public string TestSearch { get; set; } = "";
+    public string TestExpectation { get; set; } = "";
+    public string TestJudgeNote { get; set; } = "";
+    public Dictionary<string, Dictionary<string, JsonNode?>> TestOverrides { get; } = new();
+    public Dictionary<string, bool> TestSubpanelExpanded { get; } = new();
+    public string TestOutputText { get; set; } = "选择左侧模块后，右侧即刻展开其临时参数面板，点击「离线检查 / 演练 / 实机单跑」查看黑盒测试报告。";
     public bool TestRunning { get; set; }
+    private Action<string>? _devTestLogSink;
+    public void BindDevTestLogSink(Action<string>? sink) => _devTestLogSink = sink;
 
     private static readonly (string Key, string Label, string IconData, bool DevOnly)[] NavSpecs =
     {
@@ -307,12 +314,19 @@ public partial class MainWindow : SukiWindow
                 ("events", null, "逆袭悬赏", "events_counter", false),
                 ("history", null, null, "history", false),
                 ("settings", null, null, "settings", true),
-                ("dev_test", null, null, "dev_test", false),
+                ("dev_test", null, null, "dev_test", true),
             };
             foreach (var r in routes)
             {
                 Navigate(r.Page, r.Sub, r.Sea);
                 await Settle(140);
+                if (r.Page == "dev_test")
+                {
+                    await Settle(160);
+                    SelectedTestId = "bounty_daily";
+                    RefreshPage();
+                    await Settle(140);
+                }
                 AuditCombos(r.Tag);
                 if (_dirty) errors.Add($"SPURIOUS_DIRTY[{r.Tag}]");
                 if (r.Shot) RenderShot(r.Tag);
@@ -330,7 +344,7 @@ public partial class MainWindow : SukiWindow
             bool origMail = dailyChecks[0].IsChecked == true;
             dailyChecks[0].IsChecked = !origMail;
 
-            // Navigate to Combat -> Duel, mutate 3V3 ComboBox & NumericUpDown
+            // Navigate to Combat -> Duel, mutate 3V3 & Arena ComboBoxes
             Navigate("combat", "duel");
             await Settle(120);
             var duelRoot = (ILogical)PageHost.Content!;
@@ -338,17 +352,15 @@ public partial class MainWindow : SukiWindow
             // duelCombos[0] = arena.difficulty (0 -> 1 = 疾风模式), duelCombos[2] = mode_3v3.card_group (3 -> 1 = 卡组2)
             duelCombos[0].SelectedIndex = 1;
             duelCombos[2].SelectedIndex = 1;
-            var duelNuds = duelRoot.GetLogicalDescendants().OfType<NumericUpDown>().ToList();
-            duelNuds[0].Text = "12";
 
-            // Navigate to Events -> 拟态特训, mutate difficulty combo & switch & min_sell_price
+            // Navigate to Events -> 拟态特训, mutate difficulty combo & typed NumericUpDown Text
             Navigate("events", null, "拟态特训");
             await Settle(120);
             var evRoot = (ILogical)PageHost.Content!;
             var mimicCombo = evRoot.GetLogicalDescendants().OfType<ComboBox>().Last();
             mimicCombo.SelectedIndex = 1; // 标准
             var mimicNud = evRoot.GetLogicalDescendants().OfType<NumericUpDown>().First();
-            mimicNud.Value = 450;
+            mimicNud.Text = "450";
 
             // Navigate to Settings (flushes auto-save!) and wait for save
             Navigate("settings");
@@ -367,10 +379,8 @@ public partial class MainWindow : SukiWindow
             Navigate("combat", "duel");
             await Settle(120);
             var duelCombos2 = ((ILogical)PageHost.Content!).GetLogicalDescendants().OfType<ComboBox>().ToList();
-            var duelNuds2 = ((ILogical)PageHost.Content!).GetLogicalDescendants().OfType<NumericUpDown>().ToList();
             if (duelCombos2[0].SelectedIndex != 1) errors.Add($"DUEL_COMBO0_LOST got={duelCombos2[0].SelectedIndex}");
             if (duelCombos2[2].SelectedIndex != 1) errors.Add($"DUEL_COMBO2_LOST got={duelCombos2[2].SelectedIndex}");
-            if ((int)(duelNuds2[0].Value ?? 0) != 12) errors.Add($"DUEL_NUD_TYPED_LOST got={duelNuds2[0].Value}");
 
             // Re-visit Events -> 拟态特训 and assert edits survived!
             Navigate("events", null, "拟态特训");
@@ -529,7 +539,11 @@ public partial class MainWindow : SukiWindow
                     break;
                 case "test_log":
                     TestOutputText += (data?["line"]?.GetValue<string>() ?? "") + Environment.NewLine;
-                    if (_activePage == "dev_test") RefreshPage();
+                    if (_activePage == "dev_test")
+                    {
+                        if (_devTestLogSink != null) _devTestLogSink(TestOutputText);
+                        else RefreshPage();
+                    }
                     break;
                 case "test_finished":
                     TestRunning = false;
@@ -723,6 +737,7 @@ public partial class MainWindow : SukiWindow
     public void RefreshPage()
     {
         _dashboardClockTick = null;
+        _devTestLogSink = null;
         PageHost.Content = _activePage switch
         {
             "dashboard" => _pages.BuildDashboard(),

@@ -3507,13 +3507,11 @@ class Mode3v3Task(BaseTask):
         task_count = self.parse_task_count(m3.get("task_count", "5"))
         limit_min = self.parse_time_limit_minutes(m3.get("time_limit", "90分钟"))
         deadline = time.time() + limit_min * 60 if limit_min > 0 else None
-        try:
-            max_matches = max(1, min(20, int(m3.get("max_matches", 8))))
-        except (TypeError, ValueError):
-            max_matches = 8
+        # Stopped cleanly by daily task_count / time_limit / closing window; 60 is only an internal runaway guard.
+        safety_loop_cap = 60
 
         played = 0
-        while played < max_matches:
+        while played < safety_loop_cap:
             # Missing/failed daily pane OCR is not proof of unfinished work.
             # Do not enter another real match until at least one task read succeeds.
             if not daily_verified or not progress:

@@ -239,6 +239,49 @@ class TestSukiUIServer(unittest.TestCase):
         self.assertEqual(dash["last_resources"]["忍币"], "361万")
         self.assertIn("_clan_war_done", dash["today_schedule_records"])
 
+    def test_dev_test_specs_expose_option_widgets_and_temp_overrides(self) -> None:
+        import time as _t
+
+        st, _, raw = self._req("/api/tests/specs", token=self.token)
+        self.assertEqual(st, 200)
+        payload = json.loads(raw.decode("utf-8"))
+        by_id = {s["task_id"]: s for s in payload["specs"]}
+        self.assertIn("bounty_daily", by_id)
+        self.assertIn("shop_all", by_id)
+        self.assertIn("region_hangup", by_id)
+        self.assertIn("village_trial", by_id)
+
+        bounty_opts = {o["path"]: o for o in by_id["bounty_daily"]["options"]}
+        self.assertGreaterEqual(len(bounty_opts), 10)
+        self.assertEqual(bounty_opts["assembly.bounty.target_grades"]["kind"], "multicheck")
+        self.assertEqual(bounty_opts["assembly.bounty.ss_plus_min_star"]["kind"], "choice")
+        self.assertEqual(bounty_opts["assembly.bounty.camp_ss_plus_minutes"]["kind"], "int")
+        self.assertTrue(by_id["shop_all"]["has_mystery_subpanel"])
+        self.assertTrue(by_id["region_hangup"]["has_seasonal_subpanel"])
+        self.assertEqual(by_id["village_trial"]["options"][0]["kind"], "slots")
+
+        # Run dry test with temporary override; verify saved cfg is untouched
+        orig_min = self.server.backend.cfg["assembly"]["bounty"]["ss_plus_min_star"]
+        override_val = 4 if orig_min != 4 else 3
+        st_r, _, raw_r = self._req(
+            "/api/tests/run",
+            method="POST",
+            body={
+                "task_id": "bounty_daily",
+                "mode": "dry",
+                "overrides": {"assembly.bounty.ss_plus_min_star": override_val},
+                "expectation": "验证临时参数生效且不改日常配置",
+            },
+            token=self.token,
+        )
+        self.assertEqual(st_r, 200)
+        self.assertTrue(json.loads(raw_r.decode("utf-8"))["started"])
+        deadline = _t.monotonic() + 8.0
+        while self.server.backend._test_running and _t.monotonic() < deadline:
+            _t.sleep(0.05)
+        self.assertFalse(self.server.backend._test_running)
+        self.assertEqual(self.server.backend.cfg["assembly"]["bounty"]["ss_plus_min_star"], orig_min)
+
 
 if __name__ == "__main__":
     unittest.main()

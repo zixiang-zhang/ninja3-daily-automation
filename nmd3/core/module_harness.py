@@ -27,7 +27,7 @@ import json
 import logging
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -35,6 +35,7 @@ from nmd3.core.navigator import StopRequested
 from nmd3.core.runner import TASK_CLASSES, DailyRunner, get_task_registry
 
 logger = logging.getLogger("nmd3.module_harness")
+CN_TZ = timezone(timedelta(hours=8))
 
 MODES = ("inspect", "dry", "live")
 MODE_LABELS = {"inspect": "离线检查", "dry": "演练", "live": "实机单跑"}
@@ -136,7 +137,7 @@ def _safe_report_name(value: Any) -> str:
 def _save_report(report: Dict[str, Any], base_dir: str | Path, cfg: Optional[dict]) -> str:
     folder = report_dir(base_dir, cfg)
     folder.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    stamp = datetime.now(CN_TZ).strftime("%Y%m%d_%H%M%S_%f")[:-3]
     path = folder / f"{_safe_report_name(report['task_id'])}_{_safe_report_name(report['mode'])}_{stamp}.json"
     report["report_path"] = str(path)
     path.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -205,8 +206,9 @@ class _LogCapture(logging.Handler):
         super().__init__(level=logging.INFO)
         self._sink = sink
         self._on_log = on_log
-        self.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s",
-                                            datefmt="%H:%M:%S"))
+        fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
+        fmt.converter = lambda ts: datetime.fromtimestamp(ts, CN_TZ).timetuple()
+        self.setFormatter(fmt)
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -363,7 +365,6 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
         ("duel.mode_3v3.auto_match_enabled", "自动匹配打满任务"),
         ("duel.mode_3v3.relay_enabled", "阵亡自动接力"),
         ("duel.mode_3v3.auto_like_teammates", "结算自动给队友点赞"),
-        ("duel.mode_3v3.max_matches", "单次上限(场)"),
     ],
     "clan_daily": [
         ("clan.pray_free", "免费祈福(0/5)"),
@@ -569,7 +570,6 @@ MODULE_OPTION_WIDGETS: Dict[str, Dict[str, Any]] = {
         "choices": [(x, x) for x in ("新手", "普通", "精锐", "困难", "危险", "噩梦", "无双", "天元")],
         "width": 8,
     },
-    "duel.mode_3v3.max_matches": {"kind": "int", "lo": 1, "hi": 20, "step": 1},
     # 家族与深渊
     "clan.pray_jade_count": {"kind": "int", "lo": 0, "hi": 4, "step": 1},
     "clan.prep_no_progress_rounds": {"kind": "int", "lo": 1, "hi": 5, "step": 1},
@@ -836,7 +836,7 @@ def _save_failure_bundle(report: Dict[str, Any], base_dir, cfg) -> str:
 
     log_dir = Path(base_dir) / str(
         (cfg.get("logging", {}) or {}).get("log_dir", "logs") or "logs")
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.now(CN_TZ).strftime("%Y%m%d_%H%M%S")
     bundle = log_dir / "failure_bundles" / f"{stamp}_{_safe_report_name(report['task_id'])}"
     bundle.mkdir(parents=True, exist_ok=True)
     (bundle / "report.json").write_text(
@@ -885,7 +885,7 @@ def run_module_test(
     overrides 为临时选项覆盖（config 点路径 -> 值）：只应用到本次
     测试的配置副本，绝不写回配置文件；报告记录生效选项与改动。
     """
-    started = datetime.now()
+    started = datetime.now(CN_TZ)
     t0 = time.monotonic()
     cfg = cfg if isinstance(cfg, dict) else {}
     overrides = dict(overrides or {})
@@ -926,7 +926,7 @@ def run_module_test(
         report["verdict"] = verdict
         report["verdict_label"] = VERDICT_LABELS.get(verdict, verdict)
         report["summary"] = summary
-        report["finished_at"] = datetime.now().isoformat(timespec="seconds")
+        report["finished_at"] = datetime.now(CN_TZ).isoformat(timespec="seconds")
         report["duration_sec"] = round(time.monotonic() - t0, 2)
         if save_report:
             try:
@@ -1088,7 +1088,7 @@ def run_many_module_tests(
         tid = str(tid).strip()
         if tid and tid not in ordered:
             ordered.append(tid)
-    started = datetime.now()
+    started = datetime.now(CN_TZ)
     t0 = time.monotonic()
     reports: List[Dict[str, Any]] = []
     stopped = False
@@ -1126,7 +1126,7 @@ def run_many_module_tests(
         "mode": mode,
         "mode_label": MODE_LABELS.get(mode, mode),
         "started_at": started.isoformat(timespec="seconds"),
-        "finished_at": datetime.now().isoformat(timespec="seconds"),
+        "finished_at": datetime.now(CN_TZ).isoformat(timespec="seconds"),
         "duration_sec": round(time.monotonic() - t0, 2),
         "total": len(reports),
         "counts": counts,
@@ -1138,7 +1138,7 @@ def run_many_module_tests(
         try:
             folder = report_dir(base_dir, cfg)
             folder.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+            stamp = datetime.now(CN_TZ).strftime("%Y%m%d_%H%M%S_%f")[:-3]
             path = folder / f"batch_{_safe_report_name(mode)}_{stamp}.json"
             batch["report_path"] = str(path)
             path.write_text(json.dumps(batch, ensure_ascii=False, indent=1),

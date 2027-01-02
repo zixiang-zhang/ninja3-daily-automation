@@ -59,11 +59,16 @@ from nmd3.core.license import (
     is_compiled_release,
 )
 from nmd3.core.module_harness import (
+    MODULE_FRONT_PAGE,
+    MODULE_OPTION_SPECS,
+    MODULE_OPTION_WIDGETS,
     format_report_text,
+    get_cfg_path,
     list_module_specs,
     load_history as load_test_history,
     record_user_verdict,
     run_module_test,
+    spend_override_warnings,
 )
 from nmd3.core.navigator import StopRequested
 from nmd3.core.runner import TASK_CLASSES, DailyRunner
@@ -986,10 +991,85 @@ class UIBackend:
         threading.Thread(target=_dl_worker, daemon=True).start()
         return {"ok": True, "started": True}
 
-    def get_test_specs(self) -> Dict[str, Any]:
-        return {"specs": list_module_specs(), "history": load_test_history(self.base_dir, self.cfg)}
+    @staticmethod
+    def _map_front_page(task_id: str) -> Dict[str, Any]:
+        legacy = MODULE_FRONT_PAGE.get(task_id)
+        if not legacy:
+            return {"view": "daily", "sub_tab": None, "label": "常规日常"}
+        key, lbl = legacy
+        if key == "shop_summon":
+            return {"view": "shop", "sub_tab": None, "label": lbl}
+        if key == "region":
+            return {"view": "events", "sub_tab": None, "label": "活动地区"}
+        if key == "combat_hubs":
+            if task_id in ("clan_daily", "clan_league", "abyss_card_timing"):
+                return {"view": "combat", "sub_tab": "clan", "label": "悬赏竞技 · 家族/深渊"}
+            if task_id in ("arena_daily", "mode_3v3", "wudao_dahui", "juesheng_xialu"):
+                return {"view": "combat", "sub_tab": "duel", "label": "悬赏竞技 · 竞技场/3V3"}
+            if task_id in ("workshop_daily", "snow_realm_event", "snow_realm_daily"):
+                return {"view": "combat", "sub_tab": "workshop", "label": "悬赏竞技 · 工坊/雪落"}
+            if task_id == "weekend_event":
+                return {"view": "events", "sub_tab": None, "label": "活动地区 · 周末活动"}
+            return {"view": "combat", "sub_tab": "bounty", "label": "悬赏竞技 · 悬赏令"}
+        return {"view": "daily", "sub_tab": None, "label": lbl}
 
-    def run_single_test(self, task_id: str, mode: str = "inspect") -> Dict[str, Any]:
+    def _build_option_descriptors(self, task_id: str) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for path, label in MODULE_OPTION_SPECS.get(task_id, []):
+            w = MODULE_OPTION_WIDGETS.get(path, {})
+            val = get_cfg_path(self.cfg, path)
+            kind = str(w.get("kind") or "")
+            if not kind:
+                if isinstance(val, bool) or val is None:
+                    kind = "bool"
+                elif isinstance(val, int):
+                    kind = "int"
+                elif isinstance(val, (list, tuple)):
+                    kind = "list_str"
+                else:
+                    kind = "text"
+            desc: Dict[str, Any] = {
+                "path": path,
+                "label": label,
+                "kind": kind,
+                "default": val,
+                "wide": bool(w.get("wide", False)),
+                "placeholder": str(w.get("placeholder", "")),
+            }
+            if kind == "int":
+                desc["lo"] = int(w.get("lo", 0))
+                desc["hi"] = int(w.get("hi", 999))
+                desc["step"] = int(w.get("step", 1))
+            elif kind in ("choice", "multicheck"):
+                desc["choices"] = [
+                    {"value": raw, "label": str(lbl)}
+                    for raw, lbl in w.get("choices", ())
+                ]
+            elif kind == "slots":
+                desc["count"] = int(w.get("count", 6))
+                desc["choices"] = [str(c) for c in w.get("choices", ())]
+            out.append(desc)
+        return out
+
+    def get_test_specs(self) -> Dict[str, Any]:
+        specs = []
+        for sp in list_module_specs():
+            tid = str(sp.get("task_id") or "")
+            enriched = dict(sp)
+            enriched["options"] = self._build_option_descriptors(tid)
+            enriched["front_page"] = self._map_front_page(tid)
+            enriched["has_mystery_subpanel"] = tid in ("shop_all", "mystery_shop")
+            enriched["has_seasonal_subpanel"] = tid == "region_hangup"
+            specs.append(enriched)
+        return {"specs": specs, "history": load_test_history(self.base_dir, self.cfg)}
+
+    def run_single_test(
+        self,
+        task_id: str,
+        mode: str = "inspect",
+        overrides: Optional[Dict[str, Any]] = None,
+        expectation: str = "",
+    ) -> Dict[str, Any]:
         if self.is_running() or self._probe_running or self._test_running:
             raise RuntimeError("已有任务或测试正在运行，请先停止")
         if mode not in ("inspect", "dry", "live"):
@@ -997,13 +1077,21 @@ class UIBackend:
         self._test_running = True
         self.stop_event.clear()
         run_cfg = copy.deepcopy(self.cfg)
+        clean_overrides = dict(overrides) if isinstance(overrides, dict) else {}
+        warnings = spend_override_warnings(clean_overrides)
 
         def _worker():
             try:
+                if warnings:
+                    for w in warnings:
+                        self.broadcast("test_log", {"task_id": task_id, "line": f"[临时参数提示] {w}"})
                 report = run_module_test(
                     task_id, run_cfg, self.base_dir, mode=mode,
+                    expectation=str(expectation or ""),
+                    overrides=clean_overrides or None,
                     stop_check=self.stop_event.is_set,
                     on_log=lambda line: self.broadcast("test_log", {"task_id": task_id, "line": line}),
+                    on_screenshot=self.update_preview,
                 )
                 report["formatted_text"] = format_report_text(report)
                 self.broadcast("test_finished", {"ok": True, "report": report, "history": load_test_history(self.base_dir, self.cfg)})
@@ -1013,7 +1101,7 @@ class UIBackend:
                 self._test_running = False
 
         threading.Thread(target=_worker, daemon=True).start()
-        return {"ok": True, "started": True}
+        return {"ok": True, "started": True, "spend_warnings": warnings}
 
     def judge_test(self, task_id: str, verdict: str, note: str = "") -> Dict[str, Any]:
         entry = record_user_verdict(task_id, verdict, note, self.base_dir, self.cfg)
@@ -1184,7 +1272,12 @@ def _make_handler(backend: UIBackend, shutdown_fn):
                     if getattr(app_version, "HIDE_DEV_TABS", False):
                         self._send_json(403, {"ok": False, "error": "dev_disabled"})
                         return
-                    self._send_json(200, backend.run_single_test(str(body.get("task_id") or ""), str(body.get("mode") or "inspect")))
+                    self._send_json(200, backend.run_single_test(
+                        str(body.get("task_id") or ""),
+                        str(body.get("mode") or "inspect"),
+                        overrides=body.get("overrides") if isinstance(body.get("overrides"), dict) else None,
+                        expectation=str(body.get("expectation") or ""),
+                    ))
                 elif path == "/api/tests/judge":
                     if getattr(app_version, "HIDE_DEV_TABS", False):
                         self._send_json(403, {"ok": False, "error": "dev_disabled"})

@@ -828,15 +828,31 @@ public sealed class PageFactory
             FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI"),
             Foreground = new SolidColorBrush(Color.Parse("#2563EB"))
         };
-        var resetBar = new ProgressBar { Minimum = 0, Maximum = 100, Height = 5 };
+        var resetBar = new ProgressBar { Minimum = 0, Maximum = 100, Height = 5, ShowProgressText = false };
         var resetTop = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         resetTop.Children.Add(new TextBlock { Text = "距次日 05:00 刷新", FontSize = 11.4, FontWeight = FontWeight.Medium, VerticalAlignment = VerticalAlignment.Center });
         Grid.SetColumn(resetCountdownTb, 1); resetTop.Children.Add(resetCountdownTb);
-        var resetFoot = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+
+        var weeklyCountdownTb = new TextBlock
+        {
+            FontSize = 12, FontWeight = FontWeight.Bold,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI"),
+            Foreground = new SolidColorBrush(Color.Parse("#7C3AED"))
+        };
+        var weeklyResetBar = new ProgressBar
+        {
+            Minimum = 0, Maximum = 100, Height = 5, ShowProgressText = false,
+            Foreground = new SolidColorBrush(Color.Parse("#7C3AED"))
+        };
+        var weeklyTop = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(0, 3, 0, 0) };
+        weeklyTop.Children.Add(new TextBlock { Text = "距周日 05:00 周刷新", FontSize = 11.4, FontWeight = FontWeight.Medium, VerticalAlignment = VerticalAlignment.Center });
+        Grid.SetColumn(weeklyCountdownTb, 1); weeklyTop.Children.Add(weeklyCountdownTb);
+
+        var resetFoot = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(0, 2, 0, 0) };
         resetFoot.Children.Add(new TextBlock { Text = $"今日已打 {doneQuickCount} / {Math.Max(1, enabledQuickCount)} 板块", FontSize = 10.6, Opacity = 0.62 });
         var histCountTb = new TextBlock { Text = $"累计 {totalRuns} 份战报", FontSize = 10.6, Opacity = 0.62 };
         Grid.SetColumn(histCountTb, 1); resetFoot.Children.Add(histCountTb);
-        var resetBox = TouchBox(new StackPanel { Spacing = 6, Children = { resetTop, resetBar, resetFoot } }, new Thickness(11, 9), default, 10);
+        var resetBox = TouchBox(new StackPanel { Spacing = 5, Children = { resetTop, resetBar, weeklyTop, weeklyResetBar, resetFoot } }, new Thickness(11, 9), default, 10);
 
         var resHeader = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         resHeader.Children.Add(new TextBlock { Text = "账号资源与刷新态势", FontSize = 13.8, FontWeight = FontWeight.Bold, VerticalAlignment = VerticalAlignment.Center });
@@ -1168,6 +1184,22 @@ public sealed class PageFactory
             resetCountdownTb.Text = $"余 {(int)rem.TotalHours:00}h {rem.Minutes:00}m";
             resetBar.Value = Math.Clamp((24.0 - rem.TotalHours) / 24.0 * 100.0, 0, 100);
 
+            // Official weekly reset in NMD3: Sunday 05:00 Beijing Time (verified in 限购商店 & 备战副本)
+            DateTime nextWeeklyRst;
+            if (nowBj.DayOfWeek == DayOfWeek.Sunday && nowBj.Hour < 5)
+            {
+                nextWeeklyRst = nowBj.Date.AddHours(5);
+            }
+            else
+            {
+                int daysToSun = (7 - (int)nowBj.DayOfWeek) % 7;
+                if (daysToSun == 0) daysToSun = 7;
+                nextWeeklyRst = nowBj.Date.AddDays(daysToSun).AddHours(5);
+            }
+            var remW = nextWeeklyRst - nowBj;
+            weeklyCountdownTb.Text = $"余 {remW.Days}d {remW.Hours:00}h {remW.Minutes:00}m";
+            weeklyResetBar.Value = Math.Clamp((168.0 - remW.TotalHours) / 168.0 * 100.0, 0, 100);
+
             if (_win.IsRunning)
             {
                 double nowTs = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -1442,7 +1474,6 @@ public sealed class PageFactory
             m3Row.Children.Add(ComboField("难度", "duel.mode_3v3.difficulty", new[] { "新手", "普通", "精锐", "困难", "危险", "噩梦", "无双", "天元" }, "困难"));
             m3Row.Children.Add(ComboField("任务数", "duel.mode_3v3.task_count", new[] { "1", "2", "3", "4", "5" }, "5"));
             m3Row.Children.Add(ComboField("任务限时", "duel.mode_3v3.time_limit", new[] { "50分钟", "60分钟", "70分钟", "80分钟", "90分钟", "120分钟", "不限时" }, "90分钟"));
-            m3Row.Children.Add(NumField("单次上限", "duel.mode_3v3.max_matches", 1, 20, 8, "场"));
             m3Body.Children.Add(m3Row);
             m3Body.Children.Add(GridCols(3,
                 Chk("限定活动领奖", "duel.mode_3v3.claim_limited", true),
@@ -2107,86 +2138,594 @@ public sealed class PageFactory
 
     /* ==================== PAGE 8: 单模块调试 (Dev Test Harness) ==================== */
 
+    private static bool JsonEquals(JsonNode? a, JsonNode? b)
+    {
+        if (a == null && b == null) return true;
+        if (a == null || b == null) return false;
+        return a.ToJsonString() == b.ToJsonString();
+    }
+
     public Control BuildDevTest()
     {
+        bool isDark = Application.Current?.ActualThemeVariant == Avalonia.Styling.ThemeVariant.Dark;
         var specs = _win.TestSpecs;
-        var split = new Grid { ColumnDefinitions = new ColumnDefinitions("255,*") };
+        var split = new Grid { ColumnDefinitions = new ColumnDefinitions("268,12,*") };
 
-        var list = new StackPanel { Spacing = 4, Margin = new Thickness(0, 0, 10, 0) };
+        // ---- Left column: Search + scrollable module list ----
+        var leftCol = new StackPanel { Spacing = 8 };
+        var searchTb = new TextBox { Text = _win.TestSearch, Watermark = "搜索模块名或 task_id..." };
+        searchTb.TextChanged += (_, _) =>
+        {
+            var q = searchTb.Text ?? "";
+            if (q == _win.TestSearch) return;
+            _win.TestSearch = q;
+            _win.RefreshPage();
+        };
+        leftCol.Children.Add(searchTb);
+
+        string qLow = (_win.TestSearch ?? "").Trim().ToLowerInvariant();
+        var list = new StackPanel { Spacing = 4 };
         foreach (var sp in specs)
         {
             var tid = sp["task_id"]?.GetValue<string>() ?? "";
             var name = sp["display_name"]?.GetValue<string>() ?? tid;
+            if (!string.IsNullOrEmpty(qLow) && !name.ToLowerInvariant().Contains(qLow) && !tid.ToLowerInvariant().Contains(qLow))
+                continue;
             var verdict = _win.TestHistory[tid]?["verdict"]?.GetValue<string>() ?? "";
+            int optCnt = (sp["options"] as JsonArray)?.Count ?? 0;
+            int ovCnt = _win.TestOverrides.TryGetValue(tid, out var ovMap) ? ovMap.Count : 0;
             bool sel = tid == _win.SelectedTestId;
+
+            var rowGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+            var leftTxt = new StackPanel
+            {
+                Spacing = 1,
+                Margin = new Thickness(0, 0, 6, 0),
+                Children =
+                {
+                    new TextBlock { Text = name, FontSize = 11.8, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
+                    new TextBlock { Text = optCnt > 0 ? $"{tid} · {optCnt}项参数" : tid, FontSize = 10.2, Opacity = 0.62, TextTrimming = TextTrimming.CharacterEllipsis }
+                }
+            };
+            var badges = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+            if (ovCnt > 0)
+                badges.Children.Add(Badge($"改{ovCnt}", "#2563EB", "#1F2563EB"));
+            if (!string.IsNullOrEmpty(verdict))
+            {
+                var (vTxt, vFg, vBg) = verdict switch
+                {
+                    "pass" => ("通过", "#059669", "#1C10B981"),
+                    "partial" => ("部分", "#D97706", "#1FF59E0B"),
+                    "fail" or "error" => ("失败", "#DC2626", "#1ADC2626"),
+                    "skipped" => ("跳过", "#64748B", "#1664748B"),
+                    _ => (verdict, "#64748B", "#1664748B")
+                };
+                badges.Children.Add(Badge(vTxt, vFg, vBg));
+            }
+            Grid.SetColumn(leftTxt, 0); Grid.SetColumn(badges, 1);
+            rowGrid.Children.Add(leftTxt); rowGrid.Children.Add(badges);
 
             var b = new Button
             {
-                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left,
-                Padding = new Thickness(10, 7), CornerRadius = new CornerRadius(9), Classes = { sel ? "Flat" : "Basic" },
-                Content = new StackPanel
-                {
-                    Spacing = 1,
-                    Children =
-                    {
-                        new TextBlock { Text = string.IsNullOrEmpty(verdict) ? name : $"{name} [{verdict}]", FontSize = 11.8, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
-                        new TextBlock { Text = tid, FontSize = 10.5, Opacity = 0.65 }
-                    }
-                }
+                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(9, 6.5), CornerRadius = new CornerRadius(9), Classes = { sel ? "Flat" : "Basic" },
+                Content = rowGrid
             };
-            b.Click += (_, _) => { _win.SelectedTestId = tid; _win.RefreshPage(); };
+            var capTid = tid;
+            b.Click += (_, _) => { _win.SelectedTestId = capTid; _win.RefreshPage(); };
             list.Children.Add(b);
         }
-
-        var right = new StackPanel { Spacing = 8 };
-        var bar = new WrapPanel { Orientation = Orientation.Horizontal };
-        Button TBtn(string lbl, string cls, Action click)
+        leftCol.Children.Add(new ScrollViewer
         {
-            var b = new Button { Content = lbl, Padding = new Thickness(11, 5), Margin = new Thickness(0, 0, 6, 4), CornerRadius = new CornerRadius(12), IsEnabled = !_win.TestRunning };
+            MaxHeight = 610,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Content = list
+        });
+
+        // ---- Right column: Selected module header + DYNAMIC PARAMETER EDITOR + actions + live report ----
+        var right = new StackPanel { Spacing = 10 };
+        var curSpec = specs.FirstOrDefault(s => (s["task_id"]?.GetValue<string>() ?? "") == _win.SelectedTestId)
+                      ?? specs.FirstOrDefault();
+        string curTid = curSpec?["task_id"]?.GetValue<string>() ?? _win.SelectedTestId;
+        string curName = curSpec?["display_name"]?.GetValue<string>() ?? curTid;
+        if (string.IsNullOrEmpty(_win.SelectedTestId) && !string.IsNullOrEmpty(curTid))
+            _win.SelectedTestId = curTid;
+
+        if (!_win.TestOverrides.TryGetValue(curTid, out var curOverrides))
+        {
+            curOverrides = new Dictionary<string, JsonNode?>();
+            if (!string.IsNullOrEmpty(curTid)) _win.TestOverrides[curTid] = curOverrides;
+        }
+
+        // Helper: set/clear a temporary override for curTid (NEVER mutates Api.Cfg!)
+        TextBlock? ovSummaryTb = null;
+        Border? ovSummaryBox = null;
+        Button? btnResetOv = null;
+
+        void RefreshOverrideSummary()
+        {
+            if (ovSummaryTb == null || ovSummaryBox == null) return;
+            if (curOverrides.Count == 0)
+            {
+                ovSummaryBox.IsVisible = false;
+                if (btnResetOv != null) btnResetOv.IsEnabled = false;
+                return;
+            }
+            ovSummaryBox.IsVisible = true;
+            if (btnResetOv != null) btnResetOv.IsEnabled = true;
+            bool hasSpend = curOverrides.Any(kv =>
+            {
+                var kl = kv.Key.ToLowerInvariant();
+                if (!(kl.Contains("jade") || kl.Contains("paid") || kl.Contains("ss_scroll_blood") || kl.Contains("cat_lottery") || kl.Contains("extra_food") || kl.Contains("silver_key_policy")))
+                    return false;
+                var s = kv.Value?.ToJsonString() ?? "";
+                return s != "false" && s != "0" && s != "\"\"" && s != "null" && s != "\"free_only\"";
+            });
+            ovSummaryTb.Text = hasSpend
+                ? $"⚠ 已临时修改 {curOverrides.Count} 项参数（含涉及消费/资源项，仅本次单测生效，不改日常配置）"
+                : $"● 已临时修改 {curOverrides.Count} 项参数（仅本次单测生效，不改日常配置）";
+            ovSummaryTb.Foreground = new SolidColorBrush(Color.Parse(hasSpend ? "#D97706" : "#2563EB"));
+        }
+
+        void SetTempOverride(string path, JsonNode? baseVal, JsonNode? newVal)
+        {
+            if (JsonEquals(baseVal, newVal)) curOverrides.Remove(path);
+            else curOverrides[path] = newVal?.DeepClone();
+            RefreshOverrideSummary();
+        }
+
+        JsonNode? GetEffectiveVal(string path, JsonNode? baseVal) =>
+            curOverrides.TryGetValue(path, out var ov) ? ov : baseVal;
+
+        // 1. Selected module header
+        var headGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        var headLeft = new StackPanel
+        {
+            Spacing = 3,
+            Margin = new Thickness(0, 0, 8, 0),
+            Children =
+            {
+                new TextBlock { Text = curName, FontSize = 13.6, FontWeight = FontWeight.Bold, TextTrimming = TextTrimming.CharacterEllipsis },
+                new WrapPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Children = { Badge(curTid, "#2563EB", "#162563EB") }
+                }
+            }
+        };
+        var headBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        if (curSpec?["front_page"] is JsonObject fp)
+        {
+            var fpView = fp["view"]?.GetValue<string>() ?? "daily";
+            var fpSub = fp["sub_tab"]?.GetValue<string>();
+            var fpLbl = fp["label"]?.GetValue<string>() ?? "原设置页";
+            var btnGoto = new Button { Content = $"↗ {fpLbl}", Classes = { "Basic" }, Padding = new Thickness(9, 4), FontSize = 11.2, CornerRadius = new CornerRadius(10) };
+            btnGoto.Click += (_, _) => _win.Navigate(fpView, fpSub);
+            headBtns.Children.Add(btnGoto);
+        }
+        btnResetOv = new Button
+        {
+            Content = "恢复原选项", Classes = { "Outlined" }, Padding = new Thickness(9, 4), FontSize = 11.2,
+            CornerRadius = new CornerRadius(10), IsEnabled = curOverrides.Count > 0
+        };
+        btnResetOv.Click += (_, _) => { curOverrides.Clear(); _win.RefreshPage(); };
+        headBtns.Children.Add(btnResetOv);
+        Grid.SetColumn(headLeft, 0); Grid.SetColumn(headBtns, 1);
+        headGrid.Children.Add(headLeft); headGrid.Children.Add(headBtns);
+        right.Children.Add(headGrid);
+
+        // 2. Dynamic Module Parameter Configuration Box (temporary overrides, never mutates config.yaml)
+        var optArr = curSpec?["options"] as JsonArray;
+        bool hasMystery = curSpec?["has_mystery_subpanel"]?.GetValue<bool>() ?? false;
+        bool hasSeasonal = curSpec?["has_seasonal_subpanel"]?.GetValue<bool>() ?? false;
+
+        var optContainer = new StackPanel { Spacing = 8 };
+        var optHead = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        optHead.Children.Add(new TextBlock { Text = "模块参数配置（临时生效，不改日常配置）", FontSize = 12.2, FontWeight = FontWeight.Bold, VerticalAlignment = VerticalAlignment.Center });
+        var optCountTb = new TextBlock { Text = optArr != null && optArr.Count > 0 ? $"共 {optArr.Count} 项参数" : "无额外子参数", FontSize = 10.8, Opacity = 0.62, VerticalAlignment = VerticalAlignment.Center };
+        Grid.SetColumn(optCountTb, 1); optHead.Children.Add(optCountTb);
+        optContainer.Children.Add(optHead);
+
+        if (optArr == null || optArr.Count == 0)
+        {
+            optContainer.Children.Add(new TextBlock
+            {
+                Text = "该模块无额外子参数，将直接按当前日常配置运行（点右上角可直达原设置页）。",
+                FontSize = 11.4, Opacity = 0.68, TextWrapping = TextWrapping.Wrap
+            });
+        }
+        else
+        {
+            var boolRow = new WrapPanel { Orientation = Orientation.Horizontal };
+            var compactControls = new WrapPanel { Orientation = Orientation.Horizontal };
+            var wideControls = new StackPanel { Spacing = 6 };
+
+            foreach (var optNode in optArr)
+            {
+                if (optNode is not JsonObject opt) continue;
+                string path = opt["path"]?.GetValue<string>() ?? "";
+                string label = opt["label"]?.GetValue<string>() ?? path;
+                string kind = opt["kind"]?.GetValue<string>() ?? "text";
+                bool isWide = opt["wide"]?.GetValue<bool>() ?? false;
+                JsonNode? baseVal = opt["default"];
+                JsonNode? effVal = GetEffectiveVal(path, baseVal);
+
+                if (kind == "bool")
+                {
+                    bool curB = effVal?.GetValue<bool>() ?? false;
+                    var cb = new CheckBox { Content = label, IsChecked = curB, Margin = new Thickness(0, 2, 14, 2) };
+                    var capP = path; var capBase = baseVal?.DeepClone();
+                    cb.IsCheckedChanged += (_, _) => SetTempOverride(capP, capBase, JsonValue.Create(cb.IsChecked == true));
+                    boolRow.Children.Add(cb);
+                }
+                else if (kind == "int")
+                {
+                    int lo = opt["lo"]?.GetValue<int>() ?? 0;
+                    int hi = opt["hi"]?.GetValue<int>() ?? 999;
+                    int step = opt["step"]?.GetValue<int>() ?? 1;
+                    int curI = 0;
+                    try { curI = effVal?.GetValue<int>() ?? lo; } catch { curI = lo; }
+                    var nud = new NumericUpDown { Minimum = lo, Maximum = hi, Increment = step, FormatString = "0", Value = Math.Clamp(curI, lo, hi), Width = 98 };
+                    var capP = path; var capBase = baseVal?.DeepClone();
+                    nud.ValueChanged += (_, _) =>
+                    {
+                        int v = Math.Clamp((int)(nud.Value ?? lo), lo, hi);
+                        SetTempOverride(capP, capBase, JsonValue.Create(v));
+                    };
+                    var sp = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal, Spacing = 6, Margin = new Thickness(0, 2, 12, 2), VerticalAlignment = VerticalAlignment.Center,
+                        Children = { new TextBlock { Text = label, FontSize = 11.8, Opacity = 0.78, VerticalAlignment = VerticalAlignment.Center }, nud }
+                    };
+                    compactControls.Children.Add(sp);
+                }
+                else if (kind == "choice")
+                {
+                    var chList = new List<(JsonNode? Raw, string Label)>();
+                    if (opt["choices"] is JsonArray chArr)
+                    {
+                        foreach (var cn in chArr)
+                        {
+                            if (cn is JsonObject co)
+                                chList.Add((co["value"]?.DeepClone(), co["label"]?.GetValue<string>() ?? ""));
+                        }
+                    }
+                    int idx = chList.FindIndex(c => JsonEquals(c.Raw, effVal) || (c.Raw?.ToString() == effVal?.ToString()));
+                    if (idx < 0) idx = 0;
+                    var cb = new ComboBox { MinWidth = isWide ? 185 : 88 };
+                    foreach (var c in chList) cb.Items.Add(c.Label);
+                    if (chList.Count > 0) cb.SelectedIndex = idx;
+                    int lastIdx = idx;
+                    var capP = path; var capBase = baseVal?.DeepClone();
+                    cb.SelectionChanged += (_, _) =>
+                    {
+                        if (cb.SelectedIndex >= 0 && cb.SelectedIndex != lastIdx && cb.SelectedIndex < chList.Count)
+                        {
+                            lastIdx = cb.SelectedIndex;
+                            SetTempOverride(capP, capBase, chList[lastIdx].Raw?.DeepClone());
+                        }
+                    };
+                    var sp = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal, Spacing = 6, Margin = new Thickness(0, 2, 12, 2), VerticalAlignment = VerticalAlignment.Center,
+                        Children = { new TextBlock { Text = label, FontSize = 11.8, Opacity = 0.78, VerticalAlignment = VerticalAlignment.Center }, cb }
+                    };
+                    if (isWide) wideControls.Children.Add(sp); else compactControls.Children.Add(sp);
+                }
+                else if (kind == "multicheck")
+                {
+                    var chList = new List<(string Val, string Lbl)>();
+                    if (opt["choices"] is JsonArray chArr)
+                    {
+                        foreach (var cn in chArr)
+                            if (cn is JsonObject co)
+                                chList.Add((co["value"]?.ToString() ?? "", co["label"]?.GetValue<string>() ?? ""));
+                    }
+                    var selSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (effVal is JsonArray ea)
+                        foreach (var item in ea) { var s = item?.ToString(); if (!string.IsNullOrEmpty(s)) selSet.Add(s); }
+
+                    var onBg = new SolidColorBrush(Color.Parse("#2563EB"));
+                    var offBg = new SolidColorBrush(Color.Parse(isDark ? "#1E293B" : "#F1F5F9"));
+                    var offBorder = new SolidColorBrush(Color.Parse(isDark ? "#475569" : "#CBD5E1"));
+                    var offFg = new SolidColorBrush(Color.Parse(isDark ? "#CBD5E1" : "#475569"));
+                    var wrap = new WrapPanel { Orientation = Orientation.Horizontal };
+                    var capP = path; var capBase = baseVal?.DeepClone();
+
+                    foreach (var (cv, cl) in chList)
+                    {
+                        var v = cv;
+                        var chkTb = new TextBlock { Text = "✓", FontSize = 10.8, FontWeight = FontWeight.Bold, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center };
+                        var lblTb = new TextBlock { Text = cl, FontSize = 11.6, VerticalAlignment = VerticalAlignment.Center };
+                        var pill = new Border
+                        {
+                            Margin = new Thickness(0, 1, 5, 1), Padding = new Thickness(9, 4), CornerRadius = new CornerRadius(12), BorderThickness = new Thickness(1),
+                            Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand),
+                            Child = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3, Children = { chkTb, lblTb } }
+                        };
+                        void SyncPill()
+                        {
+                            bool on = selSet.Contains(v);
+                            pill.Background = on ? onBg : offBg;
+                            pill.BorderBrush = on ? onBg : offBorder;
+                            chkTb.IsVisible = on;
+                            lblTb.Foreground = on ? Brushes.White : offFg;
+                            lblTb.FontWeight = on ? FontWeight.SemiBold : FontWeight.Normal;
+                        }
+                        SyncPill();
+                        pill.PointerPressed += (_, ev) =>
+                        {
+                            if (!ev.GetCurrentPoint(pill).Properties.IsLeftButtonPressed) return;
+                            if (selSet.Contains(v)) selSet.Remove(v); else selSet.Add(v);
+                            SyncPill();
+                            var arr = new JsonArray();
+                            foreach (var x in chList) if (selSet.Contains(x.Val)) arr.Add(JsonValue.Create(x.Val));
+                            SetTempOverride(capP, capBase, arr);
+                            ev.Handled = true;
+                        };
+                        wrap.Children.Add(pill);
+                    }
+                    var row = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center,
+                        Children = { new TextBlock { Text = $"{label}:", FontSize = 11.8, Opacity = 0.78, VerticalAlignment = VerticalAlignment.Center }, wrap }
+                    };
+                    wideControls.Children.Add(row);
+                }
+                else if (kind == "slots")
+                {
+                    int cnt = opt["count"]?.GetValue<int>() ?? 6;
+                    var chItems = (opt["choices"] as JsonArray)?.Select(x => x?.ToString() ?? "").Where(x => !string.IsNullOrEmpty(x)).ToArray() ?? new[] { "忍币", "随机纹石", "锤子" };
+                    var curSlots = new string[cnt];
+                    if (effVal is JsonArray sa)
+                        for (int i = 0; i < cnt; i++) curSlots[i] = i < sa.Count ? (sa[i]?.ToString() ?? chItems[0]) : chItems[0];
+                    else
+                        for (int i = 0; i < cnt; i++) curSlots[i] = chItems[0];
+
+                    var slotWrap = new WrapPanel { Orientation = Orientation.Horizontal };
+                    var capP = path; var capBase = baseVal?.DeepClone();
+                    for (int i = 0; i < cnt; i++)
+                    {
+                        int si = i;
+                        var cb = new ComboBox { MinWidth = 90 };
+                        foreach (var ch in chItems) cb.Items.Add(ch);
+                        cb.SelectedIndex = Math.Max(0, Array.IndexOf(chItems, curSlots[si]));
+                        cb.SelectionChanged += (_, _) =>
+                        {
+                            if (cb.SelectedItem is string s)
+                            {
+                                curSlots[si] = s;
+                                var arr = new JsonArray();
+                                foreach (var x in curSlots) arr.Add(JsonValue.Create(x));
+                                SetTempOverride(capP, capBase, arr);
+                            }
+                        };
+                        slotWrap.Children.Add(new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal, Spacing = 4, Margin = new Thickness(0, 2, 8, 2),
+                            Children = { new TextBlock { Text = $"#{si + 1}", FontSize = 11, Opacity = 0.65, VerticalAlignment = VerticalAlignment.Center }, cb }
+                        });
+                    }
+                    wideControls.Children.Add(new StackPanel
+                    {
+                        Spacing = 4,
+                        Children = { new TextBlock { Text = label, FontSize = 11.8, Opacity = 0.78 }, slotWrap }
+                    });
+                }
+                else
+                {
+                    string initText = effVal is JsonArray la
+                        ? string.Join(", ", la.Select(x => x?.ToString() ?? "").Where(x => !string.IsNullOrEmpty(x)))
+                        : (effVal?.ToString() ?? "");
+                    var tb = new TextBox { Text = initText, Watermark = opt["placeholder"]?.GetValue<string>() ?? "" };
+                    var capP = path; var capBase = baseVal?.DeepClone(); var capKind = kind;
+                    tb.TextChanged += (_, _) =>
+                    {
+                        var txt = (tb.Text ?? "").Trim();
+                        if (capKind == "list_str")
+                        {
+                            var arr = new JsonArray();
+                            foreach (var item in txt.Replace('，', ',').Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                                arr.Add(JsonValue.Create(item));
+                            SetTempOverride(capP, capBase, arr);
+                        }
+                        else SetTempOverride(capP, capBase, JsonValue.Create(txt));
+                    };
+                    var dp = new DockPanel { LastChildFill = true };
+                    var l = new TextBlock { Text = $"{label}:", FontSize = 11.8, Opacity = 0.78, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+                    DockPanel.SetDock(l, Dock.Left);
+                    dp.Children.Add(l); dp.Children.Add(tb);
+                    wideControls.Children.Add(dp);
+                }
+            }
+
+            if (boolRow.Children.Count > 0) optContainer.Children.Add(boolRow);
+            if (compactControls.Children.Count > 0) optContainer.Children.Add(compactControls);
+            if (wideControls.Children.Count > 0) optContainer.Children.Add(wideControls);
+        }
+
+        // Embedded expandable subpanel: Mystery Shop item-level overrides (shop_all / mystery_shop)
+        if (hasMystery)
+        {
+            bool subOpen = _win.TestSubpanelExpanded.TryGetValue(curTid, out var so) ? so : (curTid == "mystery_shop");
+            var btnToggleSub = new Button
+            {
+                Content = $"{(subOpen ? "▾ 收起" : "▸ 展开")}神秘商店精细清单（忍币 / 勾玉 / 饭团 / 忍者碎片）",
+                Classes = { "Basic" }, Padding = new Thickness(8, 4), FontSize = 11.4, HorizontalAlignment = HorizontalAlignment.Left
+            };
+            btnToggleSub.Click += (_, _) => { _win.TestSubpanelExpanded[curTid] = !subOpen; _win.RefreshPage(); };
+            optContainer.Children.Add(btnToggleSub);
+
+            if (subOpen)
+            {
+                var msBox = new StackPanel { Spacing = 6 };
+                var ninbiOrder = new[] { "属性石", "悬赏令", "悬赏奖册", "宝物", "锤子", "外观券", "银钥匙", "金钥匙", "复活人偶", "神龙之血", "图卷" };
+                var msGrid = new WrapPanel { Orientation = Orientation.Horizontal };
+                foreach (var itemName in ninbiOrder)
+                {
+                    string disp = itemName == "图卷" ? "S/SS图卷" : itemName;
+                    string pNb = $"daily.mystery_shop.buy_items.{itemName}";
+                    string pJd = $"daily.mystery_shop.jade_buy_items.{itemName}";
+                    var bNb = JsonValue.Create(Api.GetBool(pNb, true));
+                    var bJd = JsonValue.Create(Api.GetBool(pJd, false));
+                    var cbNb = new CheckBox { Content = "忍币", IsChecked = GetEffectiveVal(pNb, bNb)?.GetValue<bool>() ?? true };
+                    var cbJd = new CheckBox { Content = "勾玉", IsChecked = GetEffectiveVal(pJd, bJd)?.GetValue<bool>() ?? false };
+                    cbNb.IsCheckedChanged += (_, _) => SetTempOverride(pNb, bNb, JsonValue.Create(cbNb.IsChecked == true));
+                    cbJd.IsCheckedChanged += (_, _) => SetTempOverride(pJd, bJd, JsonValue.Create(cbJd.IsChecked == true));
+                    msGrid.Children.Add(TouchBox(new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal, Spacing = 6,
+                        Children = { new TextBlock { Text = disp, FontSize = 11.4, FontWeight = FontWeight.Medium, MinWidth = 56, VerticalAlignment = VerticalAlignment.Center }, cbNb, cbJd }
+                    }, new Thickness(8, 4), new Thickness(0, 2, 6, 2), 8));
+                }
+                msBox.Children.Add(msGrid);
+                optContainer.Children.Add(msBox);
+            }
+        }
+
+        // Embedded expandable subpanel: Region seasonal quick toggles (region_hangup)
+        if (hasSeasonal)
+        {
+            bool subOpen = _win.TestSubpanelExpanded.TryGetValue(curTid, out var so) && so;
+            var btnToggleSub = new Button
+            {
+                Content = $"{(subOpen ? "▾ 收起" : "▸ 展开")}周期复刻活动开关（临时开关，不改日常配置）",
+                Classes = { "Basic" }, Padding = new Thickness(8, 4), FontSize = 11.4, HorizontalAlignment = HorizontalAlignment.Left
+            };
+            btnToggleSub.Click += (_, _) => { _win.TestSubpanelExpanded[curTid] = !subOpen; _win.RefreshPage(); };
+            optContainer.Children.Add(btnToggleSub);
+
+            if (subOpen)
+            {
+                var seaWrap = new WrapPanel { Orientation = Orientation.Horizontal };
+                var allSea = new[] { "镜界百器", "异鬼活动", "拟态特训", "天权演武", "幽狱永镇", "海音长鸣", "深渊军团", "藏宝图", "逆袭悬赏" };
+                for (int i = 0; i < allSea.Length; i++)
+                {
+                    string ev = allSea[i];
+                    string p = i < 6 ? $"region.seasonal_configs.{ev}.enabled" : $"region.seasonal_events.{ev}";
+                    var bVal = JsonValue.Create(Api.GetBool(p, false));
+                    var cb = new CheckBox { Content = ev, IsChecked = GetEffectiveVal(p, bVal)?.GetValue<bool>() ?? false, Margin = new Thickness(0, 2, 12, 2) };
+                    var capP = p;
+                    cb.IsCheckedChanged += (_, _) => SetTempOverride(capP, bVal, JsonValue.Create(cb.IsChecked == true));
+                    seaWrap.Children.Add(cb);
+                }
+                optContainer.Children.Add(seaWrap);
+            }
+        }
+
+        ovSummaryTb = new TextBlock { FontSize = 11.2, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap };
+        ovSummaryBox = new Border
+        {
+            Padding = new Thickness(10, 6), CornerRadius = new CornerRadius(8),
+            Background = new SolidColorBrush(Color.Parse("#142563EB")),
+            Child = ovSummaryTb, IsVisible = false
+        };
+        optContainer.Children.Add(ovSummaryBox);
+        RefreshOverrideSummary();
+
+        var optScroll = new ScrollViewer
+        {
+            MaxHeight = 250,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Content = optContainer
+        };
+        right.Children.Add(TouchBox(optScroll, new Thickness(12, 10), default, 11));
+
+        // 3. Action bar + optional expectation note
+        var bar = new WrapPanel { Orientation = Orientation.Horizontal };
+        Button TBtn(string lbl, string cls, Action click, bool enabled = true)
+        {
+            var b = new Button { Content = lbl, Padding = new Thickness(11, 5), Margin = new Thickness(0, 0, 6, 4), CornerRadius = new CornerRadius(11), IsEnabled = enabled };
             if (!string.IsNullOrEmpty(cls)) b.Classes.Add(cls);
             b.Click += (_, _) => click();
             return b;
         }
         async void RunMode(string m)
         {
-            if (string.IsNullOrEmpty(_win.SelectedTestId)) return;
-            _win.TestRunning = true; _win.TestOutputText = $"正在运行 [{_win.SelectedTestId}] ({m})...\n"; _win.RefreshPage();
-            try { await Api.PostAsync("/api/tests/run", new { task_id = _win.SelectedTestId, mode = m }); }
-            catch (Exception ex) { _win.TestRunning = false; _win.ShowToast("启动单测失败", ex.Message, NotificationType.Error); _win.RefreshPage(); }
+            if (string.IsNullOrEmpty(curTid)) return;
+            var ovPayload = new JsonObject();
+            foreach (var kv in curOverrides) ovPayload[kv.Key] = kv.Value?.DeepClone();
+            _win.TestRunning = true;
+            _win.TestOutputText = $"正在运行 [{curTid}] ({m})" + (curOverrides.Count > 0 ? $" · 已附带 {curOverrides.Count} 项临时参数覆盖" : "") + "...\n";
+            _win.RefreshPage();
+            try
+            {
+                await Api.PostAsync("/api/tests/run", new JsonObject
+                {
+                    ["task_id"] = curTid,
+                    ["mode"] = m,
+                    ["overrides"] = ovPayload,
+                    ["expectation"] = _win.TestExpectation
+                });
+            }
+            catch (Exception ex)
+            {
+                _win.TestRunning = false;
+                _win.ShowToast("启动单测失败", ex.Message, NotificationType.Error);
+                _win.RefreshPage();
+            }
         }
-        bar.Children.Add(TBtn("离线检查 (inspect)", "", () => RunMode("inspect")));
-        bar.Children.Add(TBtn("演练 (dry)", "Outlined", () => RunMode("dry")));
-        bar.Children.Add(TBtn("实机单跑 (live)", "Flat", () => RunMode("live")));
+        bar.Children.Add(TBtn("离线检查 (inspect)", "", () => RunMode("inspect"), !_win.TestRunning));
+        bar.Children.Add(TBtn("演练 (dry)", "Outlined", () => RunMode("dry"), !_win.TestRunning));
+        bar.Children.Add(TBtn("▶ 实机单跑 (live)", "Flat", () => RunMode("live"), !_win.TestRunning));
+        if (_win.TestRunning)
+            bar.Children.Add(TBtn("■ 停止", "Danger", async () => { try { await Api.PostAsync("/api/run/stop"); } catch { } }));
         bar.Children.Add(TBtn("环境体检 Doctor", "Basic", async () =>
         {
             try { var r = await Api.PostAsync("/api/tests/doctor"); _win.TestOutputText = r["text"]?.GetValue<string>() ?? ""; _win.RefreshPage(); }
             catch (Exception ex) { _win.ShowToast("体检失败", ex.Message, NotificationType.Error); }
+        }, !_win.TestRunning));
+        bar.Children.Add(TBtn("复制报告", "Basic", async () =>
+        {
+            if (_win.Clipboard != null) await _win.Clipboard.SetTextAsync(_win.TestOutputText ?? "");
+            _win.ShowToast("已复制报告", "可直接粘贴反馈或排查问题。", NotificationType.Success);
         }));
         right.Children.Add(bar);
 
-        right.Children.Add(new TextBox
+        // 4. Live Report Output Box (zero-flicker live append!)
+        var outTb = new TextBox
         {
             Text = _win.TestOutputText, IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
-            Height = 430, FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI"), FontSize = 11.6
+            Height = 250, FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI"), FontSize = 11.4
+        };
+        _win.BindDevTestLogSink(fullText =>
+        {
+            outTb.Text = fullText;
+            outTb.CaretIndex = fullText.Length;
         });
+        right.Children.Add(outTb);
 
-        var judgeBar = new WrapPanel { Orientation = Orientation.Horizontal };
-        judgeBar.Children.Add(TBtn("判定：符合预期", "Outlined", async () =>
+        // 5. Verdict + Note bar
+        var noteTb = new TextBox { Text = _win.TestJudgeNote, Watermark = "判定备注（可选，例如：3星开打正常 / 领箱遗漏）", MinWidth = 220 };
+        noteTb.TextChanged += (_, _) => _win.TestJudgeNote = noteTb.Text ?? "";
+        var judgeGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto") };
+        Grid.SetColumn(noteTb, 0);
+        var btnPass = TBtn("✓ 符合预期", "Outlined", async () =>
         {
-            try { var r = await Api.PostAsync("/api/tests/judge", new { task_id = _win.SelectedTestId, verdict = "符合预期" }); if (r["history"] is JsonObject h) _win.TestHistory = h; _win.ShowToast("已记录判定", "符合预期", NotificationType.Success); _win.RefreshPage(); }
+            try { var r = await Api.PostAsync("/api/tests/judge", new { task_id = curTid, verdict = "符合预期", note = _win.TestJudgeNote }); if (r["history"] is JsonObject h) _win.TestHistory = h.DeepClone().AsObject(); _win.ShowToast("已记录判定", "符合预期", NotificationType.Success); _win.RefreshPage(); }
             catch (Exception ex) { _win.ShowToast("记录失败", ex.Message, NotificationType.Error); }
-        }));
-        judgeBar.Children.Add(TBtn("判定：不符合", "Danger", async () =>
+        }, !_win.TestRunning);
+        btnPass.Margin = new Thickness(8, 0, 6, 0);
+        var btnFail = TBtn("✗ 不符合", "Danger", async () =>
         {
-            try { var r = await Api.PostAsync("/api/tests/judge", new { task_id = _win.SelectedTestId, verdict = "不符合" }); if (r["history"] is JsonObject h) _win.TestHistory = h; _win.ShowToast("已记录判定", "不符合", NotificationType.Warning); _win.RefreshPage(); }
+            try { var r = await Api.PostAsync("/api/tests/judge", new { task_id = curTid, verdict = "不符合", note = _win.TestJudgeNote }); if (r["history"] is JsonObject h) _win.TestHistory = h.DeepClone().AsObject(); _win.ShowToast("已记录判定", "不符合", NotificationType.Warning); _win.RefreshPage(); }
             catch (Exception ex) { _win.ShowToast("记录失败", ex.Message, NotificationType.Error); }
-        }));
-        right.Children.Add(judgeBar);
+        }, !_win.TestRunning);
+        btnFail.Margin = new Thickness(0);
+        Grid.SetColumn(btnPass, 1); Grid.SetColumn(btnFail, 2);
+        judgeGrid.Children.Add(noteTb); judgeGrid.Children.Add(btnPass); judgeGrid.Children.Add(btnFail);
+        right.Children.Add(judgeGrid);
 
-        var leftSc = new ScrollViewer { MaxHeight = 520, Content = list };
-        Grid.SetColumn(leftSc, 0); Grid.SetColumn(right, 1);
-        split.Children.Add(leftSc); split.Children.Add(right);
+        // 6. Module expectations footnote
+        if (curSpec?["expectations"] is JsonArray expArr && expArr.Count > 0)
+        {
+            var expLines = string.Join("\n", expArr.Select(e => $"· {e?.GetValue<string>()}"));
+            right.Children.Add(NoteBox($"预期清单（{curName}）：\n{expLines}"));
+        }
 
-        return Card("单模块黑盒测试台 (开发模式)", "隔离验证单个模块 · 自动隐藏于正式发布版", split);
+        Grid.SetColumn(leftCol, 0); Grid.SetColumn(right, 2);
+        split.Children.Add(leftCol); split.Children.Add(right);
+
+        return Card("单模块黑盒测试台 (开发模式)", "隔离验证单个模块 · 临时改参不污染日常配置 · 自动隐藏于正式发布版", split);
     }
 }
