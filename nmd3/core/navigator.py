@@ -61,6 +61,101 @@ def handle_arena_rank_rise(nav, img, observed_text: str = "") -> Optional[bool]:
     return True
 
 
+def arena_weekly_settle_text(text: str) -> bool:
+    """Detect Arena weekly settlement modals ('上次成绩' ranking board & '奖杯结算' delta screen).
+    Strictly excludes normal Arena lobby countdown ('距离奖杯结算') and any purchase/payment dialog.
+    """
+    flat = re.sub(r"\s+", "", text or "")
+    if not flat or any(
+        bad in flat for bad in ("购买", "消耗", "勾玉", "龙玉", "充值", "支付", "补签", "￥", "¥")
+    ):
+        return False
+    if "上次成绩" in flat:
+        return True
+    cleaned = flat.replace("距离奖杯结算", "")
+    return "奖杯结算" in cleaned
+
+
+def arena_settlement_lockout_text(text: str) -> bool:
+    """Detect pre-settlement Arena freeze / lockout ('封榜 / 排位结算中 / 奖杯结算中') where
+    no new Arena matches can be started until weekly settlement completes.
+    Strictly excludes normal Arena lobby countdown ('距离奖杯结算 01小时49分').
+    """
+    flat = re.sub(r"\s+", "", text or "").replace("距离奖杯结算", "")
+    if not flat:
+        return False
+    return any(
+        k in flat
+        for k in (
+            "排位结算中",
+            "奖杯结算中",
+            "排行结算中",
+            "排行榜结算中",
+            "赛季结算中",
+            "正在结算",
+            "结算中",
+            "已封榜",
+            "封榜中",
+            "封榜期间",
+            "结算期间",
+            "暂不可进入",
+            "暂时无法进入",
+            "无法进入竞技场",
+            "暂不可开始",
+            "本期已结束",
+        )
+    )
+
+
+def arena_weekly_settle_layout(img) -> bool:
+    """Fast (<1ms) visual pre-filter calibrated on live 00_cur.png (上次成绩, y=642..695 yellow=0.881)
+    and 01_after_arena_weekly.png (奖杯结算, y=592..645 yellow=0.879) with dark outer black sidebars."""
+    if not isinstance(img, np.ndarray) or img.ndim != 3 or img.shape[:2] != (720, 1280):
+        return False
+    left_dark = float((img[160:560, 10:120].max(axis=2) < 35).mean()) >= 0.80
+    right_dark = float((img[160:560, 1160:1270].max(axis=2) < 35).mean()) >= 0.80
+    if not (left_dark and right_dark):
+        return False
+    for y1, y2 in ((642, 695), (592, 645)):
+        btn = cv2.cvtColor(img[y1:y2, 555:725], cv2.COLOR_BGR2HSV)
+        yel = float(((btn[:, :, 0] >= 12) & (btn[:, :, 0] <= 42) & (btn[:, :, 1] >= 85) & (btn[:, :, 2] >= 150)).mean())
+        if yel >= 0.60:
+            return True
+    return False
+
+
+def handle_arena_weekly_settle(nav, img, observed_text: str = "") -> Optional[bool]:
+    """Dismiss Arena weekly settlement modals safely ('上次成绩' -> '奖杯结算').
+    Returns None if not a weekly settlement screen, True if tapped verified '确定',
+    False if recognized but not yet safe to tap (caller should wait/re-read).
+    """
+    layout = arena_weekly_settle_layout(img)
+    if not arena_weekly_settle_text(observed_text) and not layout:
+        return None
+    top_txt = nav.vision.read_text_concat(img, roi=(150, 30, 1100, 155)) or ""
+    mid_txt = nav.vision.read_text_concat(img, roi=(280, 190, 1000, 475)) or ""
+    bot_txt = nav.vision.read_text_concat(img, roi=(420, 560, 860, 718)) or ""
+    combined = f"{top_txt} {mid_txt} {bot_txt}"
+    if any(bad in combined for bad in ("购买", "消耗", "勾玉", "龙玉", "充值", "支付", "补签", "￥", "¥")):
+        return None
+    is_last_score = "上次成绩" in top_txt
+    is_trophy_settle = "奖杯结算" in mid_txt.replace("距离奖杯结算", "")
+    if not (is_last_score or is_trophy_settle):
+        return False if arena_weekly_settle_text(observed_text) else None
+    btn_roi = (460, 615, 820, 718) if is_last_score else (460, 560, 820, 685)
+    btn = nav.vision.find_text(img, ["确定", "确认"], roi=btn_roi)
+    if btn is None or re.sub(r"\s+", "", btn.text) not in ("确定", "确认"):
+        return False
+    safe_roi = (max(0, btn.x1 - 60), max(0, btn.y1 - 25), min(1279, btn.x2 + 60), min(719, btn.y2 + 25))
+    if nav.vision.has_paid_currency(img, safe_roi, is_price_strip=False):
+        logger.warning("[竞技场周结算] 确定按钮附近检出付费标识，拒绝点击。")
+        return False
+    label = "上次成绩" if is_last_score else "奖杯结算"
+    logger.info("[竞技场周结算] 识别到「%s」结算弹窗，点击黄色确定(%d,%d)...", label, btn.cx, btn.cy)
+    nav.tap(btn.cx, btn.cy, wait=1.4, check_drift=False)
+    return True
+
+
 def snow_spectate_scoreboard_layout(img, *, mimic=False) -> bool:
     """Real multiplayer post-death board: black side panels, five blue/gray
     damage rows, and a centered yellow 返回 button (08_combat_154s/31_resume).
@@ -614,6 +709,13 @@ class GameNavigator:
         ):
             return "combat_result"
         if (
+            arena_weekly_settle_text(zone_txt)
+            and any(k in bot_bar for k in ("确定", "确认"))
+            and not self.looks_like_purchase_dialog(zone_txt)
+            and not self.looks_like_payment_request_text(zone_txt)
+        ):
+            return "arena_weekly_settle"
+        if (
             arena_rank_rise_text(zone_txt)
             or "本局获得宝箱" in zone_txt
             or (
@@ -1009,6 +1111,14 @@ class GameNavigator:
             or ("天枢" in txt and "天璇" in txt)
         ):
             return "duel"
+
+        if (
+            arena_weekly_settle_text(txt)
+            and any(k in bot_bar for k in ("确定", "确认"))
+            and not self.looks_like_purchase_dialog(txt)
+            and not self.looks_like_payment_request_text(txt)
+        ):
+            return "arena_weekly_settle"
 
         # The scroll inventory shares "方案" with the squad editor. Require
         # inventory actions as well as the page name before accepting it.
@@ -1835,6 +1945,14 @@ class GameNavigator:
             if rank_result is not None:
                 if rank_result:
                     img=self.adb.screencap()
+                    continue
+                return img
+
+            weekly_result = handle_arena_weekly_settle(self, img)
+            if weekly_result is not None:
+                if weekly_result:
+                    img = self.adb.screencap()
+                    handled = True
                     continue
                 return img
 

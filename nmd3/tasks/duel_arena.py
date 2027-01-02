@@ -21,7 +21,9 @@ from nmd3.core.navigator import (
     KickedOfflineError,
     StopRequested,
     arena_rank_rise_text,
+    arena_settlement_lockout_text,
     handle_arena_rank_rise,
+    handle_arena_weekly_settle,
 )
 
 logger = logging.getLogger("nmd3.tasks.duel")
@@ -1176,6 +1178,12 @@ class ArenaDailyTask(BaseTask):
         """
         if not already_in_prep:
             cur_lobby = nav.capture(check_drift=False)
+            # Check bottom settlement status strip before tapping classic/gale mode:
+            # during pre-settlement freeze ('排位结算中 / 封榜'), no new runs can start!
+            settle_bar_txt = nav.vision.read_text_concat(cur_lobby, roi=(120, 615, 920, 718)) or ""
+            if arena_settlement_lockout_text(settle_bar_txt):
+                logger.info("[竞技场] 底部状态栏显示排位结算/封榜中(%s)，暂不开跑！", settle_bar_txt[:40])
+                return "settlement_lockout"
             pre_group_view = cls.is_pre_group_splash(cur_lobby, nav.vision)
             # Search FULL bottom half (x=200..1265, y=420..715) so BOTH Figure-1 pre-group centered buttons
             # AND Figure-2 lobby bottom-right buttons are OCR-located accurately!
@@ -1202,6 +1210,11 @@ class ArenaDailyTask(BaseTask):
             if nav.vision.has_text(prep, prep_kws, roi=prep_right_roi):
                 break
             mid_txt = nav.vision.read_text_concat(prep, roi=(140, 100, 1140, 680))
+            if arena_settlement_lockout_text(mid_txt):
+                logger.info("[竞技场] 点击模式后检测到排位结算/封榜禁入提示(%s)，暂不开跑！", mid_txt[:45])
+                if not nav.vision.has_paid_currency(prep, (300, 420, 980, 680), is_price_strip=False):
+                    nav.tap_text(["确定", "知道了", "关闭"], roi=(320, 440, 960, 660), wait=0.8, img=prep, check_drift=False)
+                return "settlement_lockout"
             if any(bad in mid_txt for bad in ("饭团不足", "购买饭团", "勾玉购买", "体力不足")):
                 logger.warning("[安全保护] 竞技场进组前检测到饭团不足，取消购买暂退！")
                 if not nav.tap_text(["取消", "关闭"], roi=(320, 440, 660, 620), wait=0.9, img=prep, check_drift=False):
@@ -1272,6 +1285,12 @@ class ArenaDailyTask(BaseTask):
         nav.tap(sx, sy, wait=2.2)
         after_start = nav.adb.screencap_fast()
         after_s_txt = nav.vision.read_text_concat(after_start, roi=(260, 210, 1020, 540))
+        if arena_settlement_lockout_text(after_s_txt):
+            logger.info("[竞技场] 开始游戏时检测到排位结算/封榜禁入(%s)，安全退出备战页！", after_s_txt[:45])
+            if not nav.vision.has_paid_currency(after_start, (300, 420, 980, 660), is_price_strip=False):
+                nav.tap_text(["确定", "知道了", "关闭"], roi=(320, 440, 960, 640), wait=0.8, img=after_start, check_drift=False)
+            nav.tap(60, 52, wait=1.1, check_drift=False)
+            return "settlement_lockout"
         if any(k in after_s_txt for k in ("饭团不足", "购买饭团", "体力不足", "门票不足", "勾玉购买", "是否消耗")):
             logger.warning("[安全保护] 竞技场饭团不足，取消购买并退出备战页（稍后饭团恢复再来续跑）！")
             if not nav.tap_text(["取消", "关闭"], roi=(320, 440, 660, 620), wait=0.9, img=after_start, check_drift=False):
@@ -1351,7 +1370,9 @@ class ArenaDailyTask(BaseTask):
 
     def _enter_arena_lobby(self):
         """Shared entry only, no squad change or battle; returns frame, group hint and failure reason."""
-        if not self.nav.enter_or_reuse_hub("duel", wait=1.5, expected_pages={"duel", "arena", "arena_quiz", "arena_shop"}):
+        if not self.nav.enter_or_reuse_hub(
+            "duel", wait=1.5, expected_pages={"duel", "arena", "arena_quiz", "arena_shop", "arena_weekly_settle", "reward_modal"}
+        ):
             return None, False, "无法进入决斗场"
 
         # OCR-locate 竞技场 on Duel Hub (also check if Duel card already shows 当前排名第X名 -> already in group!)
@@ -1365,24 +1386,44 @@ class ArenaDailyTask(BaseTask):
                 img = duel_img
                 entered_arena = True
                 break
+            if duel_page == "arena_weekly_settle" or handle_arena_weekly_settle(self.nav, duel_img) is True:
+                logger.info("[竞技场一站式] 进入前发现每周结算弹窗，已点击确定继续...")
+                self.nav.sleep(1.0)
+                continue
             if duel_page != "duel":
                 # An unrendered Arena or combat frame must not receive a second card tap.
                 self.nav.sleep(1.0)
                 continue
+            arena_card_txt = self.nav.vision.read_text_concat(duel_img, roi=(210, 480, 600, 705)) or ""
+            if arena_settlement_lockout_text(arena_card_txt):
+                logger.info("[竞技场一站式] 决斗场卡片显示排位结算/封榜中(%s)，暂不可进入，待结算结束后重试。", arena_card_txt[:40])
+                return None, False, "竞技场排位结算/封榜中，暂不可进入，待结算结束后重试"
             duel_txt = self.nav.vision.read_text_concat(duel_img, roi=(140, 100, 1180, 700))
             if re.search(r"当前排名\s*第\s*\d+", duel_txt):
                 duel_hint_in_group = True
             # Actual first card is x=283..574; never use an OCR hit outside that card.
             self.nav.tap(430, 335, wait=2.0)
-            # Allow the weekly/group/reward transition to render before deciding to retry.
-            for _ in range(9):
+            # Allow weekly settlement modals ('上次成绩' -> '奖杯结算'), optional reward popup,
+            # and the ~4.5s new-week transition cutscene to finish cleanly!
+            for _ in range(16):
                 img = self.nav.capture(check_drift=False)
                 page = self.nav.detect_page(img)
                 if page == "arena" and self.is_verified_arena_lobby(img, self.nav.vision):
                     entered_arena = True
                     break
+                if page == "arena_weekly_settle" or handle_arena_weekly_settle(self.nav, img) is True:
+                    logger.info("[竞技场一站式] 已确认竞技场每周结算弹窗，等待进入新一周竞技场大厅...")
+                    self.nav.sleep(0.8)
+                    continue
                 if page == "reward_modal":
                     self.nav.dismiss_reward_popups(2)
+                elif page == "duel":
+                    lock_txt = self.nav.vision.read_text_concat(img, roi=(200, 180, 1080, 620)) or ""
+                    if arena_settlement_lockout_text(lock_txt):
+                        logger.info("[竞技场一站式] 点击竞技场后弹出排位结算/封榜提示(%s)，暂不重试。", lock_txt[:45])
+                        if not self.nav.vision.has_paid_currency(img, (300, 420, 980, 660), is_price_strip=False):
+                            self.nav.tap_text(["确定", "知道了", "关闭"], roi=(320, 440, 960, 660), wait=0.8, img=img, check_drift=False)
+                        return None, duel_hint_in_group, "竞技场排位结算/封榜中，暂不可进入，待结算结束后重试"
                 elif page.startswith("combat"):
                     break
                 self.nav.sleep(0.8)
@@ -1578,6 +1619,10 @@ class ArenaDailyTask(BaseTask):
                     if self.check_weekly_group_state(img, self.nav.vision) != "in_group":
                         return TaskResult(self.display_name, "partial", "首次进组已结算但分组未核验，停止后续操作")
                     details.append("已完成首次进组跑图x1")
+                elif res_fg0 == "settlement_lockout":
+                    still_pre_group = True
+                    has_unverified = True
+                    details.append("竞技场排位结算/封榜中，暂不可开跑，先完成问答/抽奖待结算后重试")
                 elif res_fg0 == "no_ticket":
                     # Rice balls temporarily 0: still complete zero-cost Quiz & Cat Lottery on Figure 1, then retry later!
                     still_pre_group = True
@@ -1697,6 +1742,9 @@ class ArenaDailyTask(BaseTask):
                             weekly_checked = True
                             if wc_fg:
                                 details.append(f"周常领奖x{wc_fg}")
+                    elif res_fg == "settlement_lockout":
+                        fatal_stop = True
+                        stopped_reason = "竞技场排位结算/封榜中，暂不可开跑，待结算结束后重试"
                     elif res_fg == "no_ticket":
                         rice_ball_shortage = True
                         stopped_reason = "饭团不足暂退，先做其他任务待饭团恢复再来续跑"
@@ -1754,6 +1802,10 @@ class ArenaDailyTask(BaseTask):
                         if res_run == "ok":
                             runs_done += 1
                             weekly_runs_done += 1
+                        elif res_run == "settlement_lockout":
+                            fatal_stop = True
+                            stopped_reason = "竞技场排位结算/封榜中，暂不可开跑，待结算结束后重试"
+                            break
                         elif res_run == "no_ticket":
                             rice_ball_shortage = True
                             stopped_reason = "饭团不足暂退，先做其他任务待饭团恢复再来续跑"

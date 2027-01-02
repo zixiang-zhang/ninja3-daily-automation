@@ -342,6 +342,57 @@ class LiveAuditTaskFixesTests(unittest.TestCase):
             self.assertTrue(png_p.exists())
             self.assertIn("修炼进行中", res.summary)
 
+    def test_arena_weekly_settle_modals_and_lockout_detection(self):
+        import cv2
+        from nmd3.core.navigator import (
+            arena_settlement_lockout_text,
+            arena_weekly_settle_layout,
+            arena_weekly_settle_text,
+            handle_arena_weekly_settle,
+        )
+        from nmd3.core.vision import TextBox
+        from nmd3.tasks.duel_arena import ArenaDailyTask
+
+        # Text classification: match weekly settle & lockout, never normal lobby countdown or paid popups
+        self.assertTrue(arena_weekly_settle_text("上次成绩 黄金组 高阶 确定"))
+        self.assertTrue(arena_weekly_settle_text("奖杯结算 -21 黄金组高阶 第36名 确定"))
+        self.assertFalse(arena_weekly_settle_text("距离奖杯结算 01小时49分"))
+        self.assertFalse(arena_weekly_settle_text("上次成绩 消耗100勾玉 确定"))
+
+        self.assertTrue(arena_settlement_lockout_text("排位结算中，请稍候"))
+        self.assertTrue(arena_settlement_lockout_text("竞技场已封榜，暂时无法进入"))
+        self.assertTrue(arena_settlement_lockout_text("奖杯结算中"))
+        self.assertFalse(arena_settlement_lockout_text("距离奖杯结算 01小时49分"))
+
+        # Visual layout + safe Confirm tap on synthetic Modal 1 ('上次成绩') and Modal 2 ('奖杯结算')
+        m1 = np.zeros((720, 1280, 3), dtype=np.uint8)
+        m1[642:695, 530:750] = (0, 210, 255)  # yellow confirm button at y=669
+        self.assertTrue(arena_weekly_settle_layout(m1))
+        nav = Mock()
+        nav.vision.read_text_concat.side_effect = lambda im, roi=None: "上次成绩 黄金组 高阶" if roi == (150, 30, 1100, 155) else "确定"
+        nav.vision.find_text.return_value = TextBox("确定", 0.99, 600, 647, 680, 691)
+        nav.vision.has_paid_currency.return_value = False
+        self.assertTrue(handle_arena_weekly_settle(nav, m1))
+        nav.tap.assert_called_once_with(640, 669, wait=1.4, check_drift=False)
+
+        m2 = np.zeros((720, 1280, 3), dtype=np.uint8)
+        m2[592:645, 540:740] = (0, 210, 255)  # yellow confirm button at y=619
+        self.assertTrue(arena_weekly_settle_layout(m2))
+        nav2 = Mock()
+        nav2.vision.read_text_concat.side_effect = lambda im, roi=None: "奖杯结算 -21 黄金组高阶 第36名" if roi == (280, 190, 1000, 475) else ""
+        nav2.vision.find_text.return_value = TextBox("确定", 0.99, 600, 597, 680, 641)
+        nav2.vision.has_paid_currency.return_value = False
+        self.assertTrue(handle_arena_weekly_settle(nav2, m2))
+        nav2.tap.assert_called_once_with(640, 619, wait=1.4, check_drift=False)
+
+        # run_single_arena_match stops cleanly with 'settlement_lockout' on freeze bar
+        nav3 = Mock()
+        nav3.capture.return_value = np.zeros((720, 1280, 3), dtype=np.uint8)
+        nav3.vision.read_text_concat.return_value = "排位结算中 00:12:30"
+        out = ArenaDailyTask.run_single_arena_match(nav3, Mock(), {}, "经典模式", "test")
+        self.assertEqual(out, "settlement_lockout")
+        nav3.tap.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -812,6 +812,7 @@ class RankPrestigeTask(BaseTask):
         Returns 'ok', 'no_ticket', 'jade_blocked', or 'not_started'.
         """
         from nmd3.tasks.duel_arena import ArenaDailyTask
+        from nmd3.core.navigator import arena_settlement_lockout_text, handle_arena_weekly_settle
 
         a_cfg = self.cfg.get("duel", {}).get("arena", {})
         difficulty = "疾风模式" if "疾风" in quest_text else str(a_cfg.get("difficulty", "经典模式"))
@@ -820,15 +821,35 @@ class RankPrestigeTask(BaseTask):
         self.nav.clear_expected_pages()
         self.nav.tap(tap_xy[0], tap_xy[1], wait=2.2, check_drift=False)
         self.nav.dismiss_reward_popups(2)
-        img = self.nav.capture(check_drift=False)
-        right_panel_txt = self.nav.vision.read_text_concat(img, roi=(740, 95, 1265, 710))
-        already_prep = any(k in right_panel_txt for k in ("备战道具", "饭团选择", "开始游戏")) and not any(
-            k in right_panel_txt for k in ("经典模式", "疾风模式", "周常挑战")
-        )
-        if not already_prep and self.nav.detect_page(img) != "arena":
-            logger.warning("[忍阶每日任务] 点击前往后未进入竞技场界面(当前=%s)，取消执行避免盲点。", self.nav.detect_page(img))
+        img = None
+        already_prep = False
+        for _wait_i in range(10):
+            img = self.nav.capture(check_drift=False)
+            pg = self.nav.detect_page(img)
+            if pg == "arena_weekly_settle" or handle_arena_weekly_settle(self.nav, img) is True:
+                logger.info("[忍阶每日任务] 已确认竞技场每周结算弹窗，等待进入竞技场...")
+                self.nav.sleep(0.8)
+                continue
+            if pg == "reward_modal":
+                self.nav.dismiss_reward_popups(2)
+                continue
+            right_panel_txt = self.nav.vision.read_text_concat(img, roi=(740, 95, 1265, 710))
+            already_prep = any(k in right_panel_txt for k in ("备战道具", "饭团选择", "开始游戏")) and not any(
+                k in right_panel_txt for k in ("经典模式", "疾风模式", "周常挑战")
+            )
+            if already_prep or pg == "arena":
+                break
+            mid_txt = self.nav.vision.read_text_concat(img, roi=(180, 160, 1100, 660)) or ""
+            if arena_settlement_lockout_text(mid_txt):
+                logger.info("[忍阶每日任务] 竞技场排位结算/封榜中(%s)，暂不跑图。", mid_txt[:40])
+                if not self.nav.vision.has_paid_currency(img, (300, 420, 980, 660), is_price_strip=False):
+                    self.nav.tap_text(["确定", "知道了", "关闭"], roi=(320, 440, 960, 660), wait=0.8, img=img, check_drift=False)
+                return "settlement_lockout"
+            self.nav.sleep(0.8)
+        if img is None or (not already_prep and self.nav.detect_page(img) != "arena"):
+            logger.warning("[忍阶每日任务] 点击前往后未进入竞技场界面(当前=%s)，取消执行避免盲点。", self.nav.detect_page(img) if img is not None else "none")
             return "not_started"
-        self.nav.set_expected_pages({"arena"})
+        self.nav.set_expected_pages({"arena", "arena_weekly_settle", "reward_modal"})
         return ArenaDailyTask.run_single_arena_match(
             self.nav,
             self.combat,
@@ -1048,6 +1069,9 @@ class RankPrestigeTask(BaseTask):
                         elif res_arena == "no_ticket":
                             rice_ball_shortage = True
                             details.append("忍阶竞技场任务因饭团不足暂退，待饭团恢复再来续跑")
+                        elif res_arena == "settlement_lockout":
+                            details.append("忍阶竞技场任务因排位结算/封榜暂缓，待结算结束后重试")
+                            arena_blocked = True
                         elif res_arena == "timeout":
                             details.append("忍阶竞技场跑图超时已安全退出")
                             arena_blocked = True

@@ -1166,7 +1166,8 @@ class DailyRunner:
                     ordered_classes = prioritized_classes
 
             merged_classes = merge_top_event_tasks(ordered_classes,self.cfg)
-            if len(merged_classes) != len(ordered_classes):
+            maotai_merged = len(merged_classes) != len(ordered_classes)
+            if maotai_merged:
                 logger.info("[顶部限时活动] 猫太每周惊喜合并至顶部活动，避免重复进出。")
             ordered_classes = merged_classes
             task_instances = [cls(self.nav, self.cfg) for cls in ordered_classes]
@@ -1353,6 +1354,8 @@ class DailyRunner:
                             self._run_due_scheduled_game_events(only_prefix="arena_rank_reward")
                     self._clear_skip_signal()
                     self._notify(cls.task_id, "running", "执行中...")
+                    if maotai_merged and cls.task_id == LimitedEventTask.task_id:
+                        self._notify(MaotaiGiftTask.task_id, "running", "随顶部限时活动同入口同步核验中...")
                     # Avoid self-preempting when clan_daily / wudao_dahui itself is running
                     is_clan_self = cls.task_id in (ClanDailyTask.task_id, WudaoDahuiTask.task_id)
                     prev_inh_self = bool(getattr(self.nav, "_preempt_inhibited", False))
@@ -1401,6 +1404,19 @@ class DailyRunner:
                 results.append(res)
                 self._active_result_slots[cls.task_id] = (results, res_idx)
                 self._notify(cls.task_id, res.status, res.summary)
+                if maotai_merged and cls.task_id == LimitedEventTask.task_id:
+                    mt_line = next((d for d in (res.details or []) if "猫太" in d), "")
+                    if not mt_line and "猫太" in (res.summary or ""):
+                        mt_line = res.summary
+                    if mt_line:
+                        mt_status = (
+                            "partial"
+                            if any(k in mt_line for k in ("未核验", "禁止点击", "安全跳过"))
+                            else "ok"
+                        )
+                        self._notify(MaotaiGiftTask.task_id, mt_status, f"已随顶部活动同步核验：{mt_line}")
+                    else:
+                        self._notify(MaotaiGiftTask.task_id, res.status, "已随顶部活动同步巡检")
                 if not force_single:
                     self._remember_safe_daily_retry(cls,res)
                     self._remember_scheduled_event_result(cls.task_id,res)
