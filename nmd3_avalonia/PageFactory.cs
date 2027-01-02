@@ -266,29 +266,70 @@ public sealed class PageFactory
     private WrapPanel ChipMulti((string Value, string Label)[] all, string path, IEnumerable<string> fallback)
     {
         var selected = new HashSet<string>(Api.GetStringList(path, fallback), StringComparer.OrdinalIgnoreCase);
+        bool isDark = Application.Current?.ActualThemeVariant == Avalonia.Styling.ThemeVariant.Dark;
+        var onBg = new SolidColorBrush(Color.Parse("#2563EB"));
+        var onBorder = new SolidColorBrush(Color.Parse("#2563EB"));
+        var offBg = new SolidColorBrush(Color.Parse(isDark ? "#1E293B" : "#F1F5F9"));
+        var offBorder = new SolidColorBrush(Color.Parse(isDark ? "#475569" : "#CBD5E1"));
+        var offHoverBorder = new SolidColorBrush(Color.Parse(isDark ? "#94A3B8" : "#94A3B8"));
+        var offFg = new SolidColorBrush(Color.Parse(isDark ? "#CBD5E1" : "#475569"));
+
         var wrap = new WrapPanel { Orientation = Orientation.Horizontal };
         foreach (var (val, lbl) in all)
         {
-            bool isOn = selected.Contains(val);
-            var btn = new Button
-            {
-                Content = lbl,
-                Margin = new Thickness(0, 2, 6, 2),
-                Padding = new Thickness(12, 5),
-                CornerRadius = new CornerRadius(14),
-                Classes = { isOn ? "Flat" : "Outlined" }
-            };
             var v = val;
-            btn.Click += (_, _) =>
+            var checkTb = new TextBlock
             {
-                bool nowOn = !selected.Contains(v);
-                if (nowOn) selected.Add(v); else selected.Remove(v);
-                btn.Classes.Clear();
-                btn.Classes.Add(nowOn ? "Flat" : "Outlined");
+                Text = "✓",
+                FontSize = 11.2,
+                FontWeight = FontWeight.Bold,
+                Foreground = Brushes.White,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var lblTb = new TextBlock
+            {
+                Text = lbl,
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var pill = new Border
+            {
+                Margin = new Thickness(0, 2, 6, 2),
+                Padding = new Thickness(11, 5),
+                CornerRadius = new CornerRadius(14),
+                BorderThickness = new Thickness(1),
+                Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand),
+                Child = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 4,
+                    Children = { checkTb, lblTb }
+                }
+            };
+
+            void SyncVisual(bool hovered = false)
+            {
+                bool on = selected.Contains(v);
+                pill.Background = on ? onBg : offBg;
+                pill.BorderBrush = on ? onBorder : (hovered ? offHoverBorder : offBorder);
+                checkTb.IsVisible = on;
+                lblTb.Foreground = on ? Brushes.White : offFg;
+                lblTb.FontWeight = on ? FontWeight.SemiBold : FontWeight.Normal;
+            }
+
+            SyncVisual();
+            pill.PointerEntered += (_, _) => SyncVisual(hovered: true);
+            pill.PointerExited += (_, _) => SyncVisual(hovered: false);
+            pill.PointerPressed += (_, ev) =>
+            {
+                if (!ev.GetCurrentPoint(pill).Properties.IsLeftButtonPressed) return;
+                if (selected.Contains(v)) selected.Remove(v); else selected.Add(v);
+                SyncVisual(hovered: true);
                 Api.SetStringList(path, all.Where(x => selected.Contains(x.Value)).Select(x => x.Value));
                 _win.MarkDirty();
+                ev.Handled = true;
             };
-            wrap.Children.Add(btn);
+            wrap.Children.Add(pill);
         }
         return wrap;
     }
@@ -330,6 +371,13 @@ public sealed class PageFactory
     };
 
     private static string FormatSizeMb(double mb) => mb >= 1024.0 ? $"{mb / 1024.0:F2} GB" : $"{mb:F1} MB";
+
+    private static string FormatElapsed(double seconds)
+    {
+        int s = Math.Max(0, (int)seconds);
+        int h = s / 3600, m = (s % 3600) / 60, sec = s % 60;
+        return h > 0 ? $"{h:00}:{m:00}:{sec:00}" : $"{m:00}:{sec:00}";
+    }
 
     public Control BuildDashboard()
     {
@@ -536,6 +584,140 @@ public sealed class PageFactory
             Content = radarRow
         });
 
+        // 1.5 Live Execution Telemetry Bar (Current Running Task + Elapsed Time + Quick Skip/Pause!)
+        double lastRunDur = stats["last_run_duration"]?.GetValue<double>() ?? 0.0;
+        string lastRunMode = stats["last_run_mode"]?.GetValue<string>() ?? "";
+        var totalElapsedTb = new TextBlock { FontSize = 13.5, FontWeight = FontWeight.Bold, VerticalAlignment = VerticalAlignment.Center };
+        var taskElapsedTb = new TextBlock { FontSize = 13.5, FontWeight = FontWeight.Bold, VerticalAlignment = VerticalAlignment.Center };
+        var liveLogTb = new TextBlock { FontSize = 11.2, Opacity = 0.68, TextTrimming = TextTrimming.CharacterEllipsis };
+        var liveProgBar = new ProgressBar { Minimum = 0, Maximum = 100, Height = 5 };
+
+        var liveWrap = new StackPanel { Spacing = 8 };
+        if (_win.IsRunning)
+        {
+            string modeLabel = _win.ActiveMode switch { "daemon" => "24h 托管", "single" => "单板块运行", _ => "一键日常" };
+            string curTask = string.IsNullOrEmpty(_win.RunningTaskName) ? "正在连接模拟器并初始化..." : _win.RunningTaskName;
+            int doneN = _win.ProgressDoneCount, totN = Math.Max(1, _win.ProgressTotalCount);
+            int pct = Math.Clamp((int)Math.Round(doneN * 100.0 / totN), 0, 100);
+            liveProgBar.Value = pct;
+
+            var topBar = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+            var leftInfo = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+            leftInfo.Children.Add(new Ellipse
+            {
+                Width = 9, Height = 9,
+                Fill = new SolidColorBrush(Color.Parse(_win.IsPaused ? "#F59E0B" : "#2563EB")),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            leftInfo.Children.Add(Badge(_win.IsPaused ? "已暂停" : modeLabel, _win.IsPaused ? "#D97706" : "#2563EB", _win.IsPaused ? "#1FF59E0B" : "#182563EB"));
+            leftInfo.Children.Add(new TextBlock
+            {
+                Text = $"当前任务：{curTask}",
+                FontSize = 13.2,
+                FontWeight = FontWeight.Bold,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            var btnPauseLive = new Button
+            {
+                Content = _win.IsPaused ? "继续" : "暂停",
+                Classes = { "Basic" },
+                Padding = new Thickness(10, 4),
+                FontSize = 11.4,
+                CornerRadius = new CornerRadius(10)
+            };
+            btnPauseLive.Click += async (_, _) => await _win.TogglePauseAsync();
+            rightBtns.Children.Add(btnPauseLive);
+            if (!string.IsNullOrEmpty(_win.RunningTaskId))
+            {
+                var btnSkipLive = new Button
+                {
+                    Content = "跳过此模块",
+                    Classes = { "Outlined" },
+                    Padding = new Thickness(10, 4),
+                    FontSize = 11.4,
+                    CornerRadius = new CornerRadius(10)
+                };
+                btnSkipLive.Click += async (_, _) => await _win.SkipRunningTaskAsync();
+                rightBtns.Children.Add(btnSkipLive);
+            }
+            Grid.SetColumn(leftInfo, 0); Grid.SetColumn(rightBtns, 1);
+            topBar.Children.Add(leftInfo); topBar.Children.Add(rightBtns);
+            liveWrap.Children.Add(topBar);
+
+            // Live ticking timers + progress row
+            var metricsRow = new WrapPanel { Orientation = Orientation.Horizontal };
+            Control MetricChip(string caption, TextBlock valTb, string accentHex)
+            {
+                valTb.Foreground = new SolidColorBrush(Color.Parse(accentHex));
+                return TouchBox(new StackPanel
+                {
+                    Orientation = Orientation.Horizontal, Spacing = 6,
+                    Children =
+                    {
+                        new TextBlock { Text = caption, FontSize = 11.3, Opacity = 0.65, VerticalAlignment = VerticalAlignment.Center },
+                        valTb
+                    }
+                }, new Thickness(10, 5), new Thickness(0, 0, 8, 2), 9);
+            }
+            metricsRow.Children.Add(MetricChip("本轮总耗时", totalElapsedTb, "#2563EB"));
+            metricsRow.Children.Add(MetricChip("当前模块耗时", taskElapsedTb, "#059669"));
+            var progTb = new TextBlock { Text = $"{doneN} / {totN} ({pct}%)", FontSize = 13.2, FontWeight = FontWeight.Bold, VerticalAlignment = VerticalAlignment.Center };
+            metricsRow.Children.Add(MetricChip("本轮进度", progTb, "#7C3AED"));
+            liveWrap.Children.Add(metricsRow);
+            liveWrap.Children.Add(liveProgBar);
+            liveWrap.Children.Add(liveLogTb);
+
+            void UpdateLiveTimers()
+            {
+                double nowTs = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                totalElapsedTb.Text = _win.RunStartedAt.HasValue ? FormatElapsed(nowTs - _win.RunStartedAt.Value) : "00:00";
+                taskElapsedTb.Text = _win.TaskStartedAt.HasValue ? FormatElapsed(nowTs - _win.TaskStartedAt.Value) : "00:00";
+                var detail = !string.IsNullOrEmpty(_win.LatestLogLine)
+                    ? $"最新动态：{_win.LatestLogLine}"
+                    : (!string.IsNullOrEmpty(_win.RunningTaskSummary) ? _win.RunningTaskSummary : _win.BannerDetail);
+                liveLogTb.Text = detail;
+            }
+            UpdateLiveTimers();
+            _win.BindDashboardClockTick(UpdateLiveTimers);
+        }
+        else
+        {
+            string dotCol = _win.BannerStatus switch { "ok" => "#10B981", "error" => "#EF4444", "partial" => "#F59E0B", _ => "#94A3B8" };
+            var idleGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+            var left = new StackPanel { Spacing = 3 };
+            var head = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7 };
+            head.Children.Add(new Ellipse { Width = 8, Height = 8, Fill = new SolidColorBrush(Color.Parse(dotCol)), VerticalAlignment = VerticalAlignment.Center });
+            head.Children.Add(new TextBlock { Text = _win.BannerTitle, FontSize = 12.8, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
+            left.Children.Add(head);
+            string subLine = !string.IsNullOrEmpty(lastRunAt) && lastRunDur > 0
+                ? $"上次运行：{lastRunMode} · 耗时 {FormatElapsed(lastRunDur)} ({lastRunAt})  |  {_win.BannerDetail}"
+                : _win.BannerDetail;
+            left.Children.Add(new TextBlock { Text = subLine, FontSize = 11.2, Opacity = 0.65, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(15, 0, 0, 0) });
+
+            var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            if (lastRunDur > 0)
+            {
+                right.Children.Add(Badge($"上轮耗时 {FormatElapsed(lastRunDur)}", "#2563EB", "#142563EB"));
+                var btnHist = new Button { Content = "查看战报", Classes = { "Basic" }, Padding = new Thickness(9, 4), FontSize = 11.4, CornerRadius = new CornerRadius(10) };
+                btnHist.Click += (_, _) => _win.Navigate("history");
+                right.Children.Add(btnHist);
+            }
+            Grid.SetColumn(left, 0); Grid.SetColumn(right, 1);
+            idleGrid.Children.Add(left); idleGrid.Children.Add(right);
+            liveWrap.Children.Add(idleGrid);
+        }
+
+        page.Children.Add(new GlassCard
+        {
+            Padding = new Thickness(14, 11),
+            Margin = new Thickness(0, 0, 0, 12),
+            CornerRadius = new CornerRadius(14),
+            Content = liveWrap
+        });
+
         // 2. 12 One-Stop Quick Launchers (Live Status Dot + Enabled Indicator + Click ⚙ -> Jump to Config!)
         var qGrid = new Grid();
         for (int c = 0; c < 4; c++) qGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star));
@@ -627,11 +809,10 @@ public sealed class PageFactory
             qGrid.Children.Add(cell);
         }
 
-        var bannerKind = _win.BannerStatus switch { "ok" => "ok", "error" => "danger", "partial" => "warn", _ => "info" };
         var c1Body = new StackPanel
         {
-            Spacing = 10,
-            Children = { qGrid, NoteBox($"{_win.BannerTitle}  —  {_win.BannerDetail}", bannerKind) }
+            Spacing = 6,
+            Children = { qGrid }
         };
         page.Children.Add(Card(
             "一站式快捷作战台",
@@ -980,13 +1161,56 @@ public sealed class PageFactory
                 "assembly.workshop_daily.enabled", "集会所 → 创意工坊"));
 
             var snBody = new StackPanel { Spacing = 8 };
-            var snRow = new WrapPanel { Orientation = Orientation.Horizontal };
-            snRow.Children.Add(new TextBlock { Text = "启用模式:", FontSize = 12.2, Opacity = 0.78, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) });
-            snRow.Children.Add(ChipMulti(new[] { ("multi", "多人模式"), ("single", "单人模式") }, "parity.snow_realm_daily.modes", new[] { "multi", "single" }));
-            snRow.Children.Add(ComboField("多人限时", "parrot.snow_detail.multi_limit", new[] { "限时30分钟", "限时60分钟", "限时90分钟", "限时120分钟" }, "限时90分钟"));
-            snRow.Children.Add(ComboField("单人目标", "parrot.snow_detail.single_mode", new[] { "完成每日任务", "打满奖励" }, "完成每日任务"));
-            snBody.Children.Add(snRow);
-            page.Children.Add(Card("雪落忍界 (可拿狂雪头像)", "总开关开启后自动执行雪落忍界多人/单人每日任务", snBody, "assembly.snow_realm_event.enabled", "集会所 → 雪落忍界"));
+            var snowModes = new HashSet<string>(
+                Api.GetStringList("parity.snow_realm_daily.modes", new[] { "multi", "single" }),
+                StringComparer.OrdinalIgnoreCase);
+
+            void SaveSnowModes()
+            {
+                var ordered = new[] { "multi", "single" }.Where(m => snowModes.Contains(m)).ToList();
+                Api.SetStringList("parity.snow_realm_daily.modes", ordered);
+                _win.MarkDirty();
+            }
+
+            // Row 1: 多人模式 <-> 多人限时
+            var multiLimitCombo = ComboField("多人限时", "parrot.snow_detail.multi_limit",
+                new[] { "限时30分钟", "限时60分钟", "限时90分钟", "限时120分钟" }, "限时90分钟");
+            bool initMulti = snowModes.Contains("multi");
+            multiLimitCombo.Opacity = initMulti ? 1.0 : 0.45;
+            var cbMulti = new CheckBox { Content = "多人模式", IsChecked = initMulti, MinWidth = 112, VerticalAlignment = VerticalAlignment.Center };
+            cbMulti.IsCheckedChanged += (_, _) =>
+            {
+                bool on = cbMulti.IsChecked == true;
+                if (on == snowModes.Contains("multi")) return;
+                if (on) snowModes.Add("multi"); else snowModes.Remove("multi");
+                multiLimitCombo.Opacity = on ? 1.0 : 0.45;
+                SaveSnowModes();
+            };
+            var multiRow = new WrapPanel { Orientation = Orientation.Horizontal };
+            multiRow.Children.Add(cbMulti);
+            multiRow.Children.Add(multiLimitCombo);
+            snBody.Children.Add(multiRow);
+
+            // Row 2: 单人模式 <-> 单人目标
+            var singleGoalCombo = ComboField("单人目标", "parrot.snow_detail.single_mode",
+                new[] { "完成每日任务", "打满奖励" }, "完成每日任务");
+            bool initSingle = snowModes.Contains("single");
+            singleGoalCombo.Opacity = initSingle ? 1.0 : 0.45;
+            var cbSingle = new CheckBox { Content = "单人模式", IsChecked = initSingle, MinWidth = 112, VerticalAlignment = VerticalAlignment.Center };
+            cbSingle.IsCheckedChanged += (_, _) =>
+            {
+                bool on = cbSingle.IsChecked == true;
+                if (on == snowModes.Contains("single")) return;
+                if (on) snowModes.Add("single"); else snowModes.Remove("single");
+                singleGoalCombo.Opacity = on ? 1.0 : 0.45;
+                SaveSnowModes();
+            };
+            var singleRow = new WrapPanel { Orientation = Orientation.Horizontal };
+            singleRow.Children.Add(cbSingle);
+            singleRow.Children.Add(singleGoalCombo);
+            snBody.Children.Add(singleRow);
+
+            page.Children.Add(Card("雪落忍界 (可拿狂雪头像)", "勾选对应模式后，右侧选项即刻生效；关闭模式则仅跳过该模式", snBody, "assembly.snow_realm_event.enabled", "集会所 → 雪落忍界"));
         }
         return page;
     }

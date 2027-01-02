@@ -45,6 +45,19 @@ public partial class MainWindow : SukiWindow
     private bool _dirty;
     private bool _isRunning;
     private bool _isPaused;
+    public bool IsRunning => _isRunning;
+    public bool IsPaused => _isPaused;
+    public string ActiveMode { get; private set; } = "";
+    public string RunningTaskId { get; private set; } = "";
+    public string RunningTaskName { get; private set; } = "";
+    public string RunningTaskSummary { get; private set; } = "";
+    public double? RunStartedAt { get; private set; }
+    public double? TaskStartedAt { get; private set; }
+    public int ProgressDoneCount { get; private set; }
+    public int ProgressTotalCount { get; private set; }
+    public string LatestLogLine { get; private set; } = "";
+    private Action? _dashboardClockTick;
+    public void BindDashboardClockTick(Action? tick) => _dashboardClockTick = tick;
     private bool _expiryPromptOpen;
     private string _logFilter = "all";
     private Bitmap? _currentPreview;
@@ -139,6 +152,7 @@ public partial class MainWindow : SukiWindow
         {
             UpdateLicenseWidgets();
             CheckMidSessionLicenseExpiry();
+            if (_activePage == "dashboard") _dashboardClockTick?.Invoke();
         };
         _clockTimer.Start();
 
@@ -164,6 +178,12 @@ public partial class MainWindow : SukiWindow
             {
                 _isRunning = rt["running"]?.GetValue<bool>() ?? false;
                 _isPaused = rt["paused"]?.GetValue<bool>() ?? false;
+                ActiveMode = rt["mode"]?.GetValue<string>() ?? "";
+                RunningTaskId = rt["running_task_id"]?.GetValue<string>() ?? "";
+                RunningTaskName = rt["running_task_name"]?.GetValue<string>() ?? "";
+                RunningTaskSummary = rt["running_task_summary"]?.GetValue<string>() ?? "";
+                RunStartedAt = rt["run_started_at"]?.GetValue<double>();
+                TaskStartedAt = rt["task_started_at"]?.GetValue<double>();
                 if (rt["banner"] is JsonObject bn)
                 {
                     BannerStatus = bn["status"]?.GetValue<string>() ?? "idle";
@@ -196,6 +216,16 @@ public partial class MainWindow : SukiWindow
 
             BuildSidebar();
             BuildProgressRows();
+            if (boot["runtime"]?["task_states"] is JsonObject tsSync)
+            {
+                foreach (var kv in tsSync)
+                {
+                    var st = kv.Value?["state"]?.GetValue<string>() ?? "idle";
+                    var lbl = kv.Value?["label"]?.GetValue<string>() ?? "待运行";
+                    var sum = kv.Value?["summary"]?.GetValue<string>() ?? "";
+                    if (st != "idle") UpdateProgressRow(kv.Key, st, lbl, sum);
+                }
+            }
             SyncRunButtons();
             UpdateLicenseWidgets();
             UpdateSpendGuardBadge();
@@ -258,7 +288,7 @@ public partial class MainWindow : SukiWindow
                 ("combat", "bounty", null, "combat_bounty", true),
                 ("combat", "duel", null, "combat_duel", true),
                 ("combat", "clan", null, "combat_clan", false),
-                ("combat", "workshop", null, "combat_workshop", false),
+                ("combat", "workshop", null, "combat_workshop", true),
                 ("events", null, "拟态特训", "events_mimic", true),
                 ("events", null, "镜界百器", "events_mirror", false),
                 ("events", null, "异鬼活动", "events_yigui", false),
@@ -377,7 +407,12 @@ public partial class MainWindow : SukiWindow
             {
                 case "log":
                     if (data is JsonObject lo)
-                        PushLogInternal(lo["tag"]?.GetValue<string>() ?? "INFO", lo["text"]?.GetValue<string>() ?? "", true);
+                    {
+                        var ltxt = lo["text"]?.GetValue<string>() ?? "";
+                        LatestLogLine = ltxt;
+                        PushLogInternal(lo["tag"]?.GetValue<string>() ?? "INFO", ltxt, true);
+                        if (_activePage == "dashboard" && _isRunning) _dashboardClockTick?.Invoke();
+                    }
                     break;
                 case "preview":
                     _ = RefreshPreviewAsync();
@@ -391,12 +426,18 @@ public partial class MainWindow : SukiWindow
                         var lbl = tu["label"]?.GetValue<string>() ?? "待运行";
                         var sum = tu["summary"]?.GetValue<string>() ?? "";
                         _taskStates[tid] = st;
+                        if (tu.ContainsKey("running_task_id"))
+                            RunningTaskId = tu["running_task_id"]?.GetValue<string>() ?? "";
+                        if (tu.ContainsKey("running_task_name"))
+                            RunningTaskName = tu["running_task_name"]?.GetValue<string>() ?? "";
+                        if (tu.ContainsKey("task_started_at"))
+                            TaskStartedAt = tu["task_started_at"]?.GetValue<double>();
+                        if (raw == "running")
+                            RunningTaskSummary = sum;
                         UpdateProgressRow(tid, st, lbl, sum);
                         if (Api.QuickTasks.Any(q => q.Id == tid))
-                        {
                             QuickStates[tid] = raw;
-                            if (_activePage == "dashboard") RefreshPage();
-                        }
+                        if (_activePage == "dashboard") RefreshPage();
                     }
                     break;
                 case "banner":
@@ -415,6 +456,12 @@ public partial class MainWindow : SukiWindow
                 case "run_started":
                     _isRunning = true;
                     _isPaused = false;
+                    ActiveMode = data?["mode"]?.GetValue<string>() ?? "";
+                    RunStartedAt = data?["run_started_at"]?.GetValue<double>() ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                    TaskStartedAt = null;
+                    RunningTaskId = "";
+                    RunningTaskName = "";
+                    RunningTaskSummary = "";
                     if (data?["task_states"] is JsonObject ts)
                     {
                         foreach (var kv in ts)
@@ -431,10 +478,17 @@ public partial class MainWindow : SukiWindow
                 case "pause_changed":
                     _isPaused = data?["paused"]?.GetValue<bool>() ?? false;
                     SyncRunButtons();
+                    if (_activePage == "dashboard") RefreshPage();
                     break;
                 case "run_finished":
                     _isRunning = false;
                     _isPaused = false;
+                    ActiveMode = "";
+                    RunningTaskId = "";
+                    RunningTaskName = "";
+                    RunningTaskSummary = "";
+                    RunStartedAt = null;
+                    TaskStartedAt = null;
                     SyncRunButtons();
                     RefreshSkipButtonsVisibility();
                     var title = data?["title"]?.GetValue<string>() ?? "";
@@ -661,6 +715,7 @@ public partial class MainWindow : SukiWindow
 
     public void RefreshPage()
     {
+        _dashboardClockTick = null;
         PageHost.Content = _activePage switch
         {
             "dashboard" => _pages.BuildDashboard(),
@@ -767,8 +822,23 @@ public partial class MainWindow : SukiWindow
             total++;
             if (st is "ok" or "completed" or "checked" or "partial" or "skipped" or "error") done++;
         }
+        ProgressDoneCount = done;
+        ProgressTotalCount = total;
         ProgressCounterText.Text = $"{done} / {total}";
         RunProgressBar.Value = total > 0 ? (done * 100.0 / total) : 0;
+    }
+
+    public async Task SkipRunningTaskAsync()
+    {
+        if (!_isRunning || string.IsNullOrEmpty(RunningTaskId)) return;
+        try { await Api.PostAsync("/api/run/skip", new { task_id = RunningTaskId }); }
+        catch (Exception ex) { ShowToast("跳过失败", ex.Message, NotificationType.Warning); }
+    }
+
+    public async Task TogglePauseAsync()
+    {
+        try { await Api.PostAsync("/api/run/pause"); }
+        catch (Exception ex) { ShowToast("操作失败", ex.Message, NotificationType.Error); }
     }
 
     private void SetConnBadge(string state, string text)

@@ -163,6 +163,10 @@ class UIBackend:
         self.skip_event = threading.Event()
         self._preskip_task_ids: Set[str] = set()
         self._running_task_id: str = ""
+        self._running_task_name: str = ""
+        self._running_task_summary: str = ""
+        self._run_started_at: Optional[float] = None
+        self._task_started_at: Optional[float] = None
         self.worker_thread: Optional[threading.Thread] = None
         self._run_lock: Optional[InstanceLock] = None
         self._probe_running = False
@@ -391,6 +395,10 @@ class UIBackend:
                 "paused": self.pause_event.is_set(),
                 "mode": self._active_mode,
                 "running_task_id": self._running_task_id,
+                "running_task_name": self._running_task_name,
+                "running_task_summary": self._running_task_summary,
+                "run_started_at": self._run_started_at,
+                "task_started_at": self._task_started_at,
                 "task_states": task_states,
                 "quick_states": quick_states,
                 "banner": banner,
@@ -510,17 +518,31 @@ class UIBackend:
             "checked": "已巡检", "waiting": "等待复查",
         }
         lbl = label_map.get(display_state, "待运行")
+        disp_name = next((cls.display_name for cls in TASK_CLASSES if cls.task_id == task_id), task_id)
         with self._lock:
             self._task_states[task_id] = {"state": display_state, "label": lbl, "summary": summary or ""}
             if status == "running":
+                if self._running_task_id != task_id:
+                    self._task_started_at = time.time()
                 self._running_task_id = task_id
+                self._running_task_name = disp_name
+                self._running_task_summary = summary or ""
             elif self._running_task_id == task_id:
                 self._running_task_id = ""
+                self._running_task_name = ""
+                self._running_task_summary = ""
+                self._task_started_at = None
             if any(q["id"] == task_id for q in QUICK_TASKS):
                 self._quick_states[task_id] = status
+            cur_tid = self._running_task_id
+            cur_tname = self._running_task_name
+            cur_ts = self._task_started_at
         self.broadcast("task_update", {
             "task_id": task_id, "state": display_state, "raw_status": status,
-            "label": lbl, "summary": summary or "", "running_task_id": self._running_task_id,
+            "label": lbl, "summary": summary or "",
+            "running_task_id": cur_tid,
+            "running_task_name": cur_tname,
+            "task_started_at": cur_ts,
         })
         q_item = next((q for q in QUICK_TASKS if q["id"] == task_id), None)
         if q_item:
@@ -563,6 +585,10 @@ class UIBackend:
             self._run_lock = run_lock
             self._preskip_task_ids.clear()
             self._running_task_id = ""
+            self._running_task_name = ""
+            self._running_task_summary = ""
+            self._run_started_at = time.time()
+            self._task_started_at = None
             self._active_mode = mode_name
             for cls in TASK_CLASSES:
                 tid = cls.task_id
@@ -573,6 +599,7 @@ class UIBackend:
             for q in QUICK_TASKS:
                 if target_only is None or q["id"] in target_only:
                     self._quick_states.pop(q["id"], None)
+            started_ts = self._run_started_at
 
         if only_task_ids and len(only_task_ids) == 1:
             q_item = next((q for q in QUICK_TASKS if q["id"] == only_task_ids[0]), None)
@@ -586,6 +613,7 @@ class UIBackend:
         self._set_conn_badge("running", "运行中")
         self.broadcast("run_started", {
             "mode": mode_name,
+            "run_started_at": started_ts,
             "only_task_ids": list(only_task_ids) if only_task_ids else None,
             "task_states": copy.deepcopy(self._task_states),
         })
@@ -625,6 +653,10 @@ class UIBackend:
                     self._run_lock = None
                     self._preskip_task_ids.clear()
                     self._running_task_id = ""
+                    self._running_task_name = ""
+                    self._running_task_summary = ""
+                    self._run_started_at = None
+                    self._task_started_at = None
                     self._active_mode = ""
                 if lock_ref is not None:
                     try:
