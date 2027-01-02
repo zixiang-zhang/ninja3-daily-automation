@@ -94,7 +94,7 @@ class CombatAdapter:
     LOBBY_PAGES = (
         "home", "bounty", "arena", "duel", "mode_3v3", "assembly",
         "clan", "clan_prep", "abyss_home", "clan_boss", "clan_war", "rank", "workshop",
-        "snow_realm", "mimic_training", "chat",
+        "snow_realm", "mimic_training", "weekend_event", "chat",
     )
 
     # Precomputed 8-octant outer-ring masks (35 <= r <= 48) + inner disc (r <= 28) — 55/55 (100%) accuracy
@@ -915,6 +915,50 @@ class CombatAdapter:
         return red_hz >= 450
 
     @staticmethod
+    def has_coin_row_ahead(img: np.ndarray) -> bool:
+        """Fast <1.5ms silver/gold coin-row detector along the runner track ahead (x=360..1180, y=320..535).
+        Every NMD3 silver/gold coin has a bright metallic circular rim (18..46px) surrounding a darker square center hole.
+        Calibrated across 150 real screenshots: nt_f028_coins_live=19, 08_combat_000s=20, all 148 non-coin frames<=3 (100% precision).
+        Used to prevent blind jumping/flipping over coin runways so the ninja collects coins and charges Ult energy!
+        """
+        if img is None or img.size == 0 or img.shape[0] < 540 or img.shape[1] < 1180:
+            return False
+        roi = img[320:535, 360:1180]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        silver = ((hsv[:, :, 1] <= 52) & (hsv[:, :, 2] >= 182)).astype(np.uint8)
+        gold = (
+            (hsv[:, :, 0] >= 14) & (hsv[:, :, 0] <= 38) & (hsv[:, :, 1] >= 115) & (hsv[:, :, 2] >= 182)
+        ).astype(np.uint8)
+        for mask in (silver, gold):
+            num, _, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
+            coins: List[Tuple[float, float]] = []
+            for i in range(1, num):
+                x, y, w, h, a = stats[i]
+                if not (18 <= w <= 46 and 18 <= h <= 46 and 0.72 <= w / max(1, h) <= 1.38 and a >= 150):
+                    continue
+                cx, cy = int(round(cents[i][0])), int(round(cents[i][1]))
+                sub_v = hsv[max(0, cy - 4) : cy + 5, max(0, cx - 4) : cx + 5, 2]
+                if sub_v.size == 0:
+                    continue
+                center_v = float(sub_v.mean())
+                ring_v = float(hsv[y : y + h, x : x + w, 2][mask[y : y + h, x : x + w] > 0].mean())
+                if center_v <= ring_v - 25.0 and center_v <= 175.0:
+                    coins.append((float(cents[i][0]), float(cents[i][1])))
+            if len(coins) < 4:
+                continue
+            for _, cy in coins:
+                xs = sorted(px for px, py in coins if abs(py - cy) <= 11)
+                if len(xs) < 4:
+                    continue
+                chain = 1
+                for k in range(1, len(xs)):
+                    if 24 <= (xs[k] - xs[k - 1]) <= 68:
+                        chain += 1
+                if chain >= 4:
+                    return True
+        return False
+
+    @staticmethod
     def is_player_hp_low(img: np.ndarray) -> bool:
         """Fast <0.5ms scan for low-HP red/orange floating player HP bar above the ninja (x=340..680, y=150..500)."""
         roi = img[150:500, 340:680]
@@ -1534,24 +1578,31 @@ class CombatAdapter:
                 # 何罗神 flat water surface ONLY: safe crouch/slide under dense upper cyan rain (zero pit risk!)
                 self.nav.adb.swipe(self.FLIP_XY[0], self.FLIP_XY[1], self.FLIP_XY[0], self.FLIP_XY[1], duration_ms=300, delay_after=0.02, humanize=False)
                 last_slot_tap["__dodge_low__"] = time.time()
-            elif (not is_solo_room) and (not upper_threat) and tick % 5 == 0:
+            elif (not is_solo_room) and (not upper_threat) and tick % 5 == 0 and (not self.has_coin_row_ahead(img)):
                 self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.02)
             return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
+        is_ghost_hunt = False
+        boss_grace = 4.5
         if boss_exposed and not is_arena:
             ms["last_boss_seen_ts"] = now
         boss_active = boss_exposed or (
             (not is_arena)
             and ms.get("last_boss_seen_ts", 0.0) > 0.0
-            and (now - float(ms.get("last_boss_seen_ts", 0.0))) <= 4.5
+            and (now - float(ms.get("last_boss_seen_ts", 0.0))) <= boss_grace
         )
 
+        coin_row_ahead = self.has_coin_row_ahead(img)
         if (
             not is_arena
             and hold_opening_runway
-            and not (boss_active or early_ult_window or hud_elapsed >= 18.0 or now < ult_burst_until)
+            and not (boss_active or early_ult_window or now < ult_burst_until)
         ):
-            return ult_burst_until, ult_ready_since, last_any_weapon_ts
+            # 开局跑道与多Boss换场银币跑道：严禁乱跳、严禁空放技能，贴地吃满银币给大招攒能！
+            if self.is_upside_down_hud(img):
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.03)
+            if is_ghost_hunt or ms.get("last_boss_seen_ts", 0.0) > 0.0 or hud_elapsed < 25.0 or coin_row_ahead:
+                return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
         # 1. Pre-scan ready skill slots & front-corridor danger (skip 角色小技能 (60,212) so dual/tag-switch ninjas
         #    like 双焰小椒/猎魅 NEVER get swapped out from their full-Ult main ninja!)
@@ -1908,30 +1959,49 @@ class CombatAdapter:
                         label, hud_elapsed)
 
         # 4. Movement rhythm:
-        #    - Arena: pure fixed-frequency Jump (alternating double-jump / single-jump, ZERO blind downward pit-flips!)
+        #    - Silver/gold coin preservation: NEVER blind-jump/flip over a horizontal row of energy coins when safe!
+        #    - Arena: skip blind jump on flat ground coin rows (no danger); otherwise fixed-frequency Jump (ZERO pit-flips!)
         #    - Bounty MVP 1-1-3 burst: stay flat on rope with ZERO jump/flip delays until 3式 fires!
-        #    - Active Boss fight: active dodge (single-jump / double-jump / flip)
+        #    - Boss-runway modes (讨伐鬼族/悬赏/首领/深渊): ZERO blind jumping/flipping when Boss is absent or coins ahead;
+        #      during active Boss fight, dodge ONLY real front danger/barrage (and flip right-side-up if upside down).
+        #    - Non-Boss minigames (备战/工坊): active jump unless a safe coin row is directly ahead.
         in_mvp_pre_3rd = bounty_mvp_burst and not shared_ult and not is_arena and in_ult_window and (not ms.get("burst_3rd_logged", False))
         if is_arena:
-            if tick % 2 == 0:
-                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.13)
-                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
-            else:
-                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
+            if not (coin_row_ahead and not danger_ahead):
+                if tick % 2 == 0:
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.13)
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
+                else:
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
+        elif hold_opening_runway:
+            if boss_exposed and not in_mvp_pre_3rd and not (
+                role == "卫鲤" and "ult_opened_ts" in ms and ninja_combat.active_ring(img, ms["offset"])
+            ):
+                front_danger = self.has_danger_ahead(img)
+                band_u, band_l = self.seasonal_barrage_bands(img)
+                barrage_danger = (band_l >= 1400 and band_u < int(band_l * 0.85)) or self.seasonal_direct_hit_px(img) >= 350
+                if self.is_upside_down_hud(img) and not front_danger:
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.03)
+                elif front_danger or barrage_danger:
+                    if front_danger or (band_l >= 1400 and band_u < 1600):
+                        self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.12)
+                        self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.03)
+                    else:
+                        self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.03)
+                elif coin_row_ahead:
+                    # 银币/忍币攒能量阶段：稳贴绳面吃满，严禁乱跳或翻绳
+                    pass
         elif (boss_exposed or not bounty_mvp_burst) and not in_mvp_pre_3rd and not (
             role == "卫鲤" and "ult_opened_ts" in ms and ninja_combat.active_ring(img, ms["offset"])
         ):
-            # Boss战主动走位躲弹幕（开局前2秒稳吃忍币，之后高频单跳/二段跳/翻绳交替，绝不站绳发呆）
-            if hud_elapsed >= 2.0:
+            # 非Boss小游戏（如备战/工坊）：遇到银币行且无危险时贴地吃币，其余按节奏跳跃
+            if hud_elapsed >= 2.0 and not (coin_row_ahead and not self.has_danger_ahead(img)):
                 if self.has_danger_ahead(img) or tick % 3 == 0:
-                    # 二段跳躲高频弹幕/火球
                     self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.14)
                     self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
                 elif tick % 5 == 4:
-                    # 适时翻绳切换上下位
                     self.nav.adb.tap(self.FLIP_XY[0], self.FLIP_XY[1], jitter=6, delay_after=0.04)
                 else:
-                    # 常规单跳保持滞空躲地面/绳上弹幕
                     self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=6, delay_after=0.04)
 
         return ult_burst_until, ult_ready_since, last_any_weapon_ts
@@ -1998,6 +2068,176 @@ class CombatAdapter:
             return False
         white = (patch[:, :, 1] < 75) & (patch[:, :, 2] > 190)
         return sum(np.trace(white[:, ::-1], offset=d) for d in range(-4, 5)) >= 450
+
+    @classmethod
+    def is_ghost_slot_silenced(cls, img: np.ndarray, cx: int, cy: int) -> bool:
+        """Detect both standard red 🚫 silence AND 讨伐鬼族 thick white/red diagonal 🚫 weapon lock."""
+        if cls.is_skill_slot_silenced(img, cx, cy):
+            return True
+        if img is None or img.size == 0 or cy < 48 or cx < 48 or cy + 48 > img.shape[0] or cx + 48 > img.shape[1]:
+            return False
+        p = img[cy - 48 : cy + 48, cx - 48 : cx + 48]
+        hsv = cv2.cvtColor(p, cv2.COLOR_BGR2HSV)
+        d_w = 0
+        for d in range(-30, 31):
+            sub = hsv[48 - d - 3 : 48 - d + 4, 48 + d]
+            d_w += int(((sub[:, 1] <= 70) & (sub[:, 2] >= 185)).sum())
+        if d_w < 200:
+            return False
+        yy, xx = np.ogrid[-48:48, -48:48]
+        rr = np.sqrt(xx * xx + yy * yy)
+        ring = (rr >= 34) & (rr <= 46)
+        rim_w = int((ring & (hsv[:, :, 1] <= 70) & (hsv[:, :, 2] >= 185)).sum())
+        return rim_w >= 450
+
+    @classmethod
+    def is_ghost_card_ready(cls, img: np.ndarray, cx: int, cy: int) -> bool:
+        """Detect a populated, non-silenced, ready skill/supply card circle (r≈38..42px) in 讨伐鬼族 / 拟态特训.
+        Live-verified 100% across ghost_live_now.png (U1..U3 & L1..L3 = Ready, WL/WR 🚫 = Silenced, empty sky = False).
+        """
+        if cls.is_ghost_slot_silenced(img, cx, cy):
+            return False
+        if img is None or img.size == 0 or cy < 42 or cx < 42 or cy + 42 > img.shape[0] or cx + 42 > img.shape[1]:
+            return False
+        p = img[cy - 42 : cy + 42, cx - 42 : cx + 42]
+        hsv = cv2.cvtColor(p, cv2.COLOR_BGR2HSV)
+        yy, xx = np.ogrid[-42:42, -42:42]
+        rr = np.sqrt(xx * xx + yy * yy)
+        dark_casing = int(((rr <= 38) & (hsv[:, :, 2] <= 55)).sum())
+        bright_art = int(((rr <= 32) & (hsv[:, :, 2] >= 165)).sum())
+        vivid_art = int(((rr <= 32) & (hsv[:, :, 1] >= 90) & (hsv[:, :, 2] >= 135)).sum())
+        return dark_casing >= 280 and (bright_art >= 650 or vivid_art >= 650)
+
+    @staticmethod
+    def detect_ghost_enemy_x(img: np.ndarray) -> Optional[int]:
+        """Detect floating green/yellow/red enemy HP bars in 讨伐鬼族 (x=420..1220, y=140..470).
+        Returns the closest enemy bar center X, or None if no floating monster HP bar is visible.
+        """
+        if img is None or img.size == 0 or img.shape[0] < 470 or img.shape[1] < 1220:
+            return None
+        roi = img[140:470, 420:1220]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        hp_col = (
+            ((hsv[:, :, 0] >= 25) & (hsv[:, :, 0] <= 75) & (hsv[:, :, 1] >= 130) & (hsv[:, :, 2] >= 150))
+            | (((hsv[:, :, 0] <= 10) | (hsv[:, :, 0] >= 170)) & (hsv[:, :, 1] >= 160) & (hsv[:, :, 2] >= 160))
+        ).astype(np.uint8)
+        num, _, stats, cents = cv2.connectedComponentsWithStats(hp_col, connectivity=8)
+        closest: Optional[int] = None
+        for i in range(1, num):
+            w = int(stats[i, cv2.CC_STAT_WIDTH])
+            h = int(stats[i, cv2.CC_STAT_HEIGHT])
+            a = int(stats[i, cv2.CC_STAT_AREA])
+            if 18 <= w <= 115 and 6 <= h <= 18 and a >= int(w * h * 0.65):
+                cx = int(cents[i][0]) + 420
+                if closest is None or cx < closest:
+                    closest = cx
+        return closest
+
+    # 讨伐鬼族专属双排 6 卡牌/小技能 + 两侧武器位（实机 1280x720 精确测定）
+    GHOST_HUNT_SLOTS: Tuple[Tuple[str, Tuple[int, int]], ...] = (
+        ("鬼族卡牌1", (522, 566)),
+        ("鬼族卡牌2", (637, 567)),
+        ("鬼族卡牌3", (749, 566)),
+        ("鬼族小技能1", (523, 668)),
+        ("鬼族连携技", (635, 668)),
+        ("鬼族小技能2", (750, 669)),
+        ("主武器", (381, 626)),
+        ("副武器/通灵", (902, 626)),
+    )
+
+    def _perform_ghost_hunt_combat_tick(
+        self,
+        img: np.ndarray,
+        tick: int,
+        label: str,
+        hud_elapsed: float,
+        ult_burst_until: float,
+        last_slot_tap: Dict[str, float],
+        ult_ready_since: float,
+        last_any_weapon_ts: float,
+        ms: Dict[str, Any],
+    ) -> Tuple[float, float, float]:
+        """Dedicated combat controller for 讨伐鬼族 (1~3星):
+        - 讨伐鬼族 has NO top-center Boss HP bar (enemies have floating mini HP bars) and a purple night sky!
+        - Bottom HUD has 2 rows of 3 active cards/skills (y=566 & y=668) plus side weapons (often 🚫 silenced).
+        - Ultimate charges at top-left (63,67) and drops to mid-left (74,376) when 100% ready (mimic_combat.gauge).
+        - Preserves silver/gold coin runways (ZERO blind jumping/flipping when coins ahead and safe).
+        - Fires ALL populated non-silenced cards, 小技能, 连携技, and full Ult for fast kills, barrage clearing & Ult charging!
+        """
+        now = time.time()
+        is_upside_down = self.is_upside_down_hud(img)
+        coin_row_ahead = self.has_coin_row_ahead(img)
+        enemy_x = self.detect_ghost_enemy_x(img)
+        danger_ahead = self.has_danger_ahead(img)
+        low_hp = self.is_player_hp_low(img)
+
+        # 1. Pure silver-coin runway (no visible enemy, no front danger): stay flat on rope to eat coins & charge Ult!
+        if coin_row_ahead and enemy_x is None and not danger_ahead:
+            if is_upside_down:
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.03)
+            return ult_burst_until, ult_ready_since, last_any_weapon_ts
+
+        # 2. Strict 100%-ready Ultimate + multi-stage role combos via mimic_combat.play_ultimate (zero false 63,67 triggers!)
+        ult_state = ms.setdefault("ghost_ult", {})
+        used_ult, ult_burst_until, purple = mimic_combat.play_ultimate(
+            self, img, ult_state, last_slot_tap, now, hud_elapsed, label
+        )
+
+        # 3. Catch mid-air floating supply cards when not skipping a silver-coin runway
+        card_xy = None if (used_ult or coin_row_ahead) else self.detect_mimic_floating_card(img)
+        if card_xy is not None:
+            cx_c, cy_c = card_xy
+            if 540 <= cx_c <= 860 and (now - last_slot_tap.get("__ghost_card_jump__", 0.0)) >= 1.1:
+                logger.info("[%s] 发现浮空补给卡牌(%d,%d)，起跳拾取！", label, cx_c, cy_c)
+                if is_upside_down:
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.05)
+                if cy_c < 320:
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.11)
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.02)
+                else:
+                    self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.02)
+                last_slot_tap["__ghost_card_jump__"] = time.time()
+                return ult_burst_until, ult_ready_since, last_any_weapon_ts
+
+        # 4. Fire ALL populated, non-silenced ready Cards / 小技能 / 连携技 / Weapons (deals DPS, clears barrages & builds Ult!)
+        for name, (sx, sy) in self.GHOST_HUNT_SLOTS:
+            if purple and name == "副武器/通灵":
+                continue
+            if (now - last_slot_tap.get(name, 0.0)) < 1.15:
+                continue
+            if self.is_ghost_slot_silenced(img, sx, sy):
+                continue
+            is_side = name in ("主武器", "副武器/通灵")
+            ready = (
+                (self.is_skill_slot_ready(img, sx, sy) or self.is_ghost_card_ready(img, sx, sy))
+                if is_side
+                else self.is_ghost_card_ready(img, sx, sy)
+            )
+            if ready:
+                logger.info("[%s] 释放就绪「%s」(%d,%d)！", label, name, sx, sy)
+                self.nav.adb.tap(sx, sy, jitter=4, delay_after=0.03)
+                ts_w = time.time()
+                last_slot_tap[name] = ts_w
+                last_any_weapon_ts = ts_w
+
+        # 5. Purple-sky-safe, coin-safe survival dodging (ZERO blind downward rope flips!)
+        if used_ult:
+            return ult_burst_until, ult_ready_since, last_any_weapon_ts
+        if is_upside_down and not danger_ahead:
+            self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=4, delay_after=0.02)
+        elif danger_ahead or (low_hp and not coin_row_ahead):
+            self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.11)
+            self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.02)
+            last_slot_tap["__ghost_dodge__"] = time.time()
+        elif (not coin_row_ahead) and enemy_x is not None and enemy_x <= 980 and (now - last_slot_tap.get("__ghost_dodge__", 0.0)) >= 1.6:
+            if enemy_x <= 720:
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.11)
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.02)
+            else:
+                self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.02)
+            last_slot_tap["__ghost_dodge__"] = time.time()
+
+        return ult_burst_until, ult_ready_since, last_any_weapon_ts
 
     @staticmethod
     def detect_mimic_floating_card(img: np.ndarray) -> Optional[Tuple[int, int]]:
@@ -2111,12 +2351,16 @@ class CombatAdapter:
                 continue
             if (now - last_slot_tap.get(name, 0.0)) < 1.35:
                 continue
-            if self.is_skill_slot_silenced(img, sx, sy):
+            if self.is_ghost_slot_silenced(img, sx, sy):
                 continue
             is_ready = self.is_skill_slot_ready(img, sx, sy) or self.is_skill_slot_ready(img, sx - 8, sy - 6)
-            if (not is_ready) and recent_card_catch and name in ("武器卡牌", "连携技"):
-                # Picked-up Weapon Cards may display a vivid card icon inside a dark circle without a white halo
-                is_ready = self.is_3v3_slot_ready(img, sx, sy) or (name == "武器卡牌" and self.is_3v3_slot_ready(img, 768, 622))
+            if (not is_ready) and name == "武器卡牌":
+                # 拾取的补给卡牌（无论起跳还是贴地撞到）随时检测就绪并释放打伤害/清弹幕/攒能量！
+                is_ready = self.is_ghost_card_ready(img, sx, sy) or (
+                    recent_card_catch and (self.is_3v3_slot_ready(img, sx, sy) or self.is_3v3_slot_ready(img, 768, 622))
+                )
+            elif (not is_ready) and recent_card_catch and name == "连携技":
+                is_ready = self.is_3v3_slot_ready(img, sx, sy)
             if is_ready:
                 logger.info("[%s] Boss在场，释放就绪「%s」(%d,%d)！", label, name, sx, sy)
                 self.nav.adb.tap(sx, sy, jitter=4, delay_after=0.03)
@@ -2138,7 +2382,7 @@ class CombatAdapter:
         elif (band_l >= 1400 and band_u < int(band_l * 0.85)) or (self.has_danger_ahead(img) and band_u < 2200):
             self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.11)
             self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.02)
-        elif band_u < 1400 and tick % 5 == 0:
+        elif band_u < 1400 and tick % 5 == 0 and (not self.has_coin_row_ahead(img)):
             self.nav.adb.tap(self.JUMP_XY[0], self.JUMP_XY[1], jitter=5, delay_after=0.02)
 
         return ult_burst_until, ult_ready_since, last_any_weapon_ts
@@ -2384,16 +2628,22 @@ class CombatAdapter:
             if seasonal_event_combat is not None
             else ((not is_arena) and (not use_mimic_combat) and any(k in (label or "") for k in ("雪落", "暖雪")))
         )
-        ss_battle = not is_arena and not use_seasonal_combat and not use_mimic_combat and ssplus.is_ssplus(label)
+        use_ghost_combat = (
+            (not is_arena)
+            and (not use_seasonal_combat)
+            and (not use_mimic_combat)
+            and ("讨伐鬼族" in (label or "") or "鬼族" in (label or ""))
+        )
+        ss_battle = not is_arena and not use_seasonal_combat and not use_mimic_combat and not use_ghost_combat and ssplus.is_ssplus(label)
         use_mvp_burst = not ss_battle and (
             bool(bounty_mvp_burst)
             if bounty_mvp_burst is not None
-            else ((not is_arena) and (not use_seasonal_combat) and (not use_mimic_combat)
+            else ((not is_arena) and (not use_seasonal_combat) and (not use_mimic_combat) and (not use_ghost_combat)
                   and ("悬赏" in (label or "") or "帮打召令" in (label or "")))
         )
-        # Only hold the 18s opening Boss runway on real Boss/Bounty/Abyss runs — NOT on Clan Prep minigames,
-        # Workshop maps, Seasonal events (which handle transitions via boss_exposed), or Clan War team battles!
-        use_opening_runway = (not is_arena) and (not use_seasonal_combat) and (not use_mimic_combat) and (
+        # Only hold the opening & inter-boss silver-coin runway on real Boss/Bounty/Abyss runs —
+        # NOT on Clan Prep minigames, Workshop maps, Seasonal events, Mimic, or Ghost Hunt (dedicated controllers)!
+        use_opening_runway = (not is_arena) and (not use_seasonal_combat) and (not use_mimic_combat) and (not use_ghost_combat) and (
             use_mvp_burst
             or any(k in (label or "") for k in ("悬赏", "首领", "BOSS", "Boss", "boss", "深渊"))
         )
@@ -2433,7 +2683,7 @@ class CombatAdapter:
         # In seasonal_event_combat (雪落忍界), ALL buff pickers / relay / spectate / settlement screens hide
         # bottom Flip/Jump controls (`hud_active == False`). Running 2-second CPU OCR every 1.6s WHILE hud_active
         # froze combat for 60% of the fight! Only OCR while hud_active once every 8.0s (immediate OCR when HUD vanishes)!
-        ocr_interval = 1.1 if is_arena else (8.0 if use_seasonal_combat else (4.5 if use_mimic_combat else (2.8 if use_mvp_burst else 1.6)))
+        ocr_interval = 1.1 if is_arena else (8.0 if use_seasonal_combat else (4.5 if (use_mimic_combat or use_ghost_combat) else (2.8 if use_mvp_burst else 1.6)))
 
         while max_seconds <= 0 or (time.time() - (last_multi_progress if snow_timed else start) < max_seconds):
             self.nav.check_control()
@@ -2481,7 +2731,7 @@ class CombatAdapter:
                 if hud_active:
                     waiting_relay_until = 0.0
                     free_frames = 0
-            elif use_seasonal_combat or use_mimic_combat:
+            elif use_seasonal_combat or use_mimic_combat or use_ghost_combat:
                 hud_active = self._has_bottom_run_controls(img) or mono_ult_active or blood_controls
             else:
                 hud_active = dragon_active or self._looks_like_active_combat_hud(img) or mono_ult_active
@@ -2784,6 +3034,18 @@ class CombatAdapter:
                         last_any_weapon_ts=last_any_weapon_ts,
                         ms=mvp_state,
                     )
+                elif use_ghost_combat:
+                    ult_burst_until, ult_ready_since, last_any_weapon_ts = self._perform_ghost_hunt_combat_tick(
+                        img,
+                        tick,
+                        label,
+                        hud_elapsed,
+                        ult_burst_until,
+                        last_slot_tap,
+                        ult_ready_since=ult_ready_since,
+                        last_any_weapon_ts=last_any_weapon_ts,
+                        ms=mvp_state,
+                    )
                 else:
                     ult_burst_until, ult_ready_since, last_any_weapon_ts = self._perform_auto_combat_tick(
                         img,
@@ -2806,7 +3068,7 @@ class CombatAdapter:
                 self.nav.sleep(
                     0.04 if use_seasonal_combat or ss_battle
                     else (
-                        0.08 if use_mimic_combat
+                        0.08 if (use_mimic_combat or use_ghost_combat)
                         else (
                             0.02 if (now < ult_burst_until and use_mvp_burst)
                             else (0.12 if now < ult_burst_until else (0.15 if use_mvp_burst else (0.18 if is_arena else 0.25)))

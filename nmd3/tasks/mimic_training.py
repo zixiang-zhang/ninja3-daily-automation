@@ -669,12 +669,25 @@ class MimicTrainingTask(BaseTask):
             return "aborted", "房间等待超时已请求退出"
         return "aborted", "房间切换超时，停止匹配"
 
+    def _morning_point_reserve(self, now=None) -> int:
+        """鹦鹉 V6.1.318 同款：开启「凌晨预留一个特训点」且当前为北京时间 00:00-05:05 时，保留 1 点给早上每日任务。"""
+        if not bool(self._nt_cfg().get("reserve_morning_point", False)):
+            return 0
+        from datetime import datetime, timedelta, timezone
+        cn_tz = timezone(timedelta(hours=8))
+        cur = datetime.now(cn_tz) if now is None else (now.astimezone(cn_tz) if now.tzinfo else now)
+        sched = self.cfg.get("schedule", {}) if isinstance(self.cfg, dict) else {}
+        reset_h = int((sched or {}).get("daily_reset_hour", 5))
+        reset_m = int((sched or {}).get("daily_reset_minute", 5))
+        return 1 if (cur.hour, cur.minute) < (reset_h, reset_m) else 0
+
     def _run_normal_clears(self, difficulty: str, combat_mode: str, relay_on: bool, relay_slot: int) -> Tuple[int, Optional[int], List[str]]:
         """Spend remaining 特训点 in 普通模式·<difficulty>. Returns (clears_count, remaining_points, notes)."""
         clears = 0
         notes: List[str] = []
         consec_fails = 0
         remaining: Optional[int] = None
+        reserve = self._morning_point_reserve()
 
         for _round in range(6):
             self.nav.check_control()
@@ -692,8 +705,12 @@ class MimicTrainingTask(BaseTask):
                     notes.append("特训点未读出，停止匹配")
                     break
             remaining = pts_before
-            if pts_before <= 0:
-                logger.info("[拟态特训] 当前特训点=0，无需继续挑战普通模式。")
+            if pts_before <= reserve:
+                if reserve > 0 and pts_before > 0:
+                    logger.info("[拟态特训] 凌晨预留 %d 个特训点供早上每日任务（当前=%d），停止继续挑战。", reserve, pts_before)
+                    notes.append(f"凌晨预留{pts_before}个特训点供早上每日任务")
+                else:
+                    logger.info("[拟态特训] 当前特训点=0，无需继续挑战普通模式。")
                 break
             logger.info("[拟态特训-%s] 当前特训点=%s，开始第 %d 场匹配/挑战...", difficulty, pts_before, _round + 1)
             if not self._join_or_create_room(difficulty):
@@ -1253,7 +1270,8 @@ class MimicTrainingTask(BaseTask):
         # 2. Spend available 特训点 in 普通模式·<difficulty>
         clears = 0
         rem_pts: Optional[int] = pts_info[0] if pts_info else None
-        if rem_pts is None or rem_pts > 0:
+        reserve_pts = self._morning_point_reserve()
+        if rem_pts is None or rem_pts > reserve_pts:
             clears, rem_pts, clear_notes = self._run_normal_clears(difficulty, combat_mode, relay_on, relay_slot)
             if clears > 0:
                 details.append(f"普通模式·{difficulty}通关{clears}场")
@@ -1261,6 +1279,8 @@ class MimicTrainingTask(BaseTask):
             if rem_pts == 0:
                 points_img = self._ensure_on_mimic_main()
                 points_at = time.monotonic()
+        elif reserve_pts > 0 and rem_pts > 0:
+            details.append(f"凌晨预留{rem_pts}个特训点供早上每日任务")
         recovery_due = None
         if rem_pts == 0:
             text = self.nav.vision.read_text_concat(points_img, roi=self.POINTS_ROI) if points_img is not None else ""

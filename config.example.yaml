@@ -177,8 +177,8 @@ assembly:
     combat_mode: auto
   weekend_events:
     enabled: true
-    auto_play_matches: false
-    max_matches: 4
+    auto_play_matches: true
+    max_matches: 9
     combat_mode: auto
   workshop_daily:
     enabled: false

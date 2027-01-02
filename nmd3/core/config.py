@@ -361,9 +361,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "combat_mode": "auto",  # "auto" (自动开大招/主副武器/连携/通灵兽/跳翻), "idle" (纯挂机)
         },
         "weekend_events": {
-            "enabled": True,  # 集会所周末轮换活动自动领奖/结算 (同屏竞速/多人竞速/忍界乱斗/光影忍法帖/忍者委托/讨伐鬼族)
-            "auto_play_matches": False,  # False = 仅领活动/结算奖励; True = 活动开放时自动打局完成任务
-            "max_matches": 4,
+            "enabled": True,  # 集会所周末轮换活动（同屏竞速/多人竞速/忍界乱斗/光影忍法帖/忍者委托/讨伐鬼族）
+            "auto_play_matches": True,  # 勾选具体周末活动后自动打满任务（如讨伐鬼族自动打满1~3星全部9局并领满贡献礼包）
+            "max_matches": 9,
             "combat_mode": "auto",
         },
         "workshop_daily": {
@@ -655,7 +655,9 @@ def load_config(path: str | Path) -> Dict[str, Any]:
                    "duel.arena.run_count",
                    "duel.arena.max_weekly_runs",
                    "duel.arena.extra_runs",
-                   "duel.arena.rank_prestige_arena"):
+                   "duel.arena.rank_prestige_arena",
+                   "assembly.weekend_events.auto_play_matches",
+                   "assembly.weekend_events.max_matches"):
         node = user_cfg
         parts = dotted.split(".")
         for part in parts[:-1]:

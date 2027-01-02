@@ -975,9 +975,12 @@ class GameNavigator:
         # Assembly & Sub-screens
         if any(k in txt for k in ("悬赏奖册", "赏奖册")):
             return "bounty"
-        # 讨伐鬼族组队房底部也有「战斗部署」，必须在 village_trial 之前识别，禁止误判成忍村试炼！
-        if any(k in txt for k in ("讨伐鬼族", "讨代鬼族", "讨代魂族", "付代电旅")) and any(
-            k in txt for k in ("贡献度", "今日奖励次数", "活动商店", "战斗部署", "全国排名", "允许队员")
+        # 讨伐鬼族活动地图与组队房（美术字 OCR 常见 讨代电旅/讨代鬼旅/付代电旅 等），必须在 village_trial 之前识别！
+        if (
+            bool(re.search(r"[讨付][伐代][鬼魂电][族旅]", txt))
+            or ("个人贡献点" in txt and any(k in txt for k in ("全国排名", "活动商店", "刷新挑战次数")))
+        ) and any(
+            k in txt for k in ("贡献度", "个人贡献点", "今日奖励次数", "活动商店", "战斗部署", "全国排名", "允许队员", "刷新挑战次数")
         ):
             return "weekend_event"
         if any(k in txt for k in ("忍村试炼", "关卡列表", "剩余挑战次数")) or (

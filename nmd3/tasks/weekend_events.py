@@ -167,11 +167,22 @@ class WeekendEventTask(BaseTask):
             return TaskResult(self.display_name, "skipped", "未找到本期周末活动卡，本轮跳过")
 
         label = matched_name or "周末活动"
-        if label == ghost_hunt.NAME and not self.cfg.get("parrot", {}).get("weekend_detail", {}).get("taofa_guizu_enabled", True):
+        wk_detail = self.cfg.get("parrot", {}).get("weekend_detail", {})
+        detail_flag_map = {
+            ghost_hunt.NAME: "taofa_guizu_enabled",
+            "忍界乱斗": "luandou_enabled",
+            "同屏竞速": "tongping_enabled",
+            "多人竞速": "duoren_enabled",
+            "光影忍法帖": "guangying_enabled",
+            "忍者委托": "weituo_enabled",
+        }
+        flag_key = detail_flag_map.get(label)
+        if flag_key and not wk_detail.get(flag_key, True):
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
-            return TaskResult(self.display_name, "skipped", "本期讨伐鬼族未勾选")
+            return TaskResult(self.display_name, "skipped", f"本期{label}未勾选")
         slot = event_slot(self.cfg, label, "weekend_slot")
-        if slot and not is_settled and w_cfg.get("auto_play_matches", False):
+        auto_play = bool(w_cfg.get("auto_play_matches", True if label == ghost_hunt.NAME else False))
+        if slot and not is_settled and auto_play:
             if blocked := self.prepare_squad(slot, label):
                 return blocked
             if not self.nav.enter_or_reuse_hub("assembly", wait=1.5, expected_pages={"assembly"}):

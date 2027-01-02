@@ -430,9 +430,7 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
         ("parrot.relay_extra.拟态特训接力.slot1", "接力槽位"),
     ],
     "weekend_event": [
-        ("assembly.weekend_events.auto_play_matches", "开放时自动打局"),
-        ("parrot.weekend_detail.taofa_guizu_enabled", "讨伐鬼族（自开房间）"),
-        ("assembly.weekend_events.max_matches", "最多局数"),
+        ("parrot.weekend_detail.taofa_guizu_enabled", "讨伐鬼族(自己开房间打，不支持低配小号)"),
         ("assembly.weekend_events.combat_mode", "战斗策略"),
     ],
     "limited_event_claim": [

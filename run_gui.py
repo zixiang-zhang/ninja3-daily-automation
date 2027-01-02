@@ -1816,6 +1816,17 @@ class Nmd3AssistantGUI(tk.Tk):
             width=5,
         ).pack(side="left")
         tk.Label(nt_sell_row, text="β币", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(3, 0))
+        _reg(
+            t_nt,
+            ev_vars["拟态特训"],
+            CircleToggle(
+                p_nt,
+                "凌晨预留一个特训点来做早上的每日任务（北京时间 00:00–05:05 留 1 点）",
+                self._get_bool_var("region.seasonal_configs.拟态特训.reserve_morning_point", bool(nt.get("reserve_morning_point", False))),
+                self.icons,
+                t,
+            ),
+        ).pack(anchor="w", padx=2, pady=(0, 4))
         _add_tip(p_nt, "① 优先加入公开队伍，找不到队伍时建房。特训点用完后，24h 托管会在恢复倒计时结束后巡检。不会购买能量或重抽环境。", "blue")
         _add_tip(p_nt, "② 自家回收价达到底价就直接出售。否则找到首个达标且有额度的好友就卖，售空即停。无人达标则保留核心。", "blue")
         _add_tip(p_nt, "• 每日出售任务未完成时，先在自家卖1个，不受底价限制。余量按底价处理，小屋任务结束后统一领奖。", "red")
@@ -2797,8 +2808,7 @@ class Nmd3AssistantGUI(tk.Tk):
         tk.Label(ab_row, text="超时退房(秒):", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 4))
         self._make_spin(ab_row, self._get_int_var("clan.abyss_auto_leave_timeout_sec", int(c.get("abyss_auto_leave_timeout_sec", 90))), 30, 240, 15, 4).pack(side="left")
 
-        # 6. 周末活动：单一模块区块(总开关+6子开关，4带目标下拉)，原「周末轮换活动」卡
-        #    与「集会·周末活动细项」卡合并为一，细项在 _build_parrot_cards 内挂本卡
+        # 6. 周末活动（严格对齐鹦鹉脚本：单一总开关 + 6个周末活动子项，无多余花哨参数；细项直接挂本卡）
         we = asm.get("weekend_events", {})
         v_we = self._get_bool_var("assembly.weekend_events.enabled", we.get("enabled", True))
         c6 = SectionCard(
@@ -2807,20 +2817,9 @@ class Nmd3AssistantGUI(tk.Tk):
             self.icons,
             t,
             master_var=v_we,
-            tooltip="自动识别集会所第2页当前轮换的周末活动（忍界乱斗 / 同屏竞速 / 多人竞速 / 光影忍法帖 / 忍者委托 / 讨伐鬼族），结算领奖或按需打局；多个周末活动可一起勾选，脚本自动判断。",
+            tooltip="自动识别集会所当前开放的周末活动（忍界乱斗 / 同屏竞速 / 多人竞速 / 光影忍法帖 / 忍者委托 / 讨伐鬼族）；多个周末活动可以一起勾选，脚本会自动判断。",
         )
         c6.pack(fill="x", pady=(0, 10))
-        c6.register_toggle(
-            CircleToggle(
-                c6.body, "活动开放时自动打局完成任务（默认仅自动领奖与结算）", self._get_bool_var("assembly.weekend_events.auto_play_matches", we.get("auto_play_matches", False)), self.icons, t
-            )
-        ).pack(anchor="w", padx=8, pady=(0, 4))
-
-        we_row = tk.Frame(c6.body, bg=t["surface"])
-        we_row.pack(fill="x", padx=8, pady=(0, 4))
-        tk.Label(we_row, text="周末活动本轮最多局数", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left")
-        self._make_spin(we_row, self._get_int_var("assembly.weekend_events.max_matches", int(we.get("max_matches", 4))), 1, 10, 1, 4).pack(side="left", padx=6)
-        tk.Label(we_row, text="讨伐鬼族每天最多 9 局有奖励", bg=t["surface"], fg=t["text_sub"], font=(FONT_FAMILY, 9)).pack(side="left")
 
         # 7. 创意工坊（工坊挑战/赏金细项挂本卡，见 _build_parrot_cards）
         ws_cfg = asm["workshop_daily"]
@@ -3192,33 +3191,43 @@ class Nmd3AssistantGUI(tk.Tk):
 
         if "weekend" in sections:
             wk = sub("weekend_detail")
-            c = card("周末活动细分目标", parent=parents.get("weekend"))
-            bg_c = getattr(c, "card_bg", t["surface"])
+            p_we = parents.get("weekend")
+            we_card = p_we if p_we is not None else card("周末活动")
+            we_body = we_card.body
+            bg_c = getattr(we_card, "card_bg", t["surface"])
             race_goals = ["完成4个任务后结束任务", "完成5个任务后结束（含第一名）", "跑25局进排行榜后结束任务", "跑25局以上并且拿到第一名后结束"]
             paired_specs = [
                 ("parrot.weekend_detail.luandou_enabled", "忍界乱斗", wk.get("luandou_enabled", True),
                  "parrot.weekend_detail.luandou_goal", wk.get("luandou_goal", "获取3个普通积分箱子后结束任务"),
-                 ["获取3个普通积分箱子后结束任务"] + [f"每日排行积分{n}+后结束任务" for n in (400, 500, 600, 700)]),
+                 ["获取3个普通积分箱子后结束任务"] + [f"每日排行积分{n}+后结束任务" for n in (400, 500, 600, 700)], "待实现"),
                 ("parrot.weekend_detail.tongping_enabled", "同屏竞速", wk.get("tongping_enabled", True),
-                 "parrot.weekend_detail.tongping_goal", wk.get("tongping_goal", race_goals[0]), race_goals),
+                 "parrot.weekend_detail.tongping_goal", wk.get("tongping_goal", race_goals[0]), race_goals, "待实现"),
                 ("parrot.weekend_detail.duoren_enabled", "多人竞速", wk.get("duoren_enabled", True),
-                 "parrot.weekend_detail.duoren_goal", wk.get("duoren_goal", race_goals[0]), race_goals),
+                 "parrot.weekend_detail.duoren_goal", wk.get("duoren_goal", race_goals[0]), race_goals, "待实现"),
                 ("parrot.weekend_detail.guangying_enabled", "光影忍法帖", wk.get("guangying_enabled", True),
                  "parrot.weekend_detail.guangying_goal", wk.get("guangying_goal", "完成5个每日任务后结束任务"),
-                 ["完成5个每日任务后结束任务"] + [f"获得{n}积分后结束任务" for n in (30, 40, 50, 60)]),
+                 ["完成5个每日任务后结束任务"] + [f"获得{n}积分后结束任务" for n in (30, 40, 50, 60)], "待实现"),
             ]
-            pair_grid = tk.Frame(c.body, bg=bg_c)
-            pair_grid.pack(fill="x", padx=4, pady=(2, 2))
-            for r_idx, (en_k, lbl, en_def, g_k, g_def, g_vals) in enumerate(paired_specs):
-                self._add_circle(pair_grid, c, en_k, lbl, bool(en_def), r_idx, 0, padx=(4, 12), pady=4)
-                self._make_combo(pair_grid, self._get_str_var(g_k, str(g_def)), g_vals, width=33).grid(
+            pair_grid = tk.Frame(we_body, bg=bg_c)
+            pair_grid.pack(fill="x", padx=6, pady=(2, 2))
+            for r_idx, (en_k, lbl, en_def, g_k, g_def, g_vals, bdg) in enumerate(paired_specs):
+                self._add_circle(pair_grid, we_card, en_k, lbl, bool(en_def), r_idx, 0, padx=(4, 10), pady=4, badge=bdg)
+                self._make_combo(pair_grid, self._get_str_var(g_k, str(g_def)), g_vals, width=32).grid(
                     row=r_idx, column=1, sticky="w", padx=(0, 4), pady=3
                 )
-            checks(c, [
-                ("parrot.weekend_detail.weituo_enabled", "忍者委托（仅领取奖励）", wk.get("weituo_enabled", True)),
-                ("parrot.weekend_detail.taofa_guizu_enabled", "讨伐鬼族（自开房间）", wk.get("taofa_guizu_enabled", True)),
-            ], cols=2)
-            note(c, "讨伐鬼族逐星解锁，优先挑战有奖励的最高星，领取贡献礼包，不打四星排行。关闭自动打局时只检查奖励。其他玩法的积分目标暂未实现。")
+            we_solo = tk.Frame(we_body, bg=bg_c)
+            we_solo.pack(fill="x", padx=6, pady=(2, 4))
+            self._add_circle(
+                we_solo, we_card, "parrot.weekend_detail.weituo_enabled",
+                "忍者委托(只领取奖励，对应任务需要自己勾选)", bool(wk.get("weituo_enabled", True)),
+                0, 0, padx=4, pady=3, badge="待实现",
+            )
+            self._add_circle(
+                we_solo, we_card, "parrot.weekend_detail.taofa_guizu_enabled",
+                "讨伐鬼族(自己开房间打，不支持低配小号)", bool(wk.get("taofa_guizu_enabled", True)),
+                1, 0, padx=4, pady=3,
+            )
+            note(we_card, "※ 多个周末活动可以一起勾选，脚本会自动判断的（讨伐鬼族自动自开1~3星打满9局奖励并领满贡献礼包，3星自动招人，绝不打4星排行；其余当前未开放活动待开放后实机实现）")
 
         if "workshop" in sections:
             ws = sub("workshop")
@@ -3840,6 +3849,14 @@ class Nmd3AssistantGUI(tk.Tk):
                     if f"{prefix}{d_lbl}" in self.vars and bool(_vget(self.vars[f"{prefix}{d_lbl}"], False))
                 ]
                 target_cfg.setdefault("region", {}).setdefault("seasonal_configs", {}).setdefault(ev_multi, {})["difficulties"] = picked
+
+        if "assembly.weekend_events.enabled" in self.vars:
+            we_dst = target_cfg.setdefault("assembly", {}).setdefault("weekend_events", {})
+            we_on = bool(_vget(self.vars["assembly.weekend_events.enabled"], True))
+            we_dst["enabled"] = we_on
+            if we_on:
+                we_dst["auto_play_matches"] = True
+                we_dst["max_matches"] = max(9, int(we_dst.get("max_matches", 9) or 9))
 
         if "parity.snow_realm_daily.mode_single" in self.vars or "parity.snow_realm_daily.mode_multi" in self.vars:
             modes = []
