@@ -63,7 +63,10 @@ public partial class MainWindow : SukiWindow
     private Bitmap? _currentPreview;
 
     // Page-local UI states
+    public string DashboardGroupFilter { get; set; } = "all";
     public string CombatSubTab { get; set; } = "bounty";
+    public string ConnState { get; private set; } = "idle";
+    public string ConnText { get; private set; } = "待连接";
     public string SelectedSeasonal { get; set; } = "拟态特训";
     public bool SeasonalExpanded { get; set; }
     public string BannerStatus { get; set; } = "idle";
@@ -209,7 +212,11 @@ public partial class MainWindow : SukiWindow
                 foreach (var item in logs)
                 {
                     if (item is JsonObject o)
-                        PushLogInternal(o["tag"]?.GetValue<string>() ?? "INFO", o["text"]?.GetValue<string>() ?? "", false);
+                    {
+                        var lt = o["text"]?.GetValue<string>() ?? "";
+                        LatestLogLine = lt;
+                        PushLogInternal(o["tag"]?.GetValue<string>() ?? "INFO", lt, false);
+                    }
                 }
                 RerenderLogs();
             }
@@ -841,8 +848,18 @@ public partial class MainWindow : SukiWindow
         catch (Exception ex) { ShowToast("操作失败", ex.Message, NotificationType.Error); }
     }
 
+    public async Task StopRunAsync()
+    {
+        BtnStop.IsEnabled = false;
+        BtnStop.Content = "停止中...";
+        try { await Api.PostAsync("/api/run/stop"); }
+        catch (Exception ex) { ShowToast("停止失败", ex.Message, NotificationType.Error); }
+    }
+
     private void SetConnBadge(string state, string text)
     {
+        ConnState = state;
+        ConnText = text;
         ConnBadgeText.Text = text;
         ConnDot.Fill = new SolidColorBrush(Color.Parse(state switch
         {

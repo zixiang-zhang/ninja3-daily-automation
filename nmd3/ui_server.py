@@ -239,11 +239,27 @@ class UIBackend:
         last_run = hist[-1] if hist else None
         last_res_delta = "-"
         last_resources: Dict[str, Any] = {}
+        last_resources_before: Dict[str, Any] = {}
         if isinstance(last_run, dict):
             rb = last_run.get("resources_before") or {}
             ra = last_run.get("resources_after") or {}
             last_res_delta = self.history_store.format_resource_delta(rb, ra)
+            last_resources_before = dict(rb)
             last_resources = {**rb, **{k: v for k, v in ra.items() if v not in (None, "", "?")}}
+
+        name_to_tid = {cls.display_name: cls.task_id for cls in TASK_CLASSES}
+        today_task_durations: Dict[str, float] = {}
+        for r in today_runs:
+            for t in (r.get("tasks") or []):
+                if not isinstance(t, dict):
+                    continue
+                tname = str(t.get("name") or "")
+                tid = name_to_tid.get(tname)
+                if tid and t.get("status") == "ok":
+                    try:
+                        today_task_durations[tid] = float(t.get("duration_sec") or 0.0)
+                    except (TypeError, ValueError):
+                        pass
 
         completed_ids: List[str] = []
         cp_path = self._checkpoint_path()
@@ -267,11 +283,13 @@ class UIBackend:
             "today_ok_modules": today_ok,
             "game_day": game_day,
             "today_completed_ids": completed_ids,
+            "today_task_durations": today_task_durations,
             "last_run_at": str(last_run.get("started_at", "")) if isinstance(last_run, dict) else "",
             "last_run_duration": float(last_run.get("duration_sec", 0.0)) if isinstance(last_run, dict) else 0.0,
             "last_run_mode": str(last_run.get("mode", "")) if isinstance(last_run, dict) else "",
             "last_resource_delta": last_res_delta,
             "last_resources": last_resources,
+            "last_resources_before": last_resources_before,
             "storage": get_storage_stats(self.log_dir),
         }
 
