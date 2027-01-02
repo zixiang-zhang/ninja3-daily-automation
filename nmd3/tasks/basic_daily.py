@@ -1648,10 +1648,11 @@ class LimitedEventTask(BaseTask):
 
     @staticmethod
     def _is_weapon_lore_page(page_txt: str) -> bool:
-        """True on new/illusion weapon lore story-reward events (e.g. 雪原剑客行: '不为人知的忍界秘闻，将带来惊喜的礼物')."""
+        """True on any version's 忍书奇闻 / weapon-lore 4-story reward event
+        (e.g. 雪原剑客行 / 新武器或幻化秘闻: '不为人知的忍界秘闻，将带来惊喜的礼物')."""
         t = re.sub(r"\s+", "", page_txt or "")
-        return any(k in t for k in ("忍界秘闻", "惊喜的礼物", "秘闻")) or (
-            "前往获取" in t and any(k in t for k in ("幻化", "剑客行"))
+        return any(k in t for k in ("忍书奇闻", "忍界秘闻", "惊喜的礼物", "奇闻", "秘闻")) or (
+            "前往获取" in t and any(k in t for k in ("幻化", "武器", "剑客行", "故事", "奇闻", "秘闻"))
         )
 
     @staticmethod
@@ -2018,182 +2019,124 @@ class LimitedEventTask(BaseTask):
             self.nav.return_home()
             details.append("充值/购买页面仍未核验退出")
             return TaskResult(self.display_name,"partial","；".join(details),details=details)
-        # Step 2: General safe free claim scan on top limited-event screen (only when limited_event_claim=True!)
+        # Step 2: 忍书奇闻 (顶部版本活动内新武器/幻化 4 章故事免费领奖 — 不限定名称与位置，自下而上只读扫描页签!)
         limited_unverified = 0
         claim_tap_unverified = 0
         if want_limited:
-            # If Step 0/1 left us on the cum-recharge tab, hop to any non-paid red-dot sidebar tab dynamically via OCR!
-            cur_step2 = self.nav.capture()
-            cur_step2_txt = self.nav.vision.read_text_concat(cur_step2, roi=(250, 90, 1180, 700))
-            if self._is_cum_recharge_page(cur_step2_txt):
-                for b in self.nav.vision.ocr(cur_step2, roi=(10, 95, 245, 695)):
-                    s_lbl = (b.text or "").strip()
-                    if not s_lbl or any(skip in s_lbl for skip in ("修罗", "累充", "充值", "累积", "特惠", "猫太")):
-                        continue
-                    if self.nav.vision.has_red_dot_badge(
-                        cur_step2, (175, max(90, b.cy - 55), 248, min(700, b.cy + 25)), threshold=0.58
-                    ):
-                        self.nav.tap(b.cx, b.cy, wait=1.1)
-                        break
+            non_lore_kws = (
+                "修罗", "累充", "充值", "累积", "特惠", "猫太", "武道大会",
+                "拟态特训", "镜界", "异鬼", "天权", "幽狱", "海音", "雪落", "深渊",
+                "礼包", "直购", "首充", "预售", "回归", "召回",
+            )
+            explicit_lore_kws = ("忍书", "奇闻", "秘闻", "雪原剑客", "剑客行")
 
-            for _ in range(4):
-                cur = self.nav.capture()
-                _cur_txt = self.nav.vision.read_text_concat(cur, roi=(250, 90, 1180, 700))
-                if self.is_wudao_top_page(self.nav,cur):break
-                # 猫太开关关时绝不在猫太/特惠页扫领取（防绕过开关，2026-12-20审查）
-                if any(k in _cur_txt for k in ("猫太酬宾", "猫太", "每日限购1个礼包")):
-                    break  # 猫太只走独立每周惊喜核验，绝不在付费页扫泛用领取。
-                if self._is_cum_recharge_page(_cur_txt):
-                    # Never click inside cumulative recharge page if want_cum is OFF!
-                    if not want_cum:
-                        break
-                    if not cum_checked:
-                        is_cum_tab, cum_msg = self._try_claim_cum_recharge_daily(cur)
-                        if is_cum_tab:
-                            cum_checked = True
-                            cum_unverified = "未核验" in cum_msg
-                            details.append(cum_msg)
-                    break
-                boxes = self.nav.vision.find_all_text(
-                    cur, ["免费领取", "点击领取", "一键领取", "领取", "签到"], roi=(190, 90, 1265, 705)
-                )
-                clicked = False
-                for b in boxes:
-                    bt_clean = re.sub(r"\s+", "", b.text or "")
-                    if bt_clean not in ("免费领取", "点击领取", "一键领取", "领取", "签到"):
-                        continue
-                    roi = (max(0, b.x1 - 90), max(0, b.y1 - 35), min(1280, b.x2 + 90), min(720, b.y2 + 35))
-                    if not self.nav.vision.is_safe_non_jade_roi(cur, roi, strict_no_jade=self.nav.strict_no_jade):
-                        continue
-                    self.nav.tap(b.cx, b.cy, wait=1.1)
-                    payment_state, _ = self._recover_top_payment_overlay(self.nav.capture(handle_interrupts=False,check_drift=False))
-                    if payment_state == "blocked":
-                        self.nav.return_home()
-                        details.append("限时活动误入充值/购买页面后未核验退出")
-                        return TaskResult(self.display_name,"partial","；".join(details),details=details)
-                    if payment_state == "restored":
-                        limited_unverified += 1
-                        claim_tap_unverified += 1
-                        clicked = True
-                        break
-                    receipt=_verified_reward_receipt(self.nav)
-                    self.nav.dismiss_reward_popups(2)
-                    # 领取计数加核验：只在被点按钮局部区域检查按钮消失或变为已领取/已签到，不被同页其他行"已领取"欺骗！
-                    after = self.nav.capture()
-                    local_roi = (max(190, b.cx - 75), max(90, b.cy - 45), min(1265, b.cx + 75), min(705, b.cy + 45))
-                    still = [x for x in self.nav.vision.find_all_text(
-                        after, ["免费领取", "点击领取", "一键领取", "领取", "签到"],
-                        roi=local_roi)
-                        if not any(k in x.text for k in ("已领取", "己领取", "已签到"))]
-                    local_txt = self.nav.vision.read_text_concat(after, roi=local_roi)
-                    if not receipt and not any(k in local_txt for k in ("已领取", "己领取", "领取成功", "已签到")):
-                        logger.warning("[限时活动] 点击领取后按钮仍在原位，未核验到账，停止重复点击")
-                        limited_unverified += 1
-                        claim_tap_unverified += 1
-                        clicked = True
-                        break
-                    claimed_limited += 1
-                    clicked = True
-                    break
-                if not clicked or limited_unverified:
-                    break
-            # Also scroll the left sidebar DOWN once to inspect bottom limited tabs:
-            # 1) 「雪原剑客行」等武器秘闻页签主动点开核验4章是否全部领完（即使上面有未核验项也不漏检！）
-            # 2) 其他带红点免费活动页签核验领取
-            if True:
-                cur_sb = self.nav.capture()
-                self.nav.swipe(115, 580, 115, 180, ms=450, wait=0.9)
-                bot_sb = self.nav.capture()
-                # Collect candidate tabs first, then re-locate each tab's fresh (cx, cy) before tapping!
-                # Selecting an upper tab expands its yellow banner (+28~40px) and shifts lower tabs like
-                # 「雪原剑客行」 downward, so reusing cached coordinates from bot_sb would miss the tab!
-                bot_candidates: List[Tuple[str, bool, bool, int, int]] = []
-                for b in self.nav.vision.ocr(bot_sb, roi=(10, 95, 245, 705)):
+            def _scan_sidebar_tabs(frame) -> List[Tuple[str, int, int]]:
+                found_tabs: List[Tuple[str, int, int]] = []
+                for b in sorted(self.nav.vision.ocr(frame, roi=(10, 95, 245, 715)), key=lambda x: x.cy):
                     s_lbl = (b.text or "").strip()
                     if (
                         not s_lbl
+                        or len(s_lbl) < 2
                         or b.cy < 170  # Skip half-clipped top residual text (e.g. '修夕之则' from 修罗之剑)
                         or re.fullmatch(r"(?:剩余)?[\d天小时分秒:：\-\s]+", s_lbl)
-                        or any(skip in s_lbl for skip in ("修罗", "累充", "充值", "累积", "特惠", "猫太", "武道大会", "雪原狼影"))
+                        or any(skip in s_lbl for skip in non_lore_kws)
                     ):
                         continue
-                    is_sword_lore = any(k in s_lbl for k in ("雪原剑客", "剑客行"))
-                    tab_dot_roi = (170, max(85, b.cy - 68), 248, min(710, b.cy + 22))
-                    has_dot = self.nav.vision.has_red_dot_badge(bot_sb, tab_dot_roi, threshold=0.58)
-                    if not has_dot and not is_sword_lore:
-                        continue
-                    bot_candidates.append((s_lbl, is_sword_lore, has_dot, b.cx, b.cy))
+                    found_tabs.append((s_lbl, b.cx, b.cy))
+                return found_tabs
 
-                for idx_cand, (s_lbl, is_sword_lore, has_dot, init_cx, init_cy) in enumerate(bot_candidates):
+            def _probe_lore_on_current_view(view_img, tried: set) -> Tuple[bool, Optional[str]]:
+                """Probe candidate sidebar tabs bottom-to-top (explicit lore names first), strictly read-only
+                until `_is_weapon_lore_page` positively matches! Returns (matched_lore_page, matched_label)."""
+                cands = [t for t in _scan_sidebar_tabs(view_img) if t[0] not in tried]
+                # Order: explicit lore keywords first (bottom-up), then remaining tabs bottom-up
+                explicit = [t for t in reversed(cands) if any(k in t[0] for k in explicit_lore_kws)]
+                others = [t for t in reversed(cands) if t not in explicit]
+                ordered = explicit + others
+                for idx_c, (s_lbl, init_cx, init_cy) in enumerate(ordered):
+                    if len(tried) >= 6:
+                        break
+                    tried.add(s_lbl)
+                    is_exp = any(k in s_lbl for k in explicit_lore_kws)
                     tap_x, tap_y = init_cx, init_cy
-                    if idx_cand > 0:
+                    if idx_c > 0:
+                        # Re-locate fresh Y after tapping a prior tab (selected banner shifts sibling tabs!)
                         fresh_sb = self.nav.capture(check_drift=False)
-                        fresh_box = self.nav.vision.find_text(fresh_sb, [s_lbl] + (["雪原剑客行", "雪原剑客", "剑客行"] if is_sword_lore else []), roi=(10, 95, 245, 715))
-                        if fresh_box is not None:
-                            tap_x, tap_y = fresh_box.cx, fresh_box.cy
-                    logger.info("[限时活动] 左侧栏下方切换至活动页签「%s」(%d, %d, red_dot=%s)核验免费奖励...", s_lbl, tap_x, tap_y, has_dot)
-                    self.nav.tap(tap_x, tap_y, wait=1.4 if is_sword_lore else 1.2)
+                        fb = self.nav.vision.find_text(fresh_sb, [s_lbl], roi=(10, 95, 245, 715))
+                        if fb is None:
+                            continue
+                        tap_x, tap_y = fb.cx, fb.cy
+                    logger.info(
+                        "[忍书奇闻] 探查顶部活动页签「%s」(%d, %d, explicit=%s)...",
+                        s_lbl, tap_x, tap_y, is_exp,
+                    )
+                    self.nav.tap(tap_x, tap_y, wait=1.5 if is_exp else 1.2)
                     pg_img = self.nav.capture()
                     pg_txt = self.nav.vision.read_text_concat(pg_img, roi=(250, 90, 1180, 620))
-                    if is_sword_lore and not self._is_weapon_lore_page(pg_txt):
-                        # Retry once: heavy slash-intro animation or slight sidebar shift
+                    if is_exp and not self._is_weapon_lore_page(pg_txt):
                         self.nav.sleep(0.8)
                         pg_img = self.nav.capture(check_drift=False)
                         pg_txt = self.nav.vision.read_text_concat(pg_img, roi=(250, 90, 1180, 620))
                         if not self._is_weapon_lore_page(pg_txt):
-                            retry_box = self.nav.vision.find_text(pg_img, ["雪原剑客行", "雪原剑客", "剑客行"], roi=(10, 95, 245, 715))
-                            if retry_box is not None:
-                                self.nav.tap(retry_box.cx, retry_box.cy, wait=1.5)
+                            rb = self.nav.vision.find_text(pg_img, [s_lbl], roi=(10, 95, 245, 715))
+                            if rb is not None:
+                                self.nav.tap(rb.cx, rb.cy, wait=1.5)
                                 pg_img = self.nav.capture(check_drift=False)
                                 pg_txt = self.nav.vision.read_text_concat(pg_img, roi=(250, 90, 1180, 620))
                     if self._is_weapon_lore_page(pg_txt):
-                        rows_before=self._read_weapon_lore_rows(pg_img,self.nav.vision)
-                        if len(rows_before)!=4 or len({r[2] for r in rows_before})!=4:
-                            limited_unverified+=1
-                            details.append(f"武器秘闻({s_lbl})章节未核验")
-                            continue
-                        lore_c = self._claim_weapon_lore_chapters(pg_img, tab_has_red_dot=True)
-                        if lore_c > 0:
-                            claimed_limited += lore_c
-                            details.append(f"武器秘闻({s_lbl})免费领x{lore_c}")
-                        lore_after=self.nav.capture(check_drift=False)
-                        if self._weapon_lore_complete(lore_after,self.nav.vision):
-                            details.append(f"武器秘闻({s_lbl})4章已核验")
+                        rows_before = self._read_weapon_lore_rows(pg_img, self.nav.vision)
+                        if len(rows_before) != 4 or len({r[2] for r in rows_before}) != 4:
+                            nonlocal limited_unverified, claimed_limited
+                            limited_unverified += 1
+                            details.append(f"忍书奇闻({s_lbl})章节未核验")
                         else:
-                            limited_unverified+=1
-                            details.append(f"武器秘闻({s_lbl})仍有未核验章节")
-                    elif is_sword_lore:
-                        limited_unverified+=1
-                        details.append(f"武器秘闻({s_lbl})页面未核验")
-                    elif not self._is_cum_recharge_page(pg_txt) and not any(k in pg_txt for k in ("猫太酬宾", "猫太")):
-                        # Standard free claim button on any other newly-scrolled limited tab (strict filter + verify!)
-                        for b_c in self.nav.vision.find_all_text(
-                            pg_img, ["免费领取", "点击领取", "一键领取", "领取"], roi=(220, 100, 1265, 700)
-                        ):
-                            if any(bad in b_c.text for bad in ("已领取", "己领取", "不可领取", "未领取", "解锁", "累充", "首充", "购买", "充值", "龙玉", "勾玉", "前往", "¥", "￥")):
-                                continue
-                            b_roi = (max(0, b_c.x1 - 90), max(0, b_c.y1 - 35), min(1280, b_c.x2 + 90), min(720, b_c.y2 + 35))
-                            if self.nav.vision.is_safe_non_jade_roi(pg_img, b_roi, strict_no_jade=self.nav.strict_no_jade):
-                                self.nav.tap(b_c.cx, b_c.cy, wait=1.1)
-                                payment_state, _ = self._recover_top_payment_overlay(self.nav.capture(handle_interrupts=False,check_drift=False))
-                                if payment_state == "blocked":
-                                    self.nav.return_home()
-                                    details.append("限时活动误入充值/购买页面后未核验退出")
-                                    return TaskResult(self.display_name,"partial","；".join(details),details=details)
-                                if payment_state == "restored":
-                                    limited_unverified += 1
-                                    claim_tap_unverified += 1
-                                    break
-                                receipt=_verified_reward_receipt(self.nav)
-                                self.nav.dismiss_reward_popups(2)
-                                after_lim = self.nav.capture()
-                                local_after=self.nav.vision.read_text_concat(after_lim,roi=b_roi)
-                                if receipt or any(k in local_after for k in ("已领取","己领取","领取成功")):
-                                    claimed_limited += 1
-                                else:
-                                    limited_unverified+=1
-                                    claim_tap_unverified += 1
-                                break
+                            lore_c = self._claim_weapon_lore_chapters(pg_img, tab_has_red_dot=True)
+                            if lore_c > 0:
+                                claimed_limited += lore_c
+                                details.append(f"忍书奇闻({s_lbl})免费领x{lore_c}")
+                            lore_after = self.nav.capture(check_drift=False)
+                            if self._weapon_lore_complete(lore_after, self.nav.vision):
+                                details.append(f"忍书奇闻({s_lbl})4章已核验")
+                            else:
+                                limited_unverified += 1
+                                details.append(f"忍书奇闻({s_lbl})仍有未核验章节")
+                        return True, s_lbl
+                    if is_exp:
+                        limited_unverified += 1
+                        details.append(f"忍书奇闻({s_lbl})页面未核验")
+                        return True, s_lbl
+                return False, None
+
+            # Pass 1: Scroll sidebar to bottom first (most versions place 忍书奇闻 near bottom), probe bottom-up
+            tried_tabs: set = set()
+            prev_sb = self.nav.capture(check_drift=False)
+            bot_sb = prev_sb
+            for _sb_swipe in range(3):
+                self.nav.swipe(115, 600, 115, 160, ms=450, wait=0.85)
+                bot_sb = self.nav.capture(check_drift=False)
+                diff = self.nav.vision.screen_diff(prev_sb, bot_sb, roi=(10, 95, 245, 715))
+                if isinstance(diff, (int, float)) and diff < 2.0:
+                    break
+                prev_sb = bot_sb
+
+            found_lore, _ = _probe_lore_on_current_view(bot_sb, tried_tabs)
+            # Pass 2: If not in the bottom viewport (e.g. a future version places 忍书奇闻 higher up),
+            # scroll back up and probe remaining unseen sidebar tabs too!
+            if not found_lore:
+                prev_up = self.nav.capture(check_drift=False)
+                for _up_swipe in range(2):
+                    self.nav.swipe(115, 180, 115, 600, ms=450, wait=0.85)
+                    top_sb = self.nav.capture(check_drift=False)
+                    found_lore, _ = _probe_lore_on_current_view(top_sb, tried_tabs)
+                    if found_lore:
+                        break
+                    diff_up = self.nav.vision.screen_diff(prev_up, top_sb, roi=(10, 95, 245, 715))
+                    if isinstance(diff_up, (int, float)) and diff_up < 2.0:
+                        break
+                    prev_up = top_sb
+
+            if not found_lore:
+                details.append("顶部活动全栏巡检未发现忍书奇闻，本期暂无待领")
 
             w_status,w_summary,w_count=self.claim_wudao_top_in_hub(self.nav,self.nav.capture(check_drift=False))
             if w_status == "ok":
@@ -2201,7 +2144,7 @@ class LimitedEventTask(BaseTask):
             details.append(w_summary)
             claimed_limited+=w_count
             if w_status=="partial":limited_unverified+=1
-            details.append(f"限时活动巡检领取 {claimed_limited} 项（已核验）")
+            details.append(f"忍书奇闻/顶部活动共领取 {claimed_limited} 项（已核验）")
             if claim_tap_unverified:
                 details.append(f"{claim_tap_unverified} 次限时活动领取点击未核验到账")
         # 猫太 is an independent free weekly check in the SAME open hub.

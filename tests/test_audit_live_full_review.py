@@ -393,6 +393,50 @@ class LiveAuditTaskFixesTests(unittest.TestCase):
         self.assertEqual(out, "settlement_lockout")
         nav3.tap.assert_not_called()
 
+    def test_renshu_qiwen_generic_future_weapon_lore_bottom_tab(self):
+        from nmd3.core.vision import TextBox
+        # Future version event with brand-new weapon lore title (not '雪原剑客行')
+        self.assertTrue(LimitedEventTask._is_weapon_lore_page("不为人知的忍书奇闻，将带来惊喜的礼物。前往获取"))
+        self.assertTrue(LimitedEventTask._is_weapon_lore_page("全新武器 雷刃传说 前往获取"))
+        nav = Mock()
+        nav.goto_home_entry.return_value = True
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        nav.capture.return_value = frame
+        nav.return_home.return_value = True
+        nav.is_home.return_value = False
+        nav.detect_page.return_value = "limited_event"
+        nav.vision.find_text.return_value = None
+        nav.vision.screen_diff.return_value = 0.0
+        nav.vision.ocr.return_value = [
+            TextBox("猫太酬宾礼", 0.99, 60, 230, 190, 265),
+            TextBox("雷刃幻影录", 0.99, 60, 430, 190, 465),  # Future-version lore NOT at the very bottom!
+            TextBox("问卷调查", 0.99, 60, 630, 190, 665),    # Unrelated non-lore tab sitting below it!
+        ]
+        # Bottommost tab ('问卷调查') is NOT a lore page -> must probe next tab up ('雷刃幻影录') and find it!
+        nav.vision.find_text.side_effect = lambda im, kws, roi=None: (
+            TextBox("雷刃幻影录", 0.99, 60, 430, 190, 465) if isinstance(kws, list) and "雷刃幻影录" in kws else None
+        )
+        tapped_ys = []
+        def _record_tap(x, y, **kw):
+            tapped_ys.append(y)
+        nav.tap.side_effect = _record_tap
+        def _read_txt(im, roi=None):
+            if tapped_ys and tapped_ys[-1] == 447:
+                return "不为人知的忍界秘闻，将带来惊喜的礼物。 前往获取 幻化"
+            return "参与问卷调研赢取奖励"
+        nav.vision.read_text_concat.side_effect = _read_txt
+        task = LimitedEventTask(nav, {"daily": {"cum_recharge_daily": False, "limited_event_claim": True, "maotai_daily_gift": False}})
+        with (
+            patch.object(task, "_recover_top_payment_overlay", return_value=("clean", frame)),
+            patch.object(task, "_read_weapon_lore_rows", return_value=[(800, 310, "一", True), (800, 370, "二", True), (800, 430, "三", True), (800, 490, "四", True)]),
+            patch.object(task, "_weapon_lore_complete", return_value=True),
+            patch.object(task, "claim_wudao_top_in_hub", return_value=("absent", "顶部武道大会活动页签未出现", 0)),
+        ):
+            res = task.run()
+        self.assertEqual(res.status, "ok")
+        self.assertIn("忍书奇闻(雷刃幻影录)4章已核验", res.summary)
+        self.assertIn(447, tapped_ys)
+
 
 if __name__ == "__main__":
     unittest.main()

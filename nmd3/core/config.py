@@ -233,7 +233,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "rank_auto_do_daily_quests": True,  # 自动前往完成忍阶每日任务(如竞技场跑酷/3V3开放时段)后再领声望与宝箱  # 忍阶声望 & 忍阶宝箱
         "battlepass_claim": True,  # 战令每日试炼进度奖励 + 试炼奖励一键领取
         "battlepass_mode": "all",  # "all" or "daily_only"
-        "limited_event_claim": True,  # 顶部限时活动领奖
+        "limited_event_claim": True,  # 忍书奇闻(顶部限时活动最底4章领奖)
         "red_dot_sweep": True,  # 私聊祝福钱袋(支持向上翻页全领) + 家族红包 + 路过家族顺手进S/SS+/BOSS(绝不蹲守)
         "redeem_auto_fetch": True,  # 自动联网从官方 BWIKI 拉取每周/活动/长期有效兑换码并本地去重
         "redeem_include_permanent": True,  # 首次顺带尝试经典长期通用兑换码 (每码只试一次)

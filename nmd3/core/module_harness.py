@@ -435,7 +435,7 @@ MODULE_OPTION_SPECS: Dict[str, List[tuple]] = {
         ("assembly.weekend_events.combat_mode", "战斗策略"),
     ],
     "limited_event_claim": [
-        ("daily.limited_event_claim", "顶部版本活动领奖"),
+        ("daily.limited_event_claim", "忍书奇闻"),
         ("daily.cum_recharge_daily", "累充每日免费奖励"),
     ],
     "rank_prestige_claim": [

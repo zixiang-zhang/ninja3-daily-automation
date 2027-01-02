@@ -1590,9 +1590,9 @@ public sealed class PageFactory
         growBody.Children.Add(vtRow);
         page.Children.Add(Card("养成巡逻与忍村试炼", "仅自动扫荡最高层剩余次数，饭团不足 5 自动停止", growBody, locTag: "小屋 / 通灵兽 / 试炼"));
 
-        page.Children.Add(Card("当前版本限时福利", "只领免费福利，绝不触碰 ¥6 / 龙玉购买",
+        page.Children.Add(Card("当前版本限时福利", "忍书奇闻(自动全栏查找武器/幻化4章故事) · 累充每日 · 猫太每周，绝不触碰付费项",
             GridCols(3,
-                Chk("顶部版本活动领奖", "daily.limited_event_claim", true),
+                Chk("忍书奇闻 (4章领奖)", "daily.limited_event_claim", true),
                 Chk("累充每日免费奖励", "daily.cum_recharge_daily", true),
                 Chk("猫太酬宾礼 (免费每周惊喜)", "daily.maotai_daily_gift", false)),
             locTag: "主界面顶部"));
