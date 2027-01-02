@@ -747,7 +747,6 @@ public sealed class PageFactory
                 Chk("家族祈福 (0/5 免费)", "clan.pray_free", true),
                 Chk("家族首领领奖 / 邀族员开打", "clan.boss_claim_and_run", true),
                 Chk("备战副本领奖 / 参战", "clan.prep_dungeon", true),
-                Chk("蝙蝠定时跑法 (匹配阵容)", "clan.prep_bats_timed_route", true),
                 Chk("家族战领宝箱", "clan.clan_war", true),
                 Chk("家族战自动打一场团队战", "clan.clan_war_auto_join_team", true),
                 Chk("家族联赛巡检", "parrot.clan.clan_league", false)));
