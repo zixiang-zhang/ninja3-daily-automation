@@ -26,18 +26,35 @@ public sealed class PageFactory
 
     private static readonly Dictionary<string, (string View, string? SubTab)> QuickConfigDest = new()
     {
-        ["redeem_codes"] = ("daily", null),
-        ["shop_all"] = ("shop", null),
-        ["summon_free"] = ("shop", null),
-        ["bounty_daily"] = ("combat", "bounty"),
-        ["call_bounty_camp"] = ("combat", "bounty"),
-        ["arena_daily"] = ("combat", "duel"),
-        ["clan_daily"] = ("combat", "clan"),
-        ["village_trial"] = ("daily", null),
-        ["region_hangup"] = ("events", null),
-        ["weekend_event"] = ("events", null),
         ["mail_claim"] = ("daily", null),
+        ["daily_signin"] = ("daily", null),
+        ["friend_rice_ball"] = ("daily", null),
+        ["shop_all"] = ("shop", null),
+        ["maotai_daily_gift"] = ("daily", null),
+        ["summon_free"] = ("shop", null),
+        ["limited_event_claim"] = ("daily", null),
+        ["redeem_codes"] = ("daily", null),
+        ["ninja_cabin_training"] = ("daily", null),
+        ["beast_patrol"] = ("daily", null),
+        ["clan_daily"] = ("combat", "clan"),
+        ["clan_league"] = ("combat", "clan"),
+        ["abyss_card_timing"] = ("combat", "clan"),
+        ["arena_daily"] = ("combat", "duel"),
+        ["mode_3v3"] = ("combat", "duel"),
+        ["wudao_dahui"] = ("combat", "duel"),
+        ["juesheng_xialu"] = ("combat", "duel"),
+        ["rank_prestige_claim"] = ("daily", null),
+        ["bounty_daily"] = ("combat", "bounty"),
+        ["village_trial"] = ("daily", null),
+        ["workshop_daily"] = ("combat", "workshop"),
+        ["snow_realm_event"] = ("combat", "workshop"),
+        ["snow_realm_daily"] = ("combat", "workshop"),
+        ["weekend_event"] = ("events", null),
+        ["mimic_training"] = ("events", null),
+        ["battlepass_claim"] = ("daily", null),
         ["red_dot_sweep"] = ("daily", null),
+        ["region_hangup"] = ("events", null),
+        ["call_bounty_camp"] = ("combat", "bounty"),
     };
 
     public PageFactory(MainWindow win) => _win = win;
@@ -381,10 +398,10 @@ public sealed class PageFactory
 
     private static string QuickTaskGroup(string taskId) => taskId switch
     {
-        "mail_claim" or "redeem_codes" or "red_dot_sweep" or "village_trial" => "daily",
         "shop_all" or "summon_free" => "shop",
-        "bounty_daily" or "call_bounty_camp" or "arena_daily" or "clan_daily" => "combat",
-        "weekend_event" or "region_hangup" => "events",
+        "bounty_daily" or "call_bounty_camp" or "arena_daily" or "mode_3v3" or "wudao_dahui" or "juesheng_xialu"
+            or "clan_daily" or "clan_league" or "abyss_card_timing" or "workshop_daily" or "snow_realm_event" or "snow_realm_daily" => "combat",
+        "weekend_event" or "mimic_training" or "region_hangup" => "events",
         _ => "daily"
     };
 
@@ -457,8 +474,10 @@ public sealed class PageFactory
         bool autoCleanOn = Api.GetBool("logging.auto_clean_screenshots", true);
         bool zeroJadeGuard = _win.AuditSpendingItems().Count == 0;
 
-        int enabledQuickCount = Api.QuickTasks.Count(q => IsQuickTaskEnabled(q.Id));
-        int doneQuickCount = Api.QuickTasks.Count(q => completedToday.Contains(q.Id) || (_win.QuickStates.TryGetValue(q.Id, out var qs0) && qs0 == "ok"));
+        int totalTaskCount = Math.Max(1, Api.Tasks.Count);
+        int doneTaskCount = Api.Tasks.Count(t =>
+            completedToday.Contains(t.Id) ||
+            (_win.TaskRuntime.TryGetValue(t.Id, out var tr0) && tr0.State is "ok" or "completed"));
 
         // Enabled seasonal events summary
         var allSeasonals = new[] { "拟态特训", "镜界百器", "异鬼活动", "天权演武", "幽狱永镇", "海音长鸣", "深渊军团", "藏宝图", "逆袭悬赏" };
@@ -481,8 +500,8 @@ public sealed class PageFactory
         split.Children.Add(rightCol);
 
         // -------------------- LEFT 1: HERO MISSION FOCUS CARD (Ring + Dual Timers + Actions) --------------------
-        int ringDone = _win.IsRunning ? _win.ProgressDoneCount : doneQuickCount;
-        int ringTotal = _win.IsRunning ? Math.Max(1, _win.ProgressTotalCount) : Math.Max(1, enabledQuickCount);
+        int ringDone = _win.IsRunning ? _win.ProgressDoneCount : doneTaskCount;
+        int ringTotal = _win.IsRunning ? Math.Max(1, _win.ProgressTotalCount) : totalTaskCount;
         int ringPct = Math.Clamp((int)Math.Round(ringDone * 100.0 / ringTotal), 0, 100);
         string ringHex = _win.IsRunning ? (_win.IsPaused ? "#F59E0B" : "#2563EB") : (ringPct >= 100 ? "#10B981" : "#2563EB");
 
@@ -518,9 +537,9 @@ public sealed class PageFactory
 
         string modeBadgeText = _win.IsRunning
             ? (_win.IsPaused ? "已暂停" : (_win.ActiveMode switch { "daemon" => "24h 智能托管", "single" => "单板块运行", _ => "一键日常执行中" }))
-            : (doneQuickCount > 0 ? "今日已打卡" : "就绪待命");
-        string modeBadgeFg = _win.IsRunning ? (_win.IsPaused ? "#D97706" : "#2563EB") : (doneQuickCount > 0 ? "#059669" : "#2563EB");
-        string modeBadgeBg = _win.IsRunning ? (_win.IsPaused ? "#1FF59E0B" : "#182563EB") : (doneQuickCount > 0 ? "#1C10B981" : "#162563EB");
+            : (doneTaskCount > 0 ? "今日已打卡" : "就绪待命");
+        string modeBadgeFg = _win.IsRunning ? (_win.IsPaused ? "#D97706" : "#2563EB") : (doneTaskCount > 0 ? "#059669" : "#2563EB");
+        string modeBadgeBg = _win.IsRunning ? (_win.IsPaused ? "#1FF59E0B" : "#182563EB") : (doneTaskCount > 0 ? "#1C10B981" : "#162563EB");
         string hubTagText = _win.IsRunning && !string.IsNullOrEmpty(_win.RunningTaskId)
             ? TaskHubLabel(_win.RunningTaskId)
             : (string.IsNullOrEmpty(lastRunMode) ? "全自动闭环" : lastRunMode);
@@ -574,7 +593,7 @@ public sealed class PageFactory
         };
         var progStatTb = new TextBlock
         {
-            Text = _win.IsRunning ? $"{ringDone} / {ringTotal}" : $"{doneQuickCount} / {Math.Max(1, enabledQuickCount)}",
+            Text = $"{ringDone} / {ringTotal}",
             FontSize = 15.5, FontWeight = FontWeight.Bold,
             FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI"),
             Foreground = new SolidColorBrush(Color.Parse("#7C3AED"))
@@ -646,12 +665,17 @@ public sealed class PageFactory
             }
         });
 
-        // -------------------- LEFT 2: GROUPED HALL PIPELINE QUEUE --------------------
+        // -------------------- LEFT 2: UNIFIED MODULE EXECUTION PROGRESS & QUICK LAUNCH --------------------
         var activeGrp = _win.DashboardGroupFilter;
+        var quickSubMap = Api.QuickTasks.ToDictionary(q => q.Id, q => q.Sub, StringComparer.OrdinalIgnoreCase);
+        var quickIdSet = new HashSet<string>(Api.QuickTasks.Select(q => q.Id), StringComparer.OrdinalIgnoreCase);
+        var schedRecsAll = stats["today_schedule_records"] as JsonObject;
+
         var grpTabs = new (string Key, string Label)[]
         {
-            ("all", $"全部 ({Api.QuickTasks.Count})"),
-            ("daily", "日常福利"),
+            ("all", $"全部({Api.Tasks.Count})"),
+            ("quick", $"常用({Api.QuickTasks.Count})"),
+            ("daily", "日常"),
             ("shop", "商店召唤"),
             ("combat", "悬赏竞技"),
             ("events", "活动地区")
@@ -663,10 +687,10 @@ public sealed class PageFactory
             var tb = new Button
             {
                 Content = gl,
-                Padding = new Thickness(10, 4),
-                Margin = new Thickness(0, 2, 5, 2),
-                FontSize = 11.4,
-                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(8, 3),
+                Margin = new Thickness(0, 2, 4, 2),
+                FontSize = 11,
+                CornerRadius = new CornerRadius(9),
                 Classes = { sel ? "Flat" : "Basic" }
             };
             var k = gk;
@@ -676,22 +700,33 @@ public sealed class PageFactory
 
         var pipeRows = new StackPanel();
         TextBlock? runningPillTb = null;
-        var filteredQuick = Api.QuickTasks.Where(q => activeGrp == "all" || QuickTaskGroup(q.Id) == activeGrp).ToList();
+        var filteredTasks = Api.Tasks.Where(t =>
+            activeGrp == "all" ||
+            (activeGrp == "quick" && quickIdSet.Contains(t.Id)) ||
+            QuickTaskGroup(t.Id) == activeGrp).ToList();
         var dividerBrush = new SolidColorBrush(Color.Parse(isDark ? "#273449" : "#E5E7EB"));
 
-        for (int i = 0; i < filteredQuick.Count; i++)
+        for (int i = 0; i < filteredTasks.Count; i++)
         {
-            var (tid, lbl, sub, _) = filteredQuick[i];
-            var qState = _win.QuickStates.TryGetValue(tid, out var qs) ? qs : "";
-            bool isRunningThis = _win.IsRunning && (qState == "running" || _win.RunningTaskId.Equals(tid, StringComparison.OrdinalIgnoreCase));
-            bool doneToday = !isRunningThis && (completedToday.Contains(tid) || qState == "ok");
-            bool isEnabled = IsQuickTaskEnabled(tid);
+            var (tid, dispName) = filteredTasks[i];
+            var (rtState, rtLabel, rtSum) = _win.TaskRuntime.TryGetValue(tid, out var tr)
+                ? tr
+                : ("idle", "待运行", "");
+            bool isRunningThis = _win.IsRunning && (rtState == "running" || _win.RunningTaskId.Equals(tid, StringComparison.OrdinalIgnoreCase));
+            bool doneToday = !isRunningThis && (rtState is "ok" or "completed" || completedToday.Contains(tid));
+            string cpSum = schedRecsAll?[tid]?["summary"]?.GetValue<string>() ?? "";
+            string subLine = !string.IsNullOrWhiteSpace(rtSum) && rtSum != rtLabel
+                ? rtSum
+                : (!string.IsNullOrWhiteSpace(cpSum)
+                    ? cpSum
+                    : (quickSubMap.TryGetValue(tid, out var qs) ? qs : TaskHubLabel(tid)));
 
             string dotHex = isRunningThis ? "#2563EB"
-                : qState == "error" ? "#EF4444"
-                : qState == "partial" ? "#F59E0B"
+                : rtState == "error" ? "#EF4444"
+                : rtState is "partial" or "waiting" or "preskipped" or "skipping" ? "#F59E0B"
+                : rtState == "checked" ? "#0EA5E9"
                 : doneToday ? "#10B981"
-                : isEnabled ? "#94A3B8" : "#CBD5E1";
+                : "#94A3B8";
 
             Control statusBadge;
             if (isRunningThis)
@@ -704,59 +739,80 @@ public sealed class PageFactory
                     Child = runningPillTb
                 };
             }
+            else if (rtState == "error") statusBadge = Badge("异常", "#DC2626", "#1ADC2626");
+            else if (rtState == "skipping") statusBadge = Badge("跳过中", "#D97706", "#1FF59E0B");
+            else if (rtState == "preskipped") statusBadge = Badge("将跳过", "#D97706", "#1FF59E0B");
+            else if (rtState is "partial" or "waiting") statusBadge = Badge(string.IsNullOrEmpty(rtLabel) ? "未完成" : rtLabel, "#D97706", "#1FF59E0B");
+            else if (rtState == "checked") statusBadge = Badge("已巡检", "#0284C7", "#180EA5E9");
             else if (doneToday)
             {
-                string durTxt = taskDursToday.TryGetValue(tid, out var dsec) && dsec > 0 ? $"✓ {FormatElapsed(dsec)}" : "✓ 已打卡";
+                string durTxt = taskDursToday.TryGetValue(tid, out var dsec) && dsec > 0 ? $"✓ {FormatElapsed(dsec)}" : "✓ 已完成";
                 statusBadge = Badge(durTxt, "#059669", "#1C10B981");
             }
-            else if (qState == "error") statusBadge = Badge("异常", "#DC2626", "#1ADC2626");
-            else if (qState == "partial") statusBadge = Badge("未全完", "#D97706", "#1FF59E0B");
-            else if (!isEnabled) statusBadge = Badge("已关闭", "#64748B", "#1664748B");
-            else statusBadge = Badge("队列中", "#64748B", "#1264748B");
-
-            var btnRunOne = new Button
-            {
-                Content = "▶",
-                Classes = { "Basic" },
-                Width = 28, Height = 26,
-                Padding = new Thickness(0),
-                FontSize = 10.5,
-                CornerRadius = new CornerRadius(8),
-                HorizontalContentAlignment = HorizontalAlignment.Center,
-                VerticalContentAlignment = VerticalAlignment.Center
-            };
-            ToolTip.SetTip(btnRunOne, $"单独运行「{lbl}」");
-            var capTid = tid;
-            btnRunOne.Click += async (_, _) => await _win.StartRunAsync(false, new[] { capTid });
+            else if (rtState == "skipped") statusBadge = Badge("已跳过", "#64748B", "#1464748B");
+            else if (rtState == "disabled") statusBadge = Badge("—", "#64748B", "#1264748B");
+            else statusBadge = Badge("待运行", "#64748B", "#1264748B");
 
             var rightCtrl = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
             rightCtrl.Children.Add(statusBadge);
-            rightCtrl.Children.Add(btnRunOne);
 
-            if (QuickConfigDest.TryGetValue(tid, out var dest))
+            var capTid = tid;
+            if (_win.IsRunning && (isRunningThis || rtState is "pending" or "preskipped"))
             {
-                var btnCfg = new Button
+                var btnSkip = new Button
                 {
+                    Content = rtState == "preskipped" ? "撤销" : "跳过",
+                    Classes = { "Outlined" },
+                    Padding = new Thickness(7, 2.5),
+                    FontSize = 10.6,
+                    CornerRadius = new CornerRadius(8),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                btnSkip.Click += async (_, _) => await _win.SkipTaskAsync(capTid);
+                rightCtrl.Children.Add(btnSkip);
+            }
+            else if (!_win.IsRunning)
+            {
+                var btnRunOne = new Button
+                {
+                    Content = "▶",
                     Classes = { "Basic" },
-                    Width = 28, Height = 26,
+                    Width = 26, Height = 25,
                     Padding = new Thickness(0),
+                    FontSize = 10.2,
                     CornerRadius = new CornerRadius(8),
                     HorizontalContentAlignment = HorizontalAlignment.Center,
-                    VerticalContentAlignment = VerticalAlignment.Center,
-                    Content = new PathIcon { Width = 12, Height = 12, Opacity = 0.72, Data = Geometry.Parse("M12,15.5A3.5,3.5 0 0,1 8.5,12A3.5,3.5 0 0,1 12,8.5A3.5,3.5 0 0,1 15.5,12A3.5,3.5 0 0,1 12,15.5M19.43,12.97C19.47,12.65 19.5,12.33 19.5,12C19.5,11.67 19.47,11.34 19.43,11L21.54,9.37L19.66,5.27L16.56,6.05L14.5,2.42H10L9.13,5.07L4.95,5.05L2.34,8.73L4.57,11L2.46,14.63L4.34,18.73L7.44,17.94L9.5,21.58H14L14.87,18.93L19.05,18.95L21.66,15.27L19.43,12.97Z") }
+                    VerticalContentAlignment = VerticalAlignment.Center
                 };
-                ToolTip.SetTip(btnCfg, $"前往配置「{lbl}」");
-                var dv = dest.View; var ds = dest.SubTab;
-                btnCfg.Click += (_, _) => _win.Navigate(dv, ds);
-                rightCtrl.Children.Add(btnCfg);
+                ToolTip.SetTip(btnRunOne, $"单独运行「{dispName}」");
+                btnRunOne.Click += async (_, _) => await _win.StartRunAsync(false, new[] { capTid });
+                rightCtrl.Children.Add(btnRunOne);
+
+                if (QuickConfigDest.TryGetValue(tid, out var dest))
+                {
+                    var btnCfg = new Button
+                    {
+                        Classes = { "Basic" },
+                        Width = 26, Height = 25,
+                        Padding = new Thickness(0),
+                        CornerRadius = new CornerRadius(8),
+                        HorizontalContentAlignment = HorizontalAlignment.Center,
+                        VerticalContentAlignment = VerticalAlignment.Center,
+                        Content = new PathIcon { Width = 12, Height = 12, Opacity = 0.72, Data = Geometry.Parse("M12,15.5A3.5,3.5 0 0,1 8.5,12A3.5,3.5 0 0,1 12,8.5A3.5,3.5 0 0,1 15.5,12A3.5,3.5 0 0,1 12,15.5M19.43,12.97C19.47,12.65 19.5,12.33 19.5,12C19.5,11.67 19.47,11.34 19.43,11L21.54,9.37L19.66,5.27L16.56,6.05L14.5,2.42H10L9.13,5.07L4.95,5.05L2.34,8.73L4.57,11L2.46,14.63L4.34,18.73L7.44,17.94L9.5,21.58H14L14.87,18.93L19.05,18.95L21.66,15.27L19.43,12.97Z") }
+                    };
+                    ToolTip.SetTip(btnCfg, $"前往配置「{dispName}」");
+                    var dv = dest.View; var ds = dest.SubTab;
+                    btnCfg.Click += (_, _) => _win.Navigate(dv, ds);
+                    rightCtrl.Children.Add(btnCfg);
+                }
             }
 
             var rowGrid = new Grid
             {
                 ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"),
-                Opacity = (isEnabled || doneToday || isRunningThis) ? 1.0 : 0.56
+                Opacity = rtState == "disabled" ? 0.45 : 1.0
             };
-            var dot = new Ellipse { Width = 8, Height = 8, Fill = new SolidColorBrush(Color.Parse(dotHex)), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+            var dot = new Ellipse { Width = 8, Height = 8, Fill = new SolidColorBrush(Color.Parse(dotHex)), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 9, 0) };
             var infoStack = new StackPanel
             {
                 Spacing = 1,
@@ -764,8 +820,8 @@ public sealed class PageFactory
                 Margin = new Thickness(0, 0, 8, 0),
                 Children =
                 {
-                    new TextBlock { Text = lbl, FontSize = 12.4, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
-                    new TextBlock { Text = sub, FontSize = 10.7, Opacity = 0.62, TextTrimming = TextTrimming.CharacterEllipsis }
+                    new TextBlock { Text = dispName, FontSize = 12.1, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
+                    new TextBlock { Text = subLine, FontSize = 10.6, Opacity = 0.62, TextTrimming = TextTrimming.CharacterEllipsis }
                 }
             };
             Grid.SetColumn(dot, 0); Grid.SetColumn(infoStack, 1); Grid.SetColumn(rightCtrl, 2);
@@ -773,7 +829,7 @@ public sealed class PageFactory
 
             pipeRows.Children.Add(new Border
             {
-                Padding = new Thickness(11, 8),
+                Padding = new Thickness(10, 7.5),
                 BorderBrush = dividerBrush,
                 BorderThickness = new Thickness(0, i == 0 ? 0 : 1, 0, 0),
                 Child = rowGrid
@@ -785,10 +841,28 @@ public sealed class PageFactory
         pipeFrame.BorderThickness = new Thickness(1);
         pipeFrame.ClipToBounds = true;
 
+        var progHeaderBar = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        progHeaderBar.Children.Add(new ProgressBar
+        {
+            Minimum = 0, Maximum = 100, Value = ringPct, Height = 5, ShowProgressText = false,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0)
+        });
+        var progRatioTb = new TextBlock
+        {
+            Text = $"{ringDone} / {ringTotal}",
+            FontSize = 11.4, FontWeight = FontWeight.Bold,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI"),
+            Foreground = new SolidColorBrush(Color.Parse(ringHex)),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(progRatioTb, 1); progHeaderBar.Children.Add(progRatioTb);
+
         leftCol.Children.Add(Card(
-            "一站式执行流水线",
-            "按游戏同入口分组排列 · 点 ▶ 单独运行闭环，点 ⚙ 直达配置",
-            new StackPanel { Spacing = 8, Children = { tabBar, pipeFrame } }));
+            "模块执行进度",
+            _win.IsRunning
+                ? "实时跟踪全部模块 · 点「跳过」可跳过当前或预设跳过后续"
+                : "全部日常模块实时进度 · 点 ▶ 单独运行，点 ⚙ 直达配置",
+            new StackPanel { Spacing = 8, Children = { progHeaderBar, tabBar, pipeFrame } }));
 
         // -------------------- RIGHT 1: ACCOUNT RESOURCES & 05:00 RESET GAUGE --------------------
         string ReadRes(string k)
@@ -849,7 +923,7 @@ public sealed class PageFactory
         Grid.SetColumn(weeklyCountdownTb, 1); weeklyTop.Children.Add(weeklyCountdownTb);
 
         var resetFoot = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(0, 2, 0, 0) };
-        resetFoot.Children.Add(new TextBlock { Text = $"今日已打 {doneQuickCount} / {Math.Max(1, enabledQuickCount)} 板块", FontSize = 10.6, Opacity = 0.62 });
+        resetFoot.Children.Add(new TextBlock { Text = $"今日已打 {doneTaskCount} / {totalTaskCount} 模块", FontSize = 10.6, Opacity = 0.62 });
         var histCountTb = new TextBlock { Text = $"累计 {totalRuns} 份战报", FontSize = 10.6, Opacity = 0.62 };
         Grid.SetColumn(histCountTb, 1); resetFoot.Children.Add(histCountTb);
         var resetBox = TouchBox(new StackPanel { Spacing = 5, Children = { resetTop, resetBar, weeklyTop, weeklyResetBar, resetFoot } }, new Thickness(11, 9), default, 10);

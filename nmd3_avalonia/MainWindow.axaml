@@ -193,8 +193,8 @@
           <ContentControl x:Name="PageHost" Margin="0,0,4,12" />
         </ScrollViewer>
 
-        <!-- Right Collapsible Telemetry Sidebar -->
-        <Grid x:Name="RightDockPanel" Grid.Column="1" RowDefinitions="Auto,216,*">
+        <!-- Right Collapsible Telemetry Sidebar (Preview + Expanded Live Logs) -->
+        <Grid x:Name="RightDockPanel" Grid.Column="1" RowDefinitions="Auto,*">
 
           <!-- 1. 实时画卷预览 -->
           <suki:GlassCard Grid.Row="0" Padding="12,10" CornerRadius="14" Margin="0,0,0,10">
@@ -234,27 +234,8 @@
             </StackPanel>
           </suki:GlassCard>
 
-          <!-- 2. 模块执行进度 -->
-          <suki:GlassCard Grid.Row="1" Padding="12,10" CornerRadius="14" Margin="0,0,0,10">
-            <DockPanel LastChildFill="True">
-              <StackPanel DockPanel.Dock="Top" Spacing="5" Margin="0,0,0,6">
-                <Grid ColumnDefinitions="*,Auto">
-                  <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                    <TextBlock Text="模块执行进度" FontSize="13" FontWeight="SemiBold" />
-                    <TextBlock x:Name="ProgressCounterText" Text="0 / 0" FontSize="11" Opacity="0.6" VerticalAlignment="Center" />
-                  </StackPanel>
-                  <TextBlock Grid.Column="1" Text="运行中点跳过可继续" FontSize="10.8" Opacity="0.58" VerticalAlignment="Center" />
-                </Grid>
-                <ProgressBar x:Name="RunProgressBar" Minimum="0" Maximum="100" Value="0" Height="4" />
-              </StackPanel>
-              <ScrollViewer VerticalScrollBarVisibility="Auto">
-                <StackPanel x:Name="ProgressStack" Spacing="3" />
-              </ScrollViewer>
-            </DockPanel>
-          </suki:GlassCard>
-
-          <!-- 3. 实时运行日志 (MR3A Light-Frosted Style!) -->
-          <suki:GlassCard Grid.Row="2" Padding="12,10" CornerRadius="14">
+          <!-- 2. 实时运行日志 (Expanded full height after moving 模块执行进度 to 作战台!) -->
+          <suki:GlassCard Grid.Row="1" Padding="12,10" CornerRadius="14">
             <DockPanel LastChildFill="True">
               <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,6">
                 <Grid ColumnDefinitions="*,Auto">

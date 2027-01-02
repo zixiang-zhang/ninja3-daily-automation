@@ -31,8 +31,8 @@ public partial class MainWindow : SukiWindow
     private readonly Dictionary<string, Button> _navButtons = new();
     private readonly Dictionary<string, TextBlock> _navLabels = new();
     private readonly Dictionary<string, Avalonia.Controls.Shapes.Path> _navIcons = new();
-    private readonly Dictionary<string, (Ellipse dot, TextBlock status, TextBlock summary, Button skipBtn)> _progressRows = new();
     private readonly Dictionary<string, string> _taskStates = new();
+    public Dictionary<string, (string State, string Label, string Summary)> TaskRuntime { get; } = new();
     private readonly List<(string Tag, string Text)> _logBuffer = new();
     private readonly DispatcherTimer _clockTimer;
     private readonly DispatcherTimer _autoSaveTimer;
@@ -229,7 +229,9 @@ public partial class MainWindow : SukiWindow
             }
 
             BuildSidebar();
-            BuildProgressRows();
+            TaskRuntime.Clear();
+            foreach (var (id, _) in Api.Tasks)
+                TaskRuntime[id] = ("idle", "待运行", "");
             if (boot["runtime"]?["task_states"] is JsonObject tsSync)
             {
                 foreach (var kv in tsSync)
@@ -237,9 +239,11 @@ public partial class MainWindow : SukiWindow
                     var st = kv.Value?["state"]?.GetValue<string>() ?? "idle";
                     var lbl = kv.Value?["label"]?.GetValue<string>() ?? "待运行";
                     var sum = kv.Value?["summary"]?.GetValue<string>() ?? "";
-                    if (st != "idle") UpdateProgressRow(kv.Key, st, lbl, sum);
+                    _taskStates[kv.Key] = st;
+                    TaskRuntime[kv.Key] = (st, lbl, sum);
                 }
             }
+            UpdateProgressCounter();
             SyncRunButtons();
             UpdateLicenseWidgets();
             UpdateSpendGuardBadge();
@@ -451,7 +455,8 @@ public partial class MainWindow : SukiWindow
                             TaskStartedAt = tu["task_started_at"]?.GetValue<double>();
                         if (raw == "running")
                             RunningTaskSummary = sum;
-                        UpdateProgressRow(tid, st, lbl, sum);
+                        TaskRuntime[tid] = (st, lbl, sum);
+                        UpdateProgressCounter();
                         if (Api.QuickTasks.Any(q => q.Id == tid))
                             QuickStates[tid] = raw;
                         if (_activePage == "dashboard") RefreshPage();
@@ -486,8 +491,9 @@ public partial class MainWindow : SukiWindow
                             var st = kv.Value?["state"]?.GetValue<string>() ?? "pending";
                             var lbl = kv.Value?["label"]?.GetValue<string>() ?? "待运行";
                             _taskStates[kv.Key] = st;
-                            UpdateProgressRow(kv.Key, st, lbl, "");
+                            TaskRuntime[kv.Key] = (st, lbl, "");
                         }
+                        UpdateProgressCounter();
                     }
                     SyncRunButtons();
                     if (_activePage == "dashboard") RefreshPage();
@@ -507,7 +513,7 @@ public partial class MainWindow : SukiWindow
                     RunStartedAt = null;
                     TaskStartedAt = null;
                     SyncRunButtons();
-                    RefreshSkipButtonsVisibility();
+                    UpdateProgressCounter();
                     var title = data?["title"]?.GetValue<string>() ?? "";
                     var detail = data?["detail"]?.GetValue<string>() ?? "";
                     var status = data?["status"]?.GetValue<string>() ?? "ok";
@@ -772,67 +778,7 @@ public partial class MainWindow : SukiWindow
         PageScroll.Margin = _rightDockVisible ? new Thickness(0, 0, 12, 0) : new Thickness(0);
     }
 
-    /* ==================== Right Dock: Progress & Logs ==================== */
-
-    private void BuildProgressRows()
-    {
-        ProgressStack.Children.Clear();
-        _progressRows.Clear();
-        foreach (var (id, name) in Api.Tasks)
-        {
-            var dot = new Ellipse { Width = 7, Height = 7, Fill = new SolidColorBrush(Color.Parse("#94A3B8")), VerticalAlignment = VerticalAlignment.Center };
-            var lbl = new TextBlock { Text = name, FontSize = 11.8, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(7, 0, 4, 0) };
-            var st = new TextBlock { Text = "待运行", FontSize = 10.8, Opacity = 0.62, VerticalAlignment = VerticalAlignment.Center };
-            var skip = new Button { Content = "跳过", FontSize = 10.2, Padding = new Thickness(6, 2), CornerRadius = new CornerRadius(7), Classes = { "Basic" }, IsVisible = false, Margin = new Thickness(4, 0, 0, 0) };
-            var summary = new TextBlock { FontSize = 10.8, Opacity = 0.65, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(14, 1, 0, 2), IsVisible = false };
-
-            var tid = id;
-            skip.Click += async (_, _) =>
-            {
-                try { await Api.PostAsync("/api/run/skip", new { task_id = tid }); }
-                catch (Exception ex) { ShowToast("跳过失败", ex.Message, NotificationType.Warning); }
-            };
-
-            var top = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto") };
-            Grid.SetColumn(dot, 0); Grid.SetColumn(lbl, 1); Grid.SetColumn(st, 2); Grid.SetColumn(skip, 3);
-            top.Children.Add(dot); top.Children.Add(lbl); top.Children.Add(st); top.Children.Add(skip);
-
-            var wrap = new StackPanel { Margin = new Thickness(3, 1.5), Children = { top, summary } };
-            ProgressStack.Children.Add(wrap);
-            _progressRows[id] = (dot, st, summary, skip);
-        }
-        UpdateProgressCounter();
-    }
-
-    private void UpdateProgressRow(string taskId, string state, string label, string summaryText)
-    {
-        if (!_progressRows.TryGetValue(taskId, out var r)) return;
-        r.dot.Fill = new SolidColorBrush(Color.Parse(state switch
-        {
-            "running" => "#2563EB",
-            "ok" or "completed" => "#10B981",
-            "checked" => "#0EA5E9",
-            "partial" or "waiting" or "preskipped" or "skipping" => "#F59E0B",
-            "error" => "#EF4444",
-            _ => "#94A3B8"
-        }));
-        r.status.Text = label;
-        r.summary.Text = summaryText;
-        r.summary.IsVisible = !string.IsNullOrWhiteSpace(summaryText) && summaryText != label;
-        r.skipBtn.Content = state == "preskipped" ? "撤销" : "跳过";
-        r.skipBtn.IsVisible = _isRunning && (state is "running" or "pending" or "preskipped");
-        UpdateProgressCounter();
-    }
-
-    private void RefreshSkipButtonsVisibility()
-    {
-        foreach (var kv in _progressRows)
-        {
-            var st = _taskStates.TryGetValue(kv.Key, out var s) ? s : "idle";
-            kv.Value.skipBtn.IsVisible = _isRunning && (st is "running" or "pending" or "preskipped");
-        }
-        UpdateProgressCounter();
-    }
+    /* ==================== Task Progress Counter & Skip ==================== */
 
     private void UpdateProgressCounter()
     {
@@ -846,15 +792,19 @@ public partial class MainWindow : SukiWindow
         }
         ProgressDoneCount = done;
         ProgressTotalCount = total;
-        ProgressCounterText.Text = $"{done} / {total}";
-        RunProgressBar.Value = total > 0 ? (done * 100.0 / total) : 0;
+    }
+
+    public async Task SkipTaskAsync(string taskId)
+    {
+        if (!_isRunning || string.IsNullOrEmpty(taskId)) return;
+        try { await Api.PostAsync("/api/run/skip", new { task_id = taskId }); }
+        catch (Exception ex) { ShowToast("跳过失败", ex.Message, NotificationType.Warning); }
     }
 
     public async Task SkipRunningTaskAsync()
     {
         if (!_isRunning || string.IsNullOrEmpty(RunningTaskId)) return;
-        try { await Api.PostAsync("/api/run/skip", new { task_id = RunningTaskId }); }
-        catch (Exception ex) { ShowToast("跳过失败", ex.Message, NotificationType.Warning); }
+        await SkipTaskAsync(RunningTaskId);
     }
 
     public async Task TogglePauseAsync()
