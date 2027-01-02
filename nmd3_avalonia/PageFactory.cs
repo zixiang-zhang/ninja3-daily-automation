@@ -977,20 +977,20 @@ public sealed class PageFactory
         }
 
         var bjClockTb = new TextBlock { Text = $"北京时间 {wk[dow]} {bj:HH:mm}", FontSize = 10.8, FontWeight = FontWeight.SemiBold, FontFamily = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI") };
-        var tlHeader = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
-        var tlTitleCol = new StackPanel
+        var tlTopRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        tlTopRow.Children.Add(new TextBlock { Text = "今日定时任务与活动", FontSize = 13.8, FontWeight = FontWeight.Bold, VerticalAlignment = VerticalAlignment.Center });
+        var bjChip = TouchBox(bjClockTb, new Thickness(8, 2.5), default, 8);
+        bjChip.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(bjChip, 1); tlTopRow.Children.Add(bjChip);
+        var tlHeader = new StackPanel
         {
-            Spacing = 1,
+            Spacing = 2,
             Children =
             {
-                new TextBlock { Text = "今日定时任务与活动", FontSize = 13.8, FontWeight = FontWeight.Bold },
-                new TextBlock { Text = "随勾选自动加入并按触发性质归类 · 点项直达配置", FontSize = 10.4, Opacity = 0.58 }
+                tlTopRow,
+                new TextBlock { Text = "随勾选自动加入 · 分日常与活动展示 · 点项直达", FontSize = 10.4, Opacity = 0.58, TextTrimming = TextTrimming.CharacterEllipsis }
             }
         };
-        tlHeader.Children.Add(tlTitleCol);
-        var bjChip = TouchBox(bjClockTb, new Thickness(8, 2.5), default, 8);
-        bjChip.VerticalAlignment = VerticalAlignment.Top;
-        Grid.SetColumn(bjChip, 1); tlHeader.Children.Add(bjChip);
 
         bool isWeekendDay = dow is 6 or 0;      // Official live rule: Sat 09:00 – Sun 23:00 (daily 05:00 refresh)
         bool isClanWarDay = dow is 6 or 0;      // Official live rule: Sat/Sun 20:00–21:30 battle, 21:30–24:00 claim
@@ -1007,12 +1007,11 @@ public sealed class PageFactory
         // Track live-ticking countdown rows so every second stays accurate with zero flicker
         var liveRowTickers = new List<Action<double>>();
 
-        // 3 behavioral categories — ONLY checked/enabled items enter the list automatically!
-        var recoveryItems = new List<(string Title, string Sub, string Tag, string NodeHex, string TagFg, string TagBg, string View, string? SubTab, string? Seasonal, double? ReadyTs, string? LiveKind)>();
-        var windowItems = new List<(string Title, string Sub, string Tag, string NodeHex, string TagFg, string TagBg, string View, string? SubTab, string? Seasonal, double? ReadyTs, string? LiveKind)>();
-        var campEventItems = new List<(string Title, string Sub, string Tag, string NodeHex, string TagFg, string TagBg, string View, string? SubTab, string? Seasonal, double? ReadyTs, string? LiveKind)>();
+        // 2 plain-language groups: 日常定时任务 & 活动定时任务 — ONLY checked & timed-related items enter automatically!
+        var dailyTimedItems = new List<(string Title, string Sub, string Tag, string NodeHex, string TagFg, string TagBg, string View, string? SubTab, string? Seasonal, double? ReadyTs, string? LiveKind)>();
+        var eventTimedItems = new List<(string Title, string Sub, string Tag, string NodeHex, string TagFg, string TagBg, string View, string? SubTab, string? Seasonal, double? ReadyTs, string? LiveKind)>();
 
-        // ==================== GROUP 1: 倒计时与体力恢复 (Cooldown & Energy-Recovery) ====================
+        // ==================== GROUP 1: 日常定时任务 ====================
 
         // 1.1 忍者小屋 · 碎片修炼
         if (Api.GetBool("daily.ninja_cabin_training", true))
@@ -1023,11 +1022,11 @@ public sealed class PageFactory
             string target = ct?["target"]?.GetValue<string>() ?? "";
             string tgtTxt = string.IsNullOrEmpty(target) ? "碎片修炼" : target.Replace("碎片", "");
             if (readyTs.HasValue && readyTs.Value > nowUnix)
-                recoveryItems.Add(("忍者小屋 · 碎片修炼", $"{tgtTxt} · {readyBj} 可领", FormatShortRem(readyTs.Value - nowUnix), "#10B981", "#059669", "#1C10B981", "daily", null, null, readyTs, "cabin"));
+                dailyTimedItems.Add(("忍者小屋 · 碎片修炼", $"{tgtTxt} · {readyBj} 可领", FormatShortRem(readyTs.Value - nowUnix), "#10B981", "#059669", "#1C10B981", "daily", null, null, readyTs, "cabin"));
             else if (readyTs.HasValue)
-                recoveryItems.Add(("忍者小屋 · 碎片修炼", $"{tgtTxt} 倒计时已到 · 可领续修", "可领取", "#2563EB", "#2563EB", "#182563EB", "daily", null, null, null, null));
+                dailyTimedItems.Add(("忍者小屋 · 碎片修炼", $"{tgtTxt} 倒计时已到 · 可领续修", "可领取", "#2563EB", "#2563EB", "#182563EB", "daily", null, null, null, null));
             else
-                recoveryItems.Add(("忍者小屋 · 碎片修炼", "约 23h/轮 · 到点自动领取续修", "待巡检", "#94A3B8", "#64748B", "#1464748B", "daily", null, null, null, null));
+                dailyTimedItems.Add(("忍者小屋 · 碎片修炼", "约 23h/轮 · 到点自动领取续修", "待巡检", "#94A3B8", "#64748B", "#1464748B", "daily", null, null, null, null));
         }
 
         // 1.2 通灵兽巡逻 · 含竹叶寨夜间
@@ -1042,88 +1041,17 @@ public sealed class PageFactory
             if (readyTs.HasValue && readyTs.Value > nowUnix)
             {
                 string nightHint = (patLoc == "竹叶寨" && openNightPatrol && activeLoc != "竹叶寨") ? "·夜窗开" : "";
-                recoveryItems.Add(("通灵兽巡逻", $"{locShown} · {readyBj} 结束{nightHint}", FormatShortRem(readyTs.Value - nowUnix), "#10B981", "#059669", "#1C10B981", "daily", null, null, readyTs, "patrol"));
+                dailyTimedItems.Add(("通灵兽巡逻", $"{locShown} · {readyBj} 结束{nightHint}", FormatShortRem(readyTs.Value - nowUnix), "#10B981", "#059669", "#1C10B981", "daily", null, null, readyTs, "patrol"));
             }
             else if (readyTs.HasValue)
-                recoveryItems.Add(("通灵兽巡逻", $"{locShown}已结束 · 可领奖再派", "可领再派", "#2563EB", "#2563EB", "#182563EB", "daily", null, null, null, null));
+                dailyTimedItems.Add(("通灵兽巡逻", $"{locShown}已结束 · 可领奖再派", "可领再派", "#2563EB", "#2563EB", "#182563EB", "daily", null, null, null, null));
             else if (patLoc == "竹叶寨")
-                recoveryItems.Add(("通灵兽 · 竹叶寨夜间", openNightPatrol ? "21:00–02:00 夜间窗口已开" : "白天改派 · 今晚 21:00 开放", openNightPatrol ? "待派遣" : "今晚21:00", openNightPatrol ? "#2563EB" : "#94A3B8", openNightPatrol ? "#2563EB" : "#64748B", openNightPatrol ? "#182563EB" : "#1464748B", "daily", null, null, null, null));
+                dailyTimedItems.Add(("通灵兽 · 竹叶寨夜间", openNightPatrol ? "21:00–02:00 夜间窗口已开" : "白天改派 · 今晚 21:00 开放", openNightPatrol ? "待派遣" : "今晚21:00", openNightPatrol ? "#2563EB" : "#94A3B8", openNightPatrol ? "#2563EB" : "#64748B", openNightPatrol ? "#182563EB" : "#1464748B", "daily", null, null, null, null));
             else
-                recoveryItems.Add(("通灵兽巡逻", $"目标「{patLoc}」· 到点自动再派", "待巡检", "#94A3B8", "#64748B", "#1464748B", "daily", null, null, null, null));
+                dailyTimedItems.Add(("通灵兽巡逻", $"目标「{patLoc}」· 到点自动再派", "待巡检", "#94A3B8", "#64748B", "#1464748B", "daily", null, null, null, null));
         }
 
-        // 1.3 拟态特训 · 特训点恢复 (6h/点, 上限3/3)
-        if (Api.GetBool("region.seasonal_configs.拟态特训.enabled", false))
-        {
-            var mt = liveTimers?["mimic_training"] as JsonObject;
-            double? readyTs = mt?["ready_at_ts"]?.GetValue<double>();
-            string readyBj = mt?["ready_at_bj"]?.GetValue<string>() ?? "";
-            bool reserveMorning = Api.GetBool("region.seasonal_configs.拟态特训.reserve_morning_point", false);
-            bool inMorningReserve = reserveMorning && (bj.Hour < 5 || (bj.Hour == 5 && bj.Minute < 5));
-            int recPts = mt?["recorded_points"]?.GetValue<int>() ?? 0;
-
-            if (readyTs.HasValue && readyTs.Value > nowUnix)
-            {
-                string sub = inMorningReserve
-                    ? $"凌晨预留1点 · {readyBj} 恢复下1点"
-                    : $"{readyBj} 恢复1点（每6h/满3点打）";
-                recoveryItems.Add(("拟态特训 · 特训点恢复", sub, FormatShortRem(readyTs.Value - nowUnix), "#10B981", "#059669", "#1C10B981", "events", null, "拟态特训", readyTs, "mimic"));
-            }
-            else if (readyTs.HasValue)
-            {
-                int gained = 1 + (int)Math.Floor((nowUnix - readyTs.Value) / (6 * 3600.0));
-                int estPts = Math.Min(3, recPts + gained);
-                if (estPts >= 3)
-                    recoveryItems.Add(("拟态特训 · 特训点恢复", "预计已满 3/3 点 · 立即去打防溢出", "防满溢出", "#DC2626", "#DC2626", "#1ADC2626", "events", null, "拟态特训", null, null));
-                else
-                    recoveryItems.Add(("拟态特训 · 特训点恢复", $"已恢复约 {estPts}/3 点 · 轮巡自动去打", $"待清 {estPts}/3", "#2563EB", "#2563EB", "#182563EB", "events", null, "拟态特训", null, null));
-            }
-            else
-            {
-                string sub = inMorningReserve
-                    ? "凌晨预留1点给早间日常（满3点防溢出）"
-                    : "每6h恢复1点（满3点）· 好了自动去打";
-                recoveryItems.Add(("拟态特训 · 特训点恢复", sub, "待巡检", "#F59E0B", "#D97706", "#1FF59E0B", "events", null, "拟态特训", null, null));
-            }
-        }
-
-        // 1.4 镜界百器 · 精力清刷
-        if (Api.GetBool("region.seasonal_configs.镜界百器.enabled", false))
-        {
-            var diffs = Api.GetStringList("region.seasonal_configs.镜界百器.difficulties", new[] { "炼狱" });
-            bool solo = Api.GetBool("region.seasonal_configs.镜界百器.solo_mode_enabled", false);
-            string diffStr = diffs.Count > 0 ? string.Join("/", diffs.Take(3)) : "炼狱";
-            string sub = solo ? $"难度 {diffStr} + 明镜单人 · 防精力溢出" : $"难度 {diffStr} · 巡检清精力防溢出";
-            recoveryItems.Add(("镜界百器 · 精力清刷", sub, "巡检清能", "#2563EB", "#2563EB", "#182563EB", "events", null, "镜界百器", null, null));
-        }
-
-        // 1.5 海音长鸣 · 幻音塔/体力
-        if (Api.GetBool("region.seasonal_configs.海音长鸣.enabled", false))
-        {
-            bool climb = Api.GetBool("region.seasonal_configs.海音长鸣.tower_climb", false);
-            int targetFl = Api.GetInt("region.seasonal_configs.海音长鸣.tower_target_floor", 30);
-            string sub = climb ? $"幻音塔冲 {targetFl} 层 + 每日活动巡检" : "海音长鸣每日体力与活动巡检";
-            recoveryItems.Add(("海音长鸣 · 幻音塔", sub, "活动巡检", "#2563EB", "#2563EB", "#182563EB", "events", null, "海音长鸣", null, null));
-        }
-
-        // ==================== GROUP 2: 固定时段与赛事窗口 (Fixed Beijing-Time Windows) ====================
-
-        // 2.1 3V3 滑步匹配 (Only when checked!)
-        if (Api.GetBool("duel.mode_3v3.enabled", false))
-        {
-            var (done, hm, _) = CheckSched("mode_3v3");
-            string sub = isClanWarDay ? "11:00–20:00（撞家族战提前）" : "今日 11:00–23:00 开放";
-            if (done)
-                windowItems.Add(("3V3 滑步匹配", string.IsNullOrEmpty(hm) ? "今日已完成打卡" : $"{hm} 已完成 · {sub}", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "combat", "duel", null, null, null));
-            else if (open3v3)
-                windowItems.Add(("3V3 滑步匹配", sub, $"开放 余{rem3v3 / 60}h{rem3v3 % 60:00}m", "#2563EB", "#2563EB", "#182563EB", "combat", "duel", null, null, null));
-            else if (mins < 11 * 60)
-                windowItems.Add(("3V3 滑步匹配", sub, "11:00开放", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "duel", null, null, null));
-            else
-                windowItems.Add(("3V3 滑步匹配", sub, "今日已结束", "#94A3B8", "#64748B", "#1464748B", "combat", "duel", null, null, null));
-        }
-
-        // 2.2 竞技场 21:00 排行结算领奖 (Only when checked!)
+        // 1.3 竞技场 21:00 排行结算领奖
         if (Api.GetBool("duel.arena.enabled", true) && Api.GetBool("duel.arena.claim_daily_rank_reward", true))
         {
             var (doneRank, hmRank, _) = CheckSched("_scheduled_arena_rank_reward");
@@ -1131,55 +1059,72 @@ public sealed class PageFactory
             bool rankClaimed = doneRank || (doneArena && (sumA.Contains("已领排行榜") || sumA.Contains("排行榜奖励今日已领")));
             string doneHm = !string.IsNullOrEmpty(hmRank) ? hmRank : hmArena;
             if (rankClaimed)
-                windowItems.Add(("竞技场排行领奖", string.IsNullOrEmpty(doneHm) ? "今日排行榜奖励已领取" : $"{doneHm} 已领取排行榜奖励", "✓ 已领取", "#10B981", "#059669", "#1C10B981", "combat", "duel", null, null, null));
+                dailyTimedItems.Add(("竞技场排行领奖", string.IsNullOrEmpty(doneHm) ? "今日排行榜奖励已领取" : $"{doneHm} 已领取排行榜奖励", "✓ 已领取", "#10B981", "#059669", "#1C10B981", "combat", "duel", null, null, null));
             else if (bj.Hour >= 21 || bj.Hour < 5)
-                windowItems.Add(("竞技场排行领奖", "21:00 结算已开放 · 等待领取", "待领取", "#2563EB", "#2563EB", "#182563EB", "combat", "duel", null, null, null));
+                dailyTimedItems.Add(("竞技场排行领奖", "21:00 结算已开放 · 等待领取", "待领取", "#2563EB", "#2563EB", "#182563EB", "combat", "duel", null, null, null));
             else
-                windowItems.Add(("竞技场排行领奖", "每晚 21:00 结算开放领取", "今晚21:00", "#94A3B8", "#64748B", "#1464748B", "combat", "duel", null, null, null));
+                dailyTimedItems.Add(("竞技场排行领奖", "每晚 21:00 结算开放领取", "今晚21:00", "#94A3B8", "#64748B", "#1464748B", "combat", "duel", null, null, null));
         }
 
-        // 2.3 家族备战副本 (Only when checked AND Sun 05:00 – Fri 19:30!)
+        // 1.4 3V3 滑步匹配 (Only when checked!)
+        if (Api.GetBool("duel.mode_3v3.enabled", false))
+        {
+            var (done, hm, _) = CheckSched("mode_3v3");
+            string sub = isClanWarDay ? "11:00–20:00（撞家族战提前）" : "今日 11:00–23:00 开放";
+            if (done)
+                dailyTimedItems.Add(("3V3 滑步匹配", string.IsNullOrEmpty(hm) ? "今日已完成打卡" : $"{hm} 已完成 · {sub}", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "combat", "duel", null, null, null));
+            else if (open3v3)
+                dailyTimedItems.Add(("3V3 滑步匹配", sub, $"开放 余{rem3v3 / 60}h{rem3v3 % 60:00}m", "#2563EB", "#2563EB", "#182563EB", "combat", "duel", null, null, null));
+            else if (mins < 11 * 60)
+                dailyTimedItems.Add(("3V3 滑步匹配", sub, "11:00开放", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "duel", null, null, null));
+            else
+                dailyTimedItems.Add(("3V3 滑步匹配", sub, "今日已结束", "#94A3B8", "#64748B", "#1464748B", "combat", "duel", null, null, null));
+        }
+
+        // 1.5 家族备战副本 (Only when checked AND Sun 05:00 – Fri 19:30!)
         if (isPrepWindow && Api.GetBool("clan.enabled", true) && Api.GetBool("clan.prep_dungeon", true))
         {
             var (doneClan, hmClan, sumClan) = CheckSched("clan_daily");
             bool prepDone = doneClan && sumClan.Contains("备战副本3个模块奖励全部已领取");
             if (prepDone)
-                windowItems.Add(("家族备战副本", string.IsNullOrEmpty(hmClan) ? "本周3个模块奖励已全领" : $"{hmClan} 核验已全领（周日05:00重置）", "✓ 已领满", "#10B981", "#059669", "#1C10B981", "combat", "clan", null, null, null));
+                dailyTimedItems.Add(("家族备战副本", string.IsNullOrEmpty(hmClan) ? "本周3个模块奖励已全领" : $"{hmClan} 核验已全领（周日05:00重置）", "✓ 已领满", "#10B981", "#059669", "#1C10B981", "combat", "clan", null, null, null));
             else if (dow == 5)
-                windowItems.Add(("家族备战副本", "今晚 19:30 本周截止 · 尽快完成", "19:30截止", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan", null, null, null));
+                dailyTimedItems.Add(("家族备战副本", "今晚 19:30 本周截止 · 尽快完成", "19:30截止", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan", null, null, null));
             else
-                windowItems.Add(("家族备战副本", "周日 05:00–周五 19:30 开放", "开放中", "#2563EB", "#2563EB", "#182563EB", "combat", "clan", null, null, null));
+                dailyTimedItems.Add(("家族备战副本", "周日 05:00–周五 19:30 开放", "开放中", "#2563EB", "#2563EB", "#182563EB", "combat", "clan", null, null, null));
         }
 
-        // 2.4 家族战团本 (Only when checked AND Sat / Sun!)
+        // 1.6 家族战团本 (Only when checked AND Sat / Sun!)
         if (isClanWarDay && Api.GetBool("clan.enabled", true) && Api.GetBool("clan.clan_war", true))
         {
             var (done, hm, _) = CheckSched("_clan_war_done");
             if (done)
-                windowItems.Add(("家族战团本", string.IsNullOrEmpty(hm) ? "今日参战与宝箱已完成" : $"{hm} 已完成今日参战与领箱", "✓ 今日已完成", "#10B981", "#059669", "#1C10B981", "combat", "clan", null, null, null));
+                dailyTimedItems.Add(("家族战团本", string.IsNullOrEmpty(hm) ? "今日参战与宝箱已完成" : $"{hm} 已完成今日参战与领箱", "✓ 今日已完成", "#10B981", "#059669", "#1C10B981", "combat", "clan", null, null, null));
             else if (openClanWarBattle)
-                windowItems.Add(("家族战团本", "20:00–21:30 对战进行中（最高优先）", "对战中", "#2563EB", "#2563EB", "#182563EB", "combat", "clan", null, null, null));
+                dailyTimedItems.Add(("家族战团本", "20:00–21:30 对战进行中（最高优先）", "对战中", "#2563EB", "#2563EB", "#182563EB", "combat", "clan", null, null, null));
             else if (openClanWarClaim)
-                windowItems.Add(("家族战团本", "对战结束 · 24:00 前开放领取奖励", "待领奖", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan", null, null, null));
+                dailyTimedItems.Add(("家族战团本", "对战结束 · 24:00 前开放领取奖励", "待领奖", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan", null, null, null));
             else
-                windowItems.Add(("家族战团本", "今晚 20:00–21:30 开战 · 到点抢占", "今晚20:00", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan", null, null, null));
+                dailyTimedItems.Add(("家族战团本", "今晚 20:00–21:30 开战 · 到点抢占", "今晚20:00", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan", null, null, null));
         }
 
-        // 2.5 深渊挑战 (Only when checked AND Friday!)
+        // 1.7 深渊挑战 (Only when checked AND Friday!)
         if (isAbyssDay && Api.GetBool("clan.enabled", true) && Api.GetBool("clan.abyss_enabled", false))
         {
             var (done, hm, _) = CheckSched("_scheduled_abyss_friday");
             if (done)
-                windowItems.Add(("深渊挑战", string.IsNullOrEmpty(hm) ? "今日深渊已完成" : $"{hm} 已完成深渊挑战", "✓ 今日已完成", "#10B981", "#059669", "#1C10B981", "combat", "clan", null, null, null));
+                dailyTimedItems.Add(("深渊挑战", string.IsNullOrEmpty(hm) ? "今日深渊已完成" : $"{hm} 已完成深渊挑战", "✓ 今日已完成", "#10B981", "#059669", "#1C10B981", "combat", "clan", null, null, null));
             else if (openAbyss)
-                windowItems.Add(("深渊挑战", "20:00–21:00 正在进行（周五限定）", "进行中", "#2563EB", "#2563EB", "#182563EB", "combat", "clan", null, null, null));
+                dailyTimedItems.Add(("深渊挑战", "20:00–21:00 正在进行（周五限定）", "进行中", "#2563EB", "#2563EB", "#182563EB", "combat", "clan", null, null, null));
             else if (mins < 20 * 60)
-                windowItems.Add(("深渊挑战", "备战 19:30 截止 · 今晚 20:00–21:00", "今晚20:00", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan", null, null, null));
+                dailyTimedItems.Add(("深渊挑战", "备战 19:30 截止 · 今晚 20:00–21:00", "今晚20:00", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan", null, null, null));
             else
-                windowItems.Add(("深渊挑战", "21:00 结束 · 21:05–周日 04:00 领箱", "可领宝箱", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan", null, null, null));
+                dailyTimedItems.Add(("深渊挑战", "21:00 结束 · 21:05–周日 04:00 领箱", "可领宝箱", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "clan", null, null, null));
         }
 
-        // 2.6 周末轮换活动 (Only when checked AND Sat / Sun!)
+        // ==================== GROUP 2: 活动定时任务 (Checked + Timed/Recovery Events Only) ====================
+
+        // 2.1 周末轮换活动 (Only when checked AND Sat / Sun!)
         if (isWeekendDay && Api.GetBool("assembly.weekend_events.enabled", true))
         {
             var (done, hm, _) = CheckSched("weekend_event");
@@ -1195,14 +1140,49 @@ public sealed class PageFactory
                 ? (bj.Hour < 5 ? "05:00 刷新 · 今晚 23:00 结束" : "今日 05:00–23:00（今晚结束）")
                 : "周六 09:00–周日 23:00";
             if (done)
-                windowItems.Add((weTitle, string.IsNullOrEmpty(hm) ? "今日奖励已打满" : $"{hm} 已完成今日奖励", "✓ 今日已完成", "#10B981", "#059669", "#1C10B981", "events", null, null, null, null));
+                eventTimedItems.Add((weTitle, string.IsNullOrEmpty(hm) ? "今日奖励已打满" : $"{hm} 已完成今日奖励", "✓ 今日已完成", "#10B981", "#059669", "#1C10B981", "events", null, null, null, null));
             else if (weClosed)
-                windowItems.Add((weTitle, weSub, dow == 0 ? "本期已结束" : "09:00开放", "#94A3B8", "#64748B", "#1464748B", "events", null, null, null, null));
+                eventTimedItems.Add((weTitle, weSub, dow == 0 ? "本期已结束" : "09:00开放", "#94A3B8", "#64748B", "#1464748B", "events", null, null, null, null));
             else
-                windowItems.Add((weTitle, weSub, "开放中", "#2563EB", "#2563EB", "#182563EB", "events", null, null, null, null));
+                eventTimedItems.Add((weTitle, weSub, "开放中", "#2563EB", "#2563EB", "#182563EB", "events", null, null, null, null));
         }
 
-        // 2.7 武道大会 (Only when checked!)
+        // 2.2 拟态特训 · 特训点恢复 (6h/点, 上限3/3)
+        if (Api.GetBool("region.seasonal_configs.拟态特训.enabled", false))
+        {
+            var mt = liveTimers?["mimic_training"] as JsonObject;
+            double? readyTs = mt?["ready_at_ts"]?.GetValue<double>();
+            string readyBj = mt?["ready_at_bj"]?.GetValue<string>() ?? "";
+            bool reserveMorning = Api.GetBool("region.seasonal_configs.拟态特训.reserve_morning_point", false);
+            bool inMorningReserve = reserveMorning && (bj.Hour < 5 || (bj.Hour == 5 && bj.Minute < 5));
+            int recPts = mt?["recorded_points"]?.GetValue<int>() ?? 0;
+
+            if (readyTs.HasValue && readyTs.Value > nowUnix)
+            {
+                string sub = inMorningReserve
+                    ? $"凌晨预留1点 · {readyBj} 恢复下1点"
+                    : $"{readyBj} 恢复1点（每6h/满3点打）";
+                eventTimedItems.Add(("拟态特训 · 特训点恢复", sub, FormatShortRem(readyTs.Value - nowUnix), "#10B981", "#059669", "#1C10B981", "events", null, "拟态特训", readyTs, "mimic"));
+            }
+            else if (readyTs.HasValue)
+            {
+                int gained = 1 + (int)Math.Floor((nowUnix - readyTs.Value) / (6 * 3600.0));
+                int estPts = Math.Min(3, recPts + gained);
+                if (estPts >= 3)
+                    eventTimedItems.Add(("拟态特训 · 特训点恢复", "预计已满 3/3 点 · 立即去打防溢出", "防满溢出", "#DC2626", "#DC2626", "#1ADC2626", "events", null, "拟态特训", null, null));
+                else
+                    eventTimedItems.Add(("拟态特训 · 特训点恢复", $"已恢复约 {estPts}/3 点 · 轮巡自动去打", $"待清 {estPts}/3", "#2563EB", "#2563EB", "#182563EB", "events", null, "拟态特训", null, null));
+            }
+            else
+            {
+                string sub = inMorningReserve
+                    ? "凌晨预留1点给早间日常（满3点防溢出）"
+                    : "每6h恢复1点（满3点）· 好了自动去打";
+                eventTimedItems.Add(("拟态特训 · 特训点恢复", sub, "待巡检", "#F59E0B", "#D97706", "#1FF59E0B", "events", null, "拟态特训", null, null));
+            }
+        }
+
+        // 2.3 武道大会 (Only when checked!)
         if (Api.GetBool("parrot.duel.wudao_dahui", false))
         {
             string wPhase = wudaoCal?["phase"]?.GetValue<string>() ?? "unknown";
@@ -1211,121 +1191,97 @@ public sealed class PageFactory
             if (wPhase == "points")
             {
                 if (doneWd)
-                    windowItems.Add(("武道大会 · 积分赛", string.IsNullOrEmpty(hmWd) ? "今日积分赛与领奖已完成" : $"{hmWd} 已完成今日积分赛", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "combat", "duel", null, null, null));
+                    eventTimedItems.Add(("武道大会 · 积分赛", string.IsNullOrEmpty(hmWd) ? "今日积分赛与领奖已完成" : $"{hmWd} 已完成今日积分赛", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "combat", "duel", null, null, null));
                 else if (mins >= 20 * 60 && mins < 21 * 60 + 30)
-                    windowItems.Add(("武道大会 · 积分赛", "20:00–21:30 积分赛进行中", "进行中", "#2563EB", "#2563EB", "#182563EB", "combat", "duel", null, null, null));
+                    eventTimedItems.Add(("武道大会 · 积分赛", "20:00–21:30 积分赛进行中", "进行中", "#2563EB", "#2563EB", "#182563EB", "combat", "duel", null, null, null));
                 else if (mins < 20 * 60)
-                    windowItems.Add(("武道大会 · 积分赛", "今日 20:00–21:30 开放积分赛", "今晚20:00", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "duel", null, null, null));
+                    eventTimedItems.Add(("武道大会 · 积分赛", "今日 20:00–21:30 开放积分赛", "今晚20:00", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "duel", null, null, null));
                 else
-                    windowItems.Add(("武道大会 · 积分赛", "今日积分赛已结束 · 核验领奖", "已结束", "#94A3B8", "#64748B", "#1464748B", "combat", "duel", null, null, null));
+                    eventTimedItems.Add(("武道大会 · 积分赛", "今日积分赛已结束 · 核验领奖", "已结束", "#94A3B8", "#64748B", "#1464748B", "combat", "duel", null, null, null));
             }
             else if (wPhase == "knockout")
             {
                 if (doneWd)
-                    windowItems.Add(("武道大会 · 淘汰赛", string.IsNullOrEmpty(hmWd) ? "今日淘汰赛竞猜与领奖已完成" : $"{hmWd} 已完成淘汰赛蹲守", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "combat", "duel", null, null, null));
+                    eventTimedItems.Add(("武道大会 · 淘汰赛", string.IsNullOrEmpty(hmWd) ? "今日淘汰赛竞猜与领奖已完成" : $"{hmWd} 已完成淘汰赛蹲守", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "combat", "duel", null, null, null));
                 else if (mins >= 19 * 60 + 30 && mins < 19 * 60 + 58)
-                    windowItems.Add(("武道大会 · 淘汰赛", "19:30–19:55 冠军竞猜（最高优先）", "冠军竞猜", "#2563EB", "#2563EB", "#182563EB", "combat", "duel", null, null, null));
+                    eventTimedItems.Add(("武道大会 · 淘汰赛", "19:30–19:55 冠军竞猜（最高优先）", "冠军竞猜", "#2563EB", "#2563EB", "#182563EB", "combat", "duel", null, null, null));
                 else if (mins >= 19 * 60 + 58 && mins < 21 * 60 + 55)
-                    windowItems.Add(("武道大会 · 淘汰赛", "20:00–21:55 各轮竞猜蹲守中", "淘汰赛中", "#2563EB", "#2563EB", "#182563EB", "combat", "duel", null, null, null));
+                    eventTimedItems.Add(("武道大会 · 淘汰赛", "20:00–21:55 各轮竞猜蹲守中", "淘汰赛中", "#2563EB", "#2563EB", "#182563EB", "combat", "duel", null, null, null));
                 else if (mins >= 21 * 60 + 55 && mins < 22 * 60 + 15)
-                    windowItems.Add(("武道大会 · 淘汰赛", "赛后奖励领取窗口开放中", "待领奖", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "duel", null, null, null));
+                    eventTimedItems.Add(("武道大会 · 淘汰赛", "赛后奖励领取窗口开放中", "待领奖", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "duel", null, null, null));
                 else if (mins < 19 * 60 + 30)
-                    windowItems.Add(("武道大会 · 淘汰赛", "19:30 冠军竞猜 · 20:00–21:55 淘汰赛", "今晚19:30", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "duel", null, null, null));
+                    eventTimedItems.Add(("武道大会 · 淘汰赛", "19:30 冠军竞猜 · 20:00–21:55 淘汰赛", "今晚19:30", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "duel", null, null, null));
                 else
-                    windowItems.Add(("武道大会 · 淘汰赛", "今日淘汰赛已结束", "已结束", "#94A3B8", "#64748B", "#1464748B", "combat", "duel", null, null, null));
+                    eventTimedItems.Add(("武道大会 · 淘汰赛", "今日淘汰赛已结束", "已结束", "#94A3B8", "#64748B", "#1464748B", "combat", "duel", null, null, null));
             }
             else if (wPhase == "off")
-                windowItems.Add(("武道大会", string.IsNullOrEmpty(wNext) ? "今日休赛日" : $"今日休赛 · {wNext}", "休赛日", "#94A3B8", "#64748B", "#1464748B", "combat", "duel", null, null, null));
+                eventTimedItems.Add(("武道大会", string.IsNullOrEmpty(wNext) ? "今日休赛日" : $"今日休赛 · {wNext}", "休赛日", "#94A3B8", "#64748B", "#1464748B", "combat", "duel", null, null, null));
             else
-                windowItems.Add(("武道大会", "19:30/20:00 赛程窗口自动蹲守领奖", "已启用", "#2563EB", "#2563EB", "#182563EB", "combat", "duel", null, null, null));
+                eventTimedItems.Add(("武道大会", "19:30/20:00 赛程窗口自动蹲守领奖", "已启用", "#2563EB", "#2563EB", "#182563EB", "combat", "duel", null, null, null));
         }
 
-        // 2.8 决胜狭路 (Only when checked!)
+        // 2.4 镜界百器 · 精力清刷 (Timed energy recovery event — only when checked!)
+        if (Api.GetBool("region.seasonal_configs.镜界百器.enabled", false))
+        {
+            var diffs = Api.GetStringList("region.seasonal_configs.镜界百器.difficulties", new[] { "炼狱" });
+            bool solo = Api.GetBool("region.seasonal_configs.镜界百器.solo_mode_enabled", false);
+            string diffStr = diffs.Count > 0 ? string.Join("/", diffs.Take(3)) : "炼狱";
+            string sub = solo ? $"难度 {diffStr} + 明镜单人 · 防精力溢出" : $"难度 {diffStr} · 轮巡清精力防溢出";
+            eventTimedItems.Add(("镜界百器 · 精力清刷", sub, "精力巡检", "#2563EB", "#2563EB", "#182563EB", "events", null, "镜界百器", null, null));
+        }
+
+        // 2.5 海音长鸣 · 幻音塔/体力 (Timed event — only when checked!)
+        if (Api.GetBool("region.seasonal_configs.海音长鸣.enabled", false))
+        {
+            bool climb = Api.GetBool("region.seasonal_configs.海音长鸣.tower_climb", false);
+            int targetFl = Api.GetInt("region.seasonal_configs.海音长鸣.tower_target_floor", 30);
+            string sub = climb ? $"幻音塔冲 {targetFl} 层 + 每日活动巡检" : "每日体力与活动巡检";
+            eventTimedItems.Add(("海音长鸣 · 幻音塔", sub, "活动巡检", "#2563EB", "#2563EB", "#182563EB", "events", null, "海音长鸣", null, null));
+        }
+
+        // 2.6 决胜狭路 / 家族联赛 / 雪落忍界 / 其余限时复刻活动 (Only when checked!)
         if (Api.GetBool("parity.juesheng_xialu.enabled", false))
         {
             var (doneJs, hmJs, _) = CheckSched("juesheng_xialu");
             bool autoC = Api.GetBool("parity.juesheng_xialu.auto_combat", false);
             if (doneJs)
-                windowItems.Add(("决胜狭路", string.IsNullOrEmpty(hmJs) ? "今日决胜狭路已完成" : $"{hmJs} 已完成巡检领奖", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "combat", "duel", null, null, null));
+                eventTimedItems.Add(("决胜狭路", string.IsNullOrEmpty(hmJs) ? "今日决胜狭路已完成" : $"{hmJs} 已完成巡检领奖", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "combat", "duel", null, null, null));
             else
-                windowItems.Add(("决胜狭路", autoC ? "决斗场限时赛事 · 自动战斗+领奖" : "决斗场限时赛事 · 巡检领奖", "赛事巡检", "#2563EB", "#2563EB", "#182563EB", "combat", "duel", null, null, null));
+                eventTimedItems.Add(("决胜狭路", autoC ? "限时赛事 · 自动战斗+领奖" : "限时赛事 · 自动巡检领奖", "赛事巡检", "#2563EB", "#2563EB", "#182563EB", "combat", "duel", null, null, null));
         }
-
-        // 2.9 家族联赛 (Only when checked!)
         if (Api.GetBool("parrot.clan.clan_league", false))
         {
             var (doneLg, hmLg, _) = CheckSched("clan_league");
             if (doneLg)
-                windowItems.Add(("家族联赛", string.IsNullOrEmpty(hmLg) ? "今日家族联赛已巡检领奖" : $"{hmLg} 已巡检领奖", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "combat", "clan", null, null, null));
+                eventTimedItems.Add(("家族联赛", string.IsNullOrEmpty(hmLg) ? "今日家族联赛已巡检领奖" : $"{hmLg} 已巡检领奖", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "combat", "clan", null, null, null));
             else
-                windowItems.Add(("家族联赛", "家族限时赛事 · 自动巡检领奖", "赛事巡检", "#2563EB", "#2563EB", "#182563EB", "combat", "clan", null, null, null));
+                eventTimedItems.Add(("家族联赛", "家族限时赛事 · 自动巡检领奖", "赛事巡检", "#2563EB", "#2563EB", "#182563EB", "combat", "clan", null, null, null));
         }
-
-        // ==================== GROUP 3: 限时活动与持续蹲守 (Camping & Event Patrol) ====================
-
-        // 3.1 专蹲每周 SS+ 悬赏 (Only when checked!)
-        if (Api.GetBool("assembly.bounty.enabled", true) && Api.GetBool("assembly.bounty.camp_ss_plus_after_daily", true))
-        {
-            var (doneSs, hmSs, sumSs) = CheckSched("call_bounty_camp");
-            int lo = Api.GetInt("assembly.bounty.ss_plus_min_star", 1);
-            int hi = Api.GetInt("assembly.bounty.ss_plus_max_star", 5);
-            if (doneSs)
-                campEventItems.Add(("专蹲每周 SS+ 悬赏", string.IsNullOrEmpty(hmSs) ? "本周 SS+ 悬赏次数已满" : $"{hmSs} 核验本周已满（周日05:00刷新）", "✓ 本周已满", "#10B981", "#059669", "#1C10B981", "combat", "bounty", null, null, null));
-            else
-                campEventItems.Add(("专蹲每周 SS+ 悬赏", $"筛抢 {lo}~{hi} 星 · 日常后尾置蹲守", "尾置蹲守", "#7C3AED", "#7C3AED", "#187C3AED", "combat", "bounty", null, null, null));
-        }
-
-        // 3.2 雪落忍界 (Only when checked!)
         if (Api.GetBool("assembly.snow_realm_event.enabled", false))
         {
             var (doneSn, hmSn, _) = CheckSched("snow_realm_event", "snow_realm_daily");
             var modes = Api.GetStringList("parity.snow_realm_daily.modes", new[] { "multi", "single" });
             string mTxt = string.Join("+", modes.Select(m => m == "multi" ? "多人" : "单人"));
             if (doneSn)
-                campEventItems.Add(("雪落忍界", string.IsNullOrEmpty(hmSn) ? "今日雪落任务已完成" : $"{hmSn} 已完成雪落忍界", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "combat", "workshop", null, null, null));
+                eventTimedItems.Add(("雪落忍界", string.IsNullOrEmpty(hmSn) ? "今日雪落任务已完成" : $"{hmSn} 已完成雪落忍界", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "combat", "workshop", null, null, null));
             else
-                campEventItems.Add(("雪落忍界", $"已开 {(string.IsNullOrEmpty(mTxt) ? "领奖" : mTxt)} 模式 · 随日常清理", "活动进行", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "workshop", null, null, null));
+                eventTimedItems.Add(("雪落忍界", $"已开 {(string.IsNullOrEmpty(mTxt) ? "领奖" : mTxt)} · 每日定时清理", "活动进行", "#F59E0B", "#D97706", "#1FF59E0B", "combat", "workshop", null, null, null));
         }
-
-        // 3.3 其余周期复刻活动 — 逐项按实际勾选动态加入，点项直达对应轮播页！
         if (Api.GetBool("region.seasonal_configs.异鬼活动.enabled", false))
         {
             int lo = Api.GetInt("region.seasonal_configs.异鬼活动.min_level", 20);
             int hi = Api.GetInt("region.seasonal_configs.异鬼活动.max_level", 135);
-            campEventItems.Add(("异鬼活动 · 地区蹭车", $"自动蹭 {lo}~{hi} 级异鬼 BOSS", "地区蹲车", "#F59E0B", "#D97706", "#1FF59E0B", "events", null, "异鬼活动", null, null));
+            eventTimedItems.Add(("异鬼活动", $"限时活动 · 自动蹭 {lo}~{hi} 级异鬼", "活动进行", "#F59E0B", "#D97706", "#1FF59E0B", "events", null, "异鬼活动", null, null));
         }
         if (Api.GetBool("region.seasonal_configs.天权演武.enabled", false))
         {
             var diffs = Api.GetStringList("region.seasonal_configs.天权演武.difficulties", new[] { "炼狱" });
-            campEventItems.Add(("天权演武", $"难度 {string.Join("/", diffs.Take(3))} · 周期活动巡检", "活动进行", "#F59E0B", "#D97706", "#1FF59E0B", "events", null, "天权演武", null, null));
+            eventTimedItems.Add(("天权演武", $"限时活动 · 难度 {string.Join("/", diffs.Take(3))}", "活动进行", "#F59E0B", "#D97706", "#1FF59E0B", "events", null, "天权演武", null, null));
         }
         if (Api.GetBool("region.seasonal_configs.幽狱永镇.enabled", false))
         {
             string diff = Api.GetString("region.seasonal_configs.幽狱永镇.difficulty", "困难");
-            campEventItems.Add(("幽狱永镇", $"难度 {diff} · 周期活动巡检", "活动进行", "#F59E0B", "#D97706", "#1FF59E0B", "events", null, "幽狱永镇", null, null));
-        }
-        foreach (var rotEv in new[] { "深渊军团", "藏宝图", "逆袭悬赏" })
-        {
-            if (Api.GetBool($"region.seasonal_events.{rotEv}", false))
-                campEventItems.Add(($"{rotEv} · 轮换招募", "地区频道自动筛选蹭车", "地区蹲车", "#F59E0B", "#D97706", "#1FF59E0B", "events", null, rotEv, null, null));
-        }
-
-        // 3.4 地区频道智能蹭车 (Only when region.enabled AND at least one boss target is checked!)
-        if (Api.GetBool("region.enabled", true))
-        {
-            var targets = new List<string>();
-            if (Api.GetBool("region.clan_boss", true)) targets.Add("家族BOSS");
-            if (Api.GetBool("region.mentor_boss", true)) targets.Add("师徒BOSS");
-            if (Api.GetBool("region.story_boss", true)) targets.Add("首领");
-            if (isWeekendDay && Api.GetBool("region.weekend_ghost_hunt", true)) targets.Add("鬼族");
-            if (targets.Count > 0)
-            {
-                var (doneReg, hmReg, _) = CheckSched("region_hangup");
-                if (doneReg)
-                    campEventItems.Add(("地区频道蹭车", string.IsNullOrEmpty(hmReg) ? "今日地区蹭车已巡检完成" : $"{hmReg} 已完成（{string.Join("/", targets.Take(3))}）", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "events", null, null, null, null));
-                else
-                    campEventItems.Add(("地区频道蹭车", $"扫车：{string.Join(" / ", targets)} · 满次停", "扫车巡检", "#7C3AED", "#7C3AED", "#187C3AED", "events", null, null, null, null));
-            }
+            eventTimedItems.Add(("幽狱永镇", $"限时活动 · 难度 {diff}", "活动进行", "#F59E0B", "#D97706", "#1FF59E0B", "events", null, "幽狱永镇", null, null));
         }
 
         var tlRows = new StackPanel();
@@ -1429,11 +1385,10 @@ public sealed class PageFactory
             }
         }
 
-        RenderScheduleGroup("倒计时与体力恢复（到点/防满自动打）", recoveryItems);
-        RenderScheduleGroup("固定时段与赛事窗口（按北京时间触发）", windowItems);
-        RenderScheduleGroup("限时活动与持续蹲守（随日常/尾置扫车）", campEventItems);
+        RenderScheduleGroup("日常定时任务", dailyTimedItems);
+        RenderScheduleGroup("活动定时任务", eventTimedItems);
         if (!renderedAnyGroup)
-            tlRows.Children.Add(NoteBox("当前未勾选任何定时或活动项，前往对应板块勾选后会按性质自动加入。"));
+            tlRows.Children.Add(NoteBox("当前未勾选任何定时或活动项，前往对应板块勾选后会自动加入。"));
 
         rightCol.Children.Add(new GlassCard
         {
