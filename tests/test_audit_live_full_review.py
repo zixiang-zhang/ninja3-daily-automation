@@ -291,6 +291,57 @@ class LiveAuditTaskFixesTests(unittest.TestCase):
         self.assertIs(out, img)
         nav.tap.assert_not_called()
 
+    def test_daily_signin_verified_already_signed_via_gold_check_and_no_glow(self):
+        import cv2
+        from nmd3.core.vision import TextBox
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        # Draw real gold checkmark circle + dark tick on Day 2 card lower-right (box cx=558, cy=311)
+        cv2.circle(frame, (635, 486), 15, (0, 220, 255), -1)
+        cv2.line(frame, (627, 486), (633, 492), (0, 0, 0), 4)
+        cv2.line(frame, (633, 492), (643, 478), (0, 0, 0), 4)
+        nav = Mock()
+        nav.goto_home_entry.return_value = True
+        nav.detect_page.return_value = "activity"
+        nav.capture.return_value = frame
+        nav.tap_text.return_value = False
+        nav.return_home.return_value = True
+        nav.vision.read_text_concat.side_effect = lambda im, roi=None: "本月累计签到 2 次" if roi == (540, 215, 930, 280) else ""
+        def _find(im, kw, roi=None):
+            if kw == "第3天":
+                return TextBox("第3天", 0.99, 730, 298, 784, 324)
+            if kw == "第2天":
+                return TextBox("第2天", 0.99, 530, 298, 586, 324)
+            return None
+        nav.vision.find_text.side_effect = _find
+        res = DailySignInTask(nav, {}).run()
+        self.assertEqual(res.status, "ok")
+        self.assertIn("今日已签到", res.summary)
+
+    def test_cabin_auto_heals_missing_portrait_while_locked_ninja_running(self):
+        import tempfile
+        from pathlib import Path
+        from nmd3.tasks.cabin_patrol import NinjaCabinTrainingTask
+        rng = np.random.default_rng(42)
+        frame = rng.integers(30, 220, size=(720, 1280, 3), dtype=np.uint8)
+        nav = Mock()
+        nav.goto_home_entry.return_value = True
+        nav.capture.return_value = frame
+        nav.return_home.return_value = True
+        nav.vision.read_text_concat.return_value = ""
+        task = NinjaCabinTrainingTask(nav, {"daily": {"ninja_cabin_training": True, "ninja_cabin_training_target": "风铭·戌时"}})
+        with tempfile.TemporaryDirectory() as td:
+            png_p = Path(td) / "cabin_last_ninja.png"
+            json_p = Path(td) / "cabin_last_ninja.json"
+            json_p.write_text('{"fragment_name": "风铭·戌时碎片"}', encoding="utf-8")
+            with (
+                patch.object(task, "_memory_paths", return_value=(png_p, json_p)),
+                patch.object(task, "read_cabin_training_status", return_value=(True, False, "9小时20分")),
+            ):
+                res = task.run()
+            self.assertEqual(res.status, "ok")
+            self.assertTrue(png_p.exists())
+            self.assertIn("修炼进行中", res.summary)
+
 
 if __name__ == "__main__":
     unittest.main()

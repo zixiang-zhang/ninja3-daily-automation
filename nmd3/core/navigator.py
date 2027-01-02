@@ -6,7 +6,7 @@ import logging
 import random
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Set, Tuple
 
@@ -1201,7 +1201,7 @@ class GameNavigator:
             return None
         if subfolder == "errors" and not self.save_errors:
             return None
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d_%H%M%S")
         path = self.log_dir / subfolder / f"{ts}_{prefix}.png"
         imwrite_unicode(path, img)
         self._shots_saved_count += 1

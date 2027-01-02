@@ -152,26 +152,61 @@ class DailySignInTask(BaseTask):
         return -1
 
     @staticmethod
-    def _has_claimed_day25_card(img,vision) -> bool:
+    def _has_claimed_day_card(img, vision, day_num: int) -> bool:
+        """Verify positive circular gold checkmark at lower-right of the given `第{day_num}天` card.
+        Calibrated on live 01_signin.png: claimed Day 1/2 = area 503..505 px, dark check 264..265 px;
+        unclaimed Day 3/4/5 = 0 matches.
+        """
+        if img is None or getattr(img, "size", 0) == 0 or day_num <= 0:
+            return False
+        label = f"第{day_num}天"
+        box = vision.find_text(img, label, roi=(250, 275, 1265, 690))
+        if not box or re.sub(r"\s+", "", box.text) != label:
+            return False
+        y1, y2 = max(280, box.cy + 145), min(715, box.cy + 205)
+        x1, x2 = max(250, box.cx + 49), min(1265, box.cx + 103)
+        if y2 <= y1 or x2 <= x1:
+            return False
+        patch = img[y1:y2, x1:x2]
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        gold = ((hsv[:, :, 0] >= 14) & (hsv[:, :, 0] <= 38) & (hsv[:, :, 1] >= 130) & (hsv[:, :, 2] >= 150)).astype(np.uint8)
+        cnt, _, stats, _ = cv2.connectedComponentsWithStats(gold)
+        for x, y, w, h, area in stats[1:]:
+            if not (17 <= w <= 40 and 17 <= h <= 40 and area >= 150 and 0.6 <= w / h <= 1.5):
+                continue
+            sub = patch[y : y + h, x : x + w]
+            if int((cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY) < 65).sum()) >= 35:
+                return True
+        return False
+
+    @classmethod
+    def _has_claimed_day25_card(cls, img, vision) -> bool:
         """The real 25th reward card ends with a circular gold check at its
         lower right. This is positive monthly-cap evidence, not a failed tap.
         """
-        if img is None or getattr(img,"size",0)==0:return False
-        box=vision.find_text(img,"第25天",roi=(250,275,1265,690))
-        if not box or re.sub(r"\s+","",box.text)!="第25天":return False
-        y1,y2=max(280,box.cy+145),min(715,box.cy+205)
-        x1,x2=max(250,box.cx+49),min(1265,box.cx+103)
-        if y2<=y1 or x2<=x1:return False
-        patch=img[y1:y2,x1:x2]
-        hsv=cv2.cvtColor(patch,cv2.COLOR_BGR2HSV)
-        gold=((hsv[:,:,0]>=14)&(hsv[:,:,0]<=38)&(hsv[:,:,1]>=130)&(hsv[:,:,2]>=150)).astype(np.uint8)
-        cnt,_,stats,_=cv2.connectedComponentsWithStats(gold)
-        for x,y,w,h,area in stats[1:]:
-            if not (17<=w<=40 and 17<=h<=40 and area>=150 and .6<=w/h<=1.5):
+        return cls._has_claimed_day_card(img, vision, 25)
+
+    @staticmethod
+    def _card_has_claimable_glow(img, box) -> bool:
+        """Detect the bright white outer halo around today's actively claimable sign-in card.
+        Calibrated on live 01_signin.png: claimable Day 3 = 1003 white-halo px vs 0 px on
+        every claimed (Day 1/2) and locked future (Day 4/5) card.
+        """
+        if img is None or getattr(img, "size", 0) == 0 or box is None:
+            return False
+        h_img, w_img = img.shape[:2]
+        strips = [
+            img[max(0, box.cy - 34) : max(1, box.cy - 18), max(0, box.cx - 85) : min(w_img, box.cx + 85)],
+            img[max(0, box.cy - 20) : min(h_img, box.cy + 165), max(0, box.cx - 104) : max(1, box.cx - 88)],
+            img[max(0, box.cy - 20) : min(h_img, box.cy + 165), min(w_img - 1, box.cx + 88) : min(w_img, box.cx + 104)],
+        ]
+        glow_px = 0
+        for st in strips:
+            if st.size == 0:
                 continue
-            sub=patch[y:y+h,x:x+w]
-            if int((cv2.cvtColor(sub,cv2.COLOR_BGR2GRAY)<65).sum())>=35:return True
-        return False
+            hsv = cv2.cvtColor(st, cv2.COLOR_BGR2HSV)
+            glow_px += int(np.count_nonzero((hsv[:, :, 2] >= 230) & (hsv[:, :, 1] <= 45)))
+        return glow_px >= 180
 
     def run(self) -> TaskResult:
         if not self.nav.goto_home_entry("activity", wait=1.5, expected_pages={"activity"}):
@@ -240,6 +275,9 @@ class DailySignInTask(BaseTask):
         tapped_card = False
         got_reward = False
         saw_paid_prompt = False
+        target_had_glow = False
+        prev_card_gold_checked = False
+        _bj_now = _dt.now(_tz(_td(hours=8)))
         # Gentle zero-fling scroll (~1 row per step) to bring target_day cleanly into view
         max_scrolls = max(1, target_row + 1)
         for step in range(max_scrolls + 1):
@@ -253,8 +291,32 @@ class DailySignInTask(BaseTask):
             # Method 1: Direct OCR match for "第{target_day}天"
             box = self.nav.vision.find_text(cur, target_txt, roi=(250, 275, 1265, 690))
             if box:
+                target_had_glow = self._card_has_claimable_glow(cur, box)
+                if days_before > 0:
+                    prev_card_gold_checked = self._has_claimed_day_card(cur, self.nav.vision, days_before)
+                # Live-verified (01_signin.png): Daily sign-in resets at 00:00 Beijing Time, and the
+                # actively claimable card ALWAYS wears a bright white outer glow (~1000 px vs 0 px).
+                # If previous card already bears the real gold checkmark AND target_day has NO glow
+                # AND days_before >= Beijing calendar day, today's sign-in is positively proven done!
+                if (
+                    days_before >= _bj_now.day
+                    and prev_card_gold_checked
+                    and not target_had_glow
+                ):
+                    logger.info(
+                        "[每日签到] 已核验第%d天金勾且%s无亮起光环(本月%d日累计%d次)，今日已签到，直接退出！",
+                        days_before, target_txt, _bj_now.day, days_before,
+                    )
+                    self.nav.clear_expected_pages()
+                    self.nav.tap(1235, 45, wait=0.8)
+                    self.nav.return_home()
+                    return TaskResult(
+                        self.display_name,
+                        "ok",
+                        f"今日已签到（已核验第{days_before}天金勾且{target_txt}明日开放，累计 {days_before} 次）",
+                    )
                 tap_xy = (box.cx, min(675, box.cy + 85))
-                logger.info("[每日签到] 定位到 %s (%d, %d)，点击签到...", target_txt, tap_xy[0], tap_xy[1])
+                logger.info("[每日签到] 定位到 %s (%d, %d, glow=%s)，点击签到...", target_txt, tap_xy[0], tap_xy[1], target_had_glow)
             else:
                 # Method 2: Infer position directly ABOVE "第{target_day + 5}天" (handles top-clipped headers!)
                 below_box = self.nav.vision.find_text(cur, below_txt, roi=(250, 420, 1265, 715))
@@ -325,6 +387,18 @@ class DailySignInTask(BaseTask):
             return TaskResult(self.display_name, "ok", f"今日已签到（页面确认，累计 {days_after if days_after >= 0 else days_before} 次）")
         if saw_paid_prompt:
             return TaskResult(self.display_name, "partial", f"今日签到未核验（累计 {days_before} 次，已拦截付费补签弹窗）")
+        if (
+            tapped_card
+            and days_before > 0
+            and days_after == days_before
+            and prev_card_gold_checked
+            and not target_had_glow
+        ):
+            return TaskResult(
+                self.display_name,
+                "ok",
+                f"今日已签到（第{days_before}天金勾已核验且{target_txt}未亮起，累计 {days_before} 次）",
+            )
         if tapped_card:
             return TaskResult(
                 self.display_name,
@@ -486,6 +560,11 @@ class FriendRiceBallTask(BaseTask):
                 if scroll_round < 4:
                     previous_page = cur
                     self.nav.swipe(700, 600, 700, 240, ms=400, wait=0.8)
+            if send_cap_reached:
+                details = [
+                    "已点全部回赠(已达每日赠送上限)" if item == "已点全部回赠，等待核验" else item
+                    for item in details
+                ]
             details.append(f"列表补送: {sent_count}人" + ("(已达每日赠送上限)" if send_cap_reached else ""))
             if send_unverified:
                 details.append("列表补送部分未核验")
@@ -1917,6 +1996,7 @@ class LimitedEventTask(BaseTask):
             return TaskResult(self.display_name,"partial","；".join(details),details=details)
         # Step 2: General safe free claim scan on top limited-event screen (only when limited_event_claim=True!)
         limited_unverified = 0
+        claim_tap_unverified = 0
         if want_limited:
             # If Step 0/1 left us on the cum-recharge tab, hop to any non-paid red-dot sidebar tab dynamically via OCR!
             cur_step2 = self.nav.capture()
@@ -1969,6 +2049,7 @@ class LimitedEventTask(BaseTask):
                         return TaskResult(self.display_name,"partial","；".join(details),details=details)
                     if payment_state == "restored":
                         limited_unverified += 1
+                        claim_tap_unverified += 1
                         clicked = True
                         break
                     receipt=_verified_reward_receipt(self.nav)
@@ -1984,6 +2065,7 @@ class LimitedEventTask(BaseTask):
                     if not receipt and not any(k in local_txt for k in ("已领取", "己领取", "领取成功", "已签到")):
                         logger.warning("[限时活动] 点击领取后按钮仍在原位，未核验到账，停止重复点击")
                         limited_unverified += 1
+                        claim_tap_unverified += 1
                         clicked = True
                         break
                     claimed_limited += 1
@@ -1998,12 +2080,17 @@ class LimitedEventTask(BaseTask):
                 cur_sb = self.nav.capture()
                 self.nav.swipe(115, 580, 115, 180, ms=450, wait=0.9)
                 bot_sb = self.nav.capture()
+                # Collect candidate tabs first, then re-locate each tab's fresh (cx, cy) before tapping!
+                # Selecting an upper tab expands its yellow banner (+28~40px) and shifts lower tabs like
+                # 「雪原剑客行」 downward, so reusing cached coordinates from bot_sb would miss the tab!
+                bot_candidates: List[Tuple[str, bool, bool, int, int]] = []
                 for b in self.nav.vision.ocr(bot_sb, roi=(10, 95, 245, 705)):
                     s_lbl = (b.text or "").strip()
                     if (
                         not s_lbl
+                        or b.cy < 170  # Skip half-clipped top residual text (e.g. '修夕之则' from 修罗之剑)
                         or re.fullmatch(r"(?:剩余)?[\d天小时分秒:：\-\s]+", s_lbl)
-                        or any(skip in s_lbl for skip in ("修罗", "累充", "充值", "累积", "特惠", "猫太", "武道大会"))
+                        or any(skip in s_lbl for skip in ("修罗", "累充", "充值", "累积", "特惠", "猫太", "武道大会", "雪原狼影"))
                     ):
                         continue
                     is_sword_lore = any(k in s_lbl for k in ("雪原剑客", "剑客行"))
@@ -2011,10 +2098,30 @@ class LimitedEventTask(BaseTask):
                     has_dot = self.nav.vision.has_red_dot_badge(bot_sb, tab_dot_roi, threshold=0.58)
                     if not has_dot and not is_sword_lore:
                         continue
-                    logger.info("[限时活动] 左侧栏下方切换至活动页签「%s」(%d, %d, red_dot=%s)核验免费奖励...", s_lbl, b.cx, b.cy, has_dot)
-                    self.nav.tap(b.cx, b.cy, wait=1.2)
+                    bot_candidates.append((s_lbl, is_sword_lore, has_dot, b.cx, b.cy))
+
+                for idx_cand, (s_lbl, is_sword_lore, has_dot, init_cx, init_cy) in enumerate(bot_candidates):
+                    tap_x, tap_y = init_cx, init_cy
+                    if idx_cand > 0:
+                        fresh_sb = self.nav.capture(check_drift=False)
+                        fresh_box = self.nav.vision.find_text(fresh_sb, [s_lbl] + (["雪原剑客行", "雪原剑客", "剑客行"] if is_sword_lore else []), roi=(10, 95, 245, 715))
+                        if fresh_box is not None:
+                            tap_x, tap_y = fresh_box.cx, fresh_box.cy
+                    logger.info("[限时活动] 左侧栏下方切换至活动页签「%s」(%d, %d, red_dot=%s)核验免费奖励...", s_lbl, tap_x, tap_y, has_dot)
+                    self.nav.tap(tap_x, tap_y, wait=1.4 if is_sword_lore else 1.2)
                     pg_img = self.nav.capture()
                     pg_txt = self.nav.vision.read_text_concat(pg_img, roi=(250, 90, 1180, 620))
+                    if is_sword_lore and not self._is_weapon_lore_page(pg_txt):
+                        # Retry once: heavy slash-intro animation or slight sidebar shift
+                        self.nav.sleep(0.8)
+                        pg_img = self.nav.capture(check_drift=False)
+                        pg_txt = self.nav.vision.read_text_concat(pg_img, roi=(250, 90, 1180, 620))
+                        if not self._is_weapon_lore_page(pg_txt):
+                            retry_box = self.nav.vision.find_text(pg_img, ["雪原剑客行", "雪原剑客", "剑客行"], roi=(10, 95, 245, 715))
+                            if retry_box is not None:
+                                self.nav.tap(retry_box.cx, retry_box.cy, wait=1.5)
+                                pg_img = self.nav.capture(check_drift=False)
+                                pg_txt = self.nav.vision.read_text_concat(pg_img, roi=(250, 90, 1180, 620))
                     if self._is_weapon_lore_page(pg_txt):
                         rows_before=self._read_weapon_lore_rows(pg_img,self.nav.vision)
                         if len(rows_before)!=4 or len({r[2] for r in rows_before})!=4:
@@ -2051,6 +2158,7 @@ class LimitedEventTask(BaseTask):
                                     return TaskResult(self.display_name,"partial","；".join(details),details=details)
                                 if payment_state == "restored":
                                     limited_unverified += 1
+                                    claim_tap_unverified += 1
                                     break
                                 receipt=_verified_reward_receipt(self.nav)
                                 self.nav.dismiss_reward_popups(2)
@@ -2060,6 +2168,7 @@ class LimitedEventTask(BaseTask):
                                     claimed_limited += 1
                                 else:
                                     limited_unverified+=1
+                                    claim_tap_unverified += 1
                                 break
 
             w_status,w_summary,w_count=self.claim_wudao_top_in_hub(self.nav,self.nav.capture(check_drift=False))
@@ -2069,8 +2178,8 @@ class LimitedEventTask(BaseTask):
             claimed_limited+=w_count
             if w_status=="partial":limited_unverified+=1
             details.append(f"限时活动巡检领取 {claimed_limited} 项（已核验）")
-            if limited_unverified:
-                details.append(f"{limited_unverified} 次限时活动领取点击未核验到账")
+            if claim_tap_unverified:
+                details.append(f"{claim_tap_unverified} 次限时活动领取点击未核验到账")
         # 猫太 is an independent free weekly check in the SAME open hub.
         # Always honor its own switch even if another event is incomplete.
         if bool(d.get("maotai_daily_gift", False)):

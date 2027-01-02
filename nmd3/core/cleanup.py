@@ -27,9 +27,11 @@ PROTECTED_ROOT_FILES = {
     "checkpoint.json",
     "redeemed_codes.json",
     "module_test_history.json",
+    "gui.log",
 }
 PROTECTED_ROOT_PREFIXES = (
     "boss_lady_quiz",
+    "cabin_",
     "history.corrupt.",
     "checkpoint.json.corrupt",
 )

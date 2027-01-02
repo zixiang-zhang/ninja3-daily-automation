@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -123,7 +123,7 @@ class NinjaCabinTrainingTask(BaseTask):
             meta.pop("fragment_name", None)
         if fragment_name:
             meta["fragment_name"] = fragment_name
-        meta["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        meta["updated_at"] = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
         try:
             json_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
@@ -330,6 +330,23 @@ class NinjaCabinTrainingTask(BaseTask):
         # the icon displays Slot #1's default ninja, so we MUST preserve saved_portrait!
         saved_portrait, saved_frag = self._load_trained_ninja_memory()
         locked_target=self.locked_training_target()
+        # Self-heal missing portrait PNG (e.g. first run or cleaned file) when training is actively
+        # running and the saved fragment metadata already confirms the locked target!
+        if (
+            locked_target
+            and is_running
+            and (saved_portrait is None or saved_portrait.size == 0)
+            and saved_frag
+            and self.normalize_training_target(locked_target) == self.normalize_training_target(saved_frag)
+        ):
+            cur_portrait = self.extract_icon_portrait(img)
+            if cur_portrait is not None and cur_portrait.size > 0:
+                self._save_trained_ninja_memory(portrait=cur_portrait, fragment_name=saved_frag)
+                saved_portrait = cur_portrait
+                logger.info(
+                    "[忍者小屋] 检测到锁定角色「%s」正在修炼(%s)且本地碎片记录一致，已自动补全记忆头像！",
+                    locked_target, timer_txt,
+                )
         if locked_target and not self.target_memory_verified(locked_target,saved_portrait,saved_frag):
             self.nav.return_home()
             return TaskResult(self.display_name,"partial",f"锁定角色「{locked_target}」的头像或碎片记录未核验，拒绝盲选，保留当前修炼")

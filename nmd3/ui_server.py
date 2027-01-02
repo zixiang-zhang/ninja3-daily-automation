@@ -15,6 +15,7 @@ import copy
 import hmac
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import queue
 import re
@@ -362,6 +363,7 @@ class UIBackend:
         self._log_ring: List[Dict[str, Any]] = []
         self._log_seq: int = 0
         self._log_handler: Optional[_SSELogHandler] = None
+        self._file_log_handler: Optional[logging.Handler] = None
         self._shutdown_cb: Optional[Any] = None
         self._attach_log_handler()
         if bool((self.cfg.get("logging", {}) or {}).get("auto_clean_screenshots", True)):
@@ -499,14 +501,42 @@ class UIBackend:
         handler = _SSELogHandler(self)
         root_logger.addHandler(handler)
         self._log_handler = handler
+        try:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            log_file = self.log_dir / "gui.log"
+            fh = RotatingFileHandler(
+                str(log_file),
+                maxBytes=5 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+            )
+            fh.setLevel(logging.INFO)
+            fmt = logging.Formatter(
+                "%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+            )
+            fmt.converter = lambda ts: datetime.fromtimestamp(ts, CN_TZ).timetuple()
+            fh.setFormatter(fmt)
+            root_logger.addHandler(fh)
+            self._file_log_handler = fh
+        except Exception:
+            self._file_log_handler = None
 
     def detach_log_handler(self) -> None:
+        root_logger = logging.getLogger("nmd3")
         if self._log_handler is not None:
             try:
-                logging.getLogger("nmd3").removeHandler(self._log_handler)
+                root_logger.removeHandler(self._log_handler)
             except Exception:
                 pass
             self._log_handler = None
+        if self._file_log_handler is not None:
+            try:
+                root_logger.removeHandler(self._file_log_handler)
+                self._file_log_handler.close()
+            except Exception:
+                pass
+            self._file_log_handler = None
 
     def set_shutdown_callback(self, cb) -> None:
         self._shutdown_cb = cb

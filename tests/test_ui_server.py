@@ -135,16 +135,30 @@ class TestSukiUIServer(unittest.TestCase):
         (log_dir / "rewards").mkdir(parents=True, exist_ok=True)
         (log_dir / "old_probe_dir").mkdir(parents=True, exist_ok=True)
 
-        # Protected ledgers MUST survive both auto-prune and deep clean
+        # Protected ledgers & cabin memory portraits MUST survive both auto-prune and deep clean
         protected = [
             log_dir / "history.json",
             log_dir / "history_report.txt",
             log_dir / "checkpoint.json",
             log_dir / "redeemed_codes.json",
             log_dir / "boss_lady_quiz_kb.json",
+            log_dir / "cabin_last_ninja.png",
+            log_dir / "cabin_last_ninja.json",
+            log_dir / "cabin_target_fragment.png",
+            log_dir / "cabin_target_fragment.json",
+            log_dir / "gui.log",
         ]
         for p in protected:
-            p.write_text('{"keep": true}', encoding="utf-8")
+            if p.suffix == ".png":
+                p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+            else:
+                p.write_text('{"keep": true}', encoding="utf-8")
+            os.utime(p, (time.time() - 86400 * 5, time.time() - 86400 * 5))
+
+        # Verify UIBackend attaches a live RotatingFileHandler writing to logs/gui.log
+        import logging as _logging
+        _logging.getLogger("nmd3.test_probe").info("suki_gui_log_file_probe_marker")
+        self.assertIn("suki_gui_log_file_probe_marker", (log_dir / "gui.log").read_text(encoding="utf-8"))
 
         # Create 25 error shots (cap=15) and 2 loose old images + 1 stale probe folder
         old_ts = time.time() - 86400 * 5
