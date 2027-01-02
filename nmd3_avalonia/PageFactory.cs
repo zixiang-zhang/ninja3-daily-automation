@@ -44,6 +44,19 @@ public sealed class PageFactory
 
     /* ==================== Shared SukiUI Helpers ==================== */
 
+    private static Border TouchBox(Control child, Thickness padding, Thickness margin = default, double radius = 10)
+    {
+        var b = new Border
+        {
+            Padding = padding,
+            Margin = margin,
+            CornerRadius = new CornerRadius(radius),
+            Child = child
+        };
+        b.Bind(Border.BackgroundProperty, b.GetResourceObservable("SukiControlTouchBackground"));
+        return b;
+    }
+
     private GlassCard Card(string title, string? subtitle, Control body, string? masterPath = null, string? locTag = null, Action<bool>? onMasterToggle = null)
     {
         var header = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
@@ -66,6 +79,7 @@ public sealed class PageFactory
             sw.IsCheckedChanged += (_, _) =>
             {
                 var v = sw.IsChecked == true;
+                if (Api.GetBool(masterPath, initial) == v && Api.GetNode(masterPath) != null) return;
                 Api.SetBool(masterPath, v);
                 body.Opacity = v ? 1.0 : 0.45;
                 _win.MarkDirty();
@@ -101,8 +115,15 @@ public sealed class PageFactory
                 Children = { new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center }, Badge(badge, fg, bg) }
             };
         }
-        var cb = new CheckBox { Content = content, IsChecked = Api.GetBool(path, fallback), Margin = new Thickness(0, 2, 12, 2) };
-        cb.IsCheckedChanged += (_, _) => { Api.SetBool(path, cb.IsChecked == true); _win.MarkDirty(); };
+        var initVal = Api.GetBool(path, fallback);
+        var cb = new CheckBox { Content = content, IsChecked = initVal, Margin = new Thickness(0, 2, 12, 2) };
+        cb.IsCheckedChanged += (_, _) =>
+        {
+            var v = cb.IsChecked == true;
+            if (Api.GetBool(path, fallback) == v && Api.GetNode(path) != null) return;
+            Api.SetBool(path, v);
+            _win.MarkDirty();
+        };
         return cb;
     }
 
@@ -144,12 +165,15 @@ public sealed class PageFactory
         int idx = Array.IndexOf(items, disp);
         if (idx < 0) idx = 0;
 
-        var cb = new ComboBox { MinWidth = 112, SelectedIndex = idx };
+        var cb = new ComboBox { MinWidth = 112 };
         foreach (var it in items) cb.Items.Add(it);
+        cb.SelectedIndex = idx;
+        int lastIdx = idx;
         cb.SelectionChanged += (_, _) =>
         {
-            if (cb.SelectedItem is string s)
+            if (cb.SelectedIndex >= 0 && cb.SelectedIndex != lastIdx && cb.SelectedItem is string s)
             {
+                lastIdx = cb.SelectedIndex;
                 Api.SetNode(path, fromDisp != null ? fromDisp(s) : JsonValue.Create(s));
                 _win.MarkDirty();
             }
@@ -169,7 +193,28 @@ public sealed class PageFactory
             Minimum = min, Maximum = max, Increment = step, FormatString = "0",
             Value = Math.Clamp(Api.GetInt(path, fallback), min, max), Width = 102
         };
-        nud.ValueChanged += (_, _) => { Api.SetInt(path, (int)(nud.Value ?? fallback)); _win.MarkDirty(); };
+        nud.ValueChanged += (_, _) =>
+        {
+            var v = Math.Clamp((int)(nud.Value ?? fallback), min, max);
+            if (Api.GetInt(path, fallback) != v || Api.GetNode(path) == null)
+            {
+                Api.SetInt(path, v);
+                _win.MarkDirty();
+            }
+        };
+        nud.PropertyChanged += (_, ev) =>
+        {
+            if (ev.Property == NumericUpDown.TextProperty &&
+                int.TryParse((nud.Text ?? "").Trim(), out int typed))
+            {
+                var clamped = Math.Clamp(typed, min, max);
+                if (Api.GetInt(path, fallback) != clamped)
+                {
+                    Api.SetInt(path, clamped);
+                    _win.MarkDirty();
+                }
+            }
+        };
 
         var sp = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Margin = new Thickness(0, 2, 12, 2), VerticalAlignment = VerticalAlignment.Center };
         sp.Children.Add(new TextBlock { Text = label, FontSize = 12.2, Opacity = 0.78, VerticalAlignment = VerticalAlignment.Center });
@@ -182,10 +227,13 @@ public sealed class PageFactory
     private DockPanel TextField(string label, string path, string placeholder = "", bool isCsv = false)
     {
         string initial = isCsv ? string.Join(", ", Api.GetStringList(path)) : Api.GetString(path, "");
+        string lastVal = initial;
         var tb = new TextBox { Text = initial, Watermark = placeholder };
         tb.TextChanged += (_, _) =>
         {
             var txt = tb.Text ?? "";
+            if (txt == lastVal) return;
+            lastVal = txt;
             if (isCsv)
                 Api.SetStringList(path, txt.Replace('，', ',').Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
             else
@@ -217,23 +265,30 @@ public sealed class PageFactory
 
     private WrapPanel ChipMulti((string Value, string Label)[] all, string path, IEnumerable<string> fallback)
     {
-        var selected = new HashSet<string>(Api.GetStringList(path, fallback));
+        var selected = new HashSet<string>(Api.GetStringList(path, fallback), StringComparer.OrdinalIgnoreCase);
         var wrap = new WrapPanel { Orientation = Orientation.Horizontal };
         foreach (var (val, lbl) in all)
         {
-            var tb = new ToggleButton
+            bool isOn = selected.Contains(val);
+            var btn = new Button
             {
-                Content = lbl, IsChecked = selected.Contains(val),
-                Margin = new Thickness(0, 2, 6, 2), Padding = new Thickness(12, 5), CornerRadius = new CornerRadius(14)
+                Content = lbl,
+                Margin = new Thickness(0, 2, 6, 2),
+                Padding = new Thickness(12, 5),
+                CornerRadius = new CornerRadius(14),
+                Classes = { isOn ? "Flat" : "Outlined" }
             };
             var v = val;
-            tb.IsCheckedChanged += (_, _) =>
+            btn.Click += (_, _) =>
             {
-                if (tb.IsChecked == true) selected.Add(v); else selected.Remove(v);
+                bool nowOn = !selected.Contains(v);
+                if (nowOn) selected.Add(v); else selected.Remove(v);
+                btn.Classes.Clear();
+                btn.Classes.Add(nowOn ? "Flat" : "Outlined");
                 Api.SetStringList(path, all.Where(x => selected.Contains(x.Value)).Select(x => x.Value));
                 _win.MarkDirty();
             };
-            wrap.Children.Add(tb);
+            wrap.Children.Add(btn);
         }
         return wrap;
     }
@@ -277,12 +332,9 @@ public sealed class PageFactory
         bool openNightPatrol = bj.Hour >= 21 || bj.Hour < 2;
 
         var radarRow = new WrapPanel { Orientation = Orientation.Horizontal };
-        radarRow.Children.Add(new Border
-        {
-            Padding = new Thickness(10, 4), Margin = new Thickness(0, 2, 6, 2), CornerRadius = new CornerRadius(12),
-            Background = Application.Current?.TryFindResource("SukiControlTouchBackground", out var rb) == true ? rb as IBrush : null,
-            Child = new TextBlock { Text = $"北京时间 {wk[dow]} {bj:HH:mm}", FontSize = 11.5, FontWeight = FontWeight.SemiBold }
-        });
+        radarRow.Children.Add(TouchBox(
+            new TextBlock { Text = $"北京时间 {wk[dow]} {bj:HH:mm}", FontSize = 11.5, FontWeight = FontWeight.SemiBold },
+            new Thickness(10, 4), new Thickness(0, 2, 6, 2), 12));
 
         Button RadarChip(string text, bool live, bool soon, string view, string? subTab = null)
         {
@@ -454,15 +506,17 @@ public sealed class PageFactory
         vtRow.Children.Add(Chk("启用忍村试炼扫荡", "daily.village_trial.enabled", true));
         var prio = Api.GetStringList("daily.village_trial.resource_priority", new[] { "忍币", "随机纹石", "忍币", "随机纹石", "锤子", "锤子" });
         while (prio.Count < 6) prio.Add("忍币");
+        var vtOpts = new[] { "忍币", "随机纹石", "锤子" };
         for (int i = 0; i < 6; i++)
         {
             int idx = i;
             var cb = new ComboBox { Width = 92, Margin = new Thickness(0, 2, 5, 2) };
-            foreach (var o in new[] { "忍币", "随机纹石", "锤子" }) cb.Items.Add(o);
-            cb.SelectedItem = prio[idx];
+            foreach (var o in vtOpts) cb.Items.Add(o);
+            int selIdx = Array.IndexOf(vtOpts, prio[idx]);
+            cb.SelectedIndex = selIdx >= 0 ? selIdx : 0;
             cb.SelectionChanged += (_, _) =>
             {
-                if (cb.SelectedItem is string s) { prio[idx] = s; Api.SetStringList("daily.village_trial.resource_priority", prio); _win.MarkDirty(); }
+                if (cb.SelectedIndex >= 0 && cb.SelectedItem is string s) { prio[idx] = s; Api.SetStringList("daily.village_trial.resource_priority", prio); _win.MarkDirty(); }
             };
             vtRow.Children.Add(cb);
         }
@@ -511,7 +565,18 @@ public sealed class PageFactory
         var bAllNb = new Button { Content = "忍币全选", Classes = { "Basic" }, Padding = new Thickness(9, 4), FontSize = 11.5 };
         bAllNb.Click += (_, _) => { foreach (var it in items) Api.SetBool($"daily.mystery_shop.buy_items.{it}", true); _win.MarkDirty(); _win.RefreshPage(); };
         var bClrJd = new Button { Content = "勾玉一键全关", Classes = { "Basic" }, Padding = new Thickness(9, 4), FontSize = 11.5 };
-        bClrJd.Click += (_, _) => { foreach (var it in items) Api.SetBool($"daily.mystery_shop.jade_buy_items.{it}", false); Api.SetInt("daily.mystery_shop.jade_refresh_count", 0); _win.MarkDirty(); _win.RefreshPage(); };
+        bClrJd.Click += (_, _) =>
+        {
+            foreach (var it in items) Api.SetBool($"daily.mystery_shop.jade_buy_items.{it}", false);
+            Api.SetInt("daily.mystery_shop.jade_refresh_count", 0);
+            if (Api.GetNode("daily.mystery_shop.jade_ninja_fragments") is JsonObject fObj)
+            {
+                foreach (var name in fObj.Select(kv => kv.Key).ToList())
+                    Api.SetBool($"daily.mystery_shop.jade_ninja_fragments.{name}", false);
+            }
+            _win.MarkDirty();
+            _win.RefreshPage();
+        };
         batchBtns.Children.Add(bAllNb); batchBtns.Children.Add(bClrJd);
         Grid.SetColumn(leftMs, 0); Grid.SetColumn(batchBtns, 1);
         topMs.Children.Add(leftMs); topMs.Children.Add(batchBtns);
@@ -519,7 +584,6 @@ public sealed class PageFactory
 
         msBody.Children.Add(SubDivider("常规道具（逐件独立选择：忍币 / 勾玉）"));
         var rows = new List<Control>();
-        var touchBrush = Application.Current?.TryFindResource("SukiControlTouchBackground", out var br) == true ? br as IBrush : null;
         foreach (var it in items)
         {
             var g = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto") };
@@ -527,7 +591,7 @@ public sealed class PageFactory
             var cNb = Chk("忍币", $"daily.mystery_shop.buy_items.{it}", true); Grid.SetColumn(cNb, 1);
             var cJd = Chk("勾玉", $"daily.mystery_shop.jade_buy_items.{it}", false); Grid.SetColumn(cJd, 2);
             g.Children.Add(cNb); g.Children.Add(cJd);
-            rows.Add(new Border { Padding = new Thickness(10, 4), Margin = new Thickness(3), CornerRadius = new CornerRadius(9), Background = touchBrush, Child = g });
+            rows.Add(TouchBox(g, new Thickness(10, 4), new Thickness(3), 9));
         }
         msBody.Children.Add(GridCols(2, rows.ToArray()));
 
@@ -652,6 +716,7 @@ public sealed class PageFactory
             m3Row.Children.Add(ComboField("卡组", "duel.mode_3v3.card_group", new[] { "卡组1", "卡组2", "卡组3", "卡组4", "卡组5", "卡组6", "卡组7" }, "卡组4"));
             m3Row.Children.Add(ComboField("难度", "duel.mode_3v3.difficulty", new[] { "新手", "普通", "精锐", "困难", "危险", "噩梦", "无双", "天元" }, "困难"));
             m3Row.Children.Add(ComboField("任务数", "duel.mode_3v3.task_count", new[] { "1", "2", "3", "4", "5" }, "5"));
+            m3Row.Children.Add(ComboField("任务限时", "duel.mode_3v3.time_limit", new[] { "50分钟", "60分钟", "70分钟", "80分钟", "90分钟", "120分钟", "不限时" }, "90分钟"));
             m3Row.Children.Add(NumField("单次上限", "duel.mode_3v3.max_matches", 1, 20, 8, "场"));
             m3Body.Children.Add(m3Row);
             m3Body.Children.Add(GridCols(3,
@@ -766,6 +831,7 @@ public sealed class PageFactory
         var seaBody = new StackPanel { Spacing = 10 };
         var pillButtons = new Button[events.Length];
         var pillDots = new Ellipse[events.Length];
+        var pillTexts = new TextBlock[events.Length];
         ScrollViewer? railScroller = null;
         Button? btnPrev = null;
         Button? btnNext = null;
@@ -773,9 +839,9 @@ public sealed class PageFactory
         var detailBorder = new Border
         {
             Padding = new Thickness(14, 12),
-            CornerRadius = new CornerRadius(11),
-            Background = Application.Current?.TryFindResource("SukiControlTouchBackground", out var sb) == true ? sb as IBrush : null
+            CornerRadius = new CornerRadius(11)
         };
+        detailBorder.Bind(Border.BackgroundProperty, detailBorder.GetResourceObservable("SukiControlTouchBackground"));
 
         var rankChoices = new[] { "上忍及以上", "狂忍及以上", "超忍及以上", "影忍及以上", "极忍及以上" };
         var fiveDiffs = new[] { ("简单", "简单"), ("普通", "普通"), ("困难", "困难"), ("噩梦", "噩梦"), ("炼狱", "炼狱") };
@@ -816,6 +882,8 @@ public sealed class PageFactory
             metaText.Text = $"当前第 {curIdx + 1} / {events.Length} 个活动 · 已开启 {onCount} 项（点 ◀ ▶ 或滚轮左右滑动，后续新增活动自动扩展）";
             if (btnPrev != null) btnPrev.IsEnabled = curIdx > 0;
             if (btnNext != null) btnNext.IsEnabled = curIdx < events.Length - 1;
+            bool isDark = Application.Current?.ActualThemeVariant == Avalonia.Styling.ThemeVariant.Dark;
+            var inactiveFg = new SolidColorBrush(Color.Parse(isDark ? "#E2E8F0" : "#1E293B"));
             for (int i = 0; i < events.Length; i++)
             {
                 bool isSel = i == curIdx;
@@ -823,7 +891,8 @@ public sealed class PageFactory
                 var b = pillButtons[i];
                 b.Classes.Clear();
                 b.Classes.Add(isSel ? "Flat" : "Basic");
-                pillDots[i].Fill = new SolidColorBrush(Color.Parse(isOn ? (isSel ? "#FFFFFF" : "#10B981") : "#94A3B8"));
+                pillDots[i].Fill = new SolidColorBrush(Color.Parse(isOn ? (isSel ? "#FFFFFF" : "#10B981") : (isSel ? "#BFDBFE" : "#94A3B8")));
+                pillTexts[i].Foreground = isSel ? Brushes.White : inactiveFg;
             }
         }
 
@@ -921,7 +990,9 @@ public sealed class PageFactory
         {
             int idx = i;
             var dot = new Ellipse { Width = 7, Height = 7, VerticalAlignment = VerticalAlignment.Center };
+            var pTxt = new TextBlock { Text = events[i], FontSize = 12.2, VerticalAlignment = VerticalAlignment.Center };
             pillDots[i] = dot;
+            pillTexts[i] = pTxt;
             var btn = new Button
             {
                 Padding = new Thickness(12, 6),
@@ -930,7 +1001,7 @@ public sealed class PageFactory
                 Content = new StackPanel
                 {
                     Orientation = Orientation.Horizontal, Spacing = 6,
-                    Children = { dot, new TextBlock { Text = events[i], FontSize = 12.2, VerticalAlignment = VerticalAlignment.Center } }
+                    Children = { dot, pTxt }
                 }
             };
             btn.Click += (_, _) => SelectIdx(idx);
@@ -1139,38 +1210,41 @@ public sealed class PageFactory
 
         // 13 Squad Presets
         var sqCells = new List<Control>();
-        var touchBrush = Application.Current?.TryFindResource("SukiControlTouchBackground", out var br) == true ? br as IBrush : null;
         foreach (var (key, label, suggested) in Api.SquadChoices)
         {
             int curSlot = Api.GetInt($"squad.{key}", 0);
-            var activeNode = Api.GetNode($"squad.active.{key}");
-            bool isChecked = activeNode != null ? activeNode.GetValue<bool>() : curSlot > 0;
+            bool isChecked = Api.GetBool($"squad.active.{key}", curSlot > 0);
             int dispSlot = curSlot > 0 ? curSlot : suggested;
             int maxSlot = dispSlot > 9 ? 11 : 9;
 
             var cb = new CheckBox { Content = $"{label}位置", IsChecked = isChecked, VerticalAlignment = VerticalAlignment.Center };
-            var sel = new ComboBox { Width = 86 };
+            var sel = new ComboBox { MinWidth = 108 };
             for (int n = 1; n <= maxSlot; n++) sel.Items.Add($"方案 {n}");
-            sel.SelectedIndex = Math.Clamp(dispSlot - 1, 0, maxSlot - 1);
+            int initSelIdx = Math.Clamp(dispSlot - 1, 0, maxSlot - 1);
+            sel.SelectedIndex = initSelIdx;
 
             var k = key;
+            int lastSelIdx = initSelIdx;
             cb.IsCheckedChanged += (_, _) =>
             {
                 bool on = cb.IsChecked == true;
+                if (Api.GetBool($"squad.active.{k}", curSlot > 0) == on && Api.GetNode($"squad.active.{k}") != null) return;
                 Api.SetBool($"squad.active.{k}", on);
-                if (on) Api.SetInt($"squad.{k}", sel.SelectedIndex + 1);
+                if (on && sel.SelectedIndex >= 0) Api.SetInt($"squad.{k}", sel.SelectedIndex + 1);
                 _win.MarkDirty();
             };
             sel.SelectionChanged += (_, _) =>
             {
+                if (sel.SelectedIndex < 0 || sel.SelectedIndex == lastSelIdx) return;
+                lastSelIdx = sel.SelectedIndex;
                 Api.SetInt($"squad.{k}", sel.SelectedIndex + 1);
-                if (cb.IsChecked == true) Api.SetBool($"squad.active.{k}", true);
+                Api.SetBool($"squad.active.{k}", cb.IsChecked == true);
                 _win.MarkDirty();
             };
 
             var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
             row.Children.Add(cb); Grid.SetColumn(sel, 1); row.Children.Add(sel);
-            sqCells.Add(new Border { Padding = new Thickness(10, 4), Margin = new Thickness(3), CornerRadius = new CornerRadius(9), Background = touchBrush, Child = row });
+            sqCells.Add(TouchBox(row, new Thickness(10, 4), new Thickness(3), 9));
         }
         page.Children.Add(Card("小队预设更换", "按游戏「方案列表」从左到右编号 · 未勾选跟随默认小队", GridCols(2, sqCells.ToArray())));
 
@@ -1182,10 +1256,10 @@ public sealed class PageFactory
         page.Children.Add(Card("忍者接力槽位", "0=不接力 · 1=位置1 · 2=位置2", relayRow));
 
         // Multi-Profile Preset Manager
-        if (string.IsNullOrEmpty(_selectedPreset) && Api.Presets.Count > 0) _selectedPreset = Api.Presets[0];
+        if (!Api.Presets.Contains(_selectedPreset)) _selectedPreset = Api.Presets.FirstOrDefault() ?? "";
         var prCombo = new ComboBox { MinWidth = 190 };
         if (Api.Presets.Count == 0) { prCombo.Items.Add("（暂无命名模板）"); prCombo.SelectedIndex = 0; }
-        else { foreach (var p in Api.Presets) prCombo.Items.Add(p); prCombo.SelectedItem = _selectedPreset; }
+        else { foreach (var p in Api.Presets) prCombo.Items.Add(p); prCombo.SelectedIndex = Math.Max(0, Api.Presets.IndexOf(_selectedPreset)); }
         prCombo.SelectionChanged += (_, _) => { if (prCombo.SelectedItem is string s && Api.Presets.Contains(s)) _selectedPreset = s; };
 
         var prRow = new WrapPanel { Orientation = Orientation.Horizontal };
@@ -1197,6 +1271,7 @@ public sealed class PageFactory
             {
                 var r = await Api.PostAsync("/api/presets/load", new { name = _selectedPreset });
                 if (r["cfg"] is JsonObject c) Api.Cfg = c.DeepClone().AsObject();
+                _win.ClearDirtyState();
                 _win.ShowToast("已加载模板", $"已切换至「{_selectedPreset}」。", NotificationType.Success);
                 _win.RefreshPage();
             }
@@ -1209,11 +1284,29 @@ public sealed class PageFactory
                 var r = await Api.PostAsync("/api/presets/save", new JsonObject { ["name"] = name, ["cfg"] = Api.Cfg.DeepClone() });
                 Api.Presets = r["presets"] is JsonArray arr ? arr.Select(x => x?.GetValue<string>() ?? "").Where(x => !string.IsNullOrEmpty(x)).ToList() : Api.Presets;
                 _selectedPreset = name;
+                _win.ClearDirtyState();
                 _win.ShowToast("模板已保存", $"已创建「{name}」。", NotificationType.Success);
                 _win.RefreshPage();
             }
             catch (Exception ex) { _win.ShowToast("保存失败", ex.Message, NotificationType.Error); }
         })));
+        prRow.Children.Add(LBtn("重命名", "", () =>
+        {
+            if (!Api.Presets.Contains(_selectedPreset)) return;
+            var oldName = _selectedPreset;
+            _win.PromptTextDialog("重命名配置模板", "输入新模板名称", oldName, async newName =>
+            {
+                try
+                {
+                    var r = await Api.PostAsync("/api/presets/rename", new { old_name = oldName, new_name = newName });
+                    Api.Presets = r["presets"] is JsonArray arr ? arr.Select(x => x?.GetValue<string>() ?? "").Where(x => !string.IsNullOrEmpty(x)).ToList() : Api.Presets;
+                    _selectedPreset = r["active"]?.GetValue<string>() ?? newName;
+                    _win.ShowToast("模板已重命名", $"已更名为「{_selectedPreset}」。", NotificationType.Success);
+                    _win.RefreshPage();
+                }
+                catch (Exception ex) { _win.ShowToast("重命名失败", ex.Message, NotificationType.Error); }
+            });
+        }));
         prRow.Children.Add(LBtn("删除模板", "Danger", async () =>
         {
             if (!Api.Presets.Contains(_selectedPreset)) return;

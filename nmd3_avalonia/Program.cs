@@ -7,6 +7,7 @@ internal static class Program
 {
     public static string ServerUrl { get; private set; } = "";
     public static string SessionToken { get; private set; } = "";
+    public static string AuditOutDir { get; private set; } = "";
 
     [STAThread]
     public static void Main(string[] args)
@@ -17,6 +18,8 @@ internal static class Program
                 ServerUrl = args[++i].TrimEnd('/');
             else if (args[i] == "--token" && i + 1 < args.Length)
                 SessionToken = args[++i];
+            else if (args[i] == "--audit-ui" && i + 1 < args.Length)
+                AuditOutDir = args[++i];
         }
         BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
     }

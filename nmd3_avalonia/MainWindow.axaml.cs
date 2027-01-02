@@ -11,6 +11,7 @@ using Avalonia.Controls.Shapes;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
+using Avalonia.LogicalTree;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
@@ -29,11 +30,13 @@ public partial class MainWindow : SukiWindow
 
     private readonly Dictionary<string, Button> _navButtons = new();
     private readonly Dictionary<string, TextBlock> _navLabels = new();
-    private readonly Dictionary<string, PathIcon> _navIcons = new();
+    private readonly Dictionary<string, Avalonia.Controls.Shapes.Path> _navIcons = new();
     private readonly Dictionary<string, (Ellipse dot, TextBlock status, TextBlock summary, Button skipBtn)> _progressRows = new();
     private readonly Dictionary<string, string> _taskStates = new();
     private readonly List<(string Tag, string Text)> _logBuffer = new();
     private readonly DispatcherTimer _clockTimer;
+    private readonly DispatcherTimer _autoSaveTimer;
+    private Task? _inFlightSave;
 
     private PageFactory _pages = null!;
     private string _activePage = "dashboard";
@@ -111,11 +114,24 @@ public partial class MainWindow : SukiWindow
         _pages = new PageFactory(this);
 
         KeyDown += OnWindowKeyDown;
-        Closing += async (_, _) =>
+        Closing += (_, _) =>
         {
             _clockTimer?.Stop();
-            await Api.NotifyShutdownAsync();
+            _autoSaveTimer?.Stop();
+            if (_dirty && Api.Connected)
+            {
+                try { Task.Run(() => Api.SaveConfigAsync()).Wait(1200); } catch { }
+            }
+            try { Task.Run(() => Api.NotifyShutdownAsync()).Wait(600); } catch { }
             Api.Dispose();
+        };
+
+        _autoSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
+        _autoSaveTimer.Tick += async (_, _) =>
+        {
+            _autoSaveTimer.Stop();
+            if (_dirty && Api.Connected)
+                await SaveConfigAsync(silent: true);
         };
 
         _clockTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
@@ -189,11 +205,166 @@ public partial class MainWindow : SukiWindow
                 _ = RefreshPreviewAsync();
 
             Api.StartSse();
+            if (!string.IsNullOrEmpty(Program.AuditOutDir))
+                _ = RunUiSelfAuditAsync(Program.AuditOutDir);
         }
         catch (Exception ex)
         {
             ShowToast("连接后端失败", ex.Message, NotificationType.Error);
         }
+    }
+
+    private async Task RunUiSelfAuditAsync(string outDir)
+    {
+        var errors = new List<string>();
+        try
+        {
+            System.IO.Directory.CreateDirectory(outDir);
+            async Task Settle(int ms = 120)
+            {
+                await Task.Delay(ms);
+                await Dispatcher.UIThread.InvokeAsync(() => UpdateLayout(), DispatcherPriority.Render);
+            }
+            void RenderShot(string name)
+            {
+                try
+                {
+                    int w = Math.Max(1, (int)Bounds.Width), h = Math.Max(1, (int)Bounds.Height);
+                    using var rtb = new RenderTargetBitmap(new PixelSize(w, h), new Vector(96, 96));
+                    rtb.Render(this);
+                    rtb.Save(System.IO.Path.Combine(outDir, name + ".png"));
+                }
+                catch (Exception ex) { errors.Add($"shot({name}): {ex.Message}"); }
+            }
+            void AuditCombos(string tag)
+            {
+                if (PageHost.Content is not ILogical root) return;
+                int total = 0;
+                foreach (var cb in root.GetLogicalDescendants().OfType<ComboBox>())
+                {
+                    total++;
+                    if (cb.Items.Count == 0 || cb.SelectedIndex < 0 || cb.SelectedItem == null)
+                        errors.Add($"BLANK_COMBO[{tag}] count={cb.Items.Count} idx={cb.SelectedIndex}");
+                }
+                Console.WriteLine($"AUDIT_PAGE {tag}: combos={total}");
+            }
+
+            // 1. Traverse every page, sub-tab & seasonal event and assert zero blank combos
+            var routes = new (string Page, string? Sub, string? Sea, string Tag, bool Shot)[]
+            {
+                ("dashboard", null, null, "dashboard", true),
+                ("daily", null, null, "daily", true),
+                ("shop", null, null, "shop", true),
+                ("combat", "bounty", null, "combat_bounty", true),
+                ("combat", "duel", null, "combat_duel", true),
+                ("combat", "clan", null, "combat_clan", false),
+                ("combat", "workshop", null, "combat_workshop", false),
+                ("events", null, "拟态特训", "events_mimic", true),
+                ("events", null, "镜界百器", "events_mirror", false),
+                ("events", null, "异鬼活动", "events_yigui", false),
+                ("events", null, "天权演武", "events_tianquan", false),
+                ("events", null, "幽狱永镇", "events_youyu", false),
+                ("events", null, "海音长鸣", "events_haiyin", false),
+                ("events", null, "深渊军团", "events_legion", false),
+                ("events", null, "藏宝图", "events_treasure", false),
+                ("events", null, "逆袭悬赏", "events_counter", false),
+                ("history", null, null, "history", false),
+                ("settings", null, null, "settings", true),
+                ("dev_test", null, null, "dev_test", false),
+            };
+            foreach (var r in routes)
+            {
+                Navigate(r.Page, r.Sub, r.Sea);
+                await Settle(140);
+                AuditCombos(r.Tag);
+                if (_dirty) errors.Add($"SPURIOUS_DIRTY[{r.Tag}]");
+                if (r.Shot) RenderShot(r.Tag);
+            }
+
+            // 2. Round-trip persistence check: mutate controls on Daily -> navigate away -> navigate back -> verify controls kept exact new values!
+            Navigate("daily");
+            await Settle(120);
+            var dailyRoot = (ILogical)PageHost.Content!;
+            var dailyCombos = dailyRoot.GetLogicalDescendants().OfType<ComboBox>().ToList();
+            // Change battlepass_mode (index 0 -> 1) and beast_patrol.location (index 0 -> 2 = 竹叶寨)
+            dailyCombos[0].SelectedIndex = 1;
+            dailyCombos[1].SelectedIndex = 2;
+            var dailyChecks = dailyRoot.GetLogicalDescendants().OfType<CheckBox>().ToList();
+            bool origMail = dailyChecks[0].IsChecked == true;
+            dailyChecks[0].IsChecked = !origMail;
+
+            // Navigate to Combat -> Duel, mutate 3V3 ComboBox & NumericUpDown
+            Navigate("combat", "duel");
+            await Settle(120);
+            var duelRoot = (ILogical)PageHost.Content!;
+            var duelCombos = duelRoot.GetLogicalDescendants().OfType<ComboBox>().ToList();
+            // duelCombos[0] = arena.difficulty (0 -> 1 = 疾风模式), duelCombos[2] = mode_3v3.card_group (3 -> 1 = 卡组2)
+            duelCombos[0].SelectedIndex = 1;
+            duelCombos[2].SelectedIndex = 1;
+            var duelNuds = duelRoot.GetLogicalDescendants().OfType<NumericUpDown>().ToList();
+            duelNuds[0].Text = "12";
+
+            // Navigate to Events -> 拟态特训, mutate difficulty combo & switch & min_sell_price
+            Navigate("events", null, "拟态特训");
+            await Settle(120);
+            var evRoot = (ILogical)PageHost.Content!;
+            var mimicCombo = evRoot.GetLogicalDescendants().OfType<ComboBox>().Last();
+            mimicCombo.SelectedIndex = 1; // 标准
+            var mimicNud = evRoot.GetLogicalDescendants().OfType<NumericUpDown>().First();
+            mimicNud.Value = 450;
+
+            // Navigate to Settings (flushes auto-save!) and wait for save
+            Navigate("settings");
+            await Settle(900);
+
+            // Re-visit Daily and assert all 3 edits survived!
+            Navigate("daily");
+            await Settle(120);
+            var dailyCombos2 = ((ILogical)PageHost.Content!).GetLogicalDescendants().OfType<ComboBox>().ToList();
+            var dailyChecks2 = ((ILogical)PageHost.Content!).GetLogicalDescendants().OfType<CheckBox>().ToList();
+            if (dailyCombos2[0].SelectedIndex != 1) errors.Add($"DAILY_COMBO0_LOST got={dailyCombos2[0].SelectedIndex}");
+            if (dailyCombos2[1].SelectedIndex != 2) errors.Add($"DAILY_COMBO1_LOST got={dailyCombos2[1].SelectedIndex}");
+            if ((dailyChecks2[0].IsChecked == true) != !origMail) errors.Add("DAILY_CHK0_LOST");
+
+            // Re-visit Combat -> Duel and assert all edits survived!
+            Navigate("combat", "duel");
+            await Settle(120);
+            var duelCombos2 = ((ILogical)PageHost.Content!).GetLogicalDescendants().OfType<ComboBox>().ToList();
+            var duelNuds2 = ((ILogical)PageHost.Content!).GetLogicalDescendants().OfType<NumericUpDown>().ToList();
+            if (duelCombos2[0].SelectedIndex != 1) errors.Add($"DUEL_COMBO0_LOST got={duelCombos2[0].SelectedIndex}");
+            if (duelCombos2[2].SelectedIndex != 1) errors.Add($"DUEL_COMBO2_LOST got={duelCombos2[2].SelectedIndex}");
+            if ((int)(duelNuds2[0].Value ?? 0) != 12) errors.Add($"DUEL_NUD_TYPED_LOST got={duelNuds2[0].Value}");
+
+            // Re-visit Events -> 拟态特训 and assert edits survived!
+            Navigate("events", null, "拟态特训");
+            await Settle(120);
+            var evRoot2 = (ILogical)PageHost.Content!;
+            var mimicCombo2 = evRoot2.GetLogicalDescendants().OfType<ComboBox>().Last();
+            var mimicNud2 = evRoot2.GetLogicalDescendants().OfType<NumericUpDown>().First();
+            if (mimicCombo2.SelectedIndex != 1) errors.Add($"MIMIC_COMBO_LOST got={mimicCombo2.SelectedIndex}");
+            if ((int)(mimicNud2.Value ?? 0) != 450) errors.Add($"MIMIC_NUD_LOST got={mimicNud2.Value}");
+
+            // 3. Test theme switch (Light -> Dark -> Light) & right dock toggle
+            // Verify zero spurious dirty flags on clean navigation before mutations were made
+            OnSwitchBaseThemeClick(null, new RoutedEventArgs());
+            await Settle(500);
+            RenderShot("events_dark");
+            OnSwitchBaseThemeClick(null, new RoutedEventArgs());
+            await Settle(350);
+            OnToggleRightDockClick(null, new RoutedEventArgs());
+            await Settle(80);
+            OnToggleRightDockClick(null, new RoutedEventArgs());
+            await Settle(80);
+        }
+        catch (Exception ex)
+        {
+            errors.Add($"AUDIT_EXCEPTION: {ex}");
+        }
+
+        var reportPath = System.IO.Path.Combine(outDir, "audit_result.txt");
+        System.IO.File.WriteAllText(reportPath, errors.Count == 0 ? "PASS" : string.Join(Environment.NewLine, errors));
+        Console.WriteLine(errors.Count == 0 ? "AUDIT_PASS" : "AUDIT_FAIL:\n" + string.Join(Environment.NewLine, errors));
+        Close();
     }
 
     /* ==================== SSE Real-Time Event Dispatch ==================== */
@@ -306,6 +477,23 @@ public partial class MainWindow : SukiWindow
                     }
                     if (_activePage == "dev_test") RefreshPage();
                     break;
+                case "update_progress":
+                    if (data is JsonObject up)
+                    {
+                        var stage = up["stage"]?.GetValue<string>() ?? "";
+                        int pct = up["percent"]?.GetValue<int>() ?? 0;
+                        if (stage == "applying")
+                            ShowToast("校验通过", "正在准备覆盖更新并重启程序...", NotificationType.Information);
+                        else if (pct == 50)
+                            ShowToast("正在下载更新", "下载进度 50%，请稍候...", NotificationType.Information);
+                    }
+                    break;
+                case "update_ready":
+                    ShowToast("更新就绪", "即将自动退出并完成覆盖更新。", NotificationType.Success);
+                    break;
+                case "update_error":
+                    ShowToast("在线更新失败", data?["error"]?.GetValue<string>() ?? "未知错误", NotificationType.Error);
+                    break;
             }
         });
     }
@@ -327,6 +515,15 @@ public partial class MainWindow : SukiWindow
 
     /* ==================== Sidebar & Collapsible Right Dock ==================== */
 
+    private static readonly IBrush LightNavBrush = new SolidColorBrush(Color.Parse("#1E293B"));
+    private static readonly IBrush DarkNavBrush = new SolidColorBrush(Color.Parse("#F1F5F9"));
+
+    private static IBrush CurrentThemeTextBrush()
+    {
+        bool isDark = Application.Current?.ActualThemeVariant == Avalonia.Styling.ThemeVariant.Dark;
+        return isDark ? DarkNavBrush : LightNavBrush;
+    }
+
     private void BuildSidebar()
     {
         NavStack.Children.Clear();
@@ -337,43 +534,66 @@ public partial class MainWindow : SukiWindow
         foreach (var (key, label, iconData, devOnly) in NavSpecs)
         {
             if (devOnly && Api.HideDevTabs) continue;
-            var icon = new PathIcon { Width = 16, Height = 16, Data = Geometry.Parse(iconData), VerticalAlignment = VerticalAlignment.Center };
+            var iconPath = new Avalonia.Controls.Shapes.Path
+            {
+                Data = Geometry.Parse(iconData),
+                Stretch = Stretch.Uniform
+            };
+            var iconBox = new Viewbox
+            {
+                Width = 16,
+                Height = 16,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = iconPath
+            };
             var txt = new TextBlock { Text = label, FontSize = 13, VerticalAlignment = VerticalAlignment.Center, IsVisible = !_sidebarCollapsed };
             var btn = new Button
             {
-                Content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { icon, txt } },
+                Content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { iconBox, txt } },
                 HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Left,
+                HorizontalContentAlignment = _sidebarCollapsed ? HorizontalAlignment.Center : HorizontalAlignment.Left,
                 Padding = new Thickness(12, 9),
                 CornerRadius = new CornerRadius(10),
                 Classes = { "Basic" }
             };
+            ToolTip.SetTip(btn, label);
             var k = key;
             btn.Click += (_, _) => Navigate(k);
             _navButtons[key] = btn;
             _navLabels[key] = txt;
-            _navIcons[key] = icon;
+            _navIcons[key] = iconPath;
             NavStack.Children.Add(btn);
+        }
+        UpdateNavVisuals();
+    }
+
+    private void UpdateNavVisuals()
+    {
+        var inactiveBrush = CurrentThemeTextBrush();
+        foreach (var kv in _navButtons)
+        {
+            bool active = kv.Key == _activePage;
+            kv.Value.Classes.Clear();
+            kv.Value.Classes.Add(active ? "Flat" : "Basic");
+            var fg = active ? Brushes.White : inactiveBrush;
+            if (_navIcons.TryGetValue(kv.Key, out var ico)) ico.Fill = fg;
+            if (_navLabels.TryGetValue(kv.Key, out var lbl)) lbl.Foreground = fg;
         }
     }
 
     public void Navigate(string key, string? subTab = null, string? seasonal = null)
     {
+        SearchPopup.IsOpen = false;
+        if (_dirty && Api.Connected)
+        {
+            _autoSaveTimer.Stop();
+            _ = SaveConfigAsync(silent: true);
+        }
         _activePage = key;
         if (!string.IsNullOrEmpty(subTab) && key == "combat") CombatSubTab = subTab;
         if (!string.IsNullOrEmpty(seasonal) && key == "events") SelectedSeasonal = seasonal;
 
-        foreach (var kv in _navButtons)
-        {
-            bool active = kv.Key == key;
-            kv.Value.Classes.Clear();
-            kv.Value.Classes.Add(active ? "Flat" : "Basic");
-            if (_navIcons.TryGetValue(kv.Key, out var ico))
-            {
-                if (active) ico.Foreground = Brushes.White;
-                else ico.ClearValue(TemplatedControl.ForegroundProperty);
-            }
-        }
+        UpdateNavVisuals();
         PageScroll.ScrollToHome();
         if (key == "history") _ = LoadHistoryAsync();
         else if (key == "dev_test") _ = LoadTestSpecsAsync();
@@ -399,11 +619,13 @@ public partial class MainWindow : SukiWindow
     private void OnToggleSidebarClick(object? sender, RoutedEventArgs e)
     {
         _sidebarCollapsed = !_sidebarCollapsed;
-        SideRailCard.Width = _sidebarCollapsed ? 62 : 206;
+        SideRailCard.Width = _sidebarCollapsed ? 64 : 206;
         SideBrandText.IsVisible = !_sidebarCollapsed;
         SideLicenseBtn.IsVisible = !_sidebarCollapsed;
         foreach (var lbl in _navLabels.Values)
             lbl.IsVisible = !_sidebarCollapsed;
+        foreach (var btn in _navButtons.Values)
+            btn.HorizontalContentAlignment = _sidebarCollapsed ? HorizontalAlignment.Center : HorizontalAlignment.Left;
     }
 
     private void OnToggleRightDockClick(object? sender, RoutedEventArgs e)
@@ -562,7 +784,12 @@ public partial class MainWindow : SukiWindow
 
     private void OnSearchTextChanged(object? sender, TextChangedEventArgs e) => UpdateSearchPopup();
     private void OnSearchGotFocus(object? sender, GotFocusEventArgs e) => UpdateSearchPopup();
-    private void OnSearchLostFocus(object? sender, RoutedEventArgs e) { }
+    private async void OnSearchLostFocus(object? sender, RoutedEventArgs e)
+    {
+        await Task.Delay(180);
+        if (!SearchBox.IsFocused)
+            SearchPopup.IsOpen = false;
+    }
 
     private void UpdateSearchPopup()
     {
@@ -721,11 +948,24 @@ public partial class MainWindow : SukiWindow
 
     /* ==================== Commands & Native SukiUI Dialogs ==================== */
 
+    public void ClearDirtyState()
+    {
+        _autoSaveTimer.Stop();
+        _dirty = false;
+        DirtyBadge.IsVisible = false;
+        UpdateSpendGuardBadge();
+    }
+
     public void MarkDirty()
     {
         _dirty = true;
         DirtyBadge.IsVisible = true;
         UpdateSpendGuardBadge();
+        if (Api.Connected)
+        {
+            _autoSaveTimer.Stop();
+            _autoSaveTimer.Start();
+        }
     }
 
     public void ShowToast(string title, string message, NotificationType type = NotificationType.Information)
@@ -741,17 +981,44 @@ public partial class MainWindow : SukiWindow
 
     public async Task SaveConfigAsync(bool silent = false)
     {
+        if (_inFlightSave != null)
+        {
+            if (silent) return;
+            try { await _inFlightSave; } catch { }
+            if (!_dirty)
+            {
+                ShowToast("保存成功", "配置已写入 config.yaml 并立即生效。", NotificationType.Success);
+                return;
+            }
+        }
+        _autoSaveTimer.Stop();
+        async Task DoSave()
+        {
+            bool syncedLatest = await Api.SaveConfigAsync();
+            if (syncedLatest)
+            {
+                _dirty = false;
+                DirtyBadge.IsVisible = false;
+            }
+            else if (Api.Connected)
+            {
+                _autoSaveTimer.Start();
+            }
+            UpdateSpendGuardBadge();
+        }
         try
         {
-            await Api.SaveConfigAsync();
-            _dirty = false;
-            DirtyBadge.IsVisible = false;
-            UpdateSpendGuardBadge();
+            _inFlightSave = DoSave();
+            await _inFlightSave;
             if (!silent) ShowToast("保存成功", "配置已写入 config.yaml 并立即生效。", NotificationType.Success);
         }
         catch (Exception ex)
         {
-            ShowToast("保存失败", ex.Message, NotificationType.Error);
+            if (!silent) ShowToast("保存失败", ex.Message, NotificationType.Error);
+        }
+        finally
+        {
+            _inFlightSave = null;
         }
     }
 
@@ -1032,12 +1299,35 @@ public partial class MainWindow : SukiWindow
             SearchBox.Focus();
             SearchBox.SelectAll();
         }
+        else if (e.Key == Key.Escape && SearchPopup.IsOpen)
+        {
+            e.Handled = true;
+            SearchPopup.IsOpen = false;
+        }
     }
 
     /* ==================== Event Handlers ==================== */
 
-    private void OnSwitchBaseThemeClick(object? sender, RoutedEventArgs e) => SukiTheme.GetInstance().SwitchBaseTheme();
-    private void OnSwitchColorThemeClick(object? sender, RoutedEventArgs e) => SukiTheme.GetInstance().SwitchColorTheme();
+    private void OnSwitchBaseThemeClick(object? sender, RoutedEventArgs e)
+    {
+        SukiTheme.GetInstance().SwitchBaseTheme();
+        Dispatcher.UIThread.Post(() =>
+        {
+            UpdateNavVisuals();
+            InvalidateVisual();
+            RefreshPage();
+        }, DispatcherPriority.Loaded);
+    }
+
+    private void OnSwitchColorThemeClick(object? sender, RoutedEventArgs e)
+    {
+        SukiTheme.GetInstance().SwitchColorTheme();
+        Dispatcher.UIThread.Post(() =>
+        {
+            UpdateNavVisuals();
+            RefreshPage();
+        }, DispatcherPriority.Loaded);
+    }
     private void OnOpenLicenseClick(object? sender, RoutedEventArgs e) => OpenLicenseDialog("activate");
     private void OnSpendGuardClick(object? sender, RoutedEventArgs e) => OpenSpendAuditDialog();
     private async void OnSaveClick(object? sender, RoutedEventArgs e) => await SaveConfigAsync(false);

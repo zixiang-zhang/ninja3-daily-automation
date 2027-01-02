@@ -27,6 +27,7 @@ public sealed class BackendClient : IDisposable
     public bool Connected => !string.IsNullOrEmpty(BaseUrl) && !string.IsNullOrEmpty(Token);
 
     public JsonObject Cfg { get; set; } = new();
+    public long ConfigVersion { get; private set; }
     public JsonObject License { get; set; } = new();
     public JsonObject StatsSummary { get; set; } = new();
     public string AppVersion { get; set; } = "1.0.0";
@@ -143,12 +144,18 @@ public sealed class BackendClient : IDisposable
         return boot;
     }
 
-    public async Task SaveConfigAsync()
+    public async Task<bool> SaveConfigAsync()
     {
+        long ver = ConfigVersion;
         var payload = new JsonObject { ["cfg"] = Cfg.DeepClone() };
         var res = await PostAsync("/api/config/save", payload);
-        if (res["cfg"] is JsonObject saved)
-            Cfg = saved.DeepClone().AsObject();
+        if (ConfigVersion == ver)
+        {
+            if (res["cfg"] is JsonObject saved)
+                Cfg = saved.DeepClone().AsObject();
+            return true;
+        }
+        return false;
     }
 
     public void StartSse()
@@ -257,27 +264,42 @@ public sealed class BackendClient : IDisposable
             cur = nextObj;
         }
         cur[parts[^1]] = value;
+        ConfigVersion++;
     }
 
     public bool GetBool(string dotted, bool fallback = false)
     {
         var n = GetNode(dotted);
         if (n == null) return fallback;
-        try { return n.GetValue<bool>(); } catch { return fallback; }
+        try { return n.GetValue<bool>(); }
+        catch
+        {
+            var s = n.ToString().Trim().ToLowerInvariant();
+            if (s is "true" or "1" or "yes" or "on") return true;
+            if (s is "false" or "0" or "no" or "off") return false;
+            return fallback;
+        }
     }
 
     public int GetInt(string dotted, int fallback = 0)
     {
         var n = GetNode(dotted);
         if (n == null) return fallback;
-        try { return n.GetValue<int>(); } catch { return fallback; }
+        try { return n.GetValue<int>(); }
+        catch
+        {
+            if (double.TryParse(n.ToString().Trim(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var d))
+                return (int)Math.Round(d);
+            return fallback;
+        }
     }
 
     public string GetString(string dotted, string fallback = "")
     {
         var n = GetNode(dotted);
         if (n == null) return fallback;
-        try { return n.GetValue<string>() ?? fallback; } catch { return n.ToJsonString(); }
+        try { return n.GetValue<string>() ?? fallback; }
+        catch { return n.ToString(); }
     }
 
     public List<string> GetStringList(string dotted, IEnumerable<string>? fallback = null)

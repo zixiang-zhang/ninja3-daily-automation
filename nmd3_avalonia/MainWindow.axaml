@@ -116,7 +116,7 @@
               <Popup x:Name="SearchPopup"
                      PlacementTarget="{Binding #SearchBox}"
                      Placement="BottomEdgeAlignedLeft"
-                     IsLightDismissEnabled="True"
+                     IsLightDismissEnabled="False"
                      VerticalOffset="4">
                 <Border MinWidth="320" MaxHeight="310" Padding="6" CornerRadius="12"
                         Background="{DynamicResource SukiCardBackground}"
