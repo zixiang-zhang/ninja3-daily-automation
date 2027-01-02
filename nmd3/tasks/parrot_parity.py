@@ -502,19 +502,19 @@ class SafeEventTask(BaseTask):
 
 
 class JueshengXialuTask(SafeEventTask):
-    """决胜狭路：鹦鹉决斗页签并列模块；入口在决斗场（MR3A 导航思路：
-    主页面→决斗场→决胜狭路卡，本项目按文字找入口自写实现，未用其源码/模板）。
-    2026-12-21 实机决斗场卡片为竞技场/3V3/赛事/天元赛/武道大会/单人训练，
-    当时无决胜狭路卡（时段/版本原因待开放验证），故决斗场优先、其余 hub 兜底。"""
+    """决胜狭路 [待返场实机实现]：与 3V3 平级的决斗场独立玩法（返场时位于
+    决斗场内 3V3 右侧卡片，而非「决斗场 → 赛事」内）。当前版本尚未返场，
+    仅在决斗场做安全入口探测（未开放立即跳过，不误扫其余大厅），待返场后
+    按实机界面补齐完整匹配/任务/领奖流程。"""
 
     task_id = "juesheng_xialu"
     squad_key = "xialu_slot"
     checkpoint_exempt = True  # New event/league rewards may unlock later; only verified claims are acted on.
-    display_name = "决胜狭路(活动巡检领奖/可选自动战斗)"
+    display_name = "决胜狭路 [待返场实机实现]"
     parity_key = "juesheng_xialu"
     entry_keywords = ("决胜狭路",)
     verify_keywords = ("决胜狭路",)
-    hubs = ("duel", "assembly", "activity", "top_limited")
+    hubs = ("duel",)
     hub_key = "duel"
 
 
@@ -2967,7 +2967,7 @@ class WudaoDahuiTask(SafeEventTask):
     # The short scheduled voting windows must not start a points match.
     knockout_only = False
     parity_key = "wudao_dahui"
-    entry_keywords = ("武道大会",)
+    entry_keywords = ("武道大会", "忍界第一")
     verify_keywords = ("武道大会", "忍界第一")
     hubs = ("duel",)
     hub_key = "duel"

@@ -1242,11 +1242,10 @@ public sealed class PageFactory
         if (Api.GetBool("parity.juesheng_xialu.enabled", false))
         {
             var (doneJs, hmJs, _) = CheckSched("juesheng_xialu");
-            bool autoC = Api.GetBool("parity.juesheng_xialu.auto_combat", false);
             if (doneJs)
-                eventTimedItems.Add(("决胜狭路", string.IsNullOrEmpty(hmJs) ? "今日决胜狭路已完成" : $"{hmJs} 已完成巡检领奖", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "combat", "duel", null, null, null));
+                eventTimedItems.Add(("决胜狭路 [待返场实现]", string.IsNullOrEmpty(hmJs) ? "今日已探测" : $"{hmJs} 已完成探测", "✓ 已完成", "#10B981", "#059669", "#1C10B981", "combat", "duel", null, null, null));
             else
-                eventTimedItems.Add(("决胜狭路", autoC ? "限时赛事 · 自动战斗+领奖" : "限时赛事 · 自动巡检领奖", "赛事巡检", "#2563EB", "#2563EB", "#182563EB", "combat", "duel", null, null, null));
+                eventTimedItems.Add(("决胜狭路 [待返场实现]", "决斗场 3V3 右侧 · 当前未返场，待返场实机实现", "待返场实现", "#94A3B8", "#64748B", "#1464748B", "combat", "duel", null, null, null));
         }
         if (Api.GetBool("parrot.clan.clan_league", false))
         {
@@ -1797,14 +1796,17 @@ public sealed class PageFactory
 
             var wdBody = new StackPanel { Spacing = 8 };
             wdBody.Children.Add(GridCols(3,
-                Chk("武道大会总开关", "parrot.duel.wudao_dahui", false),
                 Chk("冠军竞猜自动投票", "parrot.duel.wudao_guess", true),
                 Chk("领取参赛奖励和头像", "parrot.duel.wudao_claim_rewards", true),
-                Chk("真人积分赛 (随胜负变动)", "parrot.duel.wudao_points", false),
-                Chk("决胜狭路巡检领奖", "parity.juesheng_xialu.enabled", false),
-                Chk("决胜狭路自动战斗", "parity.juesheng_xialu.auto_combat", false)));
+                Chk("真人积分赛 (随胜负变动)", "parrot.duel.wudao_points", false)));
             wdBody.Children.Add(TextField("冠军竞猜优先名单 (逗号隔开):", "parrot.duel.wudao_guess_preferred", "秀一, 无敌小婷婷, 左撇子, Joe", isCsv: true));
-            page.Children.Add(Card("武道大会与决胜狭路", "淘汰赛最高优先蹲守竞猜与领奖", wdBody, locTag: "决斗场 → 赛事"));
+            page.Children.Add(Card("忍界第一武道大会", "淘汰赛最高优先蹲守竞猜与领奖 · 积分赛按需开启", wdBody, "parrot.duel.wudao_dahui", "决斗场 → 忍界第一武道大会"));
+
+            var jsBody = new StackPanel { Spacing = 8 };
+            jsBody.Children.Add(GridCols(2,
+                Chk("返场后自动战斗 (待实机适配)", "parity.juesheng_xialu.auto_combat", false)));
+            jsBody.Children.Add(NoteBox("待实现标注：决胜狭路与 3V3 平级（返场时位于决斗场内 3V3 右侧独立卡片），当前版本未开放。现阶段仅做决斗场入口安全探测，未返场自动跳过，待返场后按实机补齐完整逻辑。"));
+            page.Children.Add(Card("决胜狭路 [待返场实现]", "与 3V3 平级限时玩法 · 当前未开放，待返场实机完善", jsBody, "parity.juesheng_xialu.enabled", "决斗场 → 3V3 右侧 (返场)"));
         }
         else if (sub == "clan")
         {
