@@ -410,9 +410,24 @@ class SnowStrategy(unittest.TestCase):
         self.assertTrue(t._event_ended)
         self.assertFalse(t._multi_pending)
         t._enter_event = lambda: ("entered", [])
-        t._claim_event_task_modal = lambda: (0, [("圣物", 3, 3), ("怪物", 3, 3)])
-        res = t.run()
-        self.assertEqual(res.status, "ok")
-        self.assertIn("活动已结束", res.summary)
+        from unittest.mock import Mock, patch
+        from nmd3.tasks.base import TaskResult
+        from nmd3.tasks.assembly import SnowRealmEventTask
+        t._is_snow_entry_home = Mock(return_value=True)
+        t._claim_event_task_modal = Mock(return_value=(0, []))
+        t._run_multi_boss_daily = Mock()
+        t._run_solo_roguelike_daily = Mock()
+        for status in ("partial", "ok"):
+            with patch.object(SnowRealmEventTask, "claim_current_event", return_value=TaskResult(
+                    SnowRealmEventTask.display_name, status,
+                    "未核验打开任务弹窗" if status == "partial" else "任务奖励已全部领取（已核验）")):
+                res = t.run()
+            self.assertEqual(res.status, status)
+            self.assertEqual(res.write_checkpoint, status == "ok")
+            self.assertEqual(t._checkpoint_can_skip({"summary": res.summary}), status == "ok")
+            self.assertIn("活动已结束", res.summary)
+        t._claim_event_task_modal.assert_not_called()
+        t._run_multi_boss_daily.assert_not_called()
+        t._run_solo_roguelike_daily.assert_not_called()
 
 if __name__=='__main__': unittest.main()

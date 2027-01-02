@@ -41,6 +41,33 @@ class CompletionPolicy(unittest.TestCase):
         self.assertFalse(task._checkpoint_can_skip({"summary":"按实际阶段复核；不标全天完成"}))
         self.assertTrue(task._checkpoint_can_skip({"summary":"武道大会今日全部已核验完成；领奖已核验"}))
 
+    def test_wudao_timed_points_updates_earlier_result_and_respects_preskip(self):
+        from nmd3.tasks.base import TaskResult
+        cfg = {"parrot": {"duel": {"wudao_dahui": True, "wudao_guess": True}}}
+        dt = datetime(2027, 1, 4, 20, 5, tzinfo=CN)
+        runner = DailyRunner.__new__(DailyRunner)
+        runner.cfg = cfg
+        runner.nav = SimpleNamespace(check_control=Mock(), return_home=Mock(return_value=True))
+        runner._notify = Mock()
+        store = Mock()
+        store.get_record.return_value = None
+        runner._checkpoint_store = Mock(return_value=store)
+        early = TaskResult(WudaoDahuiTask.display_name, "partial", "待后续赛事阶段", duration_sec=8)
+        proof = TaskResult(WudaoDahuiTask.display_name, "ok", "武道大会今日全部已核验完成；领奖已核验", duration_sec=12)
+        results = [early]
+        runner._active_result_slots = {WudaoDahuiTask.task_id: (results, 0)}
+        runner._preskip_check = lambda tid: tid == WudaoDahuiTask.task_id
+        with patch.object(WudaoDahuiTask, "execute", return_value=proof) as execute:
+            self.assertEqual(runner._run_due_scheduled_game_events(dt, only_prefix="wudao_points_"), 0)
+            execute.assert_not_called()
+            runner._preskip_check = lambda tid: False
+            self.assertEqual(runner._run_due_scheduled_game_events(dt, only_prefix="wudao_points_"), 1)
+            execute.assert_called_once_with(force=False)
+        self.assertEqual(len(results), 1)
+        self.assertEqual((results[0].status, results[0].duration_sec), ("ok", 20))
+        self.assertIn(proof.summary, results[0].summary)
+        store.mark_completed.assert_called_once()
+
     def test_arena_evening_receipt_completes_daytime_record(self):
         cfg={"duel":{"arena":{"enabled":True,"claim_daily_rank_reward":True,"boss_lady_quiz":False,"weekly_auto_run":False}}}
         task=ArenaDailyTask(SimpleNamespace(),cfg)

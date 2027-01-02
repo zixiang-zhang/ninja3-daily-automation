@@ -462,7 +462,8 @@ class DailyRunner:
             cw_reason = self.is_clan_war_preempt_due(self.cfg, self._clan_war_done_cn_date)
             if cw_reason:
                 return cw_reason
-        if time.monotonic() >= getattr(self, "_wudao_preempt_retry_after", 0.0):
+        if (not self._is_task_preskipped(WudaoDahuiTask.task_id)
+                and time.monotonic() >= getattr(self, "_wudao_preempt_retry_after", 0.0)):
             w_due = self.is_wudao_knockout_preempt_due(
                 self.cfg,
                 getattr(self, "_wudao_champion_done_cn_date", ""),
@@ -698,6 +699,8 @@ class DailyRunner:
         for event in sorted(due, key=lambda e: not e.startswith("wudao_guess_")):
             key="_scheduled_"+event
             if event.startswith("wudao_"):
+                if self._is_task_preskipped(WudaoDahuiTask.task_id):
+                    continue
                 done = store.get_record(WudaoDahuiTask.task_id,day=game_day)
                 if done and WudaoDahuiTask(self.nav,self.cfg)._checkpoint_can_skip(done):
                     continue
@@ -777,6 +780,10 @@ class DailyRunner:
                 if event == "mode_3v3_open" and verified:
                     self._merge_interleaved_result(task.task_id, result)
                     self._remember_safe_daily_retry(Mode3v3Task, result)
+                if (event == "wudao_points_open" and result.status == "ok"
+                        and result.write_checkpoint and task._checkpoint_can_skip({"summary": result.summary})):
+                    self._merge_interleaved_result(task.task_id, result)
+                    self._remember_safe_daily_retry(WudaoDahuiTask, result)
                 if verified and not (self.cfg.get("safety",{}) or {}).get("_disable_checkpoint_write",False):
                     store.mark_completed(key,summary=result.summary,day=game_day)
                 logger.info("[定时赛事] %s %s: %s",event,result.status,result.summary)

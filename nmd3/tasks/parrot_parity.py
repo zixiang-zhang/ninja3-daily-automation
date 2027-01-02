@@ -2682,8 +2682,9 @@ class SnowRealmDailyTask(SafeEventTask):
             self.nav.check_control()
             cur=self._capture_raw()
             if self._is_event_ended(cur):
+                self._event_ended = True
                 logger.info("[雪落多人] 检测到活动已结束，停止多人复核等待并安全退出。")
-                return True,"雪落忍界活动已结束，停止等待多人结算"
+                return False,"雪落忍界活动已结束，停止等待多人结算"
             if not self._is_snow_entry_home(cur) and not self._is_multi_lobby(cur):
                 if hasattr(self.nav,"detect_page") and self.nav.detect_page(cur)=="home":
                     state,_=self._enter_event()
@@ -2701,6 +2702,30 @@ class SnowRealmDailyTask(SafeEventTask):
             self._wait_multi_settlement_signal(deadline)
         return False,"多人到达配置时限，累计伤害及档位奖励待核验"
 
+    def _finish_closed_event(self, details, frame):
+        # Use the same receipt-only scan as the preceding claim module; never
+        # infer receipt from the end banner, progress numbers or a failed panel.
+        if not self._is_snow_entry_home(frame):
+            return self._finish("partial", details + ["雪落忍界活动已结束，领奖页未核验"])
+        from nmd3.tasks.assembly import SnowRealmEventTask
+        self.nav.clear_expected_pages()
+        verifier = SnowRealmEventTask(self.nav, self.cfg)
+        verifier.stay_in_hub = bool(self.stay_in_hub and self._entered_hub == self.hub_key)
+        receipt = verifier.claim_current_event(frame)
+        verified = receipt.status == "ok"
+        self.stay_in_hub = verifier.stay_in_hub
+        details = details + [receipt.summary, "雪落忍界活动已结束，" +
+                             ("任务奖励已核验无待领" if verified else "任务奖励未完整核验或仍有待领")]
+        return TaskResult(self.display_name, "ok" if verified else "partial", "；".join(details),
+                          details=details, write_checkpoint=verified)
+
+    def _checkpoint_can_skip(self, record):
+        summary = record.get("summary", "")
+        if "活动已结束" in summary and not any(k in summary for k in (
+                "任务奖励已核验无待领", "本轮任务奖励已核验，不再进场")):
+            return False
+        return super()._checkpoint_can_skip(record)
+
     def run(self) -> TaskResult:
         if getattr(self.nav, "_snow_absent_this_run", False) is True:
             return TaskResult(self.display_name, "skipped", "本轮领奖时已核验集会所没有雪落入口，跳过每日任务")
@@ -2717,7 +2742,8 @@ class SnowRealmDailyTask(SafeEventTask):
             return self._finish("partial", details + ["已点击活动入口但进页验证失败，已恢复回主界面"])
 
         entry_frame = self._capture_raw()
-        event_ended = self._is_event_ended(entry_frame)
+        if self._is_event_ended(entry_frame):
+            return self._finish_closed_event(details, entry_frame)
 
         # 先点右上角「任务」弹窗领已完成的每日/成就奖励，并读出今日每日任务进度！
         claimed_modal, daily_progress = self._claim_event_task_modal()
@@ -2727,10 +2753,9 @@ class SnowRealmDailyTask(SafeEventTask):
             prog_s = "、".join(f"{t}{c}/{g}" for t, c, g in daily_progress)
             logger.info("[雪落忍界] 今日每日任务进度: %s", prog_s)
 
-        if event_ended or self._is_event_ended(self._capture_raw()):
-            logger.info("[雪落忍界] 检测到「活动已结束」（仅开放商店/领奖），跳过单人/多人模式并安全退出！")
-            details.append("雪落忍界活动已结束（仅开放领奖/兑换），已核验任务奖励并安全退出")
-            return self._finish("ok", details)
+        closing_frame = self._capture_raw()
+        if self._is_event_ended(closing_frame):
+            return self._finish_closed_event(details, closing_frame)
 
         # 同时兼容 GUI 的 parrot.snow_detail.multi_limit 与 parity.snow_realm_daily.max_total_minutes
         snow_detail = ((self.cfg.get("parrot", {}) or {}).get("snow_detail", {}) or {})
@@ -2758,8 +2783,7 @@ class SnowRealmDailyTask(SafeEventTask):
             if mode_label == "多人":
                 played, ok_multi, msg = self._run_multi_boss_daily(per_mode, multi_deadline)
                 if getattr(self, "_event_ended", False):
-                    details.append("雪落忍界活动已结束（仅开放领奖/兑换），已核验任务奖励并安全退出")
-                    return self._finish("ok", details)
+                    return self._finish_closed_event(details, self._capture_raw())
                 if played > 0:
                     ran_any = True
                 pending_multi = not ok_multi and (getattr(self, "_multi_pending", False) or played > 0)
@@ -2849,6 +2873,8 @@ class SnowRealmDailyTask(SafeEventTask):
         if pending_multi:
             ok_multi,msg=self._retry_pending_multi(per_mode,multi_deadline)
             details.append(msg)
+            if getattr(self, "_event_ended", False):
+                return self._finish_closed_event(details, self._capture_raw())
             all_settled=all_settled and ok_multi
             if not self._back_to_snow_home():
                 details.append("多人收尾未核验到主页，保留现场")

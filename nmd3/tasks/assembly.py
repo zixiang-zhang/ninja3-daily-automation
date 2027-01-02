@@ -3276,6 +3276,10 @@ class SnowRealmEventTask(BaseTask):
             self.nav.exit_to_hub_or_home("assembly", self.stay_in_hub)
             return TaskResult(self.display_name, "error", "未能进入雪落忍界界面")
 
+        return self.claim_current_event(sr_img)
+
+    def claim_current_event(self, sr_img) -> TaskResult:
+        """Reuse the guarded reward scan from an already verified Snow homepage."""
         # OCR-locate 「任务」 button top-right and verify task modal opened (NEVER blind-tap fixed X onto 商店!)
         task_btn = self.nav.vision.find_text(sr_img, ["任务"], roi=(920, 20, 1255, 160))
         if task_btn is None:
